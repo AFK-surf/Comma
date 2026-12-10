@@ -1124,6 +1124,16 @@ function sampleCommandInput(id: string) {
       return { windowId: "win_main" };
     case "windows.focusScreen":
       return { name: "comma-screen:test" };
+    case "proactivity.unmuteApp":
+      return { bundleId: "com.tinyspeck.slackmacgap" };
+    case "proactivity.resetCooldowns":
+    case "proactivity.openAccessibilityPermission":
+    case "proactivity.pickExcludedApp":
+      return {};
+    case "proactivity.previewFileCard":
+      return { allowAutoPaste: true, variant: "file" };
+    case "proactivity.setPaused":
+      return { paused: true };
     case "surfaces.windowControl":
       return { action: "minimize" };
     default:

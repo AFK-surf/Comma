@@ -143,7 +143,7 @@ defmodule SalixAnalytics.AgentTelemetryReadBudgetClickHouseTest do
     on_exit(fn -> SystemsRuntime.Telemetry.detach(handler) end)
 
     assert {:error, {:read_over_budget, _}} = Queries.session_trace("t-fat", "sess-fat")
-    assert_receive {:outcome, "session_trace", "over_budget"}
+    assert_received {:outcome, "session_trace", "over_budget"}
   end
 
   defp clickhouse_query!(sql) do

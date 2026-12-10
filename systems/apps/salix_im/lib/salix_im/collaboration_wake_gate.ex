@@ -10,6 +10,21 @@ defmodule SalixIM.CollaborationWakeGate do
   task pool (`SalixIM.CollaborationWakeGateTasks`), and invokes
   `SalixIM.Ports.CollaborationWakeGate`.
 
+  A line that calls the Worker by name without `@` (`addressed_by_name?/1`:
+  "comma 来个规划", "Comma，帮我…", "draft it, Comma") is as plainly for it as a
+  tag: its debounce fires at once, it spends none of the per-window evaluations,
+  and the request carries `addressed_by_name: true`, which the classifier port
+  answers `:wake` without asking a model. It still wakes through the
+  `collaboration.wake` event below, never as a host command.
+
+  Messages deferred while the Worker is busy (`dirty_while_busy_seq`) keep a
+  busy-retry timer: it re-reads `worker_busy?/2` with backoff (2 s doubling
+  up to 15 s) and evaluates the batch once the Worker is idle, also after a
+  turn it settled silently (`no_reply: true`). A batch that called the Worker
+  by name stays addressed. The bound is one timer and one Session Activity
+  read per Collaborative Task with a deferred batch, at most every 15 s once
+  backed off; the evaluation and wake limits still apply.
+
   When the classifier returns `:wake` and the actor-side fence still holds, the
   Conversation owner appends one invisible system `app_event` (`collaboration.wake`)
   whose `metadata.context_only` is `true` and whose `:agent_input` sets
@@ -36,6 +51,8 @@ defmodule SalixIM.CollaborationWakeGate do
   @default_rate_window_ms 300_000
   @default_max_evals_per_window 12
   @default_max_wakes_per_window 6
+  @default_busy_retry_ms 2_000
+  @default_busy_retry_max_ms 15_000
   @max_context_messages 8
   @max_new_messages 8
   @max_text_chars 400
@@ -45,12 +62,13 @@ defmodule SalixIM.CollaborationWakeGate do
   @max_attachments 5
 
   @wake_notice """
-               [System notice, not written by a participant] No one named you, but the latest messages in this Task look addressed to you. Read the recent context messages above and decide on your own whether a reply is needed. Answer only what is asked of you, in the language of the chat, without mentioning this notice or asking participants to send a standalone @Comma message. When you reply with im_api.internal.send_message, set reply_to_message_id to the exact message_id of the participant's message you are answering (from its Inbound message source metadata) so the thread quote clearly shows which participant's message you are replying to. If on reading them nothing is actually asked of you, end the turn silently with end_turn outcome=done and no_reply=true. This notice is not a host command: host-only actions still need the host to name you.
+               [System notice, not written by a participant] No one tagged you with @Comma, but the latest messages in this Task look addressed to you. Read the recent context messages above and decide on your own whether a reply is needed. Answer only what is asked of you, in the language of the chat, without mentioning this notice or asking participants to send a standalone @Comma message. When you reply with im_api.internal.send_message, set reply_to_message_id to the exact message_id of the participant's message you are answering (from its Inbound message source metadata) so the thread quote clearly shows which participant's message you are replying to. If on reading them nothing is actually asked of you, end the turn silently with end_turn outcome=done and no_reply=true. This notice is not a host command: host-only actions still need the host to name you.
                """
                |> String.trim()
 
   defstruct pending_debounce: nil,
             dirty_while_busy_seq: nil,
+            dirty_addressed: false,
             evaluated_watermark_seq: 0,
             inflight_token: nil,
             eval_timestamps: [],
@@ -81,7 +99,7 @@ defmodule SalixIM.CollaborationWakeGate do
 
   def reset(%__MODULE__{} = gate) do
     cancel_debounce(gate)
-    %{gate | pending_debounce: nil, dirty_while_busy_seq: nil, inflight_token: nil}
+    clear_transient(gate)
   end
 
   @doc """
@@ -99,24 +117,25 @@ defmodule SalixIM.CollaborationWakeGate do
         gate
 
       conversation["status"] != "active" ->
-        gate = cancel_debounce(gate)
-        %{gate | pending_debounce: nil, dirty_while_busy_seq: nil, inflight_token: nil}
+        gate |> cancel_debounce() |> clear_transient()
 
       get_in(message, ["metadata", "event_type"]) == @event_type ->
         gate
 
       worker_authored?(conversation, message) ->
-        gate = cancel_debounce(gate)
+        if is_integer(gate.dirty_while_busy_seq) or is_map(gate.pending_debounce) do
+          # A batch is still waiting: evaluate it with the Worker's new message in context, after
+          # the Worker's turn if it is still busy. A second Worker message in the same turn
+          # re-arms the same batch and never drops it.
+          gate = %{gate | inflight_token: nil}
 
-        if is_integer(gate.dirty_while_busy_seq) do
-          # Evaluate deferred messages now with the Worker's new reply in context.
-          gate = %{gate | pending_debounce: nil, dirty_while_busy_seq: nil, inflight_token: nil}
-          arm_debounce(gate, seq, owner_pid)
+          if worker_busy?,
+            do: defer_while_busy(gate, seq, owner_pid, false),
+            else: arm_debounce(gate, seq, owner_pid)
         else
           %{
             gate
-            | pending_debounce: nil,
-              inflight_token: nil,
+            | inflight_token: nil,
               evaluated_watermark_seq: max(gate.evaluated_watermark_seq, seq)
           }
         end
@@ -128,21 +147,16 @@ defmodule SalixIM.CollaborationWakeGate do
           gate
           | pending_debounce: nil,
             dirty_while_busy_seq: nil,
+            dirty_addressed: false,
             inflight_token: nil,
             evaluated_watermark_seq: max(gate.evaluated_watermark_seq, seq)
         }
 
       user_authored?(message) and get_in(message, ["metadata", "context_only"]) == true ->
         if worker_busy? do
-          gate = cancel_debounce(gate)
-
-          %{
-            gate
-            | pending_debounce: nil,
-              dirty_while_busy_seq: max(gate.dirty_while_busy_seq || 0, seq)
-          }
+          defer_while_busy(gate, seq, owner_pid, addressed_by_name?(message))
         else
-          arm_debounce(gate, seq, owner_pid)
+          arm_debounce(gate, seq, owner_pid, addressed_by_name?(message))
         end
 
       true ->
@@ -152,30 +166,42 @@ defmodule SalixIM.CollaborationWakeGate do
 
   @doc """
   Handle a fired debounce timer. Returns `{:dispatch, token, target_seq, split_seq, gate}`
-  or `{:skip, gate}`.
+  or `{:skip, gate}`. A batch that finds the Worker busy is deferred and its
+  busy-retry timer is armed to `owner_pid`.
   """
-  @spec on_debounce_fire(t() | nil, pos_integer(), map(), boolean()) ::
+  @spec on_debounce_fire(t() | nil, pos_integer(), map(), boolean(), pid()) ::
           {:dispatch, pos_integer(), pos_integer(), non_neg_integer(), t()} | {:skip, t() | nil}
-  def on_debounce_fire(nil, _token, _conversation, _worker_busy?), do: {:skip, nil}
+  def on_debounce_fire(gate, token, conversation, worker_busy?, owner_pid \\ Proc.self())
 
-  def on_debounce_fire(%__MODULE__{} = gate, token, conversation, worker_busy?) do
+  def on_debounce_fire(nil, _token, _conversation, _worker_busy?, _owner_pid), do: {:skip, nil}
+
+  def on_debounce_fire(%__MODULE__{} = gate, token, conversation, worker_busy?, owner_pid) do
     case gate.pending_debounce do
-      %{token: ^token, target_seq: target_seq} ->
+      %{token: ^token, target_seq: target_seq} = pending ->
+        addressed? = Map.get(pending, :addressed, false)
         now = monotonic_ms()
-        gate = %{gate | pending_debounce: nil}
+        # The batch leaves the timer here: each branch below keeps, defers or drops it.
+        gate = %{gate | pending_debounce: nil, dirty_while_busy_seq: nil, dirty_addressed: false}
         recent_evals = prune_window(gate.eval_timestamps, now)
         recent_wakes = prune_window(gate.wake_timestamps, now)
         gate = %{gate | eval_timestamps: recent_evals, wake_timestamps: recent_wakes}
 
         cond do
           conversation["status"] != "active" ->
-            {:skip, gate}
+            {:skip, clear_transient(gate)}
 
           worker_busy? ->
-            {:skip,
-             %{gate | dirty_while_busy_seq: max(gate.dirty_while_busy_seq || 0, target_seq)}}
+            attempt =
+              case pending do
+                %{busy_retry: n} when is_integer(n) -> n + 1
+                _first -> 0
+              end
 
-          length(recent_evals) >= max_evals_per_window() ->
+            gate = merge_deferred(gate, target_seq, addressed?)
+            {:skip, arm_busy_retry(gate, owner_pid, attempt)}
+
+          # A line that calls the Worker by name asks no model: it spends no evaluation.
+          not addressed? and length(recent_evals) >= max_evals_per_window() ->
             {:skip, gate}
 
           length(recent_wakes) >= max_wakes_per_window() ->
@@ -187,7 +213,7 @@ defmodule SalixIM.CollaborationWakeGate do
             gate = %{
               gate
               | inflight_token: eval_token,
-                eval_timestamps: [now | recent_evals],
+                eval_timestamps: if(addressed?, do: recent_evals, else: [now | recent_evals]),
                 next_token: eval_token + 1
             }
 
@@ -316,10 +342,29 @@ defmodule SalixIM.CollaborationWakeGate do
   Build the structured, bounded classification payload from recent Conversation
   messages. Uses opaque participant IDs (`p1`, `p2`, …) so a participant cannot
   spoof the assistant identity via display name.
+
+  `addressed_by_name` is true when the gate fired the batch as addressed (`addressed?`) or any
+  message of the batch calls the Worker by name, also one cut from `new_messages`: a batch
+  that spent no evaluation never asks the model.
   """
-  @spec build_request(map(), [map()], pos_integer(), non_neg_integer(), boolean(), integer()) ::
-          {:ok, map()} | :empty
-  def build_request(conversation, messages, target_seq, split_seq, worker_busy?, now_ms)
+  @spec build_request(
+          map(),
+          [map()],
+          pos_integer(),
+          non_neg_integer(),
+          boolean(),
+          integer(),
+          boolean()
+        ) :: {:ok, map()} | :empty
+  def build_request(
+        conversation,
+        messages,
+        target_seq,
+        split_seq,
+        worker_busy?,
+        now_ms,
+        addressed? \\ false
+      )
       when is_map(conversation) and is_list(messages) and is_integer(target_seq) do
     visible =
       messages
@@ -330,13 +375,13 @@ defmodule SalixIM.CollaborationWakeGate do
       end)
       |> Enum.sort_by(& &1["seq"])
 
-    new_msgs =
-      visible
-      |> Enum.filter(fn m ->
+    batch =
+      Enum.filter(visible, fn m ->
         m["seq"] > split_seq and user_authored?(m) and
           get_in(m, ["metadata", "context_only"]) == true
       end)
-      |> Enum.take(-@max_new_messages)
+
+    new_msgs = Enum.take(batch, -@max_new_messages)
 
     if new_msgs == [] do
       :empty
@@ -380,6 +425,7 @@ defmodule SalixIM.CollaborationWakeGate do
         end)
 
       request = %{
+        "addressed_by_name" => addressed? or Enum.any?(batch, &addressed_by_name?/1),
         "assistant" =>
           %{
             "names" => ["Comma", "Worker"],
@@ -479,6 +525,36 @@ defmodule SalixIM.CollaborationWakeGate do
 
   def stamp_trusted_origin_message_id(rec), do: rec
 
+  # A line that opens by calling the Worker "Comma" (after an optional "hey"/"嘿"), or ends with ", Comma": addressed
+  # to it as plainly as a tag. Only "Comma" ("worker" is an everyday English word), and only as a word of its own:
+  # not `comma.surf`, `comma/cue`, `comma-cli`, `# Comma 周报`, "我们用的是 Comma". A line with any `@` or `＠` is
+  # left to the classifier: it names someone (a tagged `@Comma` is a mention already, and a forwarded one is `＠Comma`).
+  @addressed_by_name ~r/^\s*(?:(?:hey|hi|ok)[\s,，]+|[嘿喂][\s,，]*)?comma(?=$|[\s,，：!！?？。;；、]|:(?=$|\s|[\p{Han}\p{Hiragana}\p{Katakana}])|[\p{Han}\p{Hiragana}\p{Katakana}])|[,，]\s*comma[\s.。!！?？~～]*$/iu
+
+  @doc """
+  Whether a participant's message (or its text) calls the Worker by name without `@`. Reads the whole visible text,
+  past any leading `>` quote lines.
+  """
+  @spec addressed_by_name?(map() | String.t()) :: boolean()
+  def addressed_by_name?(%{} = message),
+    do: addressed_by_name?(ConversationMessage.visible_text(message))
+
+  def addressed_by_name?(text) when is_binary(text) do
+    body =
+      text
+      |> String.split("\n")
+      |> Enum.drop_while(&quoted_or_blank?/1)
+      |> Enum.join("\n")
+      |> String.trim()
+
+    not String.contains?(body, ["@", "＠"]) and Regex.match?(@addressed_by_name, body)
+  end
+
+  def addressed_by_name?(_other), do: false
+
+  defp quoted_or_blank?(line),
+    do: String.trim(line) == "" or String.starts_with?(String.trim_leading(line), ">")
+
   @doc false
   @question_or_proposal_re ~r/[?？]|(?:吗|呢|要不要|是否|确认|还是|请提供|请把|发给我|上传)|(?:\b(?:please confirm|should i|would you like|which option|let me know|go ahead|upload|share the file)\b)/iu
   def asked_or_proposed?(text) when is_binary(text) and text != "",
@@ -488,8 +564,14 @@ defmodule SalixIM.CollaborationWakeGate do
 
   # ---- internal helpers ----
 
-  defp arm_debounce(gate, target_seq, owner_pid) do
-    gate = cancel_debounce(gate)
+  defp arm_debounce(gate, target_seq, owner_pid, addressed? \\ false) do
+    # A line calling the Worker by name keeps the batch addressed and fires it at once.
+    # A batch deferred while the Worker was busy joins this one, still addressed if it was.
+    addressed? =
+      addressed? or gate.dirty_addressed or match?(%{addressed: true}, gate.pending_debounce)
+
+    target_seq = max(target_seq, gate.dirty_while_busy_seq || 0)
+    gate = %{cancel_debounce(gate) | dirty_while_busy_seq: nil, dirty_addressed: false}
     now = monotonic_ms()
 
     first_at =
@@ -498,7 +580,9 @@ defmodule SalixIM.CollaborationWakeGate do
         _ -> now
       end
 
-    delay = max(min(now + debounce_ms(), first_at + max_wait_ms()) - now, 1)
+    delay =
+      if addressed?, do: 1, else: max(min(now + debounce_ms(), first_at + max_wait_ms()) - now, 1)
+
     token = gate.next_token
 
     timer_ref =
@@ -510,9 +594,77 @@ defmodule SalixIM.CollaborationWakeGate do
           token: token,
           timer_ref: timer_ref,
           first_at: first_at,
-          target_seq: target_seq
+          target_seq: target_seq,
+          addressed: addressed?
         },
         next_token: token + 1
+    }
+  end
+
+  # The Worker is busy: record the batch as deferred and keep one busy-retry timer armed.
+  # A retry already armed keeps its schedule, so a busy room does not postpone it.
+  defp defer_while_busy(gate, seq, owner_pid, addressed?) do
+    case gate.pending_debounce do
+      %{busy_retry: _attempt} = pending ->
+        gate = merge_deferred(gate, seq, addressed? or pending.addressed)
+
+        %{
+          gate
+          | pending_debounce: %{
+              pending
+              | target_seq: gate.dirty_while_busy_seq,
+                addressed: gate.dirty_addressed
+            }
+        }
+
+      pending ->
+        addressed? = addressed? or match?(%{addressed: true}, pending)
+        target_seq = max(seq, pending_target_seq(pending))
+        gate = gate |> cancel_debounce() |> merge_deferred(target_seq, addressed?)
+        arm_busy_retry(%{gate | pending_debounce: nil}, owner_pid, 0)
+    end
+  end
+
+  defp merge_deferred(gate, seq, addressed?) do
+    %{
+      gate
+      | dirty_while_busy_seq: max(gate.dirty_while_busy_seq || 0, seq),
+        dirty_addressed: gate.dirty_addressed or addressed?
+    }
+  end
+
+  defp pending_target_seq(%{target_seq: seq}) when is_integer(seq), do: seq
+  defp pending_target_seq(_pending), do: 0
+
+  defp arm_busy_retry(gate, owner_pid, attempt) do
+    gate = cancel_debounce(gate)
+    token = gate.next_token
+    delay = min(busy_retry_ms() * Integer.pow(2, min(attempt, 10)), busy_retry_max_ms())
+
+    timer_ref =
+      SystemsClock.send_after(owner_pid, {:collaboration_wake_gate_debounce, token}, delay)
+
+    %{
+      gate
+      | pending_debounce: %{
+          token: token,
+          timer_ref: timer_ref,
+          first_at: monotonic_ms(),
+          target_seq: gate.dirty_while_busy_seq,
+          addressed: gate.dirty_addressed,
+          busy_retry: attempt
+        },
+        next_token: token + 1
+    }
+  end
+
+  defp clear_transient(gate) do
+    %{
+      gate
+      | pending_debounce: nil,
+        dirty_while_busy_seq: nil,
+        dirty_addressed: false,
+        inflight_token: nil
     }
   end
 
@@ -733,6 +885,22 @@ defmodule SalixIM.CollaborationWakeGate do
         :salix_im,
         :collaboration_wake_gate_max_evals_per_window,
         @default_max_evals_per_window
+      )
+
+  defp busy_retry_ms,
+    do:
+      SystemsRuntime.get_env(
+        :salix_im,
+        :collaboration_wake_gate_busy_retry_ms,
+        @default_busy_retry_ms
+      )
+
+  defp busy_retry_max_ms,
+    do:
+      SystemsRuntime.get_env(
+        :salix_im,
+        :collaboration_wake_gate_busy_retry_max_ms,
+        @default_busy_retry_max_ms
       )
 
   defp max_wakes_per_window,

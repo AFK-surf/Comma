@@ -1587,6 +1587,7 @@ defmodule SalixIM.ConversationDelivery do
          source_actor_context_lines_for_target(rec) ++
          client_source_context_lines(rec) ++
          client_device_context_lines(rec) ++
+         SalixIM.WorkDevice.context_lines(rec) ++
          client_location_context_lines(rec) ++ provider_context_lines_for_target(rec))
       |> Enum.reject(&is_nil/1)
       |> Enum.join("\n")

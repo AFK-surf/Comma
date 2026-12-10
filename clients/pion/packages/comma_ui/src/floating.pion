@@ -172,9 +172,17 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
       was_over.v = true
       entered_at.v = anchor.cause_at()
     }
+    // (turned off as what it names opens over it (a menu from its trigger): gone at once, never fading under that
+    // menu's words)
     if off {
+      (pending.v)()
+      pending.v = fn() { () }
       forget()
-      cause(fn() { open.set(false) })
+      // (one already on its way out goes at once too)
+      cause(fn() {
+        instant.set(true)
+        open.set(false)
+      })
       return
     }
     if down {
@@ -261,7 +269,11 @@ pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String
 /// its end), whether a separator comes before it, its leading icon, what is drawn before its words instead (a
 /// DropdownItem's `leading`: a theme's swatch), the face its words are set in (a DropdownItem's `fontFamily`: a
 /// font family's own, a face slot given it, @ui.face_add_family), and what its end says ("" none: MenuItem's
-/// `shortcut`).
+/// `shortcut`). `detail`: a second line under its words (`text-xs font-regular text-tertiary`, "" none); `end_icon`: an
+/// icon in its shortcut's slot (`size-4 text-quaternary`: a choice shown without being a checkbox); `dot`: a
+/// `size-[7.2px] bg-brand-solid` dot before its end (MenuItem's `note`). A submenu's panel: `sub_width` its least and
+/// most widths (0: Menu's `min-w-44`, none), `sub_bottom` its foot level with its row's (`placement="right bottom"
+/// offset={0}`), else its first row level with it.
 pub struct MenuRow {
   label : String
   press : () -> Unit
@@ -276,18 +288,35 @@ pub struct MenuRow {
   note : String
   section : String
   children : Array[MenuRow]
+  detail : String
+  end_icon : Option[comma_icons::Icon]
+  dot : Bool
+  sub_width : (Double, Double)
+  sub_bottom : Bool
+  // What the row stands for beyond its words ("" nothing more: a workspace's, an account's or an invitation's id): a
+  // live menu is made again as it changes, so a press never acts on what the row named before.
+  key : String
+  // A heading alone (`section` its words), with no row under it yet: a submenu whose list is empty still opens
+  // under its heading, as React Aria's `MenuSection` with a `Header` and no items does.
+  heading : Bool
 }
 
 ///|
 /// A row of a menu.
-pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, face? : Int, shortcut~ : String = "", note~ : String = "", section~ : String = "", children~ : Array[MenuRow] = []) -> MenuRow {
-  MenuRow::{ label, press, danger, checked, divided, disabled, icon, leading, face, shortcut, note, section, children }
+pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, face? : Int, shortcut~ : String = "", note~ : String = "", section~ : String = "", children~ : Array[MenuRow] = [], detail~ : String = "", end_icon? : comma_icons::Icon, key~ : String = "") -> MenuRow {
+  MenuRow::{ label, press, danger, checked, divided, disabled, icon, leading, face, shortcut, note, section, children, detail, end_icon, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key, heading: false }
+}
+
+///|
+/// A menu's heading with no row under it (`menuSectionHeaderClasses`): what a section says while it lists nothing.
+pub fn menu_heading(words : String) -> MenuRow {
+  MenuRow::{ label: words, press: fn() { () }, danger: false, checked: false, divided: false, disabled: true, icon: None, leading: None, face: None, shortcut: "", note: "", section: words, children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key: "", heading: true }
 }
 
 ///|
 /// A row of a menu that opens a submenu of `children` beside it.
-pub fn menu_submenu(label : String, children : Array[MenuRow], divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, shortcut~ : String = "", note~ : String = "", section~ : String = "") -> MenuRow {
-  MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided, disabled, icon, leading, face: None, shortcut, note, section, children }
+pub fn menu_submenu(label : String, children : Array[MenuRow], divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, shortcut~ : String = "", note~ : String = "", section~ : String = "", dot~ : Bool = false, sub_width~ : (Double, Double) = (0.0, 0.0), sub_bottom~ : Bool = false) -> MenuRow {
+  MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided, disabled, icon, leading, face: None, shortcut, note, section, children, detail: "", end_icon: None, dot, sub_width, sub_bottom, key: "", heading: false }
 }
 
 ///|
@@ -312,39 +341,70 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
     alpha(if item.danger { c.menu_hover_error } else { c.bg_quaternary }, hand.shown(r))
   }))
   .on_pointer_moved(fn() { if !it.disabled() && !it.focused() { let _ = r.ask_focus() } })
-  match item.icon {
-    Some(i) => { let _ = icon_node(r, i, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else if on() { c.fg_secondary } else { c.fg_quaternary } }) }
-    None => ()
-  }
-  match item.leading {
-    Some(draw) => draw(r)
-    None => ()
-  }
   let ink = fn() { let c = colors(); if item.disabled { c.text_disabled } else if item.danger { c.text_error_primary } else { c.text_secondary } }
-  let _ = r.box(fn(w : view::View) -> Unit {
-    let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-    match item.face {
-      // (its words in the face given for them: one run of them, as a font's own name is previewed)
-      Some(face) => {
-        let _ = w.words_runs(view::Live::By(fn() { [text::span(item.label, weight=comma_tokens::weight_medium, face=Some(face), color=ink())] }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).allow_ellipsis(view::Live::Is(true))
-      }
-      None => {
-        // (`label: min-w-0 flex-1 truncate`: one line, cut with an ellipsis at the row's end)
-        let _ = w.words(view::Live::Is(item.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(ink)).allow_ellipsis(view::Live::Is(true))
-      }
+  // (`leading: flex min-w-0 flex-1 items-center gap-md`: its icon or face and its words, the row's `gap-lg` only before
+  // its end)
+  let _ = r.box(fn(lead : view::View) -> Unit {
+    let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    match item.icon {
+      Some(i) => { let _ = icon_node(lead, i, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else if on() { c.fg_secondary } else { c.fg_quaternary } }) }
+      None => ()
     }
+    match item.leading {
+      Some(draw) => draw(lead)
+      None => ()
+    }
+    // (with a second line: `flex min-w-0 flex-col`, its words then `truncate text-xs font-regular text-tertiary`)
+    if item.detail != "" {
+      let _ = lead.box(fn(col : view::View) -> Unit {
+        let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = col.box(fn(w : view::View) -> Unit {
+          let _ = w.min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(item.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(ink)).allow_ellipsis(view::Live::Is(true))
+        })
+        let _ = col.box(fn(d : view::View) -> Unit {
+          let _ = d.min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(item.detail), look=words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { colors().text_tertiary })).allow_ellipsis(view::Live::Is(true))
+        })
+      })
+      return
+    }
+    let _ = lead.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      match item.face {
+        // (its words in the face given for them: one run of them, as a font's own name is previewed)
+        Some(face) => {
+          let _ = w.words_runs(view::Live::By(fn() { [text::span(item.label, weight=comma_tokens::weight_medium, face=Some(face), color=ink())] }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).allow_ellipsis(view::Live::Is(true))
+        }
+        None => {
+          // (`label: min-w-0 flex-1 truncate`: one line, cut with an ellipsis at the row's end)
+          let _ = w.words(view::Live::Is(item.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(ink)).allow_ellipsis(view::Live::Is(true))
+        }
+      }
+    })
   })
+  // (MenuItem's `note`, as the account menu's Switch workspace says invitations wait: `size-[7.2px] rounded-full
+  // bg-brand-solid`)
+  if item.dot {
+    let _ = r.box(fn(d : view::View) -> Unit {
+      let _ = d.width(view::Live::Is(Some(7.2))).height(view::Live::Is(Some(7.2))).radius(view::Live::Is(3.6)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { colors().bg_brand_solid }))
+    })
+  }
   let trailing = if item.shortcut != "" { item.shortcut } else { item.note }
   if trailing != "" {
     let _ = r.box(fn(w : view::View) -> Unit {
       let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::Is(trailing), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().text_quaternary }))
     })
   }
+  // (an icon in the shortcut's slot: `size-4`, `text-quaternary`)
+  match item.end_icon {
+    Some(i) => { let _ = icon_node(r, i, tw(4.0), fn() { colors().text_quaternary }) }
+    None => ()
+  }
   if item.checked {
     let _ = icon_node(r, comma_icons::outlined_checkmark_1, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else { c.fg_brand_primary } })
   }
+  // (a submenu's `shortcut={<ChevronRightSmallIcon className="size-4" />}`)
   if chevron {
-    let _ = icon_node(r, comma_icons::outlined_chevron_right_small, comma_tokens::space_xl, fn() { colors().fg_quaternary })
+    let _ = icon_node(r, comma_icons::outlined_chevron_right_small, tw(4.0), fn() { colors().text_quaternary })
   }
   // (menuItemClasses.focused: `shadow-focus-gray` while keyboard-focused; pointer hover calls ask_focus() with visible=false)
   ring_node(r, ink=focus_ink_gray())
@@ -374,12 +434,35 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
       })
     }
     section = item.section
+    if item.heading {
+      continue
+    }
     if item.children.length() > 0 {
       match layer {
         Some(ly) => {
           let sub_open : signals::Signal[Bool] = signals::signal(false)
           subs.push(sub_open)
-          let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { cause(fn() { sub_open.set(v) }) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
+          // (the submenu's panel and its trigger, once made)
+          let panel : signals::Ref[Option[view::View]] = signals::ref_new(None)
+          let opener : signals::Ref[Option[view::View]] = signals::ref_new(None)
+          let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) {
+            let was = signals::untracked(fn() { sub_open.get() })
+            cause(fn() { sub_open.set(v) })
+            // (useSubmenuTrigger.ts: Escape closes only the submenu while the keys are in it; opened under the
+            // pointer, the keys are on its menu, whose Escape closes the whole menu. The submenu closed with the
+            // pointer still on it or its trigger, unpressed, and the keys not in it, was closed by that Escape)
+            if was && !v {
+              match (panel.v, opener.v) {
+                (Some(pv), Some(tv)) => {
+                  let by_escape = signals::untracked(fn() { !pv.focus_within() && (pv.pointed_in() || tv.pointed_in()) && !tv.pressed() })
+                  if by_escape {
+                    close(true)
+                  }
+                }
+                _ => ()
+              }
+            }
+          }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
           let _ = m.box(fn(g : view::View) -> Unit {
             let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
             match words {
@@ -389,19 +472,41 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
             let trigger = menu.sub_trigger(g, sub, fn() { item.label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
               menu_row_look(r, it, item, chevron=true)
             })
+            opener.v = Some(trigger)
             if first_row.v is None && !item.disabled {
               first_row.v = Some(trigger)
             }
             let h = ly.holder(trigger)
             h.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+              panel.v = Some(p)
               let e = opening(p, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
-              let _ = p.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_sm, along_offset=-comma_tokens::space_sm)
-              let _ = p.min_width(view::Live::Is(Some(tw(44.0)))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+              if item.sub_bottom {
+                let _ = p.beside(trigger.id(), side=view::Side::Right, along=view::Along::End, offset=0.0)
+              } else {
+                let _ = p.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_sm, along_offset=-comma_tokens::space_sm)
+              }
+              let (least, most) = item.sub_width
+              let _ = p.min_width(view::Live::Is(Some(if least > 0.0 { least } else { tw(44.0) }))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+              if most > 0.0 {
+                let _ = p.max_width(view::Live::Is(Some(most)))
+              }
               panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { sub_open.get() })
+              // (held to the room the window has beside its row, as the root menu is (React Aria's `maxHeight`,
+              // `containerPadding` 12): up from its row's foot when its foot is level with it, else down from its
+              // top; its rows scrolled in it under the root menu's `space-3xl` edge fade)
+              let _ = p.max_height(view::Live::By(fn() {
+                let wh = ui::window_size_now().1
+                let (_, ty, _, th) = trigger.laid_window_now()
+                let room = if item.sub_bottom { ty + th - comma_tokens::space_lg } else { wh - ty + comma_tokens::space_sm - comma_tokens::space_lg }
+                if wh > 0.0 { Some(if room > 48.0 { room } else { 48.0 }) } else { None }
+              }))
               let _ = sub.menu(p, fn(sv : view::View, sm : headless::Menu) -> Unit {
-                let sf : signals::Ref[Option[view::View]] = signals::ref_new(None)
-                let sc : signals::Ref[Option[view::View]] = signals::ref_new(None)
-                menu_rows_in(sv, sm, item.children, close, sf, sc, radios~, layer=ly, subs~)
+                let _ = sv.shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+                menu_scroll(sv, fn(rows : view::View) {
+                  let sf : signals::Ref[Option[view::View]] = signals::ref_new(None)
+                  let sc : signals::Ref[Option[view::View]] = signals::ref_new(None)
+                  menu_rows_in(rows, sm, item.children, close, sf, sc, radios~, layer=ly, subs~)
+                })
               }, label=fn() { item.label })
             })
           })
@@ -444,6 +549,24 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
       }
     })
   }
+}
+
+// (what a menu's rows say, theirs and their submenus': its rows are made again only as this changes)
+fn menu_rows_key(rows : Array[MenuRow]) -> String {
+  let b = StringBuilder::new()
+  for r in rows {
+    b.write_string((if r.heading { "h" } else { "" }) + r.key + "\u{1}" + r.section + "\u{1}" + r.label + "\u{1}" + r.detail + "\u{1}" + r.shortcut + "\u{1}" + r.note + "\u{1}")
+    b.write_string(if r.checked { "c" } else { "-" })
+    b.write_string(if r.disabled { "d" } else { "-" })
+    b.write_string(if r.divided { "v" } else { "-" })
+    b.write_string(if r.dot { "o" } else { "-" })
+    b.write_string(if r.end_icon is Some(_) { "i" } else { "-" })
+    if r.children.length() > 0 {
+      b.write_string("[" + menu_rows_key(r.children) + "]")
+    }
+    b.write_string("\u{2}")
+  }
+  b.to_string()
 }
 
 fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : (Bool) -> Unit, radios~ : Bool = false, first~ : Bool = false, keys_first~ : Bool = false, words? : () -> Double, layer? : Layer, subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
@@ -499,7 +622,7 @@ fn menu_scroll(m : view::View, rows : (view::View) -> Unit) -> Unit {
 /// `ground_first`: its ground whole before its rows' words show (`ground_share`, `words_share`), for a menu that opens
 /// over a page's words (one wider than its trigger reaches back over a row's description). `foot`: what is made at the
 /// menu's foot under its rows, not an action (MiniAppChrome's "Made by" over a `0.5px border-primary` rule).
-pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start, ground_first~ : Bool = false, foot? : (view::View) -> Unit) -> Unit {
+pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start, ground_first~ : Bool = false, live~ : Bool = false, foot? : (view::View) -> Unit) -> Unit {
   // (closing via keyboard — Escape or keyboard row pick, even in a pointer-opened menu — restores the trigger's
   // visible focus ring; pointer picks or outside clicks never leave a lingering focus ring on the trigger: #6754)
   let keyed : signals::Ref[Bool] = signals::ref_new(false)
@@ -542,11 +665,24 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
     if ground_first {
       let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))
     }
-    menu_scroll(m, fn(rows : view::View) {
+    let fill = fn(rows : view::View, first : Bool) {
+      let keys = first && keyed.v
       if ground_first {
-        menu_rows(rows, items, label, close, keys_first=keyed.v, words=fn() { words_share(e.shown(m)) }, layer~, subs~)
+        menu_rows(rows, items, label, close, keys_first=keys, words=fn() { words_share(e.shown(m)) }, layer~, subs~)
       } else {
-        menu_rows(rows, items, label, close, keys_first=keyed.v, layer~, subs~)
+        menu_rows(rows, items, label, close, keys_first=keys, layer~, subs~)
+      }
+    }
+    menu_scroll(m, fn(rows : view::View) {
+      if live {
+        // (made again as what its rows say changes while it is open, as a React menu renders again)
+        let made : signals::Ref[Int] = signals::ref_new(0)
+        rows.switch_by(fn() { menu_rows_key(items()) }, fn(r : view::View, _k : String) -> Unit {
+          made.v = made.v + 1
+          fill(r, made.v == 1)
+        })
+      } else {
+        fill(rows, true)
       }
     })
     match foot {
@@ -822,9 +958,12 @@ pub fn dialog_shortcut_of(hierarchy : Hierarchy) -> Option[DialogShortcut] {
 /// A dialog's shortcut keycap in `parent` (DialogShortcutIcon.tsx, styles.ts dialogShortcutKey: `h-xl w-3xl rounded-xs
 /// text-micro font-medium leading-none`, "ESC" or the corner-down-left glyph `size-full translate-y-px`), in the
 /// white overlay on a brand-filled button (`on_primary`: `bg-dialog-shortcut-on-primary-bg
-/// text-dialog-shortcut-on-primary-text`), else `bg-quaternary text-quaternary`. Read out by nothing (aria-hidden).
-pub fn dialog_shortcut_node(parent : view::View, shortcut : DialogShortcut, on_primary : Bool) -> view::View {
-  let ink = fn() { let c = colors(); if on_primary { c.dialog_shortcut_on_primary_text } else { c.text_quaternary } }
+/// text-dialog-shortcut-on-primary-text`), else `bg-quaternary text-quaternary`; while `muted` (a disabled primary
+/// button's, DialogActions.tsx `resolveShortcutTone`: `disabled`) `border-[0.5px] border-disabled bg-quaternary
+/// text-disabled`, legible on its `bg-disabled`. Read out by nothing (aria-hidden).
+pub fn dialog_shortcut_node(parent : view::View, shortcut : DialogShortcut, on_primary : Bool, muted~ : () -> Bool = fn() { false }) -> view::View {
+  let white = fn() { on_primary && !muted() }
+  let ink = fn() { let c = colors(); if white() { c.dialog_shortcut_on_primary_text } else if muted() { c.text_disabled } else { c.text_quaternary } }
   parent.box(fn(k : view::View) -> Unit {
     let _ = k
     .height(view::Live::Is(Some(comma_tokens::space_xl)))
@@ -835,7 +974,8 @@ pub fn dialog_shortcut_node(parent : view::View, shortcut : DialogShortcut, on_p
     .lies_along(view::Live::Is(view::Lies::Middle))
     .radius(view::Live::Is(comma_tokens::radius_xs))
     .points(view::Live::Is(false))
-    .ground(view::Live::By(fn() { let c = colors(); if on_primary { c.dialog_shortcut_on_primary_bg } else { c.bg_quaternary } }))
+    .ground(view::Live::By(fn() { let c = colors(); if white() { c.dialog_shortcut_on_primary_bg } else { c.bg_quaternary } }))
+    .edge(view::Live::By(fn() { if muted() { (comma_tokens::border_width_0_5, colors().border_disabled) } else { (0.0, 0L) } }))
     match shortcut {
       DialogShortcut::Esc => {
         let _ = k.box(fn(w : view::View) -> Unit {
@@ -871,7 +1011,7 @@ pub fn dialog_action_node(parent : view::View, label : () -> String, press : () 
   let on_primary = hierarchy == Hierarchy::Primary || hierarchy == Hierarchy::Destructive
   let b = button_node(parent, label, press, hierarchy=hierarchy, size=Size::Md, disabled=disabled, adornment=fn(v : view::View) {
     match key {
-      Some(k) => { let _ = dialog_shortcut_node(v, k, on_primary) }
+      Some(k) => { let _ = dialog_shortcut_node(v, k, on_primary, muted=fn() { hierarchy == Hierarchy::Primary && disabled() }) }
       None => ()
     }
   })

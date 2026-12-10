@@ -1,0 +1,42 @@
+// Which attachments play in their message (runtime-files/inlineMedia.ts `inlineMediaTypeOf`, useInlineVideos.ts), and
+// the parts a player streams kept only until it takes them.
+
+test "inline video: mp4 and webm play in place, by their name or their declared type, never when the two disagree" {
+  debug_assert(inline_video_type("talk.mp4", "video/mp4") == "video/mp4", "mp4")
+  debug_assert(inline_video_type("clip.M4V", "") == "video/mp4", "m4v by its name, any case")
+  debug_assert(inline_video_type("clip.webm", "application/octet-stream") == "video/webm", "undeclared: by its name")
+  debug_assert(inline_video_type("recording", "video/webm; codecs=vp9") == "video/webm", "no extension: by its declared type")
+  debug_assert(inline_video_type("clip.mp4?sig=abc", "") == "video/mp4", "a locator's query is not its type")
+  debug_assert(inline_video_type("clip.mov", "video/quicktime") == "", "QuickTime: a file card")
+  debug_assert(inline_video_type("clip.mp4", "video/webm") == "", "name and type disagree: a file card")
+  debug_assert(inline_video_type("call.mp3", "audio/mpeg") == "", "audio: a file card")
+  debug_assert(inline_video_type("chart.png", "image/png") == "", "a picture is not played")
+  debug_assert(inline_video_type("notes", "") == "", "nothing said: a file card")
+  let f = ChatFile::{ message: "m1", index: 1, name: "talk.mp4", mime: "video/mp4", kind: "video", path: "", size: 451694249L, local: false, hosted: false }
+  debug_assert(chat_file_plays_inline(f), "an agent's attachment plays")
+  debug_assert(!chat_file_plays_inline(ChatFile::{ ..f, index: -1, path: "/uploads/talk.mp4" }), "a path named in a message's words does not")
+  debug_assert(!chat_file_plays_inline(ChatFile::{ ..f, local: true }), "a path on the sender's machine does not")
+}
+
+test "inline video: a part is kept until its player takes it, asked anew clears an older answer, at most a few kept" {
+  let m = AppModel::new(tasks=[])
+  let key = "att:m1:1"
+  let part = fn(n : Int) { SpanRead::SpanHere(Bytes::new(n), 100L) }
+  let fx = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::ReadMediaSpan(key, 0L, media_part_max))))
+  debug_assert(fx.contains(Effect::More(MoreCmd::ReadMediaSpan(key, 0L, media_part_max))), "asked of the host")
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::MediaSpan(key, 0L, part(4)))))
+  debug_assert(m.media_spans_of(key) == [(0L, part(4))] && m.media_spans_of("att:m1:2").length() == 0, "told, for its own key")
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::ReadMediaSpan(key, 0L, media_part_max))))
+  debug_assert(m.media_spans_of(key).length() == 0, "asked again: the older answer let go")
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::MediaSpan(key, 0L, part(4)))))
+  debug_assert(m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::ForgetMediaSpan(key, 0L)))).length() == 0 && m.media_spans_of(key).length() == 0, "taken: let go, nothing for the host")
+  // (a part come in after it was let go of: held for no one)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::MediaSpan(key, 0L, part(4)))))
+  debug_assert(m.media_spans_of(key).length() == 0, "let go of: a late part not held")
+  for i in 0..<12 {
+    let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::ReadMediaSpan(key, i.to_int64(), 1))))
+    let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::MediaSpan(key, i.to_int64(), part(1)))))
+  }
+  let kept = m.media_spans_of(key)
+  debug_assert(kept.length() == 8 && kept[0].0 == 4L && kept[7].0 == 11L, "the newest eight kept: \{kept.length()}")
+}

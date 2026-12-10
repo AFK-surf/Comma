@@ -111,6 +111,15 @@ pub fn fixture_people() -> Array[Person] {
 pub let smoke_report : String = "简报已完成：\n\n- 共检查 **12** 个页面\n- 发现 2 个样式问题，已修复\n- 全部截图已上传到 Drive\n\n```bash\npnpm --dir clients typecheck\n```\n"
 
 ///|
+/// The smoke task's report as the Inbox's line holds it (InboxGroup.tsx:135 `latestAgentText`): the server's
+/// `latest_agent_text` for `smoke_report` as the Agent wrote it, derived by hand from systems/apps/salix_im/lib/salix_im: task_latest_text.ex:47-51 (`build_preview`),
+/// reply_preview.ex:433-441 (`clean_prose`), :446 (a code fence its contents, between spaces), :457 and :459 (a line's
+/// heading and list marks off), :443-453 (lines joined with spaces), :464 (`**12**` -> `12`), :472 (white space to one
+/// space, trimmed), :325 (at most 180 graphemes: it is shorter). The same rules give the review's oracle (r2
+/// upstream.log): "3 * 4 = **12**" -> "3 * 4 = 12", "## Report\n- Checked **12** pages." -> "Report Checked 12 pages.".
+pub let smoke_report_projected : String = "简报已完成： 共检查 12 个页面 发现 2 个样式问题，已修复 全部截图已上传到 Drive pnpm --dir clients typecheck"
+
+///|
 /// The workspace's tasks.
 pub fn fixture_tasks() -> Array[TaskItem] {
   [
@@ -300,12 +309,13 @@ fn day_of(ms : Int64) -> Int64 {
   if ms >= 0L { ms / 86400000L } else { (ms - 86399999L) / 86400000L }
 }
 
+let short_month_names : Array[String] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
 ///|
 /// "Jul 3" for a moment (UTC), the short date the task rows show.
 pub fn short_date(ms : Int64) -> String {
   let (_, m, d) = civil(day_of(ms))
-  let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-  "\{names[m - 1]} \{d}"
+  "\{short_month_names[m - 1]} \{d}"
 }
 
 ///|
@@ -333,6 +343,31 @@ fn time_of_day(local : Int64, zh : Bool) -> String {
     let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
     "\{h12}:\{pad} " + (if h24 < 12 { "AM" } else { "PM" })
   }
+}
+
+///|
+/// Whether two moments fall on one day of this machine's clock (`set_local_offset`): the day a Task's Activity row
+/// names only where it differs from the row above (TaskActivitySection.tsx `when`, `toDateString()`).
+pub fn same_local_day(a : Int64, b : Int64) -> Bool {
+  day_of(local_ms(a)) == day_of(local_ms(b))
+}
+
+///|
+/// A moment of a Task as its Activity says it (useTimeLabel.ts: `Intl.DateTimeFormat(locale, { hour: "2-digit", minute:
+/// "2-digit" })`, with `month: "numeric", day: "numeric"` where `date`) on this machine's clock: "09:46 AM" and
+/// "12/10, 09:46 AM", in Chinese the 24-hour "09:46" and "12/10 09:46".
+pub fn task_time_label(ms : Int64, zh : Bool, date : Bool) -> String {
+  let local = local_ms(ms)
+  let minutes = (local - day_of(local) * 86400000L) / 60000L
+  let h24 = (minutes / 60L).to_int()
+  let mm = (minutes % 60L).to_int()
+  let two = fn(n : Int) { if n < 10 { "0\{n}" } else { "\{n}" } }
+  let time = if zh { two(h24) + ":" + two(mm) } else { two(if h24 % 12 == 0 { 12 } else { h24 % 12 }) + ":" + two(mm) + (if h24 < 12 { " AM" } else { " PM" }) }
+  if !date {
+    return time
+  }
+  let (_, mo, d) = civil(day_of(local))
+  if zh { "\{mo}/\{d} " + time } else { "\{mo}/\{d}, " + time }
 }
 
 ///|
@@ -391,6 +426,90 @@ pub fn message_stamp(ms : Int64, now : Int64, zh : Bool) -> String {
   }
 }
 
+///|
+/// Normalizes Unix timestamps given in seconds (< 1e10) to milliseconds (`normalizeTimestamp` in `InboxGroup.tsx`).
+pub fn normalize_timestamp_ms(at : Int64) -> Int64 {
+  if at > 0L && at < 10000000000L { at * 1000L } else { at }
+}
+
+///|
+/// When a To decide card last changed (`formatRelativeDate` in `@comma/i18n`): within the same local calendar day,
+/// relative ("3h ago", "in 5h", "now" / "3小时前", "5小时后", "现在"); adjacent days "yesterday" / "tomorrow"
+/// ("昨天" / "明天"); further out, the short date ("Dec 2" / "12月2日", with the year when it differs from today's).
+pub fn deck_relative_date(at : Int64, now : Int64, zh : Bool) -> String {
+  let ms = normalize_timestamp_ms(at)
+  let local_val = local_ms(ms)
+  let local_now = local_ms(now)
+  let day_diff = day_of(local_val) - day_of(local_now)
+  if day_diff == 0L {
+    let distance = ms - now
+    let mag = if distance < 0L { -distance } else { distance }
+    if mag < 60000L {
+      return if zh { "现在" } else { "now" }
+    }
+    if mag >= 86400000L {
+      // DST fall-back 25h calendar day: formatRelativeTime switches to "day" unit at >= 86_400_000 ms.
+      if distance < 0L {
+        let n = ((mag + 43199999L) / 86400000L).to_int()
+        if n == 1 {
+          return if zh { "昨天" } else { "yesterday" }
+        }
+        return if zh { "\{n}天前" } else { "\{n}d ago" }
+      }
+      let n = ((mag + 43200000L) / 86400000L).to_int()
+      if n == 1 {
+        return if zh { "明天" } else { "tomorrow" }
+      }
+      return if zh { "\{n}天后" } else { "in \{n}d" }
+    }
+    if mag < 3600000L {
+      // Match JS Math.round(distance / 60_000): floor(x + 0.5) rounds half towards +Inf
+      // (so -1.5 -> -1, +1.5 -> +2).
+      if distance < 0L {
+        let n = ((mag + 29999L) / 60000L).to_int()
+        return if zh { "\{n}分钟前" } else { "\{n}m ago" }
+      }
+      let n = ((mag + 30000L) / 60000L).to_int()
+      return if zh { "\{n}分钟后" } else { "in \{n}m" }
+    }
+    if distance < 0L {
+      let n = ((mag + 1799999L) / 3600000L).to_int()
+      return if zh { "\{n}小时前" } else { "\{n}h ago" }
+    }
+    let n = ((mag + 1800000L) / 3600000L).to_int()
+    return if zh { "\{n}小时后" } else { "in \{n}h" }
+  }
+  if day_diff == -1L {
+    return if zh { "昨天" } else { "yesterday" }
+  }
+  if day_diff == 1L {
+    return if zh { "明天" } else { "tomorrow" }
+  }
+  let (y, m, d) = civil(day_of(local_val))
+  let (ny, _, _) = civil(day_of(local_now))
+  if y == ny {
+    if zh { "\{m}月\{d}日" } else { "\{short_month_names[m - 1]} \{d}" }
+  } else if zh {
+    "\{y}年\{m}月\{d}日"
+  } else {
+    "\{short_month_names[m - 1]} \{d}, \{y}"
+  }
+}
+
+///|
+/// Full timestamp tooltip for a To decide card (`formatDate(ms, locale, { dateStyle: "medium", timeStyle: "short" })`):
+/// "Dec 1, 2026, 11:00 AM", or in Chinese "2026年12月1日 11:00".
+pub fn deck_full_stamp(at : Int64, zh : Bool) -> String {
+  let local = local_ms(normalize_timestamp_ms(at))
+  let (y, m, d) = civil(day_of(local))
+  let clock = time_of_day(local, zh)
+  if zh {
+    "\{y}年\{m}月\{d}日 " + clock
+  } else {
+    "\{short_month_names[m - 1]} \{d}, \{y}, " + clock
+  }
+}
+
 // --- What a Task's card wears beside its title, and its Loop -----------------------------------------------------------
 
 ///|
@@ -432,7 +551,9 @@ pub struct TaskPull {
 /// its pull request; its Loop; the people a Task together was started with (their User ids, the first of them) and
 /// how many it has (0: not one); the Monoid station's workspace it runs on (Some(""): one not named); who sent the
 /// request it came from ("" none) and their User id ("" not said); when it was made (ms since 1970, 0 not said); the
-/// client it was asked from (`client_platform`: macos | windows | linux | ios | android | web | unknown; "" none).
+/// client it was asked from (`client_platform`: macos | windows | linux | ios | android | web | unknown; "" none);
+/// the media key of the sender's avatar (`requested_by_avatar`, a `sender-avatar` file; "" none: their initials); the
+/// station that hosts it (None: none does).
 #derive(Eq, Debug)
 pub struct TaskMeta {
   id : String
@@ -448,6 +569,17 @@ pub struct TaskMeta {
   requested_by_id : String
   created_ms : Int64
   client_platform : String
+  requested_by_avatar : String
+  host : Option[TaskHost]
+}
+
+///|
+/// Where a Task a station hosts runs (useWorkspaceTasks.ts `toTaskHost`): the station (its machine's name and whether
+/// it is online are what this device knows of it) and the model that runs it ("" not said).
+#derive(Eq, Debug)
+pub struct TaskHost {
+  station : String
+  model : String
 }
 
 ///|
@@ -751,10 +883,9 @@ pub let tasks_view_pref : String = "tasksView"
 pub let tasks_view_legacy_pref : String = "comma.tasks.view"
 
 ///|
-/// A Tasks view as it is kept (`inbox`, `feed`, `list`, `board`).
+/// A Tasks view as it is kept (`feed`, `list`, `board`).
 pub fn tasks_view_name(v : TasksView) -> String {
   match v {
-    TasksView::Inbox => "inbox"
     TasksView::Feed => "feed"
     TasksView::List => "list"
     TasksView::Board => "board"
@@ -762,10 +893,9 @@ pub fn tasks_view_name(v : TasksView) -> String {
 }
 
 ///|
-/// Parse a persisted or URL Tasks view name (`inbox`, `feed`, `list`, `board`).
+/// Parse a persisted or URL Tasks view name (`feed`, `list`, `board`).
 pub fn tasks_view_of(raw : String) -> Option[TasksView] {
   match raw {
-    "inbox" => Some(TasksView::Inbox)
     "feed" => Some(TasksView::Feed)
     "list" => Some(TasksView::List)
     "board" => Some(TasksView::Board)
@@ -801,5 +931,25 @@ pub fn tasks_view_kept(prefs : Array[(String, String)], or : TasksView) -> Tasks
   match tasks_view_stored(prefs) {
     Some(v) => v
     None => or
+  }
+}
+
+///|
+/// Default Tasks view when neither `?view=` nor stored `comma.tasks.view` is set: `Board`.
+pub fn AppModel::tasks_default_view(self : AppModel) -> TasksView {
+  let _ = self
+  TasksView::Board
+}
+
+///|
+/// Resolve Tasks view by priority: explicit `?view=` -> stored `tasksView`/`comma.tasks.view` -> `Board`.
+pub fn AppModel::resolve_tasks_view(self : AppModel, explicit : Option[TasksView]) -> TasksView {
+  match explicit {
+    Some(v) => v
+    None =>
+      match tasks_view_stored(self.prefs.get()) {
+        Some(v) => v
+        None => self.tasks_default_view()
+      }
   }
 }

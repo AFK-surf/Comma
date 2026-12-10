@@ -44,10 +44,9 @@ pub fn Nav::message_key(self : Nav) -> String {
 }
 
 ///|
-/// How Tasks shows its tasks (task-board TaskView): split inbox, feed, list, or a board of status columns.
+/// How Tasks shows its tasks (task-board TaskView): feed, list, or a board of status columns.
 #derive(Eq, Debug)
 pub enum TasksView {
-  Inbox
   Feed
   List
   Board
@@ -172,9 +171,12 @@ pub enum SettingsTab {
 pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
   if team {
     // Matches React workspace-capabilities.ts + useTeamWorkspaceSettings.tsx + AppSettingsRoute.tsx: Team Workspaces
-    // lack `localComputers`, `personalLlmAccounts`, `personalBilling`, `voice`, `publicShares`.
-    // About is desktop-only in Account & General; Condensed Workspace is workspace-scoped when its debug switch is on.
+    // grant `localComputers` and lack `personalLlmAccounts`, `personalBilling`, `voice`, `publicShares`.
+    // Permissions is macOS/Web and About is desktop-only in Account & General; Condensed Workspace is workspace-scoped when on.
     let acct : Array[SettingsTab] = [SettingsTab::General, SettingsTab::Privacy, SettingsTab::Profile, SettingsTab::Appearance, SettingsTab::Notifications, SettingsTab::KeyboardShortcuts]
+    if platform == Platform::MacOS || web {
+      acct.push(SettingsTab::Permissions)
+    }
     if !web {
       acct.push(SettingsTab::About)
     }
@@ -187,6 +189,8 @@ pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::Ma
     ws_tabs.push(SettingsTab::TaskRequests)
     ws_tabs.push(SettingsTab::MiniApps)
     ws_tabs.push(SettingsTab::InboundApi)
+    ws_tabs.push(SettingsTab::Devices)
+    ws_tabs.push(SettingsTab::Tailscale)
     return [
       ("settings_group_account_general", acct),
       ("settings_group_team_workspace", [SettingsTab::TeamGeneral, SettingsTab::TeamMembers, SettingsTab::TeamPermissions, SettingsTab::TeamSecurity, SettingsTab::TeamPlugins, SettingsTab::TeamMcp, SettingsTab::TeamUsage]),
@@ -222,7 +226,6 @@ pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::Ma
 /// (`useTeamWorkspaceSettings.tsx` `unavailableWorkspaceSetting`).
 pub fn team_unavailable_redirect(t : SettingsTab) -> Option[SettingsTab] {
   match t {
-    SettingsTab::Devices | SettingsTab::Tailscale | SettingsTab::Permissions => Some(SettingsTab::TeamSecurity)
     SettingsTab::Models => Some(SettingsTab::TeamPermissions)
     SettingsTab::UsageBilling => Some(SettingsTab::TeamUsage)
     SettingsTab::Voice => Some(SettingsTab::TeamGeneral)

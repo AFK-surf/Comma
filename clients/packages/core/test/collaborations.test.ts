@@ -414,4 +414,113 @@ describe("People › adding people to a Task together after it starts", () => {
     client2.close();
     await core2.close();
   });
+
+  it("drops a left collaboration immediately even if the follow-up reload fails, and shows it again on same-id re-invite", async () => {
+    const host = new FakeHost();
+    host.api.on("GET", "/v1/comma/workspaces", { data: [workspace] });
+    const activeCollab = {
+      ...invite("tcb_reuse", "ws_other"),
+      status: "active",
+      title: "Shared Task",
+    };
+    let getPhase: "active" | "fail" | "reinvited" = "active";
+    host.api.on("GET", "/v1/comma/collaborations", () => {
+      if (getPhase === "active") return json(200, { data: [activeCollab] });
+      if (getPhase === "fail") return json(503, { error: "unavailable" });
+      return json(200, {
+        data: [{ ...activeCollab, status: "invited" }],
+      });
+    });
+    host.api.on("POST", "/v1/comma/collaborations/tcb_reuse/leave", {
+      id: "tcb_reuse",
+      status: "left",
+    });
+
+    const core = startTestCore(host);
+    const client = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    let value: CollaborationsValue | undefined;
+    client.subscribe(
+      { topic: "collaborations" },
+      (v) => (value = v as CollaborationsValue),
+      () => undefined
+    );
+    core.observeSession(signedIn());
+    await host.time!.pass(100);
+    expect(titles(value)).toEqual(["Shared Task"]);
+
+    // Follow-up GET fails after POST /leave succeeds: the left collaboration must still disappear.
+    getPhase = "fail";
+    await client.call("collaborations.answer", { id: "tcb_reuse", answer: "leave" });
+    await host.time!.pass(50);
+    expect(titles(value)).toEqual([]);
+
+    // Host later re-invites the same collaborator row id: next refresh surfaces it again.
+    getPhase = "reinvited";
+    await client.call("collaborations.refresh", {});
+    await host.time!.pass(100);
+    expect(value?.items).toMatchObject([{ id: "tcb_reuse", status: "invited" }]);
+
+    client.close();
+    await core.close();
+  });
+
+  it("ignores a stale pre-leave GET response that settles after leave drops the collaboration", async () => {
+    const host = new FakeHost();
+    host.api.on("GET", "/v1/comma/workspaces", { data: [workspace] });
+    const activeCollab = {
+      ...invite("tcb_stale", "ws_other"),
+      status: "active",
+      title: "Stale Race Task",
+    };
+    host.api.on("GET", "/v1/comma/collaborations", { data: [activeCollab] });
+    host.api.on("POST", "/v1/comma/collaborations/tcb_stale/leave", {
+      id: "tcb_stale",
+      status: "left",
+    });
+
+    const core = startTestCore(host);
+    const client = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    let value: CollaborationsValue | undefined;
+    client.subscribe(
+      { topic: "collaborations" },
+      (v) => (value = v as CollaborationsValue),
+      () => undefined
+    );
+    core.observeSession(signedIn());
+    await host.time!.pass(100);
+    expect(titles(value)).toEqual(["Stale Race Task"]);
+
+    // Hold a pre-leave GET whose body still includes the active collaboration.
+    const releaseOldGet = host.api.holdBody("GET", "/v1/comma/collaborations");
+    const oldRefresh = client.call("collaborations.refresh", {});
+    await host.time!.pass(100);
+
+    // Leave succeeds while the post-leave reload fails; releasing the older GET must NOT restore the row.
+    host.api.on("GET", "/v1/comma/collaborations", json(503, { error: "offline" }));
+    const leaveCall = client.call("collaborations.answer", {
+      id: "tcb_stale",
+      answer: "leave",
+    });
+    await host.time!.pass(100);
+    releaseOldGet();
+    await Promise.all([oldRefresh, leaveCall]);
+    await host.time!.pass(100);
+
+    expect(titles(value)).toEqual([]);
+
+    // A later post-leave refresh returning the same id as re-invited still surfaces it.
+    host.api.on("GET", "/v1/comma/collaborations", {
+      data: [{ ...activeCollab, status: "invited" }],
+    });
+    await client.call("collaborations.refresh", {});
+    await host.time!.pass(100);
+    expect(value?.items).toMatchObject([{ id: "tcb_stale", status: "invited" }]);
+
+    client.close();
+    await core.close();
+  });
 });

@@ -1,10 +1,17 @@
-export { Button, ButtonGroup } from "./Button";
+export {
+  Button,
+  ButtonGroup,
+  SegmentedIndicator,
+  useSegmentedIndicator,
+} from "./Button";
 export type {
   ButtonProps,
   ButtonGroupProps,
   ButtonGroupItem,
   ButtonHierarchy,
   ButtonSize,
+  SegmentedIndicatorProps,
+  UseSegmentedIndicatorOptions,
 } from "./Button";
 export { Badge } from "./Badge";
 export type { BadgeProps, BadgeColor, BadgeSize, BadgeType } from "./Badge";

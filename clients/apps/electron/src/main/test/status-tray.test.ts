@@ -1,8 +1,3 @@
-import {
-  defaultAppPreferences,
-  defaultCommaClientSettings,
-  type AppPreferences,
-} from "@comma/native-bridge";
 import type { StatusMenuRow } from "@comma/chat-contract";
 import type { ProductInboxItem, ProductInboxListResult } from "@comma/core/contract";
 import type { SessionProductLease } from "@comma/session-contract";
@@ -15,8 +10,6 @@ import {
   fallbackStatusTrayHost,
   helperStatusTrayHost,
   inProgressStatusTrayTasks,
-  statusTrayPreferenceContent,
-  statusTrayTaskRoute,
   type StatusTrayContent,
   type StatusTrayMenuItem,
   type StatusTrayTask,
@@ -263,51 +256,6 @@ describe("createCommaStatusTray", () => {
     expect(handlers.onCheckForUpdates).toHaveBeenCalledOnce();
   });
 
-  it("omits the Task section without an In progress Task, and unset shortcuts, in Simplified Chinese too", () => {
-    const { rows, tray } = trayHarness({ inProgressTasks: [] }, { locale: "zh-CN" });
-
-    expect(tray.setToolTip).toHaveBeenCalledWith("Comma");
-    expect(rows()).toEqual([
-      "打开 Comma",
-      "---",
-      "设置...",
-      "---",
-      "# Comma 1.2.3",
-      "检查更新...",
-      "---",
-      "退出 Comma",
-    ]);
-  });
-
-  it("switches its rows when the app language changes", () => {
-    const { controller, rows } = trayHarness({ inProgressTasks: [] });
-    expect(rows()[0]).toBe("Open Comma");
-
-    controller.update({ inProgressTasks: [], locale: "zh-CN" });
-
-    expect(rows()[0]).toBe("打开 Comma");
-  });
-
-  it("ends a long Task title where the menu Electron draws keeps it", () => {
-    const { rows } = trayHarness({
-      inProgressTasks: [
-        task("en", "Summarize every customer interview from last week into themes"),
-        task("zh", "整理上周所有客户访谈并按主题归纳成一份可以直接分享的报告"),
-      ],
-    });
-
-    expect(rows().slice(3, 5)).toEqual([
-      "Summarize every customer…",
-      "整理上周所有客户访谈并按…",
-    ]);
-  });
-
-  it("names a Task without a title instead of showing an empty row", () => {
-    const { rows } = trayHarness({ inProgressTasks: [task("blank", "  ")] });
-
-    expect(rows()[3]).toBe("Untitled Task");
-  });
-
   it("installs a customized shortcut, but never swaps the menu while it is open", () => {
     const { controller, flush, menus, rows, tray } = trayHarness({
       openCommaAccelerator: "Alt+Space",
@@ -392,38 +340,6 @@ describe("electronStatusTrayHost", () => {
     expect(handlers.onMenuOpened).toHaveBeenCalledTimes(2);
     expect(tray.popUpContextMenu).toHaveBeenCalledTimes(2);
     expect(row("usage:refresh")?.label).toBe("Refresh · Updated 2h ago");
-  });
-
-  it("pops the menu up on either click on Windows; its row starts Quick Chat", () => {
-    const { handlers, menus, tray } = trayHarness(
-      { inProgressTasks: [], quickChat: true },
-      { platform: "win32" }
-    );
-    tray.emit("click");
-    expect(handlers.onQuickChat).not.toHaveBeenCalled();
-    expect(handlers.onMenuOpened).toHaveBeenCalledOnce();
-    expect(tray.popUpContextMenu).toHaveBeenCalledWith(menus.at(-1));
-    tray.emit("right-click");
-    expect(tray.popUpContextMenu).toHaveBeenCalledTimes(2);
-    menus.at(-1)!.items.find((item) => item.id === "quick-chat")!.click!();
-    expect(handlers.onQuickChat).toHaveBeenCalledOnce();
-  });
-
-  it("on Linux sets the tray's context menu, Quick Chat's row included", () => {
-    const { handlers, menus, tray } = trayHarness({
-      inProgressTasks: [],
-      quickChat: true,
-    });
-    expect(tray.setContextMenu).toHaveBeenLastCalledWith(menus.at(-1));
-    expect(menus.at(-1)!.items.some((item) => item.id === "quick-chat")).toBe(true);
-    tray.emit("click");
-    tray.emit("right-click");
-    expect(handlers.onQuickChat).not.toHaveBeenCalled();
-    expect(tray.popUpContextMenu).not.toHaveBeenCalled();
-    // The tray shows it, and it is told as it shows.
-    const opened = handlers.onMenuOpened.mock.calls.length;
-    menus.at(-1)!.emit("menu-will-show");
-    expect(handlers.onMenuOpened).toHaveBeenCalledTimes(opened + 1);
   });
 });
 
@@ -778,15 +694,6 @@ describe("the usage block", () => {
     controller.update({ inProgressTasks: [] });
     expect(rows().some((row) => row.id?.startsWith("usage:"))).toBe(false);
   });
-
-  it("shows a meter as a grey row with its figure after its title in the menu Electron draws", () => {
-    const { menus } = trayHarness({ inProgressTasks: [], usage }, { now: () => start });
-    expect(menus.at(-1)!.items.find((item) => item.id === "usage:pro_1:week")).toEqual({
-      enabled: false,
-      id: "usage:pro_1:week",
-      label: "Weekly · all models · 95% · resets 4d",
-    });
-  });
 });
 
 describe("fallbackStatusTrayHost", () => {
@@ -866,18 +773,6 @@ const item = (
     ...overrides,
   }) satisfies ProductInboxItem;
 
-const preferences = (overrides: Partial<AppPreferences>): AppPreferences => ({
-  ...defaultAppPreferences,
-  clientSettings: {
-    ...defaultCommaClientSettings,
-    openCommaShortcut: {
-      key: "k",
-      modifiers: { alt: false, control: true, meta: true, shift: false },
-    },
-  },
-  ...overrides,
-});
-
 const lease = (generation: number): SessionProductLease => ({
   audience: "https://api.comma.test",
   authorityInstanceId: "main",
@@ -912,21 +807,6 @@ describe("inProgressStatusTrayTasks", () => {
   });
 });
 
-describe("statusTrayPreferenceContent", () => {
-  it("follows the customized chord while it is actually registered", () => {
-    expect(
-      statusTrayPreferenceContent(
-        preferences({ openCommaShortcutStatus: "registered" })
-      )
-    ).toMatchObject({ openCommaAccelerator: "Control+Super+K" });
-    expect(
-      statusTrayPreferenceContent(
-        preferences({ openCommaShortcutStatus: "unavailable" })
-      )
-    ).toMatchObject({ openCommaAccelerator: undefined });
-  });
-});
-
 describe("StatusTrayInProgressTasks", () => {
   it("holds one subscription per session and clears the list when it stops", () => {
     const unsubscribe = vi.fn();
@@ -955,11 +835,5 @@ describe("StatusTrayInProgressTasks", () => {
     expect(unsubscribe).toHaveBeenCalledTimes(2);
     expect(recent.tasks).toEqual([]);
     expect(onChanged).toHaveBeenLastCalledWith([]);
-  });
-});
-
-describe("statusTrayTaskRoute", () => {
-  it("opens the Task at the route the ⌘K palette uses", () => {
-    expect(statusTrayTaskRoute(task("1"))).toBe("/tasks/wsp_1/grp_1/cnv_1");
   });
 });

@@ -274,33 +274,7 @@ defmodule SalixAgent.ToolsPeersCopyTest do
     assert {:ok, "- boss"} = AgentWorkspace.read(peer["agent_id"], "/memory/semantic/people.md")
   end
 
-  # ---- Default behavior unchanged (same-agent VFS -> VFS) ----
-
-  # ---- Case B: peer VFS -> remote env (chunked stream) ----
-
-  # ---- Case C: remote env -> peer VFS (chunked into a fresh blob, committed) ----
-
   # ---- Validation / error surface ----
-
-  for {side, args} <- [
-        {"src",
-         %{
-           "src_device_id" => "device-laptop",
-           "src_environment" => "laptop",
-           "src_path" => "/x",
-           "dst_environment" => "vfs",
-           "dst_path" => "/y"
-         }},
-        {"dst",
-         %{
-           "src_environment" => "vfs",
-           "src_path" => "/x",
-           "dst_device_id" => "device-laptop",
-           "dst_environment" => "laptop",
-           "dst_path" => "/y"
-         }}
-      ] do
-  end
 
   test "an agent_id from a different group is out of scope", %{ctx: ctx} do
     caller_group = SalixStore.Ids.group_id_from_agent!(ctx.agent_id)

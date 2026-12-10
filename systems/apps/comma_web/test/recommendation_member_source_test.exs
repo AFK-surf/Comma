@@ -2959,6 +2959,40 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
   end
 
+  test "ProactiveSourceError classifies 403/http-401/Lark-auth and Linear AUTHENTICATION_ERROR as reconnect",
+       ctx do
+    alias CommaWeb.ProactiveSourceError
+
+    assert ProactiveSourceError.failure_class({:member_provider_http, 403}) == "reconnect"
+    assert ProactiveSourceError.failure_class({:oauth_provider_http, 403}) == "reconnect"
+    assert ProactiveSourceError.failure_class({:http, 401}) == "reconnect"
+    assert ProactiveSourceError.failure_class({:member_provider_error, "99991663"}) == "reconnect"
+
+    assert ProactiveSourceError.failure_class({:member_provider_error, "not_authed"}) ==
+             "reconnect"
+
+    assert ProactiveSourceError.failure_class({:member_provider_http, 503}) == "read"
+
+    # Linear GraphQL AUTHENTICATION_ERROR normalizes to {:oauth_provider_http, 401} -> reconnect.
+    source = Map.merge(ctx.source, %{"enabled" => true, "appName" => "Linear"})
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      Req.Test.json(conn, %{
+        "errors" => [
+          %{
+            "message" => "Authentication required",
+            "extensions" => %{"code" => "AUTHENTICATION_ERROR"}
+          }
+        ]
+      })
+    end)
+
+    assert {:ok, %{facts: [], failures: [%{"class" => "reconnect", "appId" => "linear"}]}} =
+             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source],
+               member_user_id: "user"
+             )
+  end
+
   defp lark_source(ctx, provider) do
     connection = %{
       ctx.connection

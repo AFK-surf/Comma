@@ -187,7 +187,7 @@ data class TaskEnvironment(
 )
 
 /** A model the Workspace serves. */
-data class ModelOption(val id: String, val name: String, val serving: List<String>, val explicit: Boolean = false)
+data class ModelOption(val id: String, val name: String, val serving: List<String>, val explicit: Boolean = false, val listed: Boolean = true)
 
 /** One station inside a connected Monoid workspace that a Task can be sent to. */
 data class StillfailStationChoice(val id: String, val name: String) {
@@ -434,13 +434,28 @@ class NewTaskForm(
     var created: String? = null; private set
     var error: String? = null; private set
 
-    /** Mirrors `getWorkspaceCapabilities`: personal (`standard`, `guest`, or legacy null) workspaces allow local machines and Monoid. */
+    /** Mirrors `getWorkspaceCapabilities`: personal (`standard`, `guest`, legacy null) and Team (`team`) workspaces allow local machines and Monoid. */
     val localMachines: Boolean
-        get() = calls.workspaceKind == null || calls.workspaceKind == "standard" || calls.workspaceKind == "guest"
+        get() = calls.workspaceKind == null || calls.workspaceKind == "standard" || calls.workspaceKind == "guest" || calls.workspaceKind == "team"
 
     val inCoding: Boolean get() = environmentId == SANDBOX
     val inSandbox: Boolean get() = inCoding
-    val inCloud: Boolean get() = environmentId == SALIX
+    /**
+     * A Team Workspace has no personal CLI accounts: a Task on a member's computer runs in its cloud, on the org's
+     * model and credits, and its Worker works on that computer (`chat.startTask` `computer`).
+     */
+    val onComputer: Boolean
+        get() = calls.workspaceKind == "team" && environmentId.isNotEmpty() && environmentId != SALIX &&
+            environmentId != SANDBOX && parseStillfailMachine(environmentId) == null
+    /** The Connector device of the chosen computer's station, as the person's own computers and the devices name it. */
+    val computerDevice: String?
+        get() {
+            if (!onComputer) return null
+            if (environmentId.startsWith(WORK_DEVICE_PREFIX)) return environmentId.removePrefix(WORK_DEVICE_PREFIX)
+            ownComputers.firstOrNull { it.text("id") == environmentId }?.text("deviceId")?.let { return it }
+            return devices.firstOrNull { it.text("station_id") == environmentId }?.text("device_id")
+        }
+    val inCloud: Boolean get() = environmentId == SALIX || onComputer
     val chosenStillfailMachine: Pair<String, String?>? get() = parseStillfailMachine(environmentId)
     val inStillfail: Boolean get() = chosenStillfailMachine != null
     val chosenStillfail: NewTaskStillfailWorkspace?
@@ -505,6 +520,25 @@ class NewTaskForm(
             }
         }
 
+    /**
+     * A Team Workspace's connected computers that have no station: its Task runs in the cloud and only works on the
+     * computer, so it needs none there.
+     */
+    private val teamComputerDevices: List<TaskEnvironment>
+        get() {
+            if (calls.workspaceKind != "team" || !localMachines) return emptyList()
+            val stationIds = mergedStations.map { it.id }.toSet()
+            return devices.filter { d ->
+                d.text("status") == "connected" && d.optBoolean("isStillfailStation", false).not() &&
+                    d.text("tasks_readiness").let { it == "device_needs_station" || it == "station_outdated" } &&
+                    (d.text("station_id")?.let { it !in stationIds } ?: true) &&
+                    !(d.text("station_id") != null && d.text("access").let { it == "off" || it == "read" })
+            }.mapNotNull { d ->
+                val id = d.text("device_id") ?: return@mapNotNull null
+                TaskEnvironment(id = WORK_DEVICE_PREFIX + id, name = d.text("name") ?: id, online = true, isDevice = true)
+            }
+        }
+
     val environments: List<TaskEnvironment>
         get() {
             val list = mutableListOf(
@@ -512,6 +546,7 @@ class NewTaskForm(
                 TaskEnvironment(SANDBOX, labels.code, true),
             )
             list += mergedStations
+            list += teamComputerDevices
             if (localMachines) {
                 for (ws in stillfailStations) {
                     val subtitle = when {
@@ -546,7 +581,7 @@ class NewTaskForm(
     val models: List<ModelOption>
         get() = modelsValue?.objects("models").orEmpty().mapNotNull { json ->
             val id = json.text("id") ?: return@mapNotNull null
-            ModelOption(id, json.text("name") ?: return@mapNotNull null, strings(json.optJSONArray("serving")))
+            ModelOption(id, json.text("name") ?: return@mapNotNull null, strings(json.optJSONArray("serving")), listed = json.optBoolean("listed", true))
         }
 
     /**
@@ -568,7 +603,7 @@ class NewTaskForm(
             }
             val selection = shown?.optJSONObject("agents")?.optJSONObject("task_model")?.optJSONObject("selection")
             val preferred = selection?.takeIf { it.text("kind") == "catalog" }?.text("model")
-            val served = models.filter { it.serving.isNotEmpty() }
+            val served = models.filter { it.serving.isNotEmpty() && (it.listed || it.id == preferred) }
             val builtin = if (selection?.text("kind") == "builtin") listOf(ModelOption(BUILTIN_MODEL, labels.builtinModel, emptyList()))
             else emptyList()
             return builtin + served.filter { it.id == preferred } + served.filter { it.id != preferred }
@@ -639,7 +674,7 @@ class NewTaskForm(
             if (!modelsLoaded) return false
             if (environments.none { it.id == environmentId && it.online }) return false
             return when {
-                inCloud -> cloudModel != null
+                inCloud -> cloudModel != null && (!onComputer || computerDevice != null)
                 inCoding -> repo != null && run != null
                 else -> run != null
             }
@@ -711,7 +746,7 @@ class NewTaskForm(
 
     private fun resolveEnvironmentIfNeeded() {
         if (!environmentsLoaded || environmentId.isNotEmpty()) return
-        val firstReached = mergedStations.firstOrNull { it.online }?.id ?: SALIX
+        val firstReached = if (calls.workspaceKind == "team") SALIX else mergedStations.firstOrNull { it.online }?.id ?: SALIX
         val saved = choiceStore.read(calls.workspaceId)
         val preferred = saved?.machine
         val resolved = when {
@@ -773,7 +808,7 @@ class NewTaskForm(
 
     fun chooseCloudModel(id: String) {
         cloudModelId = id
-        choiceStore.update(calls.workspaceId) { it.copy(machine = SALIX, cloudModel = id) }
+        choiceStore.update(calls.workspaceId) { it.copy(machine = environmentId.ifEmpty { SALIX }, cloudModel = id) }
         onChange()
     }
 
@@ -908,6 +943,7 @@ class NewTaskForm(
                 } else {
                     params.put("model", JSONObject().put("id", cloud.id).put("name", cloud.name))
                 }
+                computerDevice?.let { params.put("computer", JSONObject().put("deviceId", it)) }
             }
             inStillfail && stillfailWs != null -> {
                 method = "chat.startTask"
@@ -969,6 +1005,7 @@ class NewTaskForm(
 
     companion object {
         const val SALIX = "salix"
+        const val WORK_DEVICE_PREFIX = "work-device:"
         const val SANDBOX = "sandbox"
         const val RETIRED_PLAIN_SANDBOX = "plain_sandbox"
         const val STILLFAIL_PREFIX = "stillfail:"

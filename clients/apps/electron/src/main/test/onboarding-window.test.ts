@@ -314,20 +314,6 @@ describe("OnboardingWindowPresenter", () => {
     expect(harness.updatePreferences).not.toHaveBeenCalled();
   });
 
-  it("leaves the focus where it is when it closes behind another app", async () => {
-    const harness = createHarness();
-    await harness.presenter.presentWindow();
-    const window = harness.window();
-    window.paint();
-    // The user is approving a plugin in the browser.
-    window.focused = false;
-
-    harness.presenter.sessionChanged(signedIn("usr_2", 3));
-
-    expect(window.isDestroyed()).toBe(true);
-    expect(harness.focusMainWindow).not.toHaveBeenCalled();
-  });
-
   it("follows the main window's display when the displays change", async () => {
     const harness = createHarness();
     await harness.presenter.presentWindow();
@@ -381,18 +367,6 @@ describe("OnboardingWindowPresenter", () => {
     await settle(closed);
     harness.setAppActive(false);
     expect(window.setAlwaysOnTop).toHaveBeenCalledTimes(3);
-  });
-
-  it("presented while another app is active, rises above the Dock once Comma is", async () => {
-    const harness = createHarness({ appActive: false });
-    await harness.presenter.presentWindow();
-    const window = harness.window();
-    expect(window.level).toBe("normal");
-    expect(window.setAlwaysOnTop).not.toHaveBeenCalled();
-
-    harness.setAppActive(true);
-
-    expect(window.level).toBe("main-menu");
   });
 
   it("never leaves the sheet over the display once its renderer is gone", async () => {

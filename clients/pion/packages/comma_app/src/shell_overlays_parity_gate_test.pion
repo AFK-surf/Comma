@@ -16,7 +16,7 @@ fn og_page(m : comma_app_state::AppModel) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   t
 }
 
@@ -50,12 +50,12 @@ fn og_card(t : ui::Tester) -> (Double, Double, Double, Double) {
 }
 
 test "App Reset: Cancel and Reset 32 high wearing ESC and ↵, Enter resets" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let fx = og_effects(m)
   og_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset"])))
   let t = og_page(m)
   og_more(m, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Ask))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   for label in [en_zh("Cancel", "取消"), en_zh("Reset", "重置")] {
     match t.query(view::Role::Button, label=label) {
       Some(b) => debug_assert(b.rect.3 == comma_ui::tw(8.0), "\{label} h-8: \{b.rect.3}")
@@ -64,30 +64,30 @@ test "App Reset: Cancel and Reset 32 high wearing ESC and ↵, Enter resets" {
   }
   debug_assert(og_shows(t, "ESC"), "Cancel wears ESC")
   t.key(ui::key_enter)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.more.reset.get() == comma_app_state::AppReset::Stopping && fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ResetStep("stop"))), "Enter resets")
   t.dispose()
 }
 
 test "Lost Workspace: its action 32 high, Enter switches; a switch that failed says so and may be pressed again" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let fx = og_effects(m)
   let t = og_page(m)
   let team = comma_app_state::WorkspaceChoice::{ id: "ws-team", name: "Acme", org_name: "Acme Inc", own: false }
   let own = comma_app_state::WorkspaceChoice::{ id: "ws-own", name: "Lin", org_name: "", own: true }
   og_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Lost(comma_app_state::LostWorkspace::Lost(team, Some(own), false))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   match t.query(view::Role::Button, label=msg("workspace_lost_switch_personal")) {
     Some(b) => debug_assert(b.rect.3 == comma_ui::tw(8.0), "h-8: \{b.rect.3}")
     None => debug_assert(false, "the switch offered")
   }
   t.key(ui::key_enter)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LostAct)), "Enter switches")
   og_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Lost(comma_app_state::LostWorkspace::Lost(team, Some(own), true))))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   og_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Lost(comma_app_state::LostWorkspace::Lost(team, Some(own), false))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("workspace_lost_title")) is Some(_), "the notice stays")
   debug_assert(t.query(view::Role::Button, label=msg("workspace_lost_switch_personal"), disabled=false) is Some(_), "pressable again")
   debug_assert(og_shows(t, msg("workspace_lost_switch_failed")), "the failure said in a toast")
@@ -96,75 +96,87 @@ test "Lost Workspace: its action 32 high, Enter switches; a switch that failed s
 
 test "Meeting recorder: the length stops while paused, mm:ss" {
   debug_assert(meeting_clock_words(10000L) == "00:10" && meeting_clock_words(65000L) == "01:05" && meeting_clock_words(3725000L) == "1:02:05" && meeting_clock_words(-1L) == "00:00", "mm:ss, h:mm:ss")
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   og_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
   m.act(comma_app_state::AppAction::Clock(1000000L))
   let t = og_page(m)
   og_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000000L)))
   m.act(comma_app_state::AppAction::Clock(1010000L))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(og_shows(t, "00:10"), "10 s recorded")
   let (cx, cy, cw, ch) = og_card(t)
   t.move_to(cx + cw / 2.0, cy + ch / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("ui_meeting_recorder_pause"))
   m.act(comma_app_state::AppAction::Clock(1030000L))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(og_shows(t, "00:10") && !og_shows(t, "00:30"), "paused 20 s, still 00:10")
   t.click(view::Role::Button, label=msg("ui_meeting_recorder_resume"))
   m.act(comma_app_state::AppAction::Clock(1085000L))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(og_shows(t, "01:05"), "65 s recorded")
   t.dispose()
 }
 
 test "Meeting recorder: compact immediately while idle, whole on hover, compact on leave; dragged within the window" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   og_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
   let t = og_page(m)
   og_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let (x, y, cw0, ch0) = og_card(t)
   debug_assert(cw0 == comma_tokens::meeting_recorder_compact_width && ch0 == comma_tokens::meeting_recorder_compact_height, "compact immediately without mouse-leave: \{cw0} × \{ch0}")
   t.move_to(x + cw0 / 2.0, y + ch0 / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let (x3, y3, w3, h3) = og_card(t)
   debug_assert(w3 == comma_tokens::meeting_recorder_width, "whole on hover: \{w3}")
   t.move_to(10.0, 10.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let (_, _, cw, ch) = og_card(t)
   debug_assert(cw == comma_tokens::meeting_recorder_compact_width && ch == comma_tokens::meeting_recorder_compact_height, "compact after leave: \{cw} × \{ch}")
   let (x2, y2, w2, h2) = og_card(t)
   t.move_to(x2 + w2 / 2.0, y2 + h2 / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let (x3b, y3b, w3b, h3b) = og_card(t)
   debug_assert(w3b == comma_tokens::meeting_recorder_width, "whole again: \{w3b}")
   // (dragged by its mark, off by (-200, -100); far off, held 8 from the window's edges)
   t.drag(x3b + comma_tokens::space_2xl, y3b + h3b / 2.0, x3b + comma_tokens::space_2xl - 200.0, y3b + h3b / 2.0 - 100.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let (x4, y4, _, _) = og_card(t)
   debug_assert((x4 - (x3b - 200.0)).abs() < 1.0 && (y4 - (y3b - 100.0)).abs() < 1.0, "moved: (\{x3b}, \{y3b}) to (\{x4}, \{y4})")
   t.drag(x4 + comma_tokens::space_2xl, y4 + h3b / 2.0, x4 - 5000.0, y4 - 5000.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let (x5, y5, _, _) = og_card(t)
   debug_assert((x5 - comma_tokens::space_md).abs() < 1.0 && (y5 - comma_tokens::space_md).abs() < 1.0, "held in the window: (\{x5}, \{y5})")
   t.dispose()
 }
 
 test "Meeting recorder: the waveform follows the level; 4 s of silence says so with the system's settings; denied offers them" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let fx = og_effects(m)
   og_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
   let t = og_page(m)
   og_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let (cx, cy, cw, ch) = og_card(t)
   t.move_to(cx + cw / 2.0, cy + ch / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Image, label=msg("ui_meeting_recorder_waveform")) is None, "no capture wired, no waveform")
+  // 4 s of initial silence (before any non-zero signal) triggers suspected_denied and opens Privacy_AudioCapture on macOS.
+  for _ in 0..<40 {
+    meeting_level_heard(0.0)
+  }
+  t.run_for(300.0)
+  debug_assert(og_shows(t, msg("ui_meeting_recorder_permission_title")), "4 s of initial silence said")
+  t.click(view::Role::Button, label=msg("ui_meeting_recorder_open_settings"))
+  debug_assert(
+    fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"))),
+    "the macOS system audio capture privacy pane opened",
+  )
+  // Once valid audio arrives, permission warning clears and waveform bars follow the level.
   meeting_level_heard(0.04)
   meeting_level_heard(0.64)
-  t.run_shown(200.0)
+  t.run_for(300.0)
   let tall = fn() -> Double {
     match t.query(view::Role::Image, label=msg("ui_meeting_recorder_waveform")) {
       Some(s) => {
@@ -183,19 +195,15 @@ test "Meeting recorder: the waveform follows the level; 4 s of silence says so w
   }
   let loud = tall()
   debug_assert(loud > 18.0, "a loud level a tall bar (sqrt 0.64 of 24): \{loud}")
-  debug_assert(!og_shows(t, msg("ui_meeting_recorder_permission_title")), "nothing said yet")
-  for _ in 0..<40 {
+  debug_assert(!og_shows(t, msg("ui_meeting_recorder_permission_title")), "heard again, nothing said")
+  // Subsequent ordinary silence (4.5 s) after saw_signal latched must NOT re-trigger suspected_denied.
+  for _ in 0..<45 {
     meeting_level_heard(0.0)
   }
-  t.run_shown(300.0)
-  debug_assert(og_shows(t, msg("ui_meeting_recorder_permission_title")), "4 s of silence said")
-  t.click(view::Role::Button, label=msg("ui_meeting_recorder_open_settings"))
-  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(meeting_mic_settings_url(m.platform)))), "the system's microphone settings opened")
-  meeting_level_heard(0.3)
-  t.run_shown(300.0)
-  debug_assert(!og_shows(t, msg("ui_meeting_recorder_permission_title")), "heard again, nothing said")
+  t.run_for(300.0)
+  debug_assert(!og_shows(t, msg("ui_meeting_recorder_permission_title")), "ordinary silence after valid signal does not re-trigger permission warning")
   og_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("denied")))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label=msg("ui_meeting_recorder_open_settings")) is Some(_), "denied: the system's settings offered")
   meeting_level_unwired()
   t.dispose()

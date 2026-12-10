@@ -134,10 +134,11 @@ test("a rejected real refresh replaces stale mock recommendations with canonical
   await app.open(page);
 
   await expect(page.getByRole("heading", { name: greetingHeading })).toBeVisible();
-  const cards = page.locator(
-    '[data-testid="fp-card-feed"] > [data-testid^="fp-card-"]'
-  );
-  await expect(cards).toHaveCount(6);
+  await page.getByTestId("fp-greeting-subtitle").click();
+  // One card shows at a time; the counter names the deck's size.
+  const counter = page.getByTestId("fp-deck-counter");
+  const cards = page.getByTestId("fp-card-feed");
+  await expect(counter).toHaveText("1 / 6");
 
   const refreshControl = page.getByTestId("fp-refresh-briefing");
   await expect(refreshControl).toBeVisible();
@@ -171,6 +172,7 @@ test("exhausted Routine credits show one actionable toast and a new refusal show
   );
   await expect(notice).toHaveCount(0);
 
+  await page.getByTestId("fp-greeting-subtitle").click();
   await page.getByTestId("fp-refresh-briefing").click();
   await eventually(
     async () => (await calls()).refreshes,
@@ -190,23 +192,24 @@ test("failed generation and unreadable refresh retain the briefing until an auth
   await app.stub().call("setRecommendations", { name: "fallback" });
   await page.setViewportSize({ width: 1440, height: 900 });
   await app.open(page);
-  const cards = page.locator(
-    '[data-testid="fp-card-feed"] > [data-testid^="fp-card-"]'
-  );
-  await expect(cards).toHaveCount(6);
+  await page.getByTestId("fp-greeting-subtitle").click();
+  // One card shows at a time; the counter names the deck's size.
+  const counter = page.getByTestId("fp-deck-counter");
+  const cards = page.getByTestId("fp-card-feed");
+  await expect(counter).toHaveText("1 / 6");
 
   const refresh = page.getByTestId("fp-refresh-briefing");
   await refresh.click();
   // The failed refresh keeps the previous briefing without a notice.
   await expect(page.getByTestId("routine-problem-toast")).toHaveCount(0);
-  await expect(cards).toHaveCount(6);
+  await expect(counter).toHaveText("1 / 6");
 
   await refresh.click();
   await eventually(
     async () => (await calls()).readFailures,
     (value) => expect(value).toBeGreaterThan(0)
   );
-  await expect(cards).toHaveCount(6);
+  await expect(counter).toHaveText("1 / 6");
   await expect(page.getByText("Routines are unavailable")).toHaveCount(0);
 
   await refresh.click();
@@ -370,6 +373,7 @@ test("opening the Chat Sidebar from a Home card source link keeps the content fr
 
   // Opening from the card source link must not scroll the clipped content frame
   // while the sidebar width is still animating.
+  await page.getByTestId("fp-greeting-subtitle").click();
   await watchContentFrame();
   await page.locator('[data-testid^="fp-source-"]').first().click();
   await expect(chatSidebar).toHaveAttribute("data-open", "true");
@@ -431,18 +435,35 @@ test("a Routine prompt shown in the text field continues the focused draft", asy
   await page.setViewportSize({ width: 1440, height: 900 });
   await app.open(page);
 
-  const floatingWindow = page.getByTestId("floating-router-window");
-  const composer = floatingWindow.getByRole("textbox", { name: "AI prompt" });
+  const routerColumn = page.getByTestId("fp-router-hemisphere");
+  const composer = routerColumn.getByRole("textbox", { name: "AI prompt" });
   const showInTextField = () =>
-    floatingWindow
+    routerColumn
       .locator('[data-slot="snippet-attachment"]')
       .getByRole("button", { name: /^Show .* in text field$/ })
       .click();
 
-  const discussButtons = page.locator('[data-testid^="fp-discuss-"]');
-  await expect(discussButtons.first()).toBeVisible();
-  await discussButtons.nth(1).click();
-  await expect(floatingWindow).toHaveAttribute("data-open", "true");
+  // The deck window shows one card at a time: open it and turn to a card
+  // that can be staged, other than the one staged before. Staging closes it.
+  const stageCard = async (other?: string | null) => {
+    await page.getByTestId("fp-greeting-subtitle").click();
+    const discuss = page.locator(
+      '[data-testid="fp-card-feed"] [data-testid^="fp-discuss-"]'
+    );
+    for (let turn = 0; turn < 12; turn++) {
+      if ((await discuss.count()) > 0) {
+        const id = await discuss.getAttribute("data-testid");
+        if (id !== other) {
+          await discuss.click();
+          return id;
+        }
+      }
+      await page.getByTestId("fp-deck-next").click();
+    }
+    throw new Error("No card in the deck can be staged");
+  };
+
+  const staged = await stageCard();
   await showInTextField();
   const firstDraft = (await composer.textContent()) ?? "";
   expect(firstDraft.length).toBeGreaterThan(0);
@@ -450,10 +471,7 @@ test("a Routine prompt shown in the text field continues the focused draft", asy
 
   // Staging a second card's prompt after an earlier draft starts its own paragraph,
   // and typing continues after it.
-  await page.getByTestId("floating-router-close").click();
-  await expect(floatingWindow).toHaveAttribute("data-open", "false");
-  await discussButtons.first().click();
-  await expect(floatingWindow).toHaveAttribute("data-open", "true");
+  await stageCard(staged);
   await showInTextField();
   await expect(composer).toBeFocused();
   await page.keyboard.type(" ok");
@@ -470,20 +488,18 @@ test("a proactive reminder reads as a Comma chat message with its source link", 
     .stub()
     .call("setRecommendations", { name: "fixed", envelope: oldMockEnvelope });
   await app.open(page);
-  await page.getByTestId("floating-router-button").click();
-  const floatingWindow = page.getByTestId("floating-router-window");
-  await expect(floatingWindow).toHaveAttribute("data-open", "true");
+  const routerColumn = page.getByTestId("fp-router-hemisphere");
   await expect(
-    floatingWindow.getByText("Want me to draft the reply?", { exact: false })
+    routerColumn.getByText("Want me to draft the reply?", { exact: false })
   ).toBeVisible();
   await expect(
-    floatingWindow.getByRole("link", {
+    routerColumn.getByRole("link", {
       name: "Launch approval needed today",
       exact: true,
     })
   ).toHaveAttribute("href", url);
   await expect(
-    floatingWindow.getByText("Reminder scheduled: Check the rollout checklist", {
+    routerColumn.getByText("Reminder scheduled: Check the rollout checklist", {
       exact: true,
     })
   ).toBeVisible();

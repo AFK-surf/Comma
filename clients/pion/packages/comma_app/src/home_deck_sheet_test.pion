@@ -1,0 +1,110 @@
+// The greeting's pending count as the folded deck's way back (HomeFirstPrinciples.tsx #7003,
+// HomeReviewQueue.test.tsx "Greeting pending count trigger"): folded by the reader, it opens the rail again in place;
+// folded by a route too narrow for the rail, it opens the deck in a sheet from the bottom, which its Close, Edit in
+// chat and a route wide enough for the rail shut.
+
+fn ds_kai() -> comma_app_state::RoutineItem {
+  fr_row("r-1", "Answer Kai about the launch", "https://acme.slack.com/archives/C1/p1", comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "slack", source_name: "Slack" })
+}
+
+fn ds_pending(t : ui::Tester) -> Option[ui::SemNode] {
+  t.query(view::Role::Button, label="1 item to decide")
+}
+
+fn ds_sheet(t : ui::Tester) -> Option[ui::SemNode] {
+  t.query(view::Role::Dialog, label="Decisions")
+}
+
+test "home deck sheet: folded by the reader on a wide route, the pending count opens the rail again in place" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = fr_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([ds_kai()])))
+  t.run_for(400.0)
+  debug_assert(fr_shows(t, "1 item to decide") && ds_pending(t) is None, "the deck open: the count is words, no button")
+  fr_press(t, msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))]))
+  debug_assert(m.pref_on(comma_app_state::home_desk_collapsed_pref, false) && !fr_shows(t, "To decide"), "the reader folded the deck")
+  match ds_pending(t) {
+    Some(n) => debug_assert(n.expanded == Some(false), "told collapsed")
+    None => debug_assert(false, "the count is a button while the deck is folded: " + fr_words(t).join(" | "))
+  }
+  fr_press(t, "1 item to decide")
+  debug_assert(!m.pref_on(comma_app_state::home_desk_collapsed_pref, false) && fr_shows(t, "To decide"), "the rail open again in place: " + fr_words(t).join(" | "))
+  debug_assert(ds_sheet(t) is None && ds_pending(t) is None, "no sheet; the count words again")
+  t.dispose()
+}
+
+test "home deck sheet: folded by a narrow route, the pending count opens the deck in a sheet that Close, Edit in chat and a wider route shut" {
+  let w = 820.0 + 68.0 + 4.0
+  let m = comma_app_state::AppModel::new(tasks=[], w~, h=900.0)
+  let t = fr_page(m, w~)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([ds_kai()])))
+  t.run_for(400.0)
+  debug_assert(m.folds.get().tasks && !fr_shows(t, "To decide") && ds_sheet(t) is None, "the route folded the deck, no sheet")
+  match ds_pending(t) {
+    Some(n) => debug_assert(n.expanded == Some(false), "a button told collapsed")
+    None => debug_assert(false, "the count is a button: " + fr_words(t).join(" | "))
+  }
+  fr_press(t, "1 item to decide")
+  let sheet = match ds_sheet(t) {
+    Some(n) => n.rect
+    None => {
+      debug_assert(false, "the sheet open: " + fr_words(t).join(" | "))
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  // (at the window's bottom, 560 wide and centred, min(82% of 900, 720) high)
+  debug_assert(sheet.2 == 560.0 && (sheet.0 - (w - 560.0) / 2.0).abs() < 0.5 && sheet.3 == 720.0 && (sheet.1 + sheet.3 - 900.0).abs() <= 0.5, "the sheet's place: \{sheet.0},\{sheet.1},\{sheet.2},\{sheet.3}")
+  let (cx, cy, _cw, _ch) = fr_at(t, "Answer Kai about the launch")
+  debug_assert(cx >= sheet.0 && cy >= sheet.1, "the card in the sheet")
+  let mut decks = 0
+  for x in fr_words(t) {
+    if x == "To decide" {
+      decks = decks + 1
+    }
+  }
+  debug_assert(decks == 1, "one deck shown: \{decks}")
+  fr_press(t, msg("common_close"))
+  debug_assert(ds_sheet(t) is None && !fr_shows(t, "To decide"), "Close shuts it")
+  // (Edit in chat shuts it too: the reader is back at Router Chat, the card's words staged there)
+  fr_press(t, "1 item to decide")
+  debug_assert(ds_sheet(t) is Some(_), "open again")
+  fr_press(t, msg("home_review_edit_in_chat"))
+  debug_assert(ds_sheet(t) is None && m.snippets_for("home").length() == 1, "Edit in chat shuts it, staged in Router Chat")
+  // (a route wide enough for the rail shuts it, the deck in its rail)
+  fr_press(t, "1 item to decide")
+  debug_assert(ds_sheet(t) is Some(_), "open once more")
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  t.resize(1440.0, 900.0)
+  t.run_for(400.0)
+  debug_assert(!m.folds.get().tasks && ds_sheet(t) is None && fr_shows(t, "To decide"), "wider: no sheet, the rail back: " + fr_words(t).join(" | "))
+  m.act(comma_app_state::AppAction::Resized(w, 900.0, 0.0))
+  t.resize(w, 900.0)
+  t.run_for(400.0)
+  debug_assert(m.folds.get().tasks && ds_sheet(t) is None, "narrow again: the sheet stays shut")
+  t.dispose()
+}
+
+test "home deck sheet: a draft edited in the sheet is kept as it is shut and opened again, and in the rail once the route widens" {
+  let w = 820.0 + 68.0 + 4.0
+  let m = comma_app_state::AppModel::new(tasks=[], w~, h=900.0)
+  let t = fr_page(m, w~)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([td_brief_row()])))
+  t.run_for(400.0)
+  fr_press(t, "1 item to decide")
+  let label = msg("home_review_brief_draft_label")
+  debug_assert(td_field(t, label) == Some("We ship Friday."), "the draft in the sheet: " + td_field(t, label).unwrap_or("(none)"))
+  t.click(view::Role::TextField, label~)
+  t.key(ui::key_code_text_end)
+  t.type_text(" Promise.")
+  t.run_for(200.0)
+  debug_assert(td_field(t, label) == Some("We ship Friday. Promise."), "edited")
+  fr_press(t, msg("common_close"))
+  debug_assert(ds_sheet(t) is None, "shut")
+  fr_press(t, "1 item to decide")
+  debug_assert(td_field(t, label) == Some("We ship Friday. Promise."), "kept as the sheet opens again: " + td_field(t, label).unwrap_or("(none)"))
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  t.resize(1440.0, 900.0)
+  t.run_for(400.0)
+  debug_assert(ds_sheet(t) is None && td_field(t, label) == Some("We ship Friday. Promise."), "kept in the rail: " + td_field(t, label).unwrap_or("(none)"))
+  t.dispose()
+}

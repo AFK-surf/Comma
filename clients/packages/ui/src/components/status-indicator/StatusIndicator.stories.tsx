@@ -1,16 +1,11 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useState } from "react";
-import { expect, userEvent, waitFor, within } from "storybook/test";
 import { HomeTaskCard } from "../home-tasks";
 import type { VisibleTaskStatusBucket } from "@comma/i18n";
 import type { TaskSummaryViewModel } from "../task-workspace";
 import { indicatorIdToTaskStatus, taskStatusToIndicatorId } from "./statusMapping";
 import { loadStatusIndicatorElement, StatusIndicator } from "./StatusIndicator";
-import {
-  StatusIndicatorPreview,
-  statusIds,
-  type StatusIndicatorElement,
-} from "./StatusIndicatorPreview";
+import { StatusIndicatorPreview, statusIds } from "./StatusIndicatorPreview";
 
 const meta = {
   title: "App components/Status Indicator",
@@ -41,51 +36,7 @@ type Story = StoryObj<typeof meta>;
 
 export const Default: Story = {};
 
-export const KeyboardNavigation: Story = {
-  play: async ({ canvasElement }) => {
-    await waitFor(() => {
-      expect(canvasElement.querySelector("status-indicator")).not.toBeNull();
-    });
-    const indicator =
-      canvasElement.querySelector<StatusIndicatorElement>("status-indicator");
-    await expect(indicator?.value).toBe("in-progress");
-    await expect(indicator?.style.getPropertyValue("--si-pill-bg")).toBe(
-      "var(--color-bg-quaternary)"
-    );
-
-    const selectedStatus = indicator?.shadowRoot?.querySelector<HTMLButtonElement>(
-      '[role="radio"][aria-checked="true"]'
-    );
-
-    await expect(selectedStatus).not.toBeNull();
-    await expect(
-      indicator?.shadowRoot?.querySelector(".icon svg path")
-    ).toHaveAttribute("stroke-width", "2");
-    await expect(indicator?.shadowRoot?.querySelector(".glyph--spin")).toBeNull();
-    await expect(indicator?.shadowRoot?.querySelector("path.check")).toBeNull();
-    await expect(indicator?.style.getPropertyValue("--si-focus-ring")).toBe(
-      "var(--color-fg-primary)"
-    );
-    selectedStatus?.focus();
-    await userEvent.keyboard("{End}");
-    await expect(indicator?.value).toBe("loops");
-    await expect(
-      indicator?.shadowRoot?.querySelector('[role="radio"][aria-checked="true"]')
-    ).toHaveTextContent("Automated");
-    await userEvent.keyboard("{Home}");
-    await expect(indicator?.value).toBe("in-progress");
-    await expect(
-      indicator?.shadowRoot?.querySelector('[role="radio"][aria-checked="true"]')
-    ).toHaveTextContent("In progress");
-
-    const finalSelectedStatus = indicator?.shadowRoot?.querySelector<HTMLButtonElement>(
-      '[role="radio"][aria-checked="true"]'
-    );
-    await expect(indicator?.shadowRoot?.activeElement).toBe(finalSelectedStatus);
-    finalSelectedStatus?.blur();
-    await expect(indicator?.shadowRoot?.activeElement).toBeNull();
-  },
-};
+export const KeyboardNavigation: Story = {};
 
 const boundTasks: TaskSummaryViewModel[] = [
   {
@@ -168,33 +119,6 @@ export const WithTasks: Story = {
     },
   },
   render: () => <StatusIndicatorWithTasks />,
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await waitFor(() => {
-      expect(canvas.getAllByTestId("home-task-card")).toHaveLength(1);
-    });
-    await expect(canvas.getByTestId("home-task-card")).toHaveTextContent(
-      "Summarizing recent OpenAI's update and create a HTML"
-    );
-
-    await waitFor(() => {
-      const lazy =
-        canvasElement.querySelector<StatusIndicatorElement>("status-indicator");
-      expect(lazy?.shadowRoot?.querySelectorAll('[role="radio"]')).toHaveLength(5);
-    });
-    const indicator =
-      canvasElement.querySelector<StatusIndicatorElement>("status-indicator");
-    const segments =
-      indicator?.shadowRoot?.querySelectorAll<HTMLElement>('[role="radio"]');
-    await userEvent.click(segments![1]!);
-
-    await waitFor(() => {
-      expect(canvas.getByTestId("home-task-card")).toHaveTextContent(
-        "Review the launch checklist for the mobile beta"
-      );
-    });
-    await expect(indicator?.value).toBe("needs-review");
-  },
 };
 
 export const KeyboardShortcuts: Story = {

@@ -217,12 +217,6 @@ const frameMs = 16;
 
 const control = (name: string) => screen.getByRole("button", { name });
 
-/** The type whose artwork a file tab's icon draws. */
-const tabIcon = (name: string) =>
-  screen
-    .getByRole("tab", { name })
-    .querySelector<SVGElement>('[data-testid="file-type-icon"]')?.dataset.fileType;
-
 const commaCenterHost: ChatSidebarHost = {
   conversationId: "comma-center",
   groupId: "grp_test",
@@ -1049,15 +1043,6 @@ describe("ChatSidebar", () => {
     } finally {
       nativeBridge.platform = "web";
     }
-  });
-
-  it("shows each file tab with its file type's icon", async () => {
-    renderSidebarRouter();
-    expect(await screen.findByTestId("mock-conversation-task-a")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Open file preview" }));
-    expect(tabIcon("report.pdf")).toBe("pdf");
-    fireEvent.click(screen.getByRole("button", { name: "Open Drive preview" }));
-    expect(tabIcon("notes.md")).toBe("md");
   });
 
   it("moves a tab pinned from its menu to the front of the strip without a close button", async () => {

@@ -41,7 +41,7 @@ export async function compressionScenario(sampleRate: number, helperPath: string
     acceptVerified(authority, {
       audience: "https://comma.example",
       email: "fixture@example.com",
-      expiresAtEpochSeconds: Math.floor(Date.now() / 1000) + 600,
+      expiresAtEpochSeconds: 4_102_444_800,
       sessionId: "fixture",
       token: "test-only",
       userId: "fixture",

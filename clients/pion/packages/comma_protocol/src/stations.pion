@@ -1,0 +1,316 @@
+// Stations at Comma's control plane and on the mesh (`clients/packages/core/src/stations/control.ts`, `station-api.ts`,
+// `tasks.ts`): who the account is to its stations and the relays its endpoint is bound with (`/v1/comma/stations/me`),
+// the member credential a station takes on its direct connection (`station-credential`), and, on that connection, the
+// profiles a new Task can run on (`GET /overview`), a new Task's chat (`POST /sessions`) and a message to it
+// (`POST /threads/:id/messages`). Only the fields the core uses are read.
+
+import "json"
+
+pub let STATIONS_ME_PATH : String = "/v1/comma/stations/me"
+/// A credential is asked for again this long before it expires (`CREDENTIAL_MARGIN_MS`).
+pub let STATION_CREDENTIAL_MARGIN_MS : Int64 = 60000L
+/// A request to a station, or its connection being opened, gives up after this long (`STATION_TIMEOUT_MS`).
+pub let STATION_TIMEOUT_MS : Int = 30000
+/// The most of a station's answer read (`MAX_ANSWER_BYTES`).
+pub let STATION_MAX_ANSWER_BYTES : Int = 4194304
+
+pub fn station_credential_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/station-credential"
+}
+
+pub fn station_credential_body(device : String) -> json::Json {
+  jobj([("device", jstr(device))])
+}
+
+/// One link a station in one workspace: its own connection, its own credential (`stationLink`).
+pub fn station_link(workspace : String, station : String) -> String {
+  station + "@" + workspace
+}
+
+/// A Task a station hosts, as its conversation is named (`hostedId`).
+pub fn station_hosted_id(station : String, thread : String) -> String {
+  "station:" + station + ":" + thread
+}
+
+/// What `/v1/comma/stations/me` says this endpoint is bound with: the relays and which way goes first.
+pub struct StationsMe {
+  pub relay_urls : Array[String]
+  pub route_policy : String
+}
+
+pub fn decode_stations_me(v : json::Json, path : String) -> Result[StationsMe, DecodeError] {
+  let _ = obj_of(v, path)?
+  let relays : Array[String] = []
+  match v.get("relay_urls") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(s) => if relays.length() < 32 && s != "" { relays.push(s) }
+          _ => return Err(DecodeError::new(path + ".relay_urls", "expected strings"))
+        }
+      }
+    }
+    None | Some(json::Json::Null) => ()
+    Some(_) => return Err(DecodeError::new(path + ".relay_urls", "expected array"))
+  }
+  let policy = match v.get("route_policy") {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+  Ok(StationsMe::{ relay_urls: relays, route_policy: policy })
+}
+
+/// A member credential and when it expires (seconds since the epoch).
+pub struct StationCredential {
+  pub credential : String
+  pub expires_at : Int64
+}
+
+pub fn decode_station_credential(v : json::Json, path : String) -> Result[StationCredential, DecodeError] {
+  let _ = obj_of(v, path)?
+  let credential = req_str_bounded(v, "credential", path, 1, 16384)?
+  let expires_at = match v.get("expires_at") {
+    Some(json::Json::Int(n)) => n
+    _ => return Err(DecodeError::new(path + ".expires_at", "expected integer"))
+  }
+  Ok(StationCredential::{ credential, expires_at })
+}
+
+/// A profile a new Task can run on (`GET /overview`'s `profiles`, `StationProfile`): its runtimes, its default model,
+/// the models it offers and each one's efforts.
+#derive(Eq, Debug)
+pub struct StationProfile {
+  pub id : String
+  pub name : String
+  pub runtimes : Array[String]
+  pub model : Option[String]
+  pub models : Array[String]
+  // (runtime, model, its efforts) as the profile's check says them (`modelEfforts`; an empty list: none).
+  pub efforts : Array[(String, String, Array[String])]
+}
+
+fn station_str_list(v : Option[json::Json], max : Int) -> Array[String] {
+  let out : Array[String] = []
+  match v {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(s) => if out.length() < max { out.push(s) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// A profile's check's `modelEfforts` (runtime → model → efforts), each model's efforts onto `out`.
+fn station_efforts(check : json::Json, out : Array[(String, String, Array[String])]) -> Unit {
+  let by_runtime = match check.get("modelEfforts") {
+    Some(json::Json::Object(o)) => o
+    _ => return
+  }
+  for rt in by_runtime.keys() {
+    let by_model = match by_runtime.get(rt) {
+      Some(json::Json::Object(o)) => o
+      _ => continue
+    }
+    for m in by_model.keys() {
+      out.push((rt, m, station_str_list(by_model.get(m), 16)))
+    }
+  }
+}
+
+pub fn decode_station_profiles(v : json::Json, path : String) -> Result[Array[StationProfile], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[StationProfile] = []
+  let items = match v.get("profiles") {
+    Some(json::Json::Array(xs)) => xs
+    None | Some(json::Json::Null) => []
+    Some(_) => return Err(DecodeError::new(path + ".profiles", "expected array"))
+  }
+  for p in items {
+    let id = req_str(p, "id", path + ".profiles[]")?
+    let name = match p.get("name") {
+      Some(json::Json::Str(s)) => if s == "" { id } else { s }
+      _ => id
+    }
+    let runtimes = match p.get("runtimes") {
+      Some(json::Json::Array(_)) => station_str_list(p.get("runtimes"), 16)
+      _ =>
+      match p.get("runtime") {
+        Some(json::Json::Str(r)) => if r == "" { [] } else { [r] }
+        _ => []
+      }
+    }
+    let model = match p.get("model") {
+      Some(json::Json::Str(m)) => Some(m)
+      _ => None
+    }
+    let efforts : Array[(String, String, Array[String])] = []
+    match p.get("check") {
+      Some(check) => station_efforts(check, efforts)
+      None => ()
+    }
+    out.push(StationProfile::{ id, name, runtimes, model, models: station_str_list(p.get("models"), 200), efforts })
+    if out.length() >= 200 {
+      break
+    }
+  }
+  Ok(out)
+}
+
+/// The Task a station made (`POST /sessions`, `madeSchema`): its session's key and its chat's thread.
+pub struct StationMade {
+  pub key : String
+  pub thread : Int64
+}
+
+pub fn decode_station_made(v : json::Json, path : String) -> Result[StationMade, DecodeError] {
+  let _ = obj_of(v, path)?
+  let key = req_str(v, "key", path)?
+  let thread = match v.get("thread") {
+    Some(t) =>
+    match t.get("id") {
+      Some(json::Json::Int(n)) => n
+      _ => return Err(DecodeError::new(path + ".thread.id", "expected integer"))
+    }
+    None => return Err(DecodeError::new(path + ".thread", "expected object"))
+  }
+  Ok(StationMade::{ key, thread })
+}
+
+/// A new Task's body (`stations.newTask`): the runtime, and the profile, model, effort and title when given; `key`
+/// makes the station answer the same Task again.
+pub fn station_new_task_body(runtime : String, profile : String, model : String, effort : String, title : String, key : String) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("runtime", jstr(runtime))]
+  if profile != "" {
+    pairs.push(("profile", jstr(profile)))
+  }
+  if model != "" {
+    pairs.push(("model", jstr(model)))
+  }
+  if effort != "" {
+    pairs.push(("effort", jstr(effort)))
+  }
+  if title != "" {
+    pairs.push(("title", jstr(title)))
+  }
+  pairs.push(("clientKey", jstr(key)))
+  jobj(pairs)
+}
+
+pub fn station_thread_messages_path(thread : String) -> String {
+  "/threads/" + enc(thread) + "/messages"
+}
+
+/// The number a station gave a message it took (`POST /threads/:id/messages`, `sentSchema`).
+pub fn decode_station_sent(v : json::Json, path : String) -> Result[Int64, DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("n") {
+    Some(json::Json::Int(n)) => Ok(n)
+    _ => Err(DecodeError::new(path + ".n", "expected integer"))
+  }
+}
+
+fn station_last_index(s : String, sub : String) -> Int {
+  let mut at = -1
+  let mut i = 0
+  while i + sub.length() <= s.length() {
+    if s.slice(i, i + sub.length()).to_string() == sub {
+      at = i
+    }
+    i = i + 1
+  }
+  at
+}
+
+/// A model's id as a station names it, whatever the spelling (`normalizeModelKey`): lower case, no provider before a
+/// `/`, no `@` version, no `vendor.` prefixes, no `-v<n>` suffix, its `[context]` kept.
+fn station_model_key(spelled : String) -> String {
+  let id = ascii_lower(spelled.trim())
+  let bracket = id.index_of("[")
+  let base = if bracket >= 0 { id.slice(0, bracket).to_string() } else { id }
+  let context = if bracket >= 0 { id.slice(bracket, id.length()).to_string() } else { "" }
+  let slash = station_last_index(base, "/")
+  let after = if slash >= 0 { base.slice(slash + 1, base.length()).to_string() } else { base }
+  let at = after.index_of("@")
+  let mut model = if at >= 0 { after.slice(0, at).to_string() } else { after }
+  while true {
+    let dot = model.index_of(".")
+    if dot <= 0 || dot == model.length() - 1 {
+      break
+    }
+    let head = model.slice(0, dot).to_string()
+    let mut letters = true
+    for i in 0..<head.length() {
+      let c = head.code_unit_at(i).to_int()
+      if c < 97 || c > 122 {
+        letters = false
+      }
+    }
+    if !letters {
+      break
+    }
+    model = model.slice(dot + 1, model.length()).to_string()
+  }
+  let v = station_last_index(model, "-v")
+  if v >= 0 {
+    {
+      let tail = model.slice(v + 2, model.length()).to_string()
+      let mut ok = tail.length() > 0
+      let mut colon = false
+      let mut digits_after = 0
+      for i in 0..<tail.length() {
+        let c = tail.code_unit_at(i).to_int()
+        if c == 58 && !colon && i > 0 {
+          colon = true
+          digits_after = 0
+        } else if c >= 48 && c <= 57 {
+          digits_after = digits_after + 1
+        } else {
+          ok = false
+        }
+      }
+      if ok && (!colon || digits_after > 0) {
+        model = model.slice(0, v).to_string()
+      }
+    }
+  }
+  model + context
+}
+
+/// The reasoning efforts a station runtime's model offers (`stationRunEfforts`): as its profile's check said them (an
+/// empty list: none), else the runtime's standard levels.
+pub fn station_run_efforts(runtime : String, model : String, efforts : Array[(String, String, Array[String])]) -> Array[String] {
+  if runtime == "" {
+    return []
+  }
+  if model != "" {
+    for x in efforts {
+      if x.0 == runtime && x.1 == model {
+        return x.2
+      }
+    }
+    let key = station_model_key(model)
+    for x in efforts {
+      if x.0 == runtime && station_model_key(x.1) == key {
+        return x.2
+      }
+    }
+  }
+  if runtime == "agy" || runtime == "kiro" || runtime == "copilot" {
+    ["low", "medium", "high"]
+  } else if runtime == "hermes" || runtime == "cursor" {
+    []
+  } else if runtime == "dsh" {
+    ["low", "medium", "high", "max"]
+  } else if runtime == "pi" {
+    ["minimal", "low", "medium", "high", "xhigh", "max"]
+  } else if runtime == "codex" {
+    ["minimal", "low", "medium", "high", "xhigh"]
+  } else {
+    ["low", "medium", "high", "xhigh", "max"]
+  }
+}

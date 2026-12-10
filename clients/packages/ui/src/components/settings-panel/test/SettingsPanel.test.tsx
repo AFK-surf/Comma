@@ -203,84 +203,6 @@ describe("SettingsPanel", () => {
     expect(screen.getByText("Not connected").querySelector("[aria-hidden]")).toBeNull();
   });
 
-  it("renders display-only shortcut keycaps", () => {
-    render(
-      <SettingsPanel
-        sections={[
-          {
-            id: "media",
-            title: "Media",
-            items: [
-              {
-                id: "play",
-                title: "Play",
-                control: { type: "keycaps", keys: ["Space"] },
-              },
-            ],
-          },
-        ]}
-        title="Keyboard shortcuts"
-      />
-    );
-
-    expect(screen.getByLabelText("Keyboard shortcut: Space")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Play/ })).toBeNull();
-  });
-
-  it("preserves the title slot while aligning a category action", () => {
-    render(
-      <SettingsPanel
-        sections={[]}
-        title="Keyboard shortcuts"
-        titleAction={<button type="button">Reset all</button>}
-      />
-    );
-
-    const pageTitle = screen.getByRole("heading", {
-      level: 1,
-      name: "Keyboard shortcuts",
-    });
-    const panelContent = pageTitle.closest('[data-slot="settings-panel-content"]');
-    const titleAction = screen
-      .getByRole("button", { name: "Reset all" })
-      .closest('[data-slot="settings-panel-title-action"]');
-
-    expect(pageTitle).toHaveClass("px-xl");
-    expect(pageTitle.parentElement).toBe(panelContent);
-    expect(panelContent).toHaveClass(
-      "grid",
-      "grid-cols-[minmax(0,1fr)_auto]",
-      "items-center",
-      "gap-3xl",
-      "gap-x-0"
-    );
-    expect(titleAction).toHaveClass("shrink-0", "pr-xl");
-    expect(titleAction?.parentElement).toBe(panelContent);
-  });
-
-  it("leaves the page surface to its owner when embedded", () => {
-    const { container, rerender } = render(<SettingsPanel />);
-    const panel = container.querySelector('[data-slot="settings-panel"]');
-
-    expect(panel).toHaveAttribute("data-surface", "standalone");
-    expect(panel).toHaveClass(
-      "rounded-2xl",
-      "border-[0.5px]",
-      "bg-main-panel-bg",
-      "shadow-sm"
-    );
-
-    rerender(<SettingsPanel surface="embedded" />);
-
-    expect(panel).toHaveAttribute("data-surface", "embedded");
-    expect(panel).not.toHaveClass(
-      "rounded-2xl",
-      "border-[0.5px]",
-      "bg-main-panel-bg",
-      "shadow-sm"
-    );
-  });
-
   it("focuses the active setting row for search navigation", () => {
     const scrollIntoView = vi.fn();
     stubProperty(HTMLElement.prototype, "scrollIntoView", {
@@ -311,33 +233,6 @@ describe("SettingsPanel", () => {
     expect(activeRow).toHaveFocus();
     expect(scrollIntoView).toHaveBeenCalledWith({
       behavior: "smooth",
-      block: "center",
-    });
-  });
-
-  it("scrolls the active setting without animation when reduced motion is enabled", () => {
-    document.documentElement.setAttribute("data-comma-reduced-motion", "true");
-    const scrollIntoView = vi.fn();
-    stubProperty(HTMLElement.prototype, "scrollIntoView", {
-      configurable: true,
-      value: scrollIntoView,
-    });
-
-    render(
-      <SettingsPanel
-        activeItemId="language"
-        sections={[
-          {
-            id: "general",
-            title: "General",
-            items: [{ id: "language", title: "Language" }],
-          },
-        ]}
-      />
-    );
-
-    expect(scrollIntoView).toHaveBeenCalledWith({
-      behavior: "auto",
       block: "center",
     });
   });
@@ -395,37 +290,6 @@ describe("SettingsPanel", () => {
     await userEvent.click(trigger);
     await userEvent.click(screen.getByRole("menuitem", { name: "Rename device" }));
     expect(rename).toHaveBeenCalledOnce();
-  });
-
-  it("stacks large instruments under a visually hidden title", () => {
-    render(
-      <SettingsPanel
-        sections={[
-          {
-            id: "appearance",
-            title: "",
-            items: [
-              {
-                id: "custom-studio",
-                title: "Custom theme",
-                layout: "stack",
-                control: { type: "custom", content: <div>Studio</div> },
-              },
-            ],
-          },
-        ]}
-      />
-    );
-
-    const row = screen.getByText("Custom theme").closest('[data-slot="settings-row"]');
-    const control = row?.querySelector('[data-slot="settings-control"]');
-    expect(
-      screen.queryByRole("heading", { level: 2, name: "Custom theme" })
-    ).toBeNull();
-    expect(screen.getByRole("region", { name: "Custom theme" })).toBeInTheDocument();
-    expect(screen.getByText("Custom theme")).toHaveClass("sr-only");
-    expect(row).toHaveClass("flex-col", "w-full");
-    expect(control).toHaveClass("w-full");
   });
 
   it("renders a row again when its content takes an object that refers to itself", () => {

@@ -45,8 +45,6 @@ pub fn check_look(b : view::View, on : () -> Bool, mixed : () -> Bool, disabled 
   let corner = if size == ControlSize::ControlSm { comma_tokens::radius_xs } else { comma_tokens::radius_md }
   let filled = fn() { on() || mixed() }
   let fill = eased_by(b, filled, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
-  let tick = eased_by(b, fn() { on() && !mixed() }, comma_tokens::ms_press_recoil, comma_tokens::ease_press_recoil)
-  let dash = eased_by(b, mixed, comma_tokens::ms_press_recoil, comma_tokens::ease_press_recoil)
   let _ = b.box(fn(x : view::View) -> Unit {
     let _ = x
     .width(view::Live::Is(Some(side)))
@@ -74,20 +72,41 @@ pub fn check_look(b : view::View, on : () -> Bool, mixed : () -> Bool, disabled 
     )
     // (sm: `inset-px` inside the 1px border, a 12 frame; md: `inset-[15%]` of the padding box)
     let frame = if size == ControlSize::ControlSm { side - 2.0 * (comma_tokens::border_width_default + 1.0) } else { side - 2.0 * comma_tokens::border_width_default - 2.0 * 0.15 * (side - 2.0 * comma_tokens::border_width_default) }
-    let glyph = fn(icon : comma_icons::Icon, e : Eased) -> Unit {
-      let _ = x.box(fn(g : view::View) -> Unit {
-        let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        let n = icon_check_node(g, icon, frame, fn() {
-          let c = colors()
-          if disabled() { c.fg_disabled } else { c.text_white }
+    // Lazily mount each SVG glyph overlay + press-recoil animation on first activation so unchecked boxes allocate
+    // zero hidden SVG nodes while preserving identical initial-at-rest and first-toggle recoil animations.
+    let lazy_glyph = fn(icon : comma_icons::Icon, active : () -> Bool) -> Unit {
+      let mount = fn(initial_on : Bool) -> Eased {
+        let e = Eased::new(if initial_on { 1.0 } else { 0.0 })
+        if !initial_on {
+          e.go(x, 1.0, comma_tokens::ms_press_recoil, comma_tokens::ease_press_recoil)
+        }
+        let _ = x.box(fn(g : view::View) -> Unit {
+          let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let n = icon_check_node(g, icon, frame, fn() {
+            let c = colors()
+            if disabled() { c.fg_disabled } else { c.text_white }
+          })
+          let _ = n
+          .scale(view::Live::By(fn() { 0.65 + 0.35 * e.shown(g) }))
+          .alpha(view::Live::By(fn() { let a = e.shown(g); if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a } }))
         })
-        let _ = n
-        .scale(view::Live::By(fn() { 0.65 + 0.35 * e.shown(g) }))
-        .alpha(view::Live::By(fn() { let a = e.shown(g); if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a } }))
-      })
+        e
+      }
+      let eased : signals::Ref[Option[Eased]] = signals::ref_new(
+        if signals::untracked(active) { Some(mount(true)) } else { None },
+      )
+      x.reacts(active, fn(now : Bool) -> Unit {
+        match eased.v {
+          Some(e) => e.go(x, if now { 1.0 } else { 0.0 }, comma_tokens::ms_press_recoil, comma_tokens::ease_press_recoil)
+          None =>
+            if now {
+              eased.v = Some(mount(false))
+            }
+        }
+      }, at_start=false)
     }
-    glyph(comma_icons::outlined_minus_large, dash)
-    glyph(comma_icons::outlined_checkmark_1, tick)
+    lazy_glyph(comma_icons::outlined_minus_large, mixed)
+    lazy_glyph(comma_icons::outlined_checkmark_1, fn() { on() && !mixed() })
   })
 }
 
@@ -100,6 +119,9 @@ fn icon_check_node(parent : view::View, icon : comma_icons::Icon, side : Double,
 /// Comma's checkbox in `parent`, on as `on` says (`mixed`: indeterminate), of `size`; `label` (and `hint`) beside it
 /// (Checkbox.tsx: `gap-2` sm, `gap-3` md; items-start with a hint, the box `mt-0.5`). Pressed (a tap, Space, a screen
 /// reader), `turn` is told what it becomes. Read out a checkbox named `label`. The node.
+/// When `lazy_look` is given (e.g. hidden-until-hover row checkboxes), the lightweight `headless::toggle` semantics
+/// and focus shell with exact `side x side` bounds is mounted immediately, while `check_look` (shadows, borders,
+/// animations, and SVG glyphs) is deferred until `lazy_look() || on() || mixed() || v.focus_shown()` first holds.
 pub fn check_node(
   parent : view::View,
   on : () -> Bool,
@@ -110,24 +132,77 @@ pub fn check_node(
   show_label~ : Bool = false,
   mixed~ : () -> Bool = fn() { false },
   disabled~ : () -> Bool = fn() { false },
+  lazy_look~ : Option[() -> Bool] = None,
 ) -> view::View {
+  let side = if size == ControlSize::ControlSm { tw(4.0) } else { tw(5.0) }
   headless::toggle(parent, headless::ToggleKind::Checkbox, label, on, turn, disabled=disabled, mixed=mixed, fn(v : view::View, _t : headless::Toggle) -> Unit {
     let _ = v
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(if hint != "" { view::Along::Start } else { view::Along::Middle })))
     .gap(view::Live::Is(if size == ControlSize::ControlSm { tw(2.0) } else { tw(3.0) }))
     .cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
-    let _ = v.box(fn(c : view::View) -> Unit {
-      if hint != "" {
-        let _ = c.padding(view::Live::Is((0.0, tw(0.5), 0.0, 0.0)))
+    match lazy_look {
+      Some(want_look) if !show_label && hint == "" => {
+        let corner = if size == ControlSize::ControlSm { comma_tokens::radius_xs } else { comma_tokens::radius_md }
+        let _ = v.min_width(view::Live::Is(Some(side))).min_height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0))
+        let mounted = signals::ref_new(false)
+        let should_mount = fn() { want_look() || on() || mixed() || v.focus_shown() }
+        let mount_look = fn() -> Unit {
+          if !mounted.v {
+            mounted.v = true
+            check_look(v, on, mixed, disabled, size)
+            let _ = v.radius(view::Live::Is(corner)).ring(view::Live::By(fn() { if v.focus_shown() { (focus_ring_width(), 0.0, focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
+          }
+        }
+        if signals::untracked(should_mount) {
+          mount_look()
+        } else {
+          v.reacts(should_mount, fn(ok : Bool) -> Unit {
+            if ok {
+              mount_look()
+            }
+          }, at_start=false)
+        }
       }
-      check_look(c, on, mixed, disabled, size)
-      // (CheckboxBase: `shadow-focus-brand-shadow-xs` on the box while the keyboard's focus is on the checkbox)
-      let corner = if size == ControlSize::ControlSm { comma_tokens::radius_xs } else { comma_tokens::radius_md }
-      let _ = c.radius(view::Live::Is(corner)).ring(view::Live::By(fn() { if v.focus_shown() { (focus_ring_width(), 0.0, focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
-    })
-    if show_label {
-      label_column(v, label, hint)
+      _ => {
+        let _ = v.box(fn(c : view::View) -> Unit {
+          if hint != "" {
+            let _ = c.padding(view::Live::Is((0.0, tw(0.5), 0.0, 0.0)))
+          }
+          let corner = if size == ControlSize::ControlSm { comma_tokens::radius_xs } else { comma_tokens::radius_md }
+          match lazy_look {
+            None => {
+              check_look(c, on, mixed, disabled, size)
+              // (CheckboxBase: `shadow-focus-brand-shadow-xs` on the box while the keyboard's focus is on the checkbox)
+              let _ = c.radius(view::Live::Is(corner)).ring(view::Live::By(fn() { if v.focus_shown() { (focus_ring_width(), 0.0, focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
+            }
+            Some(want_look) => {
+              let _ = c.min_width(view::Live::Is(Some(side))).min_height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0))
+              let mounted = signals::ref_new(false)
+              let should_mount = fn() { want_look() || on() || mixed() || v.focus_shown() }
+              let mount_look = fn() -> Unit {
+                if !mounted.v {
+                  mounted.v = true
+                  check_look(c, on, mixed, disabled, size)
+                  let _ = c.radius(view::Live::Is(corner)).ring(view::Live::By(fn() { if v.focus_shown() { (focus_ring_width(), 0.0, focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
+                }
+              }
+              if signals::untracked(should_mount) {
+                mount_look()
+              } else {
+                c.reacts(should_mount, fn(ok : Bool) -> Unit {
+                  if ok {
+                    mount_look()
+                  }
+                }, at_start=false)
+              }
+            }
+          }
+        })
+        if show_label {
+          label_column(v, label, hint)
+        }
+      }
     }
   })
 }

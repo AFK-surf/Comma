@@ -1,0 +1,91 @@
+// Who keeps a message's attachment is decided in one place (`comma_protocol::attachment_owner`): a Task a station hosts
+// keeps its files on that station (files.ts `hostedAttachment`), so no entry that reads, saves, links or stores one of
+// its files asks Comma's server for it; this client has no channel to the station and says so
+// (`station_mesh_unavailable`).
+
+import "comma_protocol"
+
+let AO_STATION_TASK : String = "station:device1:task1"
+
+// The requests sent since `from` that name the station's conversation.
+fn ao_station_requests(h : FakeHost, from : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in from..<h.sent.length() {
+    let p = h.sent[i].req.path
+    if p.contains("station%3A") || p.contains("station:") {
+      out.push(h.sent[i].req.method + " " + p)
+    }
+  }
+  out
+}
+
+test "attachment owner: a station-hosted Task's file is the station's, any other conversation's the server's" {
+  debug_assert(comma_protocol::attachment_owner(AO_STATION_TASK) == comma_protocol::AttachmentOwner::HostStation("device1"), "its station")
+  debug_assert(comma_protocol::attachment_owner("cnv_1") == comma_protocol::AttachmentOwner::CommaServer, "the server's")
+  debug_assert(comma_protocol::file_source_path(comma_protocol::FileSource::Attachment("g_1", AO_STATION_TASK, "m1", 0), false) is None, "no route on the server")
+}
+
+test "attachment owner: no entry asks the server for a station-hosted Task's file; the server's own still are asked" {
+  // (the station's Task listed in its Group, as one on the server is)
+  let h = tw_host(tasks="{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Fix login\",\"updated_at\":1719999990123},{\"group_id\":\"g_1\",\"id\":\"station:device1:task1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"On a machine\",\"updated_at\":1719999990123}")
+  let src = comma_protocol::FileSource::Attachment("g_1", AO_STATION_TASK, "m1", 0)
+  let from = h.sent.length()
+  // (play, whole read, the desktop's streamed download, a media link, an Agent's UI file, Save to workspace)
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(src, 0L, 8L)))
+  h.cmd(mx(ChatMoreCmd::LoadMedia(src)))
+  h.cmd(mx(ChatMoreCmd::DownloadMedia("k1", src, "clip.mp4")))
+  h.cmd(mx(ChatMoreCmd::MediaLink(src)))
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", AO_STATION_TASK, "m1", 0))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::StoreFile("s1", AO_STATION_TASK, "m1", 0)))
+  let asked = ao_station_requests(h, from)
+  debug_assert(asked.length() == 0, "asked the server: " + asked.join(", "))
+  debug_assert(h.core.media_span_read(src, 0L) is MediaRead::MediaFailed("station_mesh_unavailable"), "play refused")
+  debug_assert(h.core.media(src) is MediaRead::MediaFailed("station_mesh_unavailable"), "read refused")
+  debug_assert(h.core.media_download("k1") == Some(MediaDownload::DownloadFailed("station_mesh_unavailable")), "download refused")
+  debug_assert(h.core.media_link(src) is None, "no link")
+  debug_assert(h.core.dynamic_ui("g_1", AO_STATION_TASK, "m1", 0) is DynamicUiStatus::Failed("load", "station_mesh_unavailable"), "UI refused")
+  let mut stored = false
+  for d in h.core.work_done_since(0) {
+    if d.op == "store_file" && d.key == "s1" {
+      stored = !d.ok && d.code == "station_mesh_unavailable"
+    }
+  }
+  debug_assert(stored, "Save to workspace refused")
+  // (the same entries for a conversation on the server ask it)
+  let cloud = comma_protocol::FileSource::Attachment("g_1", "t1", "m1", 0)
+  let path = "/v1/comma/groups/g_1/conversations/t1/messages/m1/attachments/0"
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(cloud, 0L, 8L)))
+  h.cmd(mx(ChatMoreCmd::DownloadMedia("k2", cloud, "clip.mp4")))
+  h.cmd(mx(ChatMoreCmd::MediaLink(cloud)))
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t1", "m1", 0))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::StoreFile("s2", "t1", "m1", 0)))
+  let mut gets = 0
+  let mut link = false
+  let mut store = false
+  for i in from..<h.sent.length() {
+    let r = h.sent[i].req
+    if r.method == "GET" && r.path == path {
+      gets = gets + 1
+    }
+    if r.method == "POST" && r.path == path + "/media" {
+      link = true
+    }
+    if r.method == "POST" && r.path == path + "/workspace-file" {
+      store = true
+    }
+  }
+  debug_assert(gets == 3 && link && store, "the server's file asked: \{gets} \{link} \{store}")
+}
+
+test "attachment owner: Drive's Task file of a station-hosted Task is never read from the server" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[],\"truncated\":false}"), "the tree asked")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[{\"conversation_id\":\"station:device1:task1\",\"task_title\":\"On a machine\",\"message_id\":\"m1\",\"seq\":1,\"index\":0,\"type\":\"file\",\"file_name\":\"clip.mp4\",\"mime_type\":\"video/mp4\",\"size\":10,\"created_at\":1719999000000}],\"next_cursor\":null}"), "Task files asked")
+  let id = "task:" + AO_STATION_TASK + ":m1:0"
+  let from = h.sent.length()
+  h.cmd(CoreCmd::ReadDriveFile(id))
+  let asked = ao_station_requests(h, from)
+  debug_assert(asked.length() == 0, "asked the server: " + asked.join(", "))
+  debug_assert(h.core.drive_read(id) is Some(DriveRead::ReadFailed("station_mesh_unavailable")), "refused")
+}

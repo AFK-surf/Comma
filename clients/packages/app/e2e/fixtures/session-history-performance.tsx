@@ -14,7 +14,13 @@ initializeCommaI18n(["en"]);
 const count = Number(new URLSearchParams(location.search).get("count") ?? 100);
 // `?stress=N`: the first N records of the stress history, every page already read (a cold render of all of them).
 const stress = Number(new URLSearchParams(location.search).get("stress") ?? 0);
-const now = Date.now();
+const fixtureEpochMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+const now = fixtureEpochMs;
+let fixtureClockOffsetMs = 0;
+const nextFixtureTimeMs = (stepMs = 1_000) => {
+  fixtureClockOffsetMs += stepMs;
+  return fixtureEpochMs + fixtureClockOffsetMs;
+};
 const session = {
   audience: location.origin,
   authorityInstanceId: "session-history-performance",
@@ -104,7 +110,7 @@ function publish(next: SessionHistoryValue) {
 window.sessionHistoryStress = {
   setVisible: () => undefined,
   startFutureOverlap: () => {
-    const current = Date.now();
+    const current = nextFixtureTimeMs();
     publish({
       ...snapshot,
       records: [
@@ -172,7 +178,8 @@ window.sessionHistoryStress = {
     }),
   pause: () => publish({ ...snapshot, streamStatus: "reconnecting" }),
   resume: () => publish({ ...snapshot, streamStatus: "live" }),
-  complete: () =>
+  complete: () => {
+    const completedAt = nextFixtureTimeMs();
     publish({
       ...snapshot,
       liveRecords: [],
@@ -189,17 +196,18 @@ window.sessionHistoryStress = {
           execution: {
             ...live.execution!,
             live: false,
-            completed_at_ms: Date.now(),
-            duration_ms: Date.now() - live.execution!.started_at_ms,
+            completed_at_ms: completedAt,
+            duration_ms: completedAt - live.execution!.started_at_ms,
           },
         },
       ],
-    }),
+    });
+  },
   // The core sends a change only for records that changed: a copy changes none.
   heartbeat: () => publish(structuredClone(snapshot)),
   append: () => {
     const copy = structuredClone(snapshot);
-    const started = Date.now();
+    const started = nextFixtureTimeMs();
     const id = String(copy.records.length + 1);
     publish({
       ...copy,

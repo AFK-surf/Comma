@@ -28,4 +28,28 @@ defmodule SalixAgent.PresentationBoundaryTest do
     assert VisibleReplyPolicy.transition({:repair_required, 1}, [%{status: "error"}]) ==
              {:exhausted, 2}
   end
+
+  test "help guidance probes neither open visible_reply_repair nor spend repair budget" do
+    help_guidance = %{
+      name: "help",
+      status: "guidance",
+      guidance_reason: "not_callable",
+      diagnostic_visibility: "model_only"
+    }
+
+    assert VisibleReplyPolicy.transition(:clean, [help_guidance]) == :none
+    assert VisibleReplyPolicy.transition({:repair_required, 1}, [help_guidance]) == {:required, 1}
+
+    other_guidance = %{
+      name: "composio.execute",
+      status: "guidance",
+      guidance_reason: "invalid_params",
+      diagnostic_visibility: "model_only"
+    }
+
+    assert VisibleReplyPolicy.transition(:clean, [other_guidance]) == {:required, 0}
+
+    assert VisibleReplyPolicy.transition({:repair_required, 1}, [other_guidance]) ==
+             {:exhausted, 2}
+  end
 end

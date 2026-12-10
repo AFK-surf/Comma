@@ -1,0 +1,74 @@
+// Comma's scroll bar (ScrollArea's scrollbar: 8 wide, `--color-scrollbar-bg`, hidden 500ms after the last scroll) and
+// a scroll area whose bar the reader's own scrolling alone brings out (`scrollbarRevealSource="interaction"`): what the
+// app scrolls (a chat following its foot, a jump) leaves it hidden.
+
+import "comma_tokens"
+import "ui"
+import "view"
+
+// (40 rows 40 tall in a 400 × 320 window, in Comma's scroll area, its bar by hand where `by_hand`)
+fn sbt_area(s : view::Scroll, by_hand : Bool) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) {
+    let _ = scroll_area_node(root, fn(body : view::View) {
+      for _ in 0..<40 {
+        let _ = body.box(fn(row : view::View) {
+          let _ = row.width(view::Live::Is(Some(380.0))).height(view::Live::Is(Some(40.0)))
+        })
+      }
+    }, scroll=s, by_hand~)
+  }, w=400.0, h=320.0)
+}
+
+// (how far the thumb shows now, 0 … 1, and how wide it is drawn)
+fn sbt_thumb(t : ui::Tester) -> (Double, Double) {
+  let mut most = 0.0
+  let mut wide = 0.0
+  for d in t.drawn() {
+    if d.ground == colors().scrollbar_bg && d.h > d.w && d.alpha > most {
+      most = d.alpha
+      wide = d.w
+    }
+  }
+  (most, wide)
+}
+
+fn sbt_most(t : ui::Tester, ms : Double) -> Double {
+  let mut most = sbt_thumb(t).0
+  let mut gone = 0.0
+  while gone < ms {
+    t.frame(ms=16.0)
+    gone = gone + 16.0
+    let l = sbt_thumb(t).0
+    if l > most {
+      most = l
+    }
+  }
+  most
+}
+
+test "#49 scroll bar: what the app scrolls leaves a by-hand bar hidden" {
+  let s = view::Scroll::new()
+  let t = sbt_area(s, true)
+  t.move_to(150.0, 150.0)
+  t.frame(ms=16.0)
+  s.put(600.0)
+  debug_assert(sbt_most(t, 1400.0) == 0.0, "scrolled by the app: never shown")
+  t.dispose()
+}
+
+test "#49 scroll bar: the wheel brings it out 8 wide in scrollbar-bg; hidden again within its 500ms hold and 140ms fade" {
+  let s = view::Scroll::new()
+  let t = sbt_area(s, true)
+  t.move_to(150.0, 150.0)
+  t.frame(ms=16.0)
+  debug_assert(sbt_thumb(t).0 == 0.0, "hidden at rest")
+  t.wheel(150.0, 150.0, 60.0)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let (shown, wide) = sbt_thumb(t)
+  debug_assert(shown > 0.0 && wide == comma_tokens::css_scroll_area_scrollbar_size, "the wheel: shown (\{shown}), 8 wide (\{wide})")
+  t.frame(ms=500.0 + 140.0 + 100.0)
+  t.frame(ms=16.0)
+  debug_assert(sbt_thumb(t).0 == 0.0, "hidden after its hold and fade (\{sbt_thumb(t).0})")
+  t.dispose()
+}

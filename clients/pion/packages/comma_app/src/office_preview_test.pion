@@ -139,7 +139,7 @@ test "Office: a long Word document makes only the blocks in view, the middle and
     root.push(r)
     office_node(r, doc)
   }, w=1000.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let made0 = word_blocks_made.v
   let nodes0 = op_nodes(root[0])
   debug_assert(made0 > 0 && made0 < 100, "only the blocks in view made: \{made0} of \{n}")
@@ -150,7 +150,7 @@ test "Office: a long Word document makes only the blocks in view, the middle and
   let cy = area.rect.1 + area.rect.3 * 0.5
   // (to the middle)
   t.wheel(cx, cy, 60000.0)
-  t.run_shown(800.0)
+  t.run_for(800.0)
   let mid = op_drawn(t)
   debug_assert(mid.length() > 0 && !mid.contains(1), "the middle drawn, the top gone: \{mid.length()}")
   let mut lo = n
@@ -163,7 +163,7 @@ test "Office: a long Word document makes only the blocks in view, the middle and
   debug_assert(op_nodes(root[0]) < 1000, "still bounded in the middle: \{op_nodes(root[0])}")
   // (to the end)
   t.wheel(cx, cy, 10000000.0)
-  t.run_shown(800.0)
+  t.run_for(800.0)
   let end = op_drawn(t)
   debug_assert(end.contains(n - 1), "the last paragraph drawn: \{end.length()}")
   debug_assert(op_nodes(root[0]) < 1000, "still bounded at the end: \{op_nodes(root[0])}")
@@ -178,7 +178,7 @@ test "Office: a short Word document is one page of all its blocks" {
     root.push(r)
     office_node(r, doc)
   }, w=1000.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   match doc {
     OfficeDoc::WordDoc(blocks) => debug_assert(word_blocks_made.v == blocks.length(), "every block made: \{word_blocks_made.v}")
     _ => debug_assert(false, "a Word document")
@@ -276,21 +276,21 @@ test "Office: the preview shows it is loading till the reader answers; let go of
     false
   }
   let first = match read_office("b.xlsx", sample_xlsx()) { OfficeDoc::SheetDoc(s) => s[0].name; _ => "" }
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(asked.length() == 1 && said(msg("file_preview_loading")) && !said(first), "loading")
   (asked[0].1)(asked[0].0.read())
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(said(first) && !said(msg("file_preview_loading")), "there once it is read")
   open.set(false)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   open.set(true)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(asked.length() == 2 && asked[1].0.gone.load() == 0, "asked again")
   open.set(false)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(asked[1].0.gone.load() == 1, "let go of: the reader is told")
   (asked[1].1)(asked[0].0.read())
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(!said(first), "an answer too late draws nothing")
   t.dispose()
   set_office_reader(None)

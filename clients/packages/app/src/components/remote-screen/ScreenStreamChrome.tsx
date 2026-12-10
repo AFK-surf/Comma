@@ -1,6 +1,10 @@
 import type { ScreenQuality } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
-import { Button } from "@comma/ui/components/Button";
+import {
+  Button,
+  SegmentedIndicator,
+  useSegmentedIndicator,
+} from "@comma/ui/components/Button";
 import { usePointerPressFeedback } from "@comma/ui/components/chat-panel/usePointerPressFeedback";
 import {
   ChevronDownSmallIcon,
@@ -123,21 +127,35 @@ export function ScreenControlChoice({
   onChoose(control: boolean): void;
 }) {
   const messages = useCommaMessages();
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(control, { enabled: shown });
   return (
     <fieldset
       aria-label={messages.remote_screen_control()}
-      className="comma-remote-screen-choice"
+      className="comma-segmented-track comma-remote-screen-choice"
+      data-segmented-ready={ready ? "true" : undefined}
       data-shown={shown}
       data-testid="remote-screen-choice"
       inert={!shown}
+      ref={containerRef}
     >
+      <SegmentedIndicator
+        className="rounded-full bg-sidebar-bg-item"
+        indicatorRef={indicatorRef}
+      />
       {[
         [false, messages.remote_screen_watch()] as const,
         [true, messages.remote_screen_control()] as const,
       ].map(([value, label]) => (
         <Button
           aria-pressed={control === value}
-          className={control === value ? "bg-sidebar-bg-item" : ""}
+          className={
+            control === value
+              ? ready
+                ? "bg-transparent [--comma-button-hover-bg:transparent]"
+                : "bg-sidebar-bg-item"
+              : ""
+          }
           data-attention={(value && attention) || undefined}
           disabled={value && !canControl}
           hierarchy="tertiary-gray"

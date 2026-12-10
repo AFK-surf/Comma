@@ -27,12 +27,15 @@ defmodule CommaWeb.ProactiveResearch do
   runs identically against recorded fixtures in `CommaWeb.ProactiveReplay`.
   """
 
+  require Logger
+
   alias Comma.MemberSourceItems
 
   alias CommaWeb.{
     ProactiveAttentionSource,
     ProactiveEvidence,
     ProactiveOwner,
+    ProactiveTrust,
     RecommendationOAuthSource
   }
 
@@ -124,6 +127,11 @@ defmodule CommaWeb.ProactiveResearch do
   def normalize_queries(queries, opts \\ [])
 
   def normalize_queries(queries, opts) when is_list(queries) do
+    allowed_sources =
+      opts
+      |> Keyword.get(:allowed_sources, @sources)
+      |> Enum.filter(&(&1 in @sources))
+
     allow_web_read? = Keyword.get(opts, :allow_web_read, true) == true
 
     queries
@@ -136,7 +144,7 @@ defmodule CommaWeb.ProactiveResearch do
           |> String.slice(0, @max_query_chars)
 
         cond do
-          source not in @sources or query == "" ->
+          source not in allowed_sources or query == "" ->
             []
 
           source == "web_read" and not allow_web_read? ->
@@ -189,8 +197,8 @@ defmodule CommaWeb.ProactiveResearch do
   def normalize_queries(_other, _opts), do: []
 
   @doc """
-  Zero-cost automatic local cross-source lookup (`memory` + `pool`) run before
-  screening for non-junk matters.
+  Zero-cost automatic read-only local cross-source lookup (`memory` + `pool`)
+  run before screening (zero external network or provider calls).
 
   Matches only on high-precision structural signals from `matter` (shared
   canonical `ProactiveKernel.strong_keys/1`, ticket codes, meeting attendee
@@ -198,8 +206,6 @@ defmodule CommaWeb.ProactiveResearch do
   CamelCase proper noun, or server-verified portrait term) so generic email
   boilerplate never cross-links unrelated notices.
   """
-  def local_context(%{"relationship" => "in_your_junk_folder"}, _env), do: []
-
   def local_context(matter, env) when is_map(matter) and is_map(env) do
     spec = local_match_spec(matter)
 
@@ -238,25 +244,28 @@ defmodule CommaWeb.ProactiveResearch do
     agent = workspace["router_agent_id"]
     today = DateTime.to_date(now)
 
-    memory_docs =
+    {memory_docs, memory_docs_status} =
       if personal? and is_binary(agent),
         do: read_runtime_memory_docs(agent, today),
-        else: []
+        else: {[], :skipped}
 
     local_memory_docs = Enum.reject(memory_docs, &episode_path?(&1["path"]))
-    pool_docs = read_runtime_pool_docs(profile.id)
+    {pool_docs, pool_docs_status} = read_runtime_pool_docs(profile.id)
 
-    station_docs =
+    {station_docs, station_docs_status} =
       if personal? and is_binary(ctx.group_id),
         do: read_runtime_station_docs(ctx.group_id, profile.user_id, workspace),
-        else: []
+        else: {[], :skipped}
 
     %{
       personal?: personal?,
       memory_docs: memory_docs,
+      memory_docs_status: memory_docs_status,
       local_memory_docs: local_memory_docs,
       pool_docs: pool_docs,
+      pool_docs_status: pool_docs_status,
       station_docs: station_docs,
+      station_docs_status: station_docs_status,
       memory_index: build_doc_index(memory_docs),
       local_memory_index: build_doc_index(local_memory_docs),
       pool_index: build_doc_index(pool_docs ++ station_docs)
@@ -413,24 +422,32 @@ defmodule CommaWeb.ProactiveResearch do
 
     %{
       memory: fn query ->
+        focus = tokens(query)
+
         memory_docs
         |> search_documents(query, @max_matches_per_query, doc_index: memory_index)
-        |> Enum.map(&memory_match/1)
+        |> Enum.map(&memory_match(&1, focus))
       end,
       local_memory: fn spec ->
+        focus = local_focus_terms(spec)
+
         local_memory_docs
         |> match_local_documents(spec, 2, local_memory_index)
-        |> Enum.map(&memory_match/1)
+        |> Enum.map(&memory_match(&1, focus))
       end,
       pool: fn query ->
+        focus = tokens(query)
+
         pool_docs
         |> search_documents(query, @max_matches_per_query, doc_index: pool_index)
-        |> Enum.map(&pool_match/1)
+        |> Enum.map(&pool_match(&1, focus))
       end,
       local_pool: fn spec ->
+        focus = local_focus_terms(spec)
+
         pool_docs
         |> match_local_documents(spec, 2, pool_index)
-        |> Enum.map(&pool_match/1)
+        |> Enum.map(&pool_match(&1, focus))
       end,
       web_search: web_search_fun,
       web_read: web_read_fun,
@@ -489,37 +506,50 @@ defmodule CommaWeb.ProactiveResearch do
   end
 
   defp read_runtime_memory_docs(agent, today) do
-    vfs =
-      case AgentWorkspace.read_state(agent) do
-        {:ok, %{vfs: map}} when is_map(map) -> map
-        _ -> %{}
-      end
+    case AgentWorkspace.read_state(agent) do
+      {:ok, %{vfs: vfs}} when is_map(vfs) ->
+        paths = Map.keys(vfs)
 
-    paths = Map.keys(vfs)
+        semantic_paths =
+          paths
+          |> Enum.filter(
+            &(String.starts_with?(&1, "/memory/semantic/") and String.ends_with?(&1, ".md"))
+          )
+          |> Enum.reject(&String.starts_with?(&1, "/memory/scoped/"))
+          |> Enum.sort()
+          |> Enum.take(@memory_semantic_limit)
 
-    semantic_paths =
-      paths
-      |> Enum.filter(
-        &(String.starts_with?(&1, "/memory/semantic/") and String.ends_with?(&1, ".md"))
-      )
-      |> Enum.reject(&String.starts_with?(&1, "/memory/scoped/"))
-      |> Enum.sort()
-      |> Enum.take(@memory_semantic_limit)
+        episode_paths =
+          paths
+          |> Enum.filter(&fresh_episode_path?(&1, today))
+          |> Enum.sort(:desc)
+          |> Enum.take(@memory_episode_limit)
 
-    episode_paths =
-      paths
-      |> Enum.filter(&fresh_episode_path?(&1, today))
-      |> Enum.sort(:desc)
-      |> Enum.take(@memory_episode_limit)
+        {semantic_docs, sem_used} =
+          read_memory_budget(agent, vfs, semantic_paths, @memory_semantic_budget)
 
-    {semantic_docs, sem_used} =
-      read_memory_budget(agent, vfs, semantic_paths, @memory_semantic_budget)
+        rem_budget = max(@memory_total_bytes - sem_used, 0)
+        {episode_docs, _ep_used} = read_memory_budget(agent, vfs, episode_paths, rem_budget)
+        docs = semantic_docs ++ episode_docs
+        {docs, {:ok, length(docs)}}
 
-    rem_budget = max(@memory_total_bytes - sem_used, 0)
-    {episode_docs, _ep_used} = read_memory_budget(agent, vfs, episode_paths, rem_budget)
-    semantic_docs ++ episode_docs
+      {:ok, _other} ->
+        {[], {:ok, 0}}
+
+      {:error, reason} ->
+        Logger.warning(
+          "proactive_research_memory_docs_failed agent=#{inspect(agent)} reason=#{inspect(reason)}"
+        )
+
+        {[], {:error, reason}}
+    end
   rescue
-    _ -> []
+    e ->
+      Logger.warning(
+        "proactive_research_memory_docs_failed agent=#{inspect(agent)} reason=#{inspect(e)}"
+      )
+
+      {[], {:error, e}}
   end
 
   defp read_memory_budget(agent, vfs, paths, budget) do
@@ -573,25 +603,34 @@ defmodule CommaWeb.ProactiveResearch do
   end
 
   defp read_runtime_pool_docs(profile_id) do
-    profile_id
-    |> MemberSourceItems.current_recent(@pool_item_limit)
-    |> Enum.map(fn item ->
-      text =
-        [item.title, item.excerpt, get_in(item.context || %{}, ["text"])]
-        |> Enum.filter(&is_binary/1)
-        |> Enum.join("\n")
+    docs =
+      profile_id
+      |> MemberSourceItems.current_recent(@pool_item_limit)
+      |> Enum.reject(&ProactiveTrust.untrusted?/1)
+      |> Enum.map(fn item ->
+        text =
+          [item.title, item.excerpt, get_in(item.context || %{}, ["text"])]
+          |> Enum.filter(&is_binary/1)
+          |> Enum.join("\n")
 
-      %{
-        "app" => item.app || item.toolkit || "pool",
-        "title" => item.title || "",
-        "url" => item.url,
-        "outcome" => get_in(item.attention || %{}, ["outcome"]),
-        "at" => pool_item_timestamp(item),
-        "text" => text
-      }
-    end)
+        %{
+          "app" => item.app || item.toolkit || "pool",
+          "title" => item.title || "",
+          "url" => item.url,
+          "outcome" => get_in(item.attention || %{}, ["outcome"]),
+          "at" => pool_item_timestamp(item),
+          "text" => text
+        }
+      end)
+
+    {docs, {:ok, length(docs)}}
   rescue
-    _ -> []
+    e ->
+      Logger.warning(
+        "proactive_research_pool_docs_failed profile_id=#{inspect(profile_id)} reason=#{inspect(e)}"
+      )
+
+      {[], {:error, e}}
   end
 
   defp pool_item_timestamp(item) do
@@ -608,20 +647,34 @@ defmodule CommaWeb.ProactiveResearch do
   end
 
   defp read_runtime_station_docs(group_id, user_id, workspace) do
-    group_id
-    |> ProactiveOwner.owner_station_rows(user_id, @station_task_limit, workspace)
-    |> Enum.map(fn row ->
-      %{
-        "app" => "station_task",
-        "title" => row.title || "",
-        "url" => row.url,
-        "outcome" => row.status,
-        "at" => unix_ms_to_iso(row.last_activity_at || row.created_at),
-        "text" => Enum.join(Enum.filter([row.title, row.note], &is_binary/1), "\n")
-      }
-    end)
-  rescue
-    _ -> []
+    case ProactiveOwner.owner_station_rows_result(
+           group_id,
+           user_id,
+           @station_task_limit,
+           workspace
+         ) do
+      {:ok, rows} ->
+        docs =
+          Enum.map(rows, fn row ->
+            %{
+              "app" => "station_task",
+              "title" => row.title || "",
+              "url" => row.url,
+              "outcome" => row.status,
+              "at" => unix_ms_to_iso(row.last_activity_at || row.created_at),
+              "text" => Enum.join(Enum.filter([row.title, row.note], &is_binary/1), "\n")
+            }
+          end)
+
+        {docs, {:ok, length(docs)}}
+
+      {:error, reason} ->
+        Logger.warning(
+          "proactive_research_station_docs_failed group_id=#{group_id} user_id=#{user_id} reason=#{inspect(reason)}"
+        )
+
+        {[], {:error, reason}}
+    end
   end
 
   defp unix_ms_to_iso(ms) when is_integer(ms),
@@ -673,20 +726,78 @@ defmodule CommaWeb.ProactiveResearch do
     |> Enum.map(&web_match/1)
   end
 
-  defp memory_match(doc) do
-    %{"path" => doc["path"], "excerpt" => slice_utf8(doc["text"], @max_snippet_bytes)}
+  defp memory_match(doc, focus) do
+    %{"path" => doc["path"], "excerpt" => excerpt_around(doc["text"], focus, @max_snippet_bytes)}
   end
 
-  defp pool_match(doc) do
+  defp pool_match(doc, focus) do
     %{
       "app" => doc["app"],
       "title" => slice_utf8(doc["title"] || "", 160),
       "url" => doc["url"],
       "outcome" => doc["outcome"],
       "at" => doc["at"],
-      "excerpt" => slice_utf8(doc["text"] || "", @max_snippet_bytes)
+      "excerpt" => excerpt_around(doc["text"] || "", focus, @max_snippet_bytes)
     }
     |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+  end
+
+  defp local_focus_terms(spec) do
+    (MapSet.to_list(spec.tickets) ++
+       MapSet.to_list(spec.attendee_emails) ++
+       MapSet.to_list(spec.anchor_tokens) ++
+       Enum.map(spec.ascii_matchers, &elem(&1, 0)))
+    |> Enum.filter(&(is_binary(&1) and byte_size(&1) >= 2))
+    |> Enum.uniq()
+  end
+
+  defp excerpt_around(text, _focus, max_bytes)
+       when not is_binary(text) or byte_size(text) <= max_bytes do
+    slice_utf8(text, max_bytes)
+  end
+
+  defp excerpt_around(text, focus, max_bytes) when is_list(focus) and focus != [] do
+    down = String.downcase(text)
+
+    match_pos =
+      focus
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.sort_by(&(-byte_size(&1)))
+      |> Enum.find_value(fn term ->
+        case :binary.match(down, String.downcase(term)) do
+          {pos, _len} -> pos
+          :nomatch -> nil
+        end
+      end)
+
+    if is_integer(match_pos) and match_pos >= div(max_bytes, 2) do
+      lead = div(max_bytes, 4)
+      raw_start = max(match_pos - lead, 0)
+      start = utf8_char_boundary(text, raw_start)
+
+      if start == 0 or start >= byte_size(text) do
+        slice_utf8(text, max_bytes)
+      else
+        tail = binary_part(text, start, byte_size(text) - start)
+        "…" <> slice_utf8(tail, max(max_bytes - byte_size("…"), 1))
+      end
+    else
+      slice_utf8(text, max_bytes)
+    end
+  end
+
+  defp excerpt_around(text, _focus, max_bytes), do: slice_utf8(text, max_bytes)
+
+  defp utf8_char_boundary(_text, pos) when pos <= 0, do: 0
+
+  defp utf8_char_boundary(text, pos) when pos >= byte_size(text), do: byte_size(text)
+
+  defp utf8_char_boundary(text, pos) do
+    # Skip UTF-8 continuation bytes (10xxxxxx) forward to the next codepoint start.
+    case :binary.at(text, pos) do
+      b when b >= 0x80 and b <= 0xBF -> utf8_char_boundary(text, pos + 1)
+      _ -> pos
+    end
   end
 
   defp web_match(item, max_bytes \\ 500) do
@@ -1072,6 +1183,7 @@ defmodule CommaWeb.ProactiveResearch do
       strong_keys: strong_keys,
       tickets: tickets,
       attendee_emails: attendee_emails,
+      portrait_terms: portrait_terms,
       anchor_tokens: anchor_tokens,
       ascii_matchers: Enum.map(headline_ascii, &{&1, compile_ascii_token_regex(&1)}),
       cjk_runs: cjk_runs(headline)
@@ -1107,13 +1219,20 @@ defmodule CommaWeb.ProactiveResearch do
     if exact_anchor_score > 0 do
       exact_anchor_score
     else
+      # Never let the global corpus-frequency cutoff ban the member's own portrait
+      # anchor tokens (their primary project/product names naturally appear in >=15%
+      # of their personal notes and pool items).
+      effective_frequent = MapSet.difference(frequent, spec.anchor_tokens)
+
       filtered_ascii =
-        Enum.reject(spec.ascii_matchers, fn {tok, _re} -> MapSet.member?(frequent, tok) end)
+        Enum.reject(spec.ascii_matchers, fn {tok, _re} ->
+          MapSet.member?(effective_frequent, tok)
+        end)
 
       filtered_cjk =
         spec.cjk_runs
         |> Enum.map(fn run ->
-          Enum.reject(run, fn {_idx, bg} -> MapSet.member?(frequent, bg) end)
+          Enum.reject(run, fn {_idx, bg} -> MapSet.member?(effective_frequent, bg) end)
         end)
         |> Enum.reject(&(&1 == []))
 
@@ -1131,27 +1250,33 @@ defmodule CommaWeb.ProactiveResearch do
 
       portrait_phrase_hits =
         Enum.count(spec.anchor_tokens, fn tok ->
-          not MapSet.member?(frequent, tok) and not MapSet.member?(matched_tokens, tok) and
+          not MapSet.member?(matched_tokens, tok) and
             String.length(tok) >= 2 and String.contains?(haystack, tok)
         end)
 
       anchor_hit? =
         portrait_phrase_hits > 0 or
           Enum.any?(spec.anchor_tokens, fn tok ->
-            not MapSet.member?(frequent, tok) and
-              (MapSet.member?(matched_tokens, tok) or MapSet.member?(matched_cjk, tok))
+            MapSet.member?(matched_tokens, tok) or MapSet.member?(matched_cjk, tok)
           end)
 
       code_anchor_hit? =
         Enum.any?(matched_tokens, fn tok ->
-          not MapSet.member?(frequent, tok) and
+          not MapSet.member?(effective_frequent, tok) and
             (String.contains?(tok, ["_", "/"]) and String.length(tok) >= 5)
+        end)
+
+      portrait_term_hit? =
+        Enum.any?(spec.portrait_terms, fn tok ->
+          MapSet.member?(matched_tokens, tok) or MapSet.member?(matched_cjk, tok) or
+            (String.length(tok) >= 2 and String.contains?(haystack, tok))
         end)
 
       total_hits = ascii_hits + cjk_hits + portrait_phrase_hits
 
       cond do
         code_anchor_hit? -> ascii_score + cjk_score + 6.0
+        portrait_term_hit? -> max(ascii_score + cjk_score, 0.5) + portrait_phrase_hits * 3.0 + 2.0
         anchor_hit? and total_hits >= 2 -> ascii_score + cjk_score + portrait_phrase_hits * 3.0
         true -> 0.0
       end
@@ -1183,12 +1308,30 @@ defmodule CommaWeb.ProactiveResearch do
 
   defp identifier_token?(token) do
     cond do
-      MapSet.member?(@freemail_domains, token) -> false
-      String.contains?(token, ["_", "/"]) and String.length(token) >= 4 -> true
-      Regex.match?(~r/^\d+(?:\.\d+)+$/, token) -> true
-      String.contains?(token, ".") and String.length(token) >= 5 -> true
-      String.contains?(token, "-") and String.length(token) >= 5 -> true
-      true -> false
+      MapSet.member?(@freemail_domains, token) ->
+        false
+
+      String.contains?(token, ["_", "/"]) and String.length(token) >= 4 ->
+        true
+
+      Regex.match?(~r/^\d+(?:\.\d+)+$/, token) ->
+        true
+
+      String.contains?(token, ".") and String.length(token) >= 5 ->
+        true
+
+      String.contains?(token, "-") and String.length(token) >= 5 ->
+        true
+
+      Regex.match?(~r/^(?=.*[a-z])(?=.*\d)[a-z0-9]{4,}$/, token) and
+          not Regex.match?(
+            ~r/^\d+(?:am|pm|st|nd|rd|th|px|ms|mb|gb|kb|hz|fps|min|hr|hrs|sec|day|days)$/,
+            token
+          ) ->
+        true
+
+      true ->
+        false
     end
   end
 

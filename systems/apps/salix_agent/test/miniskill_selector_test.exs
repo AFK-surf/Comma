@@ -96,20 +96,20 @@ defmodule SalixAgent.MiniskillSelectorTest do
         [input()],
         projection,
         ctx,
-        System.monotonic_time(:millisecond) + 1000
+        SystemsClock.monotonic_time(:millisecond) + 1000
       )
 
     assert Enum.map(hd(selection["inputs"])["skills"], & &1["skill_id"]) ==
              Enum.map(1..5, &"build-#{&1}")
 
-    assert_receive {:decision_request, _, _, sent}
+    assert_received {:decision_request, _, _, sent}
     assert length(sent["state"]["miniskills"]) == 9
     assert map_size(sent["questions"]) == 9
     assert {:error, :invalid_request} == Decide.validate(Map.delete(sent, "model"))
-    assert_receive {:decision_meter_before, meter}
+    assert_received {:decision_meter_before, meter}
     assert meter.entrypoint == "miniskill"
     assert meter.session_id == ctx.session_id
-    assert_receive {:decision_archive, _}
+    assert_received {:decision_archive, _}
 
     session = InternalSession.new(ctx.agent_id, ctx.session_id) |> deliver(input())
     assert [_] = InternalSession.query(session, :miniskill_inputs)
@@ -149,7 +149,7 @@ defmodule SalixAgent.MiniskillSelectorTest do
         [input(3)],
         %{projection | skills: []},
         ctx,
-        System.monotonic_time(:millisecond) + 1000
+        SystemsClock.monotonic_time(:millisecond) + 1000
       )
 
     next_event = %{"type" => "miniskills_selected", "selection" => next}

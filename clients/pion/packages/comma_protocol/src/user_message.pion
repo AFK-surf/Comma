@@ -215,7 +215,16 @@ pub fn SalixMessage::is_hidden_in_chat(self : SalixMessage) -> Bool {
   if is_comma_context_message(self.text()) {
     return true
   }
-  false
+  // (a message that only records milestones is shown nowhere but the Task's Activity: taskActivity.ts
+  // `shownInTranscript`, `transcriptMessages`)
+  agent_milestones(self).1
+}
+
+///|
+/// Whether a SalixMessage is no message of the conversation's at all (hidden for what it is, not for only recording
+/// milestones): what `is_hidden_in_chat` hides but a milestone-only message.
+pub fn SalixMessage::is_runtime_hidden(self : SalixMessage) -> Bool {
+  self.is_hidden_in_chat() && !agent_milestones(self).1
 }
 
 ///|

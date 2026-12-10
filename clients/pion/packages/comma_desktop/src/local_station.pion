@@ -1,0 +1,844 @@
+// Thin desktop IPC client and process supervisor for this computer's local Station:
+// 1:1 with `clients/apps/electron/src/main/station.ts` and
+// `clients/apps/electron/src/main/modules/local-station/index.ts`.
+//
+// Zero daemon business logic lives here: this module only launches/supervises the bundled `comma-station`
+// binary and speaks authenticated HTTP/1.1 over its local Unix Domain Socket / Windows Named Pipe.
+
+import "comma_app_state"
+import "comma_protocol"
+import "comma_tls"
+import "json"
+
+extern "C" fn comma_proc_pid() -> Int
+extern "C" fn comma_proc_spawn(exe : Ptr, argv_nul : Ptr, argc : Int, env_nul : Ptr, envc : Int, cwd : Ptr) -> Int
+extern "C" fn comma_proc_poll(h : Int, out_exit_code : Ptr) -> Int
+extern "C" fn comma_proc_signal(h : Int, force : Int) -> Int
+extern "C" fn comma_proc_close(h : Int) -> Unit
+extern "C" fn comma_fs_mkdir_private(path : Ptr) -> Int
+extern "C" fn comma_fs_write_atomic(path : Ptr, data : Ptr, len : Int, mode_0600 : Int) -> Int
+extern "C" fn comma_fs_exists(path : Ptr) -> Int
+extern "C" fn comma_fs_size(path : Ptr) -> Int64
+extern "C" fn comma_fs_read_file(path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_fs_rename(src : Ptr, dst : Ptr) -> Int
+extern "C" fn comma_fs_list_dir(dir : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_fs_chmod_exec(path : Ptr) -> Int
+extern "C" fn comma_clock_now_ms() -> Int64
+extern "C" fn comma_sleep_ms(ms : Int) -> Unit
+
+pub fn ls_fs_exists(path : String) -> Bool {
+  let rc = comma_fs_exists(path.as_cstr())
+  let _ = path.length()
+  rc != 0
+}
+
+pub fn ls_fs_size(path : String) -> Int64 {
+  let sz = comma_fs_size(path.as_cstr())
+  let _ = path.length()
+  sz
+}
+
+pub fn ls_fs_read_bytes(path : String) -> Option[Bytes] {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, -1L)
+  let p = comma_fs_read_file(path.as_cstr(), out_len)
+  let _ = path.length()
+  let n = ptr_read_i64(out_len, 0L)
+  ptr_free(out_len)
+  if ptr_is_null(p) || n < 0L {
+    return None
+  }
+  let out = bytes_from_ptr(p, n.to_int())
+  ptr_free(p)
+  Some(out)
+}
+
+pub fn ls_fs_read_text(path : String) -> Option[String] {
+  match ls_fs_read_bytes(path) {
+    Some(b) => Some(b.to_string())
+    None => None
+  }
+}
+
+pub fn ls_fs_rename(src : String, dst : String) -> Bool {
+  let rc = comma_fs_rename(src.as_cstr(), dst.as_cstr())
+  let _ = src.length()
+  let _ = dst.length()
+  rc == 0
+}
+
+pub fn ls_fs_remove(path : String) -> Bool {
+  let rc = comma_browser_unlink(path.as_cstr())
+  let _ = path.length()
+  rc == 0
+}
+
+pub fn ls_fs_list_dir(dir : String) -> Array[String] {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = comma_fs_list_dir(dir.as_cstr(), out_len)
+  let _ = dir.length()
+  let n = ptr_read_i64(out_len, 0L)
+  ptr_free(out_len)
+  if ptr_is_null(p) || n <= 0L {
+    if !ptr_is_null(p) {
+      ptr_free(p)
+    }
+    return []
+  }
+  let raw = bytes_from_ptr(p, n.to_int()).to_string()
+  ptr_free(p)
+  let out : Array[String] = []
+  for line in raw.split("\n") {
+    if line != "" {
+      out.push(line)
+    }
+  }
+  out
+}
+
+pub fn ls_fs_chmod_exec(path : String) -> Bool {
+  let rc = comma_fs_chmod_exec(path.as_cstr())
+  let _ = path.length()
+  rc == 0
+}
+
+pub fn ls_clock_now_ms() -> Int64 {
+  comma_clock_now_ms()
+}
+
+pub fn ls_sleep_ms(ms : Int) -> Unit {
+  comma_sleep_ms(ms)
+}
+
+pub let LOCAL_STATION_TIMEOUT_MS : Int = 3000
+pub let LOCAL_STATION_CHECK_TIMEOUT_MS : Int = 20000
+pub let LOCAL_STATION_MAX_ANSWER_BYTES : Int = 262144
+pub let LOCAL_STATION_UNAVAILABLE : String = "LOCAL_STATION_UNAVAILABLE"
+pub let LOCAL_STATION_CONFLICT : String = "LOCAL_STATION_CONFLICT"
+
+pub let LOCAL_STATION_HELD_EXIT_CODE : Int = 3
+pub let LOCAL_STATION_BACKOFF_MIN_MS : Int64 = 1000L
+pub let LOCAL_STATION_BACKOFF_MAX_MS : Int64 = 30000L
+pub let LOCAL_STATION_STABLE_RUN_MS : Int64 = 60000L
+pub let LOCAL_STATION_STOP_GRACE_MS : Int64 = 25000L
+
+pub fn fs_mkdir_private(path : String) -> Bool {
+  let rc = comma_fs_mkdir_private(path.as_cstr())
+  let _ = path.length()
+  rc == 0
+}
+
+pub fn fs_write_atomic(path : String, content : String, mode_0600~ : Bool = true) -> Bool {
+  let bytes = content.to_bytes()
+  let raw = bytes.to_string()
+  let rc = comma_fs_write_atomic(path.as_cstr(), raw.as_cstr(), bytes.length(), if mode_0600 { 1 } else { 0 })
+  let _ = path.length()
+  let _ = raw.length()
+  rc == 0
+}
+
+fn pack_nul_strings(items : Array[String]) -> Bytes {
+  let mut total = 0
+  for s in items {
+    total = total + s.to_bytes().length() + 1
+  }
+  let buf = Bytes::new(if total > 0 { total } else { 1 })
+  let mut pos = 0
+  for s in items {
+    let b = s.to_bytes()
+    for i in 0..<b.length() {
+      buf[pos] = b[i]
+      pos = pos + 1
+    }
+    buf[pos] = 0.to_byte()
+    pos = pos + 1
+  }
+  buf
+}
+
+fn augmented_station_path(w : World, os : DesktopOs) -> String {
+  let cur = env_get(w, "PATH").unwrap_or("")
+  if os == DesktopOs::Windows {
+    let home = env_get(w, "USERPROFILE").unwrap_or("")
+    let extra = if home != "" { home + "\\.local\\bin" } else { "" }
+    if extra == "" {
+      cur
+    } else if cur == "" {
+      extra
+    } else {
+      extra + ";" + cur
+    }
+  } else {
+    let home = env_get(w, "HOME").unwrap_or("")
+    let extras : Array[String] = []
+    if home != "" {
+      extras.push(home + "/.local/bin")
+    }
+    extras.push("/opt/homebrew/bin")
+    extras.push("/usr/local/bin")
+    extras.push("/usr/bin")
+    extras.push("/bin")
+    let prefix = extras.join(":")
+    if cur == "" { prefix } else { prefix + ":" + cur }
+  }
+}
+
+///|
+/// Bundled `comma-station` binary path under `app_dir` (`station.ts`).
+pub fn local_station_binary_path(app_dir : String, os : DesktopOs) -> String {
+  if os == DesktopOs::Windows {
+    app_dir + "\\mesh\\target\\release\\comma-station.exe"
+  } else {
+    app_dir + "/mesh/target/release/comma-station"
+  }
+}
+
+///|
+/// Process supervisor for the bundled local `comma-station` daemon (`station.ts`).
+pub struct LocalStation {
+  pub app_dir : String
+  pub data_dir : String
+  pub bin_override : String
+  pub os : DesktopOs
+  mut handle : Int
+  pub mut started_at_ms : Int64
+  pub mut backoff_ms : Int64
+  pub mut next_start_ms : Int64
+  pub mut held : Bool
+  pub mut stopped : Bool
+  pub mut stop_sent_ms : Int64
+  pub mut restarts : Int
+}
+
+pub fn LocalStation::new(app_dir : String, data_dir : String, os : DesktopOs, bin_override~ : String = "") -> LocalStation {
+  LocalStation::{
+    app_dir,
+    data_dir,
+    bin_override,
+    os,
+    handle: -1,
+    started_at_ms: 0L,
+    backoff_ms: LOCAL_STATION_BACKOFF_MIN_MS,
+    next_start_ms: 0L,
+    held: false,
+    stopped: false,
+    stop_sent_ms: 0L,
+    restarts: 0,
+  }
+}
+
+pub fn LocalStation::running(self : LocalStation) -> Bool {
+  self.handle > 0
+}
+
+pub fn LocalStation::start(self : LocalStation, now_ms : Int64, path_env~ : String = "/usr/local/bin:/usr/bin:/bin") -> Bool {
+  if self.stopped || self.held || self.handle > 0 {
+    return self.handle > 0
+  }
+  let bin = if self.bin_override != "" { self.bin_override } else { local_station_binary_path(self.app_dir, self.os) }
+  if bin == "" || !ls_fs_exists(bin) {
+    return false
+  }
+  let _ = fs_mkdir_private(self.data_dir)
+  let args = ["run", "--app", self.app_dir, "--data", self.data_dir, "--with-parent"]
+  let envs = [
+    "COMMA_STATION_DATA=" + self.data_dir,
+    "COMMA_APP_PID=" + comma_proc_pid().to_string(),
+    "PATH=" + path_env,
+  ]
+  let argv_b = pack_nul_strings(args)
+  let env_b = pack_nul_strings(envs)
+  let argv_s = argv_b.to_string()
+  let env_s = env_b.to_string()
+  let h = comma_proc_spawn(bin.as_cstr(), argv_s.as_cstr(), args.length(), env_s.as_cstr(), envs.length(), self.data_dir.as_cstr())
+  let _ = bin.length()
+  let _ = argv_s.length()
+  let _ = env_s.length()
+  let _ = self.data_dir.length()
+  if h <= 0 {
+    return false
+  }
+  self.handle = h
+  self.started_at_ms = now_ms
+  self.stop_sent_ms = 0L
+  true
+}
+
+///|
+/// Polls child exit status and applies Electron's exact restart policy:
+/// exit code 3 (`HELD`) permanently stops restarting; other exits back off 1s..30s (resetting to 1s after >60s uptime).
+pub fn LocalStation::poll_and_supervise(self : LocalStation, now_ms : Int64, path_env~ : String = "/usr/local/bin:/usr/bin:/bin") -> Option[Int] {
+  if self.handle > 0 {
+    let code_ptr = ptr_alloc(8L)
+    ptr_write_i32(code_ptr, 0L, 0)
+    let st = comma_proc_poll(self.handle, code_ptr)
+    let code = ptr_read_i32(code_ptr, 0L)
+    ptr_free(code_ptr)
+    if st == 0 {
+      if self.stop_sent_ms > 0L && now_ms - self.stop_sent_ms >= LOCAL_STATION_STOP_GRACE_MS {
+        let _ = comma_proc_signal(self.handle, 1)
+      }
+      return None
+    }
+    comma_proc_close(self.handle)
+    self.handle = -1
+    if self.stopped {
+      return Some(code)
+    }
+    if code == LOCAL_STATION_HELD_EXIT_CODE {
+      self.held = true
+      return Some(code)
+    }
+    let lived = now_ms - self.started_at_ms
+    if lived >= LOCAL_STATION_STABLE_RUN_MS {
+      self.backoff_ms = LOCAL_STATION_BACKOFF_MIN_MS
+    }
+    self.next_start_ms = now_ms + self.backoff_ms
+    let next_bo = self.backoff_ms * 2L
+    self.backoff_ms = if next_bo > LOCAL_STATION_BACKOFF_MAX_MS { LOCAL_STATION_BACKOFF_MAX_MS } else { next_bo }
+    return Some(code)
+  }
+  if !self.stopped && !self.held && self.next_start_ms > 0L && now_ms >= self.next_start_ms {
+    self.next_start_ms = 0L
+    if self.start(now_ms, path_env=path_env) {
+      self.restarts = self.restarts + 1
+    }
+  }
+  None
+}
+
+///|
+/// Clean shutdown: sends SIGTERM, waits up to `grace_ms` (default 25 s), then escalates to SIGKILL.
+pub fn LocalStation::stop(self : LocalStation, grace_ms~ : Int64 = LOCAL_STATION_STOP_GRACE_MS) -> Unit {
+  self.stopped = true
+  if self.handle <= 0 {
+    return
+  }
+  let _ = comma_proc_signal(self.handle, 0)
+  let deadline = ls_clock_now_ms() + grace_ms
+  let code_ptr = ptr_alloc(8L)
+  while true {
+    ptr_write_i32(code_ptr, 0L, 0)
+    let st = comma_proc_poll(self.handle, code_ptr)
+    if st != 0 {
+      break
+    }
+    if ls_clock_now_ms() >= deadline {
+      let _ = comma_proc_signal(self.handle, 1)
+      ls_sleep_ms(50)
+      let _ = comma_proc_poll(self.handle, code_ptr)
+      break
+    }
+    ls_sleep_ms(25)
+  }
+  ptr_free(code_ptr)
+  comma_proc_close(self.handle)
+  self.handle = -1
+}
+
+// --- LocalStationAdmin (HTTP/1.1 over Unix Domain Socket / Windows Named Pipe) ---------------------------------------
+
+#derive(Eq, Debug)
+pub struct LocalEndpoint {
+  pub base_url : String
+  pub has_api_key : Bool
+  pub models : Array[String]
+  pub status : String
+  pub error : String
+  pub checked_at : String
+}
+
+#derive(Eq, Debug)
+pub struct LocalAccountRuntime {
+  pub runtime : String
+  // "none" | "subscription" | "local"
+  pub source : String
+  pub local : Option[LocalEndpoint]
+}
+
+#derive(Eq, Debug)
+pub struct LocalWorkspaceAccounts {
+  pub workspace_id : String
+  pub runtimes : Array[LocalAccountRuntime]
+}
+
+#derive(Eq, Debug)
+pub struct LocalSignInAttempt {
+  pub attempt_id : String
+  pub status : String
+  pub verification_uri : String
+  pub user_code : String
+  pub error : String
+}
+
+///|
+/// Thin HTTP/1.1-over-local-IPC client reading `<data_dir>/local-admin.token` and `<data_dir>/run/local-admin.address`
+/// freshly on every call (`clients/apps/electron/src/main/modules/local-station/index.ts`).
+pub struct LocalStationAdmin {
+  pub data_dir : String
+  pub timeout_ms : Int
+  pub check_timeout_ms : Int
+}
+
+pub fn LocalStationAdmin::new(
+  data_dir : String,
+  timeout_ms~ : Int = LOCAL_STATION_TIMEOUT_MS,
+  check_timeout_ms~ : Int = LOCAL_STATION_CHECK_TIMEOUT_MS,
+) -> LocalStationAdmin {
+  LocalStationAdmin::{ data_dir, timeout_ms, check_timeout_ms }
+}
+
+fn ipc_url_encode_segment(s : String) -> String {
+  let bytes = s.to_bytes()
+  let hex = "0123456789ABCDEF"
+  let sb = StringBuilder::new()
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    let unreserved = (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x2E || b == 0x5F || b == 0x7E
+    if unreserved {
+      sb.write_char(b.unsafe_to_char())
+    } else {
+      sb.write_char('%')
+      sb.write_char(hex.code_unit_at((b >> 4) & 0xF).unsafe_to_char())
+      sb.write_char(hex.code_unit_at(b & 0xF).unsafe_to_char())
+    }
+  }
+  sb.to_string()
+}
+
+fn find_header_end(buf : Array[Byte]) -> Int {
+  let n = buf.length()
+  let mut i = 0
+  while i + 3 < n {
+    if buf[i].to_int() == 13 && buf[i + 1].to_int() == 10 && buf[i + 2].to_int() == 13 && buf[i + 3].to_int() == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn bytes_slice_to_string(buf : Array[Byte], start : Int, end : Int) -> String {
+  let len = if end > start { end - start } else { 0 }
+  let out = Bytes::new(len)
+  for i in 0..<len {
+    out[i] = buf[start + i]
+  }
+  out.to_string()
+}
+
+fn decode_chunked_body(raw : String) -> Option[String] {
+  let sb = StringBuilder::new()
+  let mut pos = 0
+  let n = raw.length()
+  while pos < n {
+    let mut nl = pos
+    while nl + 1 < n && !(raw.code_unit_at(nl) == 13 && raw.code_unit_at(nl + 1) == 10) {
+      nl = nl + 1
+    }
+    if nl + 1 >= n {
+      return None
+    }
+    let line = raw.slice(pos, nl).trim(" \t").to_string()
+    let semi_idx = line.index_of(";")
+    let semi = if semi_idx >= 0 { line.slice(0, semi_idx).trim(" \t").to_string() } else { line }
+    let mut size = 0
+    if semi.length() == 0 {
+      return None
+    }
+    for i in 0..<semi.length() {
+      let c = semi.code_unit_at(i)
+      let d = if c >= 0x30 && c <= 0x39 {
+        c - 0x30
+      } else if c >= 0x41 && c <= 0x46 {
+        c - 0x41 + 10
+      } else if c >= 0x61 && c <= 0x66 {
+        c - 0x61 + 10
+      } else {
+        return None
+      }
+      size = size * 16 + d
+      if size > LOCAL_STATION_MAX_ANSWER_BYTES {
+        return None
+      }
+    }
+    pos = nl + 2
+    if size == 0 {
+      return Some(sb.to_string())
+    }
+    if pos + size + 2 > n {
+      return None
+    }
+    sb.write_string(raw.slice(pos, pos + size))
+    pos = pos + size + 2
+  }
+  None
+}
+
+fn parse_http_status(header_text : String) -> Int {
+  let crlf_idx = header_text.index_of("\r\n")
+  let first_line = if crlf_idx >= 0 { header_text.slice(0, crlf_idx) } else { header_text }
+  let parts : Array[String] = []
+  for p in first_line.split(" ") {
+    if p != "" {
+      parts.push(p)
+    }
+  }
+  if parts.length() < 2 {
+    return 0
+  }
+  parts[1].to_int().unwrap_or(0)
+}
+
+fn header_content_length(header_text : String) -> Option[Int] {
+  for line in header_text.split("\r\n") {
+    let lower = comma_protocol::ascii_lower(line)
+    if lower.starts_with("content-length:") {
+      let v = line.slice(15, line.length()).trim(" \t").to_string()
+      return v.to_int()
+    }
+  }
+  None
+}
+
+fn header_is_chunked(header_text : String) -> Bool {
+  for line in header_text.split("\r\n") {
+    let lower = comma_protocol::ascii_lower(line)
+    if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Performs one authenticated HTTP/1.1 request over the local Station IPC endpoint.
+/// Never leaks the bearer token in any error string; maps 409 -> `LOCAL_STATION_CONFLICT` and all other errors ->
+/// `LOCAL_STATION_UNAVAILABLE`.
+pub fn LocalStationAdmin::request(
+  self : LocalStationAdmin,
+  method : String,
+  path : String,
+  body~ : Option[String] = None,
+  timeout_ms~ : Int = 0,
+) -> Result[json::Json, String] {
+  let token_path = self.data_dir + "/local-admin.token"
+  let addr_path = self.data_dir + "/run/local-admin.address"
+  let token = match ls_fs_read_text(token_path) {
+    Some(t) => t.trim(" \t\r\n").to_string()
+    None => return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  let addr = match ls_fs_read_text(addr_path) {
+    Some(a) => a.trim(" \t\r\n").to_string()
+    None => return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  if token == "" || addr == "" {
+    return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  let effective_timeout = if timeout_ms > 0 { timeout_ms } else { self.timeout_ms }
+  let deadline = ls_clock_now_ms() + effective_timeout.to_int64()
+  let conn = match comma_tls::local_ipc_connect(addr, effective_timeout) {
+    Ok(c) => c
+    Err(_) => return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  let payload = body.unwrap_or("")
+  let payload_bytes = payload.to_bytes()
+  let req = StringBuilder::new()
+  req.write_string(method + " " + path + " HTTP/1.1\r\n")
+  req.write_string("Host: localhost\r\n")
+  req.write_string("Authorization: Bearer " + token + "\r\n")
+  req.write_string("Accept: application/json\r\n")
+  req.write_string("Connection: close\r\n")
+  if body.is_some() {
+    req.write_string("Content-Type: application/json\r\n")
+    req.write_string("Content-Length: " + payload_bytes.length().to_string() + "\r\n")
+  }
+  req.write_string("\r\n")
+  if payload != "" {
+    req.write_string(payload)
+  }
+  let rem_w = (deadline - ls_clock_now_ms()).to_int()
+  if rem_w <= 0 || conn.write_bytes(req.to_string().to_bytes(), rem_w).is_err() {
+    conn.close()
+    return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  let raw : Array[Byte] = []
+  let max_total = LOCAL_STATION_MAX_ANSWER_BYTES + 16384
+  let mut header_end = -1
+  let mut content_len : Option[Int] = None
+  let mut chunked = false
+  while true {
+    let rem_r = (deadline - ls_clock_now_ms()).to_int()
+    if rem_r <= 0 {
+      conn.close()
+      return Err(LOCAL_STATION_UNAVAILABLE)
+    }
+    match conn.read(16384, rem_r) {
+      Ok(chunk) => {
+        if chunk.length() == 0 {
+          break
+        }
+        for i in 0..<chunk.length() {
+          raw.push(chunk[i])
+        }
+        if raw.length() > max_total {
+          conn.close()
+          return Err(LOCAL_STATION_UNAVAILABLE)
+        }
+        if header_end < 0 {
+          header_end = find_header_end(raw)
+          if header_end >= 0 {
+            let hdrs = bytes_slice_to_string(raw, 0, header_end)
+            content_len = header_content_length(hdrs)
+            chunked = header_is_chunked(hdrs)
+          }
+        }
+        if header_end >= 0 {
+          let body_len = raw.length() - (header_end + 4)
+          if body_len > LOCAL_STATION_MAX_ANSWER_BYTES {
+            conn.close()
+            return Err(LOCAL_STATION_UNAVAILABLE)
+          }
+          match content_len {
+            Some(cl) if body_len >= cl => break
+            _ => ()
+          }
+        }
+      }
+      Err(_) => {
+        conn.close()
+        return Err(LOCAL_STATION_UNAVAILABLE)
+      }
+    }
+  }
+  conn.close()
+  if header_end < 0 {
+    return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  let hdrs = bytes_slice_to_string(raw, 0, header_end)
+  let status = parse_http_status(hdrs)
+  if status == 409 {
+    return Err(LOCAL_STATION_CONFLICT)
+  }
+  if status < 200 || status >= 300 {
+    return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  let body_start = header_end + 4
+  let body_end = match content_len {
+    Some(cl) if body_start + cl <= raw.length() => body_start + cl
+    _ => raw.length()
+  }
+  if body_end - body_start > LOCAL_STATION_MAX_ANSWER_BYTES {
+    return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  let body_raw = bytes_slice_to_string(raw, body_start, body_end)
+  let body_text = if chunked {
+    match decode_chunked_body(body_raw) {
+      Some(t) => t
+      None => return Err(LOCAL_STATION_UNAVAILABLE)
+    }
+  } else {
+    body_raw
+  }
+  if body_text.trim(" \t\r\n").to_string() == "" {
+    return Ok(comma_protocol::jobj([]))
+  }
+  match json::parse(body_text) {
+    Ok(v) => Ok(v)
+    Err(_) => Err(LOCAL_STATION_UNAVAILABLE)
+  }
+}
+
+fn decode_local_endpoint(v : json::Json) -> Option[LocalEndpoint] {
+  match v {
+    json::Json::Object(_) => {
+      let models : Array[String] = []
+      match v.get("models") {
+        Some(json::Json::Array(arr)) => {
+          for item in arr {
+            match item {
+              json::Json::Str(s) if s != "" => models.push(s)
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      Some(LocalEndpoint::{
+        base_url: v.get_str("address").unwrap_or(v.get_str("base_url").unwrap_or(v.get_str("url").unwrap_or(""))),
+        has_api_key: v.get_bool("keyed").unwrap_or(v.get_bool("has_api_key").unwrap_or(false)),
+        models,
+        status: v.get_str("state").unwrap_or(v.get_str("status").unwrap_or("")),
+        error: v.get_str("detail").unwrap_or(v.get_str("error").unwrap_or("")),
+        checked_at: v.get_str("checked_at").unwrap_or(""),
+      })
+    }
+    _ => None
+  }
+}
+
+///|
+/// Decodes one runtime entry from `systems/station/src/accounts/index.ts` (`localRuntime`):
+/// `{ source, chosen, workspaceAvailable, workspaceAccounts, local, endpoint }`.
+/// RFC43 §3.3: `endpoint` is only active under `source == "endpoint"` (or kept for editing when present),
+/// and `local` machine login is never exposed unless `source == "local"`.
+fn decode_local_runtime_entry(runtime : String, v : json::Json) -> Option[LocalAccountRuntime] {
+  if runtime == "" {
+    return None
+  }
+  match v {
+    json::Json::Object(_) => {
+      let source = v.get_str("source").unwrap_or("none")
+      let ep = if source == "endpoint" {
+        match v.get("endpoint") {
+          Some(ev) => decode_local_endpoint(ev)
+          None => None
+        }
+      } else {
+        None
+      }
+      Some(LocalAccountRuntime::{ runtime, source, local: ep })
+    }
+    _ => None
+  }
+}
+
+fn decode_local_accounts_response(v : json::Json) -> Result[Array[LocalWorkspaceAccounts], String] {
+  let workspaces = match v.get("workspaces") {
+    Some(json::Json::Array(arr)) => arr
+    _ => return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  let out : Array[LocalWorkspaceAccounts] = []
+  for item in workspaces {
+    let ws_id = item.get_str("workspaceId").unwrap_or("")
+    if ws_id == "" {
+      continue
+    }
+    let runtimes : Array[LocalAccountRuntime] = []
+    match item.get("runtimes") {
+      Some(json::Json::Object(rmap)) => {
+        for rk in rmap.keys() {
+          match rmap.get(rk) {
+            Some(rv) =>
+              match decode_local_runtime_entry(rk, rv) {
+                Some(rt) => runtimes.push(rt)
+                None => ()
+              }
+            None => ()
+          }
+        }
+      }
+      _ => return Err(LOCAL_STATION_UNAVAILABLE)
+    }
+    out.push(LocalWorkspaceAccounts::{ workspace_id: ws_id, runtimes })
+  }
+  Ok(out)
+}
+
+///|
+/// `GET /local/accounts`: returns all workspaces and their runtime account sources on this computer
+/// (`systems/station/src/accounts/index.ts:631-642`).
+pub fn LocalStationAdmin::get_accounts(self : LocalStationAdmin) -> Result[Array[LocalWorkspaceAccounts], String] {
+  let v = self.request("GET", "/local/accounts")?
+  decode_local_accounts_response(v)
+}
+
+///|
+/// `PUT /local/accounts/<ws>/<runtime>`: updates account source (`"none" | "local" | "endpoint" | "workspace"`).
+/// Uses `source: "endpoint"` with top-level `endpoint` (and optional `key`) for local model servers, with the 20 s
+/// check timeout, and decodes the full `{ workspaces: [...] }` response returned by Station (`accounts/index.ts:753-768`).
+pub fn LocalStationAdmin::set_account_source(
+  self : LocalStationAdmin,
+  workspace_id : String,
+  runtime : String,
+  source : String,
+  endpoint~ : Option[(String, String)] = None,
+) -> Result[Array[LocalWorkspaceAccounts], String] {
+  if workspace_id == "" || runtime == "" {
+    return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  let pairs : Array[(String, json::Json)] = [("source", comma_protocol::jstr(source))]
+  let timeout = match endpoint {
+    Some((base_url, api_key)) => {
+      pairs.push(("endpoint", comma_protocol::jstr(base_url)))
+      if api_key != "" {
+        pairs.push(("key", comma_protocol::jstr(api_key)))
+      }
+      self.check_timeout_ms
+    }
+    None => self.timeout_ms
+  }
+  let path = "/local/accounts/" + ipc_url_encode_segment(workspace_id) + "/" + ipc_url_encode_segment(runtime)
+  let body = comma_protocol::encode(comma_protocol::jobj(pairs))
+  let v = self.request("PUT", path, body=Some(body), timeout_ms=timeout)?
+  decode_local_accounts_response(v)
+}
+
+///|
+/// `POST /local/accounts/<ws>/<runtime>/sign-in` (`accounts/index.ts:771-776`, returns full `{ workspaces }`).
+pub fn LocalStationAdmin::start_account_sign_in(
+  self : LocalStationAdmin,
+  workspace_id : String,
+  runtime : String,
+) -> Result[Array[LocalWorkspaceAccounts], String] {
+  let path = "/local/accounts/" + ipc_url_encode_segment(workspace_id) + "/" + ipc_url_encode_segment(runtime) + "/sign-in"
+  let v = self.request("POST", path, body=Some("{}"))?
+  decode_local_accounts_response(v)
+}
+
+///|
+/// `DELETE /local/accounts/<ws>/<runtime>/sign-in` (`accounts/index.ts:779-786`, returns full `{ workspaces }`).
+pub fn LocalStationAdmin::cancel_account_sign_in(
+  self : LocalStationAdmin,
+  workspace_id : String,
+  runtime : String,
+) -> Result[Array[LocalWorkspaceAccounts], String] {
+  let path = "/local/accounts/" + ipc_url_encode_segment(workspace_id) + "/" + ipc_url_encode_segment(runtime) + "/sign-in"
+  let v = self.request("DELETE", path)?
+  decode_local_accounts_response(v)
+}
+
+///|
+/// Converts a workspace's `LocalAccountRuntime` list to `comma_app_state::LocalModelsFeed`.
+pub fn local_models_feed_for_workspace(
+  workspaces : Array[LocalWorkspaceAccounts],
+  workspace_id : String,
+) -> comma_app_state::LocalModelsFeed {
+  for ws in workspaces {
+    if ws.workspace_id == workspace_id {
+      let runtimes : Array[comma_app_state::LocalModelRuntimeView] = []
+      for r in ws.runtimes {
+        let ep = match r.local {
+          Some(l) =>
+            Some(comma_app_state::LocalModelEndpointView::{
+              base_url: l.base_url,
+              has_api_key: l.has_api_key,
+              models: l.models.to_imm(),
+              status: l.status,
+              error: l.error,
+              checked_at: l.checked_at,
+            })
+          None => None
+        }
+        runtimes.push(comma_app_state::LocalModelRuntimeView::{ runtime: r.runtime, source: r.source, local: ep })
+      }
+      return comma_app_state::LocalModelsFeed::{
+        available: true,
+        loading: false,
+        saving: false,
+        error: "",
+        action_error: "",
+        runtimes: runtimes.to_imm(),
+      }
+    }
+  }
+  comma_app_state::LocalModelsFeed::{
+    available: true,
+    loading: false,
+    saving: false,
+    error: "WORKSPACE_MISSING",
+    action_error: "",
+    runtimes: [].to_imm(),
+  }
+}

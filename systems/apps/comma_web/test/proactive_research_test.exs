@@ -266,14 +266,47 @@ defmodule CommaWeb.ProactiveResearchTest do
              env
            ) == []
 
-    assert ProactiveResearch.local_context(
-             %{
-               "relationship" => "in_your_junk_folder",
-               "title" => "TestFlight: Comma 1.0.4 (23)",
-               "excerpt" => "Usage credit pack sandbox"
-             },
-             env
-           ) == []
+    # Untrusted junk mail still gets zero-egress read-only local corroboration.
+    junk_local =
+      ProactiveResearch.local_context(
+        %{
+          "relationship" => "in_your_junk_folder",
+          "title" => "TestFlight: Comma 1.0.4 (23)",
+          "excerpt" => "Usage credit pack sandbox"
+        },
+        env
+      )
+
+    assert Enum.any?(junk_local, &(&1["source"] == "memory"))
+  end
+
+  test "ProactiveResearch centers snippets around matched terms past 650 bytes and ProactiveText matches CJK-adjacent ASCII terms" do
+    padding = String.duplicate("Routine background paragraph about general workspace setup. ", 25)
+
+    long_doc =
+      padding <>
+        "\nPeng maintains the Live2D nanobanana3 pipeline for 2.5D rigging demos.\n" <>
+        padding
+
+    env =
+      ProactiveResearch.from_replay(%{
+        "memory" => [%{"path" => "/memory/semantic/user.md", "text" => long_doc}]
+      })
+
+    [finding] =
+      ProactiveResearch.run(
+        [%{"source" => "memory", "query" => "Live2D nanobanana3"}],
+        env
+      )
+
+    assert [%{"excerpt" => excerpt}] = finding["matches"]
+    assert excerpt =~ "Live2D nanobanana3"
+    assert byte_size(excerpt) <= 660
+
+    assert Comma.ProactiveText.term_in_text?("nanobanana3", "用nanobanana3从图片生成Live2D")
+    assert Comma.ProactiveText.term_in_text?("Live2D", "我做了好久的Live2D项目")
+    refute Comma.ProactiveText.term_in_text?("nanobanana3", "nanobanana30 release")
+    refute Comma.ProactiveText.term_in_text?("go", "google cloud")
   end
 
   test "ProactiveCheck.decide/5 admits investigate only when allow_investigate is true and terminates otherwise" do
@@ -517,7 +550,7 @@ defmodule CommaWeb.ProactiveResearchTest do
              )
   end
 
-  test "ProactiveCheck.attach_portrait_terms/2 grounds signal handoffs even when link is subscribed, never junk" do
+  test "ProactiveCheck.decide/5 requires a non-trivial link for signal handoffs even when matchedPortraitTerms hits" do
     matter =
       %{
         "id" => "i1",
@@ -538,12 +571,12 @@ defmodule CommaWeb.ProactiveResearchTest do
 
     assert matter["matchedPortraitTerms"] == ["Medalsmith"]
 
-    answer = %{
+    base_answer = %{
       "id" => "i1",
       "repeats" => false,
       "code" => false,
       "role" => "reference",
-      "link" => "subscribed",
+      "link" => "portrait",
       "cost" => "",
       "due" => nil,
       "reversible" => true,
@@ -554,18 +587,23 @@ defmodule CommaWeb.ProactiveResearchTest do
     }
 
     assert {:ok, {:handoff, _item, cleaned}} =
-             ProactiveCheck.decide(answer, matter, SystemsClock.utc_now(), [],
+             ProactiveCheck.decide(base_answer, matter, SystemsClock.utc_now(), [],
                related_context: [%{"url" => "https://github.com/AFK-surf/Cue/pull/5590"}]
              )
 
     assert cleaned =~ "[DEX #373](https://dexweekly.example/issues/373)"
     assert cleaned =~ "[PR](https://github.com/AFK-surf/Cue/pull/5590)"
 
-    # Junk mail is never routed as signal even if a portrait term appears.
+    # Bare matchedPortraitTerms never overrides link="subscribed" or "none" (inbox or junk).
+    subscribed_answer = Map.put(base_answer, "link", "subscribed")
+
+    assert {:ok, {:settle, "briefing", _}} =
+             ProactiveCheck.decide(subscribed_answer, matter, SystemsClock.utc_now(), [])
+
     junk = Map.put(matter, "relationship", "in_your_junk_folder")
 
     assert {:ok, {:settle, "briefing", _}} =
-             ProactiveCheck.decide(answer, junk, SystemsClock.utc_now(), [])
+             ProactiveCheck.decide(subscribed_answer, junk, SystemsClock.utc_now(), [])
   end
 
   test "RecommendationSlackMemberSource prioritizes bots, asks, and watched terms over casual link-only posts" do
@@ -2120,5 +2158,43 @@ defmodule CommaWeb.ProactiveResearchTest do
 
     assert [%{"source" => "github_file", "matches" => []}] =
              unreadable_report["judgment"]["research"]["findings"]
+  end
+
+  test "ProactiveResearch local_context does not let IDF frequent cutoff strip the owner's primary portrait anchor terms" do
+    # 10 memory docs where "live2d" appears in 6/10 (60% >> 15% IDF threshold),
+    # simulating the owner's main personal project.
+    live2d_docs =
+      for i <- 1..6 do
+        %{
+          "path" => "/memory/semantic/live2d-#{i}.md",
+          "text" => "Worked on Live2D V3 rigging pipeline milestone #{i}."
+        }
+      end
+
+    other_docs =
+      for i <- 1..4 do
+        %{
+          "path" => "/memory/semantic/other-#{i}.md",
+          "text" => "General workspace maintenance note #{i}."
+        }
+      end
+
+    env =
+      ProactiveResearch.from_replay(%{
+        "memory" => live2d_docs ++ other_docs
+      })
+
+    matches =
+      ProactiveResearch.local_context(
+        %{
+          "relationship" => "in_your_junk_folder",
+          "title" => "Paid creator partnership for your Live2D workflow",
+          "excerpt" => "Would love to collaborate on a sponsored showcase.",
+          "matchedPortraitTerms" => ["Live2D"]
+        },
+        env
+      )
+
+    assert Enum.any?(matches, &(&1["source"] == "memory" and &1["excerpt"] =~ "Live2D"))
   end
 end

@@ -332,11 +332,12 @@ defmodule SalixEnv.Registry do
   defp scan_page(tenant_id, group_id, prefix, keep, opts) do
     limit = opts |> Keyword.fetch!(:limit) |> min(100) |> max(1)
     mode = Keyword.get(opts, :coding_sandboxes, :all)
+    on_read_error = Keyword.get(opts, :on_read_error, :halt)
 
     with {:ok, start_after} <- page_cursor(prefix, opts[:cursor]),
          {:ok, %{objects: objects, more?: more?}} <-
            list_page_keys(tenant_id, group_id, prefix, start_after, @device_page_scan, mode) do
-      take_kept(objects, prefix, keep, limit, more?, nil, [])
+      take_kept(objects, prefix, keep, limit, more?, nil, [], on_read_error, [])
     end
   end
 
@@ -371,27 +372,58 @@ defmodule SalixEnv.Registry do
 
   defp page_cursor(_prefix, _cursor), do: {:error, {:bad_request, "invalid cursor"}}
 
-  defp take_kept([], prefix, _keep, _limit, more?, last_key, records) do
+  defp take_kept([], prefix, _keep, _limit, more?, last_key, records, on_read_error, errors) do
+    page = %{
+      records: Enum.reverse(records),
+      next_cursor: if(more? and last_key, do: page_cursor_after(prefix, last_key))
+    }
+
     {:ok,
-     %{
-       records: Enum.reverse(records),
-       next_cursor: if(more? and last_key, do: page_cursor_after(prefix, last_key))
-     }}
+     if(on_read_error == :collect, do: Map.put(page, :errors, Enum.reverse(errors)), else: page)}
   end
 
-  defp take_kept([%{key: key} | rest], prefix, keep, limit, more?, _last_key, records) do
-    case read_json(key) do
+  defp take_kept(
+         [%{key: key} | rest],
+         prefix,
+         keep,
+         limit,
+         more?,
+         _last_key,
+         records,
+         on_read_error,
+         errors
+       ) do
+    case read_device_json(key) do
       {:ok, record} ->
         records = if keep.(record), do: [record | records], else: records
 
         if length(records) >= limit and (rest != [] or more?) do
-          {:ok, %{records: Enum.reverse(records), next_cursor: page_cursor_after(prefix, key)}}
+          page = %{records: Enum.reverse(records), next_cursor: page_cursor_after(prefix, key)}
+
+          {:ok,
+           if(on_read_error == :collect,
+             do: Map.put(page, :errors, Enum.reverse(errors)),
+             else: page
+           )}
         else
-          take_kept(rest, prefix, keep, limit, more?, key, records)
+          take_kept(rest, prefix, keep, limit, more?, key, records, on_read_error, errors)
         end
 
       {:error, :not_found} ->
-        take_kept(rest, prefix, keep, limit, more?, key, records)
+        take_kept(rest, prefix, keep, limit, more?, key, records, on_read_error, errors)
+
+      {:error, reason} when on_read_error == :collect ->
+        take_kept(
+          rest,
+          prefix,
+          keep,
+          limit,
+          more?,
+          key,
+          records,
+          on_read_error,
+          [{:device_read_failed, key, reason} | errors]
+        )
 
       {:error, reason} ->
         {:error, {:device_read_failed, key, reason}}
@@ -612,12 +644,19 @@ defmodule SalixEnv.Registry do
        ) do
     generation = next_credential_generation(current)
 
+    binding_version =
+      case meta["workspace_binding_version"] do
+        v when is_integer(v) and v >= 0 -> v
+        _ -> nil
+      end
+
     updated =
       current
       |> Map.put("latest_credential_generation", generation)
       |> Map.put("active_credential_generation", generation)
       |> Map.put("active_connector_id", scope.connector_id)
       |> Map.put("active_credential_expires_at", expires_at)
+      |> Map.put("active_credential_binding_version", binding_version)
       |> Map.put_new("revoked_through_generation", 0)
       |> Map.put("meta", Map.merge(current["meta"] || %{}, meta))
       |> Map.put("updated_at", now_ms())
@@ -1459,14 +1498,36 @@ defmodule SalixEnv.Registry do
   end
 
   defp hold_credential(device, credential) do
+    connected_binding_version =
+      cond do
+        is_integer(credential["credential_generation"]) and
+            credential["credential_generation"] == device["active_credential_generation"] ->
+          device["active_credential_binding_version"]
+
+        is_integer(get_in(credential, ["meta", "workspace_binding_version"])) ->
+          get_in(credential, ["meta", "workspace_binding_version"])
+
+        is_integer(credential["workspace_binding_version"]) ->
+          credential["workspace_binding_version"]
+
+        true ->
+          nil
+      end
+
     device
     |> Map.put("connector_id", credential["connector_id"])
     |> Map.put("credential_generation", credential["credential_generation"])
+    |> Map.put("connected_credential_binding_version", connected_binding_version)
     |> put_credential_expires_at(credential["expires_at"])
     |> Map.update("meta", %{}, fn meta ->
-      meta
-      |> Map.put("connector_id", credential["connector_id"])
-      |> Map.put("credential_generation", credential["credential_generation"])
+      meta =
+        meta
+        |> Map.put("connector_id", credential["connector_id"])
+        |> Map.put("credential_generation", credential["credential_generation"])
+
+      if is_integer(connected_binding_version),
+        do: Map.put(meta, "workspace_binding_version", connected_binding_version),
+        else: Map.delete(meta, "workspace_binding_version")
     end)
   end
 
@@ -1666,10 +1727,24 @@ defmodule SalixEnv.Registry do
       |> maybe_put_credential_generation(credential_generation)
       |> maybe_put_process_instance_id(opts[:process_instance_id])
 
+    connected_binding_version =
+      cond do
+        is_map(previous) and is_integer(credential_generation) and
+            credential_generation == previous["active_credential_generation"] ->
+          previous["active_credential_binding_version"]
+
+        is_integer(meta["workspace_binding_version"]) ->
+          meta["workspace_binding_version"]
+
+        true ->
+          nil
+      end
+
     device =
       (previous || %{})
       |> Map.merge(run)
       |> put_credential_expires_at(opts[:token_expires_at])
+      |> Map.put("connected_credential_binding_version", connected_binding_version)
       |> Map.put("status", "connected")
       |> Map.put("meta", Map.merge((previous && previous["meta"]) || %{}, meta))
       |> Map.put("connected_at", now)
@@ -2186,15 +2261,40 @@ defmodule SalixEnv.Registry do
         "transport_id" => transport_id,
         "node" => owner_node
       }
+      |> maybe_put_target_binding_version(device_connected_binding_version(device))
     else
       _ -> nil
     end
   end
 
+  defp device_connected_binding_version(device) do
+    cond do
+      is_integer(device["connected_credential_binding_version"]) ->
+        device["connected_credential_binding_version"]
+
+      is_integer(device["credential_generation"]) and device["credential_generation"] > 0 and
+          device["credential_generation"] == device["active_credential_generation"] ->
+        device["active_credential_binding_version"]
+
+      true ->
+        nil
+    end
+  end
+
+  defp maybe_put_target_binding_version(target, version) when is_integer(version),
+    do: Map.put(target, "workspace_binding_version", version)
+
+  defp maybe_put_target_binding_version(target, _version), do: target
+
   defp maybe_track_previous_owner_stop(device, nil, _current), do: device
 
   defp maybe_track_previous_owner_stop(device, previous, current) do
-    target = owner_stop_target(previous)
+    target =
+      case owner_stop_target(previous) do
+        %{} = stop_target -> Map.put(stop_target, "reason", "superseded")
+        _ -> nil
+      end
+
     generation = previous["credential_generation"]
     connector_id = previous["connector_id"]
 
@@ -2634,10 +2734,37 @@ defmodule SalixEnv.Registry do
   defp maybe_put(opts, _key, nil), do: opts
   defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
 
+  defp read_device_json(key) do
+    case read_json(key) do
+      {:ok, %{"tenant_id" => t, "group_id" => g, "device_id" => d} = record}
+      when is_binary(t) and t != "" and is_binary(g) and g != "" and is_binary(d) and d != "" ->
+        meta = Map.get(record, "meta")
+
+        if Keys.ctl_group_device(t, g, d) == key and (is_nil(meta) or is_map(meta)) do
+          {:ok, record}
+        else
+          {:error, :invalid_device_record}
+        end
+
+      {:ok, _invalid} ->
+        {:error, :invalid_device_record}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
   defp read_json(key) do
     case S3.get(key) do
-      {:ok, %{body: body}} -> Jason.decode(body)
-      {:error, _} = error -> error
+      {:ok, %{body: body}} ->
+        case Jason.decode(body) do
+          {:ok, record} when is_map(record) -> {:ok, record}
+          {:ok, _other} -> {:error, :invalid_json_object}
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -2645,7 +2772,8 @@ defmodule SalixEnv.Registry do
     case S3.get(key) do
       {:ok, %{body: body, etag: etag}} ->
         case Jason.decode(body) do
-          {:ok, record} -> {:ok, record, etag}
+          {:ok, record} when is_map(record) -> {:ok, record, etag}
+          {:ok, _other} -> {:error, :invalid_json_object}
           {:error, reason} -> {:error, reason}
         end
 

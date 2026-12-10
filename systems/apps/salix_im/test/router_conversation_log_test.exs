@@ -1727,29 +1727,22 @@ defmodule SalixIM.RouterConversationLogTest do
     end
   end
 
-  defp await_platform_messages(ctx, count \\ 1, attempts \\ 1200)
-  defp await_platform_messages(_, _, 0), do: flunk("Platform history did not commit")
+  defp await_platform_messages(ctx, count \\ 1) do
+    settle_until(fn ->
+      case SalixIM.Conversations.list_group_conversation_messages(
+             ctx.group,
+             ctx.conversation["conversation_id"]
+           ) do
+        {:ok, messages} ->
+          replies =
+            Enum.filter(messages, &(get_in(&1, ["platform_message", "role"]) == "assistant"))
 
-  defp await_platform_messages(ctx, count, attempts) do
-    case SalixIM.Conversations.list_group_conversation_messages(
-           ctx.group,
-           ctx.conversation["conversation_id"]
-         ) do
-      {:ok, messages} ->
-        replies =
-          Enum.filter(messages, &(get_in(&1, ["platform_message", "role"]) == "assistant"))
+          if length(replies) == count, do: replies
 
-        if length(replies) == count do
-          replies
-        else
-          SystemsClock.sleep(25)
-          await_platform_messages(ctx, count, attempts - 1)
-        end
-
-      _ ->
-        SystemsClock.sleep(25)
-        await_platform_messages(ctx, count, attempts - 1)
-    end
+        _ ->
+          nil
+      end
+    end)
   end
 
   defp source_ref(ctx),
@@ -1778,23 +1771,8 @@ defmodule SalixIM.RouterConversationLogTest do
     end)
   end
 
-  defp await_source(ctx, seq, attempts \\ 1200)
-  defp await_source(_, _, 0), do: flunk("Router did not admit the committed suffix")
-
-  defp await_source(ctx, seq, attempts) do
-    case InternalSessionStore.read(ctx.agent["agent_id"], ctx.agent["router_session_id"]) do
-      {:ok, session} ->
-        if get_in(source_progress(session) || %{}, ["seq"]) == seq do
-          session
-        else
-          SystemsClock.sleep(25)
-          await_source(ctx, seq, attempts - 1)
-        end
-
-      _ ->
-        SystemsClock.sleep(25)
-        await_source(ctx, seq, attempts - 1)
-    end
+  defp await_source(ctx, seq) do
+    settled_session(ctx, &(get_in(source_progress(&1) || %{}, ["seq"]) == seq))
   end
 
   defp observe_delivery_events do

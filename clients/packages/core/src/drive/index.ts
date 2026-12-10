@@ -552,7 +552,7 @@ export class DriveFiles {
             Effect.gen({ self: this }, function* () {
               const node = yield* this.#requireNode();
               this.#setStatus({ status: "starting" });
-              yield* this.#run(node, "restart", {});
+              yield* this.#run(node, "restart", {}).pipe(Effect.ignore);
               return null;
             })
           ),

@@ -41,6 +41,7 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
     Some(_) => self.close_streams()
     None => ()
   }
+  self.feed_lease_changed()
   match after {
     None => ()
     Some(_) => {
@@ -52,6 +53,8 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
         self.forget_account_state()
         self.account_key = user
         self.open_account_from_cache()
+        // (what held a workspace's stations holds them again, for this account)
+        self.stations_rehold()
       }
       self.request_profile()
       self.request_workspaces()
@@ -72,6 +75,16 @@ fn Core::close_streams(self : Core) -> Unit {
         c.stream_id = None
         c.loading = false
         c.loading_older = false
+        // (the reads under way end with the lease they went out under, as conversationChannel.ts `readActivityHistory`
+        // lets `readingActivity` go in its `ensuring` and a channel's stop aborts its reads: their answers are dropped
+        // (`on_product`), so none of them speaks for a read made after)
+        if c.reading_activity {
+          c.reading_activity = false
+          if !c.activity_read && c.activity_earlier == "reading" {
+            c.activity_earlier = "unread"
+          }
+        }
+        c.context_req = -1
       }
       None => ()
     }
@@ -89,11 +102,16 @@ fn Core::close_streams(self : Core) -> Unit {
 }
 
 fn Core::forget_account_state(self : Core) -> Unit {
+  // (the Account instance closes: what was asked in it is no one's any more)
+  self.account_open = self.account_open + 1
   self.profile = None
   self.workspaces = []
   self.workspaces_error = None
   self.current_workspace = None
+  self.client_location = None
   self.ws_meta = Map::new()
+  self.ws_roles = Map::new()
+  self.team_creatable = false
   self.lost_ws = None
   self.bootstrap = BootstrapStatus::Preparing(false)
   self.chats.clear()
@@ -111,6 +129,7 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.tasks.paged = false
   self.tasks.first_ids = []
   self.forget_live()
+  self.stations_forget()
   self.ver_account = self.ver_account + 1
   self.ver_chats = self.ver_chats + 1
   self.ver_tasks = self.ver_tasks + 1
@@ -129,6 +148,7 @@ fn Core::forget_account(self : Core) -> Unit {
   }
   self.account_key = ""
   self.forget_account_state()
+  self.stations_rehold()
 }
 
 fn Core::open_account_from_cache(self : Core) -> Unit {
@@ -317,6 +337,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
   }
   self.ver_account = self.ver_account + 1
   if !same {
+    self.ver_settings = self.ver_settings + 1
     match self.live.home.status {
       HomeStatus::Ready(c) => self.close_chat(c)
       _ => ()
@@ -324,6 +345,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.live.home = new_home()
     self.bump_home()
     self.forget_recommendations()
+    self.forget_upcoming_meetings()
     self.clear_task_previews()
     self.fail_all_held("workspace_switched")
     self.abort_all_group_uploads(clear=true)
@@ -334,6 +356,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.devices.devices = []
     self.devices.loading = false
     self.devices.error = None
+    self.devices.stillfail_catalog_gen = self.devices.stillfail_catalog_gen + 1
     self.devices.ver = self.devices.ver + 1
     self.tasks.items = []
     self.tasks.station_items = []
@@ -501,7 +524,8 @@ fn Core::on_task_list(self : Core, ws : String, v : json::Json) -> Unit {
       }
       self.tasks.first_ids = ids
       self.tasks.error = None
-      self.tasks.retry = 0
+      // (the stream's backoff (`retry`) is the stream's own: a list read answered does not reset it, or the stream's
+      // reconnect already timed under it would be dropped as stale)
       self.put_kept("tasks:" + ws, v)
     }
     Err(e) => self.tasks.error = Some("bad_response: " + e.to_string())
@@ -537,31 +561,7 @@ fn Core::on_tasks_stream_chunk(self : Core, bytes : Bytes) -> Unit {
   let r = self.tasks.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_id : String) { () })
   for e in events {
     if e.event == Some("task_participant_statuses") {
-      // (what the Task runs on and its Worker sessions, for its details)
-      self.took_task_run_event(e.value)
-      match comma_protocol::decode_task_worker(e.value, "$") {
-        Ok(w) => {
-          if w.participant != "" {
-            self.tasks.bound_workers.set(w.conversation, w.participant)
-          } else {
-            self.tasks.bound_workers.remove(w.conversation)
-          }
-          self.ver_tasks = self.ver_tasks + 1
-        }
-        Err(_) => ()
-      }
-      match comma_protocol::decode_task_participant_statuses(e.value, "$") {
-        Ok((conv, ps)) => {
-          if ps.length() == 0 {
-            self.tasks.participants.remove(conv)
-          } else {
-            self.tasks.participants.set(conv, ps)
-          }
-          self.ver_tasks = self.ver_tasks + 1
-          self.bump_chatx()
-        }
-        Err(_) => ()
-      }
+      self.took_participant_statuses(e.value)
       continue
     }
     match comma_protocol::decode_list_event(e.value, "$") {
@@ -582,6 +582,63 @@ fn Core::on_tasks_stream_chunk(self : Core, bytes : Bytes) -> Unit {
   }
 }
 
+// A `task_participant_statuses` snapshot of one Task, from the Tasks stream or a member's stream of the Task: its bound
+// Worker and its participants, the status its line shows, and what the Task runs on and its Worker sessions, for its
+// details.
+fn Core::took_participant_statuses(self : Core, v : json::Json) -> Unit {
+  self.took_task_run_event(v)
+  self.took_line_status(v)
+  match comma_protocol::decode_task_worker(v, "$") {
+    Ok(w) => {
+      if w.participant != "" {
+        self.tasks.bound_workers.set(w.conversation, w.participant)
+      } else {
+        self.tasks.bound_workers.remove(w.conversation)
+      }
+      self.ver_tasks = self.ver_tasks + 1
+    }
+    Err(_) => ()
+  }
+  self.took_participants(v)
+}
+
+// The participants a `task_participant_statuses` snapshot lists for its Task (ConversationView.tsx `historyParticipants`:
+// `state.participantStatuses`), kept by conversation; none listed lets them go.
+fn Core::took_participants(self : Core, v : json::Json) -> Unit {
+  match comma_protocol::decode_task_participant_statuses(v, "$") {
+    Ok((conv, ps)) => {
+      if ps.length() == 0 {
+        self.tasks.participants.remove(conv)
+      } else {
+        self.tasks.participants.set(conv, ps)
+      }
+      self.ver_tasks = self.ver_tasks + 1
+      self.bump_chatx()
+    }
+    Err(_) => ()
+  }
+}
+
+// The status a Task's line shows, from its participants' snapshot (ActivityLine.tsx `taskPresentations`): a Task's
+// conversation stream says none (its events are a user chat's), so its status line follows its participants', the
+// host's and a member's alike. A snapshot of a Task not open, or of another Group, changes nothing.
+fn Core::took_line_status(self : Core, v : json::Json) -> Unit {
+  let conv = v.get_str("conversation_id").unwrap_or("")
+  let group = v.get_str("group_id").unwrap_or("")
+  match self.chats.get(conv) {
+    Some(c) if c.group_id == group =>
+      match comma_protocol::decode_task_line_status(v, "$") {
+        Ok(ps) =>
+          if c.participant_status != ps {
+            c.participant_status = ps
+            self.ver_chats = self.ver_chats + 1
+          }
+        Err(_) => ()
+      }
+    _ => ()
+  }
+}
+
 fn Core::tasks_changed(self : Core, version : String) -> Unit {
   if version == self.tasks.version {
     return
@@ -591,6 +648,7 @@ fn Core::tasks_changed(self : Core, version : String) -> Unit {
 }
 
 fn Core::tasks_stream_failed(self : Core) -> Unit {
+  self.tasks.down = true
   match self.tasks.stream_id {
     Some(id) => self.emit(Effect::CloseStream(id))
     None => ()
@@ -695,6 +753,28 @@ fn Core::open_task(self : Core, conv : String) -> Unit {
       self.open_chat(t.group_id, t.id)
       return
     }
+  }
+  match self.extra.collabs {
+    Some(cs) => {
+      for c in cs {
+        if c.task_id == conv && c.group_id != "" {
+          self.open_chat(c.group_id, c.task_id)
+          return
+        }
+      }
+    }
+    None => ()
+  }
+  match self.work.joined {
+    Some(ms) => {
+      for m in ms {
+        if m.task == conv && m.group != "" {
+          self.open_chat(m.group, m.task)
+          return
+        }
+      }
+    }
+    None => ()
   }
   match self.started_group(conv) {
     Some(group) => self.open_chat(group, conv)

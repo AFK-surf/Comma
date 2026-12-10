@@ -534,7 +534,7 @@ defmodule CommaWeb.SlackLocalMirrorTest do
                      search_opts}
 
     assert Keyword.get(search_opts, :channel_id) == "C_PUB_E2E"
-    assert_received {:slack_search, "in:#priv after:2026-11-18"}
+    assert_received {:slack_search, "in:#priv after:2026-11-17"}
 
     permalinks = Enum.map(matches, & &1["permalink"])
 

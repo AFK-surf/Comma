@@ -338,33 +338,25 @@ test "P1-301 R6: held picks offload picked_read off render frame onto FilesHost 
   let n = 65536
   t.picks_held([("a.txt", bytes_of(n), ""), ("b.txt", bytes_of(n), ""), ("c.txt", bytes_of(n), ""), ("d.bin", bytes_of(1), "")])
   let api = hostapi::host()
-  let original_read = api.pk_read
   let original_info = api.pk_info
-  let original_release = api.pk_release
-  let frame_reads : Array[Int] = []
-  let released : Array[Int] = []
-  let mut oversize_read = false
   api.pk_info = fn(id, idx) { if idx == 3 { "4\t16777217\t" } else { original_info(id, idx) } }
-  api.pk_read = fn(id, start, end) {
-    let chunk = original_read(id, start, end)
-    if id == 4 { oversize_read = true }
-    match chunk { Some(bs) => frame_reads.push(bs.length()); None => () }
-    chunk
-  }
-  api.pk_release = fn(id) { released.push(id); original_release(id) }
 
   pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
   // Render frames must do ZERO picked_read calls while enqueuing to FilesHost worker; known oversize (4) released unread!
-  let mut peak_in_render_frame = 0
+  let mut reads_in_render_frame = 0
   for _i in 0..<4 {
-    frame_reads.clear()
+    let before = t.picked_read_calls().length()
     t.frame(ms=40.0)
-    let mut sum = 0
-    for sz in frame_reads { sum = sum + sz }
-    if sum > peak_in_render_frame { peak_in_render_frame = sum }
+    let delta = t.picked_read_calls().length() - before
+    if delta > reads_in_render_frame { reads_in_render_frame = delta }
   }
-  debug_assert(peak_in_render_frame == 0, "render frame callback read bytes synchronously: " + peak_in_render_frame.to_string())
-  debug_assert(!oversize_read && released.contains(4), "known >16 MiB handle was released unread")
+  debug_assert(reads_in_render_frame == 0, "render frame callback read bytes synchronously: " + reads_in_render_frame.to_string())
+  let mut oversize_read = false
+  for c in t.picked_read_calls() {
+    if c.0 == 4 { oversize_read = true }
+  }
+  let released_before_worker = t.picked_release_calls()
+  debug_assert(!oversize_read && released_before_worker.contains(4), "known >16 MiB handle was released unread")
   debug_assert(w.held.length() == 1, "worker dispatched one ReadHeld at a time, got " + w.held.length().to_string())
 
   // Step the 3 worker jobs one by one
@@ -377,8 +369,7 @@ test "P1-301 R6: held picks offload picked_read off render frame onto FilesHost 
   }
   for _i in 0..<6 { t.frame(ms=16.0) }
   api.pk_info = original_info
-  api.pk_read = original_read
-  api.pk_release = original_release
+  let released = t.picked_release_calls()
 
   debug_assert(ran == 3, "all 3 legal held files read on background worker")
   debug_assert(released.length() == 4, "all 4 handles released: " + released.length().to_string())
@@ -408,22 +399,16 @@ test "P1-301 R6: global 128 MiB budget reservation rejects over-budget held hand
   // handle 2 is 4 KiB (<= 8 MiB remaining -> admitted and read).
   t.picks_held([("over-budget.bin", bytes_of(1), ""), ("fits-budget.txt", bytes_of(4096), "")])
   let api = hostapi::host()
-  let original_read = api.pk_read
   let original_info = api.pk_info
-  let original_release = api.pk_release
-  let mut read_over_budget = false
-  let released : Array[Int] = []
   api.pk_info = fn(id, idx) { if idx == 0 { "1\t10485760\t" } else { original_info(id, idx) } }
-  api.pk_read = fn(id, start, end) {
-    if id == 1 { read_over_budget = true }
-    original_read(id, start, end)
-  }
-  api.pk_release = fn(id) { released.push(id); original_release(id) }
   pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
   for _i in 0..<4 { t.frame(ms=40.0) }
   api.pk_info = original_info
-  api.pk_read = original_read
-  api.pk_release = original_release
+  let mut read_over_budget = false
+  for c in t.picked_read_calls() {
+    if c.0 == 1 { read_over_budget = true }
+  }
+  let released = t.picked_release_calls()
   t.dispose()
   debug_assert(!read_over_budget, "over-budget held handle was read before rejection")
   debug_assert(released.contains(1) && released.contains(2), "both handles released")

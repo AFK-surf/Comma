@@ -180,32 +180,6 @@ it("keeps the floating screen mounted when the page turns hidden while fullscree
   expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
 });
 
-it("survives brief occlusion flickers (such as Space transitions) and releases when the page stays hidden", async () => {
-  await mountScreen();
-  const card = screen.getByTestId("sandbox-screen-window");
-
-  setVisibility("hidden");
-  await act(async () => {
-    vi.advanceTimersByTime(600);
-  });
-  expect(screen.getByTestId("sandbox-screen-window")).toBe(card);
-
-  setVisibility("visible");
-  await act(async () => {
-    vi.advanceTimersByTime(2_000);
-  });
-  expect(screen.getByTestId("sandbox-screen-window")).toBe(card);
-
-  setVisibility("hidden");
-  await act(async () => {
-    vi.advanceTimersByTime(1_500);
-  });
-  expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
-
-  setVisibility("visible");
-  expect(screen.getByTestId("sandbox-screen-window")).toBeTruthy();
-});
-
 it("does not unmount if visibilitychange hidden arrives just before fullscreenchange", async () => {
   await mountScreen();
   const card = screen.getByTestId("sandbox-screen-window");

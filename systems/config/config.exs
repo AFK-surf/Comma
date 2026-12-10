@@ -197,6 +197,7 @@ config :salix_im,
     SalixIM.TaskRequesterRefs,
     SalixIM.TaskExecution,
     SalixIM.ChildTaskReport,
+    SalixIM.WorkDevice,
     SalixMeet.PreparationAuthority
   ]
 
@@ -262,6 +263,7 @@ config :comma_core, Oban,
      crontab: [
        {"*/5 * * * *", Comma.Workers.ProfileAvatarCleanup},
        {"17 * * * *", Comma.Workers.MemberSourceItemRetention},
+       {"23 * * * *", CommaWeb.MemberSourceIngest, args: %{"reconcile_chains" => true}},
        {"41 * * * *", Comma.Workers.MiniAppCleanup},
        {"53 * * * *", Comma.Workers.AccountDeletionSweep},
        {"*/15 * * * *", Comma.Workers.ClickHouseTenantPurge},

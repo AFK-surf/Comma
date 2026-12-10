@@ -6,7 +6,9 @@ defmodule SalixWeb.CollaborationWakeGate do
   (Jev System-1 classifier) with `settlement: "record"` (0 host credits, full
   metering attribution) and a precision-first probability threshold. Any error,
   timeout, missing configuration, or sub-threshold probability fails closed to
-  silent so human-to-human chatter never wakes the Worker unnecessarily.
+  silent so human-to-human chatter never wakes the Worker unnecessarily. A
+  request with `addressed_by_name: true` (a new line calls the Worker by name)
+  wakes without a model call.
   """
 
   @behaviour SalixIM.Ports.CollaborationWakeGate
@@ -45,6 +47,14 @@ defmodule SalixWeb.CollaborationWakeGate do
 
   @impl true
   def evaluate(request, identity, opts \\ []) when is_map(request) and is_map(identity) do
+    # A new line calling the Worker by name (`SalixIM.CollaborationWakeGate.addressed_by_name?/1`) is for it as
+    # plainly as a tag: no model is asked.
+    if request["addressed_by_name"] == true,
+      do: {:ok, :wake},
+      else: classify(request, identity, opts)
+  end
+
+  defp classify(request, identity, opts) do
     decide_mod = Keyword.get(opts, :decide_mod, Decide)
     groups_mod = Keyword.get(opts, :groups_mod, Groups)
 
@@ -69,7 +79,7 @@ defmodule SalixWeb.CollaborationWakeGate do
   @doc false
   def build_decide_args(request) when is_map(request) do
     %{
-      "state" => request,
+      "state" => Map.delete(request, "addressed_by_name"),
       "questions" => %{
         "wake_gate" => %{
           "type" => "choice",

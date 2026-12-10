@@ -30,7 +30,7 @@ type MaintenancePromptGlobal = typeof globalThis & {
 test("signed-out desktop can inspect local resources without cloud authority", async () => {
   const directory = await mkdtemp(join(tmpdir(), "comma-local-resources-e2e-"));
   const lifecycle = defaultAgentVMMHostLifecyclePath(directory);
-  const collectedAt = new Date().toISOString();
+  const collectedAt = "2026-01-01T12:00:00.000Z";
   await mkdir(resolve(lifecycle, ".."), { recursive: true });
   await writeFile(
     lifecycle,

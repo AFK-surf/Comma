@@ -335,7 +335,6 @@ fn channels_category(c : view::View, f : Frame) -> Unit {
     }
   })
   channel_card(c, f, "linear")
-  channels_helpers(c, m)
 }
 
 fn channel_card(parent : view::View, f : Frame, id : String) -> Unit {
@@ -854,26 +853,6 @@ fn linear_content(body : view::View, f : Frame, row : () -> comma_app_state::Cha
     })
     p.show(may_uninstall, fn(x : view::View) -> Unit {
       row_button(x, fn() { msg("settings_linear_uninstall") }, fn() { comma_ui::cause(fn() { removing.set(true) }) }, busy~)
-    })
-  })
-}
-
-// (what this computer adds (the desktop's optional helpers), as the desktop found them; elsewhere none are listed)
-fn channels_helpers(c : view::View, m : comma_app_state::AppModel) -> Unit {
-  let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() { (m.more.helpers.get(), locale()) }, fn(s : view::View, k : (Array[comma_app_state::HelperRow], comma_i18n::Locale)) -> Unit {
-      let helpers = k.0
-      if helpers.length() == 0 {
-        return
-      }
-      section(s, en_zh("This computer", "本机能力"), fn(card : view::View) {
-        for i, h in helpers {
-          let (name, about) = helper_text(h.name)
-          row(card, name, if h.found { about } else { h.reason }, fn(x : view::View) {
-            let _ = comma_ui::badge_node(x, fn() { if h.found { en_zh("Available", "可用") } else { en_zh("Not installed", "未安装") } }, tone=if h.found { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
-          }, last=i == helpers.length() - 1)
-        }
-      })
     })
   })
 }

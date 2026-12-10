@@ -7,14 +7,14 @@ import "ui"
 import "view"
 
 fn new_app_from_apps(reduced~ : Bool = false) -> (comma_app_state::AppModel, ui::Tester) {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps), tasks=[])
   let t = page(m)
   if reduced {
     m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
   }
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("mini_apps_new"))
-  t.run_shown(32.0)
+  t.run_for(32.0)
   (m, t)
 }
 
@@ -22,7 +22,7 @@ test "apps P2-397: New app goes Home focused at the request's end, its wave once
   ui::set_reduced_motion(Some(false))
   let (m, t) = new_app_from_apps()
   let prompt = msg("mini_apps_new_prompt")
-  debug_assert(m.route.get() == comma_app_state::Route::Home, "Home")
+  debug_assert(m.router_open(), "Floating Router opened in place")
   match t.focused() {
     Some(f) => debug_assert(f.role == view::Role::TextField, "the composer focused")
     None => debug_assert(false, "nothing focused")

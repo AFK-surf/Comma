@@ -1,0 +1,32 @@
+// The browser bar's address as ChatSidebar.tsx `normalizeBrowserAddress` makes it (#33): as it is with a scheme, else
+// https; parsed by the URL Standard; only http and https; anything else none (""), the bar then saying so.
+// Expected values generated, never hand-written, with the leader's electron-parity tool (Node 24.22.1):
+//   Cue 01b21cfed9 · clients/packages/app/src/components/chat-sidebar/ChatSidebar.tsx · normalizeBrowserAddress ·
+//   script browser-address.mjs (`node run.mjs <repo> address.json script browser-address.mjs`); `undefined` is "".
+
+// (every row the tool returned, in its order: input, then `expected`, or "" where it returned `undefined`)
+let parity_rows : Array[(String, String)] = [
+    ("localhost", "https://localhost/"),
+    ("localhost:3000", ""),
+    ("hello world", ""),
+    ("comma pion", ""),
+    ("ftp://x", ""),
+    ("about:blank", ""),
+    ("javascript:alert(1)", ""),
+    ("example.com", "https://example.com/"),
+    ("example.com/docs", "https://example.com/docs"),
+    ("  example.org  ", "https://example.org/"),
+    ("https://example.org", "https://example.org/"),
+    ("http://Example.COM:80/a b", "http://example.com/a%20b"),
+    ("", ""),
+    ("https://example.com/a", "https://example.com/a"),
+    ("example.org", "https://example.org/"),
+    ("example.org/docs", "https://example.org/docs"),
+]
+
+test "browser address: every electron-parity row (Cue 01b21cfed9 normalizeBrowserAddress)" {
+  for r in parity_rows {
+    let got = browser_address(r.0)
+    debug_assert(got == r.1, "\{r.0}: expected \{r.1}, got \{got}")
+  }
+}

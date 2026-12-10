@@ -300,6 +300,12 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
       if group == "" || conv == "" || version <= 0L || self.feed.accepts.get(conv) == Some("sending") {
         return
       }
+      // (a Task its station hosts is reviewed on its station: never Salix's accept route for its id)
+      if comma_protocol::is_station_hosted_task_id(conv) {
+        self.feed.accepts.set(conv, "unavailable")
+        self.bump_feed()
+        return
+      }
       if self.feed_request("POST", comma_protocol::task_accept_path(group, conv), Some(comma_protocol::task_accept_body(version)), FeedReq::Accept(conv)) {
         self.feed.accepts.set(conv, "sending")
       } else {
@@ -313,7 +319,7 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
         return
       }
       let crid = self.random_id("cr")
-      if self.feed_request("POST", comma_protocol::send_message_path(group, conv), Some(comma_protocol::send_text_body(words, crid, None, self.info.timezone)), FeedReq::Reply(conv)) {
+      if self.feed_request("POST", comma_protocol::send_message_path(group, conv), Some(comma_protocol::send_text_body(words, crid, None, self.info.timezone, client_location=self.location_for_group(group))), FeedReq::Reply(conv)) {
         self.feed.replies.set(conv, "sending")
       } else {
         self.feed.replies.set(conv, "signed_out")
@@ -403,6 +409,17 @@ fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, tim
   }
 }
 
+// The session's lease changed: what was read under the one before is answered to no one (`on_product` drops it), so
+// nothing waits on it; a shown feed is read again under the new one (observe_task_feed).
+fn Core::feed_lease_changed(self : Core) -> Unit {
+  if self.feed.reading > 0 || self.feed.more_cursor != "" {
+    self.feed.reading = 0
+    self.feed.more_cursor = ""
+    self.feed.again = false
+    self.bump_feed()
+  }
+}
+
 // After each step: while a page shows the feed, the workspace's Tasks changing (their ids, statuses or times, as the
 // Tasks' stream and reads tell them) read the feed again (task-feed.ts `tasksChanged`); another workspace or account
 // starts it over.
@@ -415,6 +432,18 @@ fn Core::observe_task_feed(self : Core) -> Unit {
   if self.feed.ver != before && !self.feed.loaded && self.feed.reading == 0 {
     self.feed_read()
     return
+  }
+  // (shown and never read, nothing under way and nothing failed: a read that could not go out yet (no session, the
+  // workspace's group not known yet) or one its session's end dropped goes out now that it can (useTaskFeed.ts's
+  // topic is subscribed again as its workspace and session come): the page never stays loading)
+  if !self.feed.loaded && self.feed.reading == 0 && self.feed.error == "" && self.lease() is Some(_) {
+    if self.feed.group == "" {
+      self.feed.group = match self.current_ws() { Some(w) => w.group_id; None => "" }
+    }
+    if self.feed.group != "" {
+      self.feed_read()
+      return
+    }
   }
   if self.feed.tasks_seen == self.ver_tasks {
     return

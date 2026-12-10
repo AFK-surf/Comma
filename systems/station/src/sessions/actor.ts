@@ -1299,13 +1299,28 @@ function enrichOomMessage(message: string, memory: string): string {
 
 function failureNotice(outcome: TurnOutcome, oom: { memory: string } | null = null): string {
   if (outcome.kind !== "failed") return "";
+  const error = readableError(outcome.message);
   if (outcome.reason === "exited" && oom !== null) {
     return oom.memory === ""
-      ? `⚠️ ${t("station.notice.exitedOom", { error: outcome.message })}`
-      : `⚠️ ${t("station.notice.exitedOomWithMemory", { memory: oom.memory, error: outcome.message })}`;
+      ? `⚠️ ${t("station.notice.exitedOom", { error })}`
+      : `⚠️ ${t("station.notice.exitedOomWithMemory", { memory: oom.memory, error })}`;
   }
   const key = outcome.reason === "auth" ? "auth" : outcome.reason === "rate_limit" ? "rateLimit" : outcome.reason === "exited" ? "exited" : "failed";
-  return `⚠️ ${t(`station.notice.${key}`, { error: outcome.message })}`;
+  return `⚠️ ${t(`station.notice.${key}`, { error })}`;
+}
+
+const HTML_START = /<(?:!doctype\s+html|html|head|body)[\s>]/i;
+
+/// A failure's text as people read it in the thread. A service that answers with a web page (a proxy, firewall or
+/// region block in front of the API) puts the whole page in the runtime's error: the notice keeps only its HTTP status
+/// and says what such a page usually means.
+function readableError(message: string): string {
+  const html = message.search(HTML_START);
+  if (html < 0) return message;
+  const before = message.slice(0, html);
+  const title = /<title[^>]*>([^<]*)<\/title>/i.exec(message.slice(html))?.[1] ?? "";
+  const status = /\b([1-5]\d\d)\b/.exec(before)?.[1] ?? /\b([1-5]\d\d)\b/.exec(title)?.[1];
+  return status ? t("station.notice.webPage", { status }) : t("station.notice.webPageNoStatus");
 }
 
 /// Which way a turn failed, as its notice says it (`failureNotice`), for the Task's host.

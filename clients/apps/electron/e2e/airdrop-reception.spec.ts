@@ -10,6 +10,7 @@ import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron
 import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 import { closeElectronTestApp } from "./close-electron-test-app";
+import { waitForImageDimensions } from "./e2e-wait-helpers";
 
 const electronAppDir = resolve(process.cwd(), "apps/electron");
 const electronMain = resolve(electronAppDir, ".vite/build/main.js");
@@ -114,20 +115,51 @@ test(
     let sender: ReturnType<typeof spawn> | undefined;
     try {
       sender = send([photo]);
+      const senderExit = waitForChildExitCode(sender);
 
       const toast = main.locator('[data-testid^="comma-airdrop-"]');
       await expect(toast.getByText("AirDrop from iPhone")).toBeVisible();
       await expect(toast.getByText("Adds to “Comma”")).toBeVisible();
       await expect(toast.getByText("generated-image-preview.png")).toBeVisible();
-      const cardOverflow = () =>
-        main.evaluate(
-          () =>
-            document
-              .querySelector('[data-testid^="comma-airdrop-"]')!
-              .getBoundingClientRect().bottom - window.innerHeight
-        );
       // The enter slide starts below the window edge; let it land first.
-      await expect.poll(cardOverflow).toBeLessThanOrEqual(0);
+      expect(
+        await toast.evaluate(async (element) => {
+          const overflow = () =>
+            element.getBoundingClientRect().bottom - window.innerHeight;
+          await Promise.allSettled(
+            element
+              .getAnimations({ subtree: true })
+              .map((animation) => animation.finished)
+          );
+          const initial = overflow();
+          if (initial <= 0) return initial;
+          return new Promise<number>((done) => {
+            const check = () => {
+              const value = overflow();
+              if (value <= 0) {
+                cleanup();
+                done(value);
+              }
+            };
+            const resizeObserver = new ResizeObserver(check);
+            const mutationObserver = new MutationObserver(check);
+            const cleanup = () => {
+              resizeObserver.disconnect();
+              mutationObserver.disconnect();
+              element.removeEventListener("transitionend", check);
+              element.removeEventListener("animationend", check);
+            };
+            resizeObserver.observe(element);
+            mutationObserver.observe(element, {
+              attributes: true,
+              attributeFilter: ["style", "class", "data-mounted", "data-expanded"],
+            });
+            element.addEventListener("transitionend", check);
+            element.addEventListener("animationend", check);
+            check();
+          });
+        })
+      ).toBeLessThanOrEqual(0);
       // Clicking leaves the pointer on the stack, which pins the toast to a
       // measured height; the taller result must still stay inside the window.
       const lowestCardEdge = main.evaluate(async () => {
@@ -148,11 +180,9 @@ test(
       // Main serves the preview bytes over the binary command; the image decodes.
       const preview = toast.getByRole("img", { name: "generated-image-preview.png" });
       await expect(preview).toHaveAttribute("src", /^blob:/);
-      await expect
-        .poll(() => preview.evaluate((image: HTMLImageElement) => image.naturalWidth))
-        .toBeGreaterThan(0);
+      expect((await waitForImageDimensions(preview)).width).toBeGreaterThan(0);
       await expect(composer.getByTestId("image-attachment")).toBeVisible();
-      await expect.poll(() => sender?.exitCode).toBe(0);
+      expect(await senderExit).toBe(0);
 
       await main.evaluate(() => {
         window.location.hash = "#/settings?category=general";
@@ -212,6 +242,7 @@ test(
         })
       );
       sender = send(photos);
+      const senderExit = waitForChildExitCode(sender);
 
       const toast = main.locator('[data-testid^="comma-airdrop-"]');
       await expect(toast.getByText("AirDrop from iPhone")).toBeVisible();
@@ -223,15 +254,11 @@ test(
       // Every file decodes its own preview, not only the first few.
       const previews = strip.getByRole("img");
       await expect(previews).toHaveCount(8);
-      await expect
-        .poll(() =>
-          previews.evaluateAll(
-            (images) =>
-              images.filter((image) => (image as HTMLImageElement).naturalWidth > 0)
-                .length
-          )
-        )
-        .toBe(8);
+      for (let index = 0; index < 8; index += 1) {
+        const preview = previews.nth(index);
+        await expect(preview).toHaveAttribute("src", /^blob:/);
+        expect((await waitForImageDimensions(preview)).width).toBeGreaterThan(0);
+      }
       // The strip scrolls sideways inside the card instead of growing it.
       const { overflow, scrolled } = await strip.evaluate((viewport) => {
         const hidden = viewport.scrollWidth - viewport.clientWidth;
@@ -241,10 +268,17 @@ test(
       expect(overflow).toBeGreaterThan(0);
       expect(scrolled).toBeGreaterThan(0);
       await expect(composer.getByTestId("image-attachment")).toHaveCount(8);
-      await expect.poll(() => sender?.exitCode).toBe(0);
+      expect(await senderExit).toBe(0);
     } finally {
       sender?.kill();
       await close();
     }
   }
 );
+
+function waitForChildExitCode(child: ReturnType<typeof spawn>) {
+  if (child.exitCode !== null) return Promise.resolve(child.exitCode);
+  return new Promise<number | null>((done) => {
+    child.once("exit", (code) => done(code));
+  });
+}

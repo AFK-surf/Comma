@@ -474,7 +474,7 @@ describe("local Elysia server", () => {
         path.join(outputDir, keyspace.runMarker("restored", restoredRunId)),
         JSON.stringify({
           formatVersion: 1,
-          detectedAt: new Date(),
+          detectedAt: timing.startedAt,
           reason: "test live repair",
           scope: {
             type: "run",
@@ -571,7 +571,7 @@ describe("local Elysia server", () => {
       path.join(outputDir, keyspace.runMarker("unrelated", unrelatedRunId)),
       JSON.stringify({
         formatVersion: 1,
-        detectedAt: new Date(),
+        detectedAt: timing.startedAt,
         reason: "unrelated running scope",
         scope: {
           type: "run",
@@ -589,7 +589,7 @@ describe("local Elysia server", () => {
       path.join(outputDir, selectedMarker),
       JSON.stringify({
         formatVersion: 1,
-        detectedAt: new Date(),
+        detectedAt: timing.startedAt,
         reason: "selected eval metadata row missing",
         scope: {
           type: "eval",
@@ -1270,7 +1270,7 @@ function r2Object(value: string, contentType: string): R2ObjectBody {
     etag: "etag",
     httpEtag: '"etag"',
     checksums: { toJSON: () => ({}) },
-    uploaded: new Date(),
+    uploaded: timing.startedAt,
     storageClass: "Standard",
     body: new Blob([bytes]).stream(),
     bodyUsed: false,

@@ -160,7 +160,15 @@ defmodule Comma.Stations.Window do
     do: tell(station_topic(station_id), {:comma_station, :removed})
 
   @doc "A newer socket here: an older one on a server of the release before closes."
-  def tell_replaced(station_id, pid),
+  def tell_replaced(station_id, pid, enrolled_at_us \\ nil)
+
+  def tell_replaced(station_id, pid, enrolled_at_us) when is_integer(enrolled_at_us) do
+    topic = station_topic(station_id)
+    _ = tell(topic, {:comma_station, :replaced_v2, pid, enrolled_at_us})
+    tell(topic, {:comma_station, :replaced, pid})
+  end
+
+  def tell_replaced(station_id, pid, _enrolled_at_us),
     do: tell(station_topic(station_id), {:comma_station, :replaced, pid})
 
   @doc "Revocations committed here: stations connected to a server of the release before get the `revoke` frame."

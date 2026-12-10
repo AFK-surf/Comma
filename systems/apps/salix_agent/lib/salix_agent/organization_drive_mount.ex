@@ -20,6 +20,28 @@ defmodule SalixAgent.OrganizationDriveMount do
 
   defp in_mount?(path), do: path == @prefix or String.starts_with?(path, @prefix <> "/")
 
+  @doc """
+  Whether this round reaches `/org`, and whether it may write there
+  (`drive.status`). A round whose acting person cannot be told, such as one
+  that serves several people at once, reaches nothing here.
+  """
+  def status(ctx) do
+    case authorize(ctx) do
+      {:ok, _tenant} ->
+        %{
+          available: true,
+          writable:
+            SalixAgent.PrivacyCftPolicy.organization_write?(ctx) and
+              SalixAgent.CollaborationPolicy.organization_write?(ctx)
+        }
+
+      {:error, _reason} ->
+        %{available: false, writable: false}
+    end
+  rescue
+    _error -> %{available: false, writable: false}
+  end
+
   def list(ctx, prefix) do
     prefix =
       if String.ends_with?(prefix, "/"),

@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "./electron-test";
+import { waitForFile } from "./e2e-wait-helpers";
 
 // Every e2e that boots Main passes --user-data-dir=<tmp> so the seeded SQLite DB,
 // SecureStore, Chromium session data, and logs never touch the developer's real
@@ -17,11 +18,12 @@ test(
     expect(
       await app.evaluate(({ app: nativeApp }) => nativeApp.getPath("userData"))
     ).toBe(userDataDir);
-    await expect
-      .poll(() => ({
-        database: existsSync(join(userDataDir, "core", "device.sqlite")),
-        logs: existsSync(join(userDataDir, "logs")),
-      }))
-      .toEqual({ database: true, logs: true });
+    const databasePath = join(userDataDir, "core", "device.sqlite");
+    const logsPath = join(userDataDir, "logs");
+    await Promise.all([waitForFile(databasePath), waitForFile(logsPath)]);
+    expect({
+      database: existsSync(databasePath),
+      logs: existsSync(logsPath),
+    }).toEqual({ database: true, logs: true });
   }
 );

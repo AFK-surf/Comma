@@ -7,7 +7,7 @@ const url = "https://models.dev/api.json";
 const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
 if (!response.ok) throw new Error(`models.dev returned HTTP ${response.status}`);
 const data = await response.json();
-const fields = ["id", "name", "canonical_model_id", "type", "reasoning", "reasoning_options", "tool_call", "modalities", "limit", "cost"];
+const fields = ["id", "name", "canonical_model_id", "type", "release_date", "reasoning", "reasoning_options", "tool_call", "modalities", "limit", "cost"];
 const providers = Object.fromEntries(
   [...new Set(Object.values(sources).map((source) => source.models_dev).filter(Boolean))].sort().map((id) => {
     if (!data[id]?.models) throw new Error(`Missing models.dev provider: ${id}`);

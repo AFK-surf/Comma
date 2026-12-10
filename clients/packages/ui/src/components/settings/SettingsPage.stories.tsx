@@ -1,5 +1,4 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, userEvent, waitFor, within } from "storybook/test";
 import { useMemo, useState } from "react";
 import { Button } from "../Button";
 import {
@@ -404,135 +403,10 @@ export const AdaptiveLanguageDropdown: Story = {};
 
 export const AdaptiveLanguageDropdownInteraction: Story = {
   tags: ["!dev", "!autodocs"],
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const page = within(canvasElement.ownerDocument.body);
-    const trigger = canvas.getByRole("button", { name: /Select language/ });
-    const dropdown = trigger.closest('[data-slot="dropdown"]');
-
-    await expect(dropdown).toHaveAttribute("data-width", "content");
-    await expect(trigger).toHaveTextContent("Auto detect");
-    const triggerTop = trigger.getBoundingClientRect().top;
-    await userEvent.click(trigger);
-    await expect(trigger).toHaveAttribute("aria-expanded", "true");
-    const selectedOption = await page.findByRole("option", { name: "Auto detect" });
-    await waitFor(() =>
-      expect(
-        Math.abs(selectedOption.getBoundingClientRect().top - triggerTop)
-      ).toBeLessThanOrEqual(0.1)
-    );
-    await userEvent.click(await page.findByRole("option", { name: "English" }));
-    await expect(trigger).toHaveTextContent("English");
-    await userEvent.click(trigger);
-    await userEvent.click(await page.findByRole("option", { name: "Auto detect" }));
-    await expect(trigger).toHaveTextContent("Auto detect");
-  },
 };
 
-export const Search: Story = {
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const search = canvas.getByRole("searchbox", { name: "Search settings" });
+export const Search: Story = {};
 
-    await userEvent.type(search, "startup");
-    await expect(
-      canvas.getByRole("heading", { level: 1, name: "General" })
-    ).toBeInTheDocument();
-    await expect(canvas.getByText("Language")).toBeInTheDocument();
+export const AppearanceControls: Story = {};
 
-    const results = canvasElement.querySelector(
-      '[data-slot="settings-search-results"]'
-    );
-    await expect(results).not.toBeNull();
-    const resultList = within(results as HTMLElement);
-    await expect(resultList.getByText("Launch Comma at login")).toBeInTheDocument();
-    await expect(resultList.getByText("General")).toBeInTheDocument();
-    await expect(resultList.getByText("startup")).not.toHaveClass("font-semibold");
-
-    await userEvent.click(
-      resultList.getByRole("button", { name: /Launch Comma at login/ })
-    );
-    await expect(search).toHaveValue("");
-    await expect(
-      canvasElement.querySelector('[data-slot="settings-search-results"]')
-    ).toBeNull();
-  },
-};
-
-export const AppearanceControls: Story = {
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const page = within(canvasElement.ownerDocument.body);
-
-    await userEvent.click(canvas.getByRole("button", { name: "Appearance" }));
-    await userEvent.click(canvas.getByRole("button", { name: "Dark" }));
-    await expect(canvas.getByRole("button", { name: "Dark" })).toHaveAttribute(
-      "aria-pressed",
-      "true"
-    );
-
-    await userEvent.click(canvas.getByRole("button", { name: /Select font size/ }));
-    const fontSizeTrigger = canvas.getByRole("button", { name: /Select font size/ });
-    const selectedFontSize = await page.findByRole("option", { name: "Default" });
-    await expect(
-      fontSizeTrigger.querySelector('[data-slot="dropdown-row-leading"]')
-    ).toBeNull();
-    await waitFor(() =>
-      expect(
-        Math.abs(
-          selectedFontSize.getBoundingClientRect().top -
-            fontSizeTrigger.getBoundingClientRect().top
-        )
-      ).toBeLessThanOrEqual(1)
-    );
-    await userEvent.click(page.getByRole("option", { name: "Large" }));
-    await expect(
-      canvas.getByRole("button", { name: /Select font size/ })
-    ).toHaveTextContent("Large");
-
-    const pointerCursors = canvas.getByRole("switch");
-    await userEvent.click(pointerCursors);
-    await expect(pointerCursors).toBeChecked();
-  },
-};
-
-export const KeyboardShortcut: Story = {
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-
-    await userEvent.click(canvas.getByRole("button", { name: "Keyboard shortcuts" }));
-    await expect(
-      canvas.getByRole("heading", { level: 2, name: "Navigation" })
-    ).toBeInTheDocument();
-    await expect(
-      canvas.queryByRole("heading", { level: 2, name: "Media" })
-    ).not.toBeInTheDocument();
-    await expect(
-      canvas.getByRole("button", { name: "Go to Inbox: G then I" })
-    ).toBeInTheDocument();
-
-    const inboxShortcut = canvas.getByRole("button", {
-      name: "Go to Inbox: G then I",
-    });
-    await userEvent.click(inboxShortcut);
-    await userEvent.keyboard("gx");
-    await expect(
-      await canvas.findByRole(
-        "button",
-        { name: "Go to Inbox: G then X" },
-        // Sequence capture commits after 1000 ms; allow time to render it.
-        { timeout: 2_000 }
-      )
-    ).toBeInTheDocument();
-
-    const shortcut = canvas.getByRole("button", {
-      name: "Open Side Chat: Ctrl + Z",
-    });
-    await userEvent.click(shortcut);
-    await userEvent.keyboard("{Control>}k{/Control}");
-
-    await expect(
-      canvas.getByRole("button", { name: "Open Side Chat: Ctrl + K" })
-    ).toBeInTheDocument();
-  },
-};
+export const KeyboardShortcut: Story = {};

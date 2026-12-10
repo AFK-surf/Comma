@@ -160,6 +160,61 @@ defmodule SalixStore.StationTaskIndex do
   end
 
   @doc """
+  Lists up to `limit` active station-hosted rows (both Comma stations and
+  connected `still.fail` stations) in `group_id` owned by `owner_email` or an
+  explicitly bound `%{device_id => email}` alias, pushing the ownership filter
+  into SQL before `LIMIT` so high-volume teammate rows never evict the owner's
+  rows. Fails closed (`[]`) when `owner_email` is blank.
+  """
+  def list_for_owner(group_id, owner_email, device_emails \\ %{}, limit \\ 50)
+
+  def list_for_owner(group_id, owner_email, device_emails, limit)
+      when is_binary(group_id) and is_binary(owner_email) and is_map(device_emails) and
+             is_integer(limit) and limit > 0 do
+    norm_owner = owner_email |> String.trim() |> String.downcase()
+
+    if norm_owner == "" do
+      []
+    else
+      base = dynamic([r], fragment("lower(btrim(?))", r.created_by) == ^norm_owner)
+
+      owner_cond =
+        Enum.reduce(device_emails, base, fn
+          {dev_id, dev_email}, acc
+          when is_binary(dev_id) and dev_id != "" and is_binary(dev_email) ->
+            norm_dev = dev_email |> String.trim() |> String.downcase()
+
+            if norm_dev == "" do
+              acc
+            else
+              dynamic(
+                [r],
+                ^acc or
+                  (r.device_id == ^dev_id and
+                     fragment("lower(btrim(?))", r.created_by) == ^norm_dev)
+              )
+            end
+
+          _other, acc ->
+            acc
+        end)
+
+      capped = min(max(limit, 1), @max_list)
+
+      from([r, s, f] in active(),
+        where: r.group_id == ^group_id,
+        where: ^owner_cond,
+        order_by: [desc: r.last_activity_at, asc: r.station_id, asc: r.thread],
+        limit: ^capped,
+        select: map(r, ^@list_fields)
+      )
+      |> Repo.all()
+    end
+  end
+
+  def list_for_owner(_group_id, _owner_email, _device_emails, _limit), do: []
+
+  @doc """
   Whether the Group currently holds any Task index rows from unenrolled
   personal desktop computers (not present in `salix_stations` or
   `salix_stillfail_stations`). Lets callers skip Registry scans when a Group

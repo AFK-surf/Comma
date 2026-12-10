@@ -1,5 +1,5 @@
 import { useWindowHistory } from "../WindowBar";
-import { readHomeDeskCollapsed, setHomeDeskCollapsed } from "../home/homeDeskCollapse";
+import { requestHomeDeckOpen } from "../home/homeDeskCollapse";
 import { useApplicationMenu } from "../application-menu/useApplicationMenu";
 import { useIsGuestSession } from "../auth-context";
 import { formatAppKeybinding } from "@comma/ui/components/settings-shortcut";
@@ -21,7 +21,6 @@ import {
 import { isOnboardingOpen } from "../onboarding/onboardingPresence";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
 import { useCommaSidebar } from "../sidebar/SidebarContext";
-import { useOptionalNotificationsPopoverActions } from "../notifications/NotificationsPopoverContext";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { useNewTaskDialog } from "../tasks/station/NewTaskDialogContext";
 import type { AppShortcutId } from "./appShortcutRegistry";
@@ -268,47 +267,33 @@ function useAppNavigationShortcutRunner() {
   const { openSettings } = useCommaSettingsOverlay();
   const { toggle: toggleCommandPalette } = useCommandPalette();
   const history = useWindowHistory();
-  // Actions only: opening the popover does not rebuild the runner.
-  const notifications = useOptionalNotificationsPopoverActions();
   return useCallback(
     (id: AppShortcutId) => {
-      // Notifications is a popover beside the rail now: the shortcut pins it
-      // open, or closes it when pinned.
-      if (id === "go-inbox" && notifications?.enabled) {
-        notifications.togglePinned();
-        return;
-      }
       if (id === "go-settings") {
-        notifications?.close();
         openSettings();
         return;
       }
       if (id === "go-search") {
-        notifications?.close();
         toggleCommandPalette();
         return;
       }
       const target = navigationTargets[id as NavigationShortcutId];
       if (target) {
-        notifications?.close();
         if (router.state.location.pathname === target) return;
         void navigate({ to: target });
         return;
       }
       if (id === "history-back") {
-        notifications?.close();
         history.goBack();
         return;
       }
       if (id === "history-forward") {
-        notifications?.close();
         history.goForward();
       }
     },
     [
       history,
       navigate,
-      notifications,
       openSettings,
       router.state.location.pathname,
       toggleCommandPalette,
@@ -409,7 +394,7 @@ export function useAppProductShortcutListener() {
       id: "go-routines",
       enabled: true,
       run: () => {
-        if (readHomeDeskCollapsed()) setHomeDeskCollapsed(false);
+        requestHomeDeckOpen();
         return navigate({ to: "/" });
       },
     },

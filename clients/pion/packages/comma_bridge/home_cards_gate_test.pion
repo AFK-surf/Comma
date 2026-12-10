@@ -151,13 +151,10 @@ test "Home cards: a Router chat opened again with its answer shows the receipt, 
   debug_assert(posted(r, "r-demo").length() == 0 && sent(r, "AnswerCard") == 0, "no second answer")
 }
 
-test "Home cards: generated UI and an Agent's request in the Router chat; its requests followed only while the floating Router is open" {
+test "Home cards: generated UI and an Agent's request in the Router chat; requests followed on Home or while floating Router is open" {
   let r = home_with_question()
   let m = r.b.model
-  debug_assert(sent(r, "WatchRequests") == 0, "cold start closed: Router requests not watched yet")
-  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
-  r.app.settle()
-  debug_assert(sent(r, "WatchRequests") == 1, "Home's requests followed while floating Router is open")
+  debug_assert(sent(r, "WatchRequests") == 1, "Home embeds Router Chat so its requests are followed on Home")
   debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/r-demo/requests/events") == 1, "its requests stream opened")
   // Generated UI: asked for once, drawn as its card.
   debug_assert(sent(r, "LoadDynamicUi") == 1, "its generated UI asked for")
@@ -191,13 +188,13 @@ test "Home cards: generated UI and an Agent's request in the Router chat; its re
   debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/requests/rq-linear/decline") == 1, "the server got the decline")
   // (its source is the Agent's own message and no reply came after: finished, its receipt has no turn to show in)
   debug_assert(model_card(m.chat.get(), "rq:rq-linear") is None && r.app.host.core.chat_cards("r-demo").requests[0].status == "cancelled", "declined on the server; with no reply to own it, shown nowhere")
-  // Floating Router closed: let go; opened again: followed again.
-  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(false)))
+  // Leaving Home without floating Router open: unwatched; opening floating Router on Drive: watched again.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   r.app.settle()
-  debug_assert(sent(r, "UnwatchRequests") == 1, "no longer followed when floating Router closes")
+  debug_assert(sent(r, "UnwatchRequests") == 1, "no longer followed after leaving Home with floating Router closed")
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
   r.app.settle()
-  debug_assert(sent(r, "WatchRequests") == 2, "followed again when floating Router reopens")
+  debug_assert(sent(r, "WatchRequests") == 2, "followed again when floating Router opens on Drive")
 }
 
 test "Task cards: a question taking several picks in a Task beside the board, and the same card from the Inbox" {

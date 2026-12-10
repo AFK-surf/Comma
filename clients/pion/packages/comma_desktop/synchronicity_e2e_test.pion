@@ -1,0 +1,144 @@
+// Pure unit tests for the desktop Synchronicity thin control-plane client:
+// 1:1 Electron path contracts (`default-root.ts`, `control-client.ts`, `index.ts` parsers, safe paths).
+// Real loopback control-protocol + local filesystem CRUD E2E runs in `smoke_host.pion` (`synchronicity_local_drive_e2e`).
+
+test "synchronicity default roots, source path matching and control endpoints match Electron" {
+  let (root, legacy) = default_local_roots("/Users/lin", DesktopOs::MacOS)
+  debug_assert(root == "/Users/lin/Comma Drive", "macOS default root")
+  debug_assert(legacy == ["/Users/lin/Drive"], "macOS legacy root")
+
+  let stdout = "comma-drive   fs   /Users/lin/Comma Drive\nnotes  fs  /tmp/notes\napi-space  api\n"
+  debug_assert(published_source_path(stdout, "comma-drive") == Some("/Users/lin/Comma Drive"), "keeps spaces in path")
+  debug_assert(published_source_path(stdout, "notes") == Some("/tmp/notes"), "parses second space")
+  debug_assert(published_source_path(stdout, "api-space") == Some(""), "api source has empty path")
+  debug_assert(published_source_path(stdout, "missing") == None, "misses unpublished space")
+  debug_assert(parse_published_source(stdout, "comma-drive") == PublishedSource::Filesystem("/Users/lin/Comma Drive"), "classifies fs source")
+  debug_assert(parse_published_source(stdout, "api-space") == PublishedSource::NonFilesystem("api"), "classifies api source")
+  debug_assert(parse_published_source(stdout, "missing") == PublishedSource::Missing, "classifies missing source")
+
+  debug_assert(same_source_path("C:\\Users\\lin\\Comma Drive", "\\\\?\\C:\\Users\\lin\\Comma Drive", DesktopOs::Windows), "Windows verbatim prefix matches")
+  debug_assert(same_source_path("\\\\server\\share\\Comma Drive", "\\\\?\\UNC\\server\\share\\Comma Drive", DesktopOs::Windows), "Windows UNC verbatim matches")
+  debug_assert(!same_source_path("/Users/lin/Comma Drive", "/Users/lin/Drive", DesktopOs::MacOS), "distinct POSIX paths")
+
+  debug_assert(synch_control_endpoint("/tmp/Comma Node", DesktopOs::MacOS) == "unix:/tmp/Comma Node/control.sock", "macOS unix socket")
+  debug_assert(synch_control_endpoint("/tmp/Comma Node", DesktopOs::Linux) == "unix:/tmp/Comma Node/control.sock", "Linux unix socket")
+  let win_ep = synch_control_endpoint("C:\\Comma\\Node", DesktopOs::Windows)
+  debug_assert(win_ep.starts_with("unix:\\\\.\\pipe\\synchronicity-"), "Windows named pipe prefix")
+  debug_assert(win_ep.length() == "unix:\\\\.\\pipe\\synchronicity-".length() + 16, "Windows named pipe 16-hex hash")
+}
+
+test "synchronicity output parsers and safe path validation match Electron" {
+  let versions_txt = "docs/a.md\n    6019afd609cb9521   file               20  seq 1      key:7fme4gjwoh, key:other\n    (deleted)          deleted             0  seq 4      key:qmpmjtrw6w\n"
+  let vs = parse_synch_versions(versions_txt)
+  debug_assert(vs.length() == 2, "parsed two versions")
+  debug_assert(vs[0].root == "6019afd609cb9521" && vs[0].kind == "file" && vs[0].size == 20L && vs[0].seq == 1L && vs[0].attestors == ["key:7fme4gjwoh", "key:other"], "first version exact")
+  debug_assert(vs[1].root == "" && vs[1].kind == "tombstone" && vs[1].seq == 4L && vs[1].attestors == ["key:qmpmjtrw6w"], "tombstone version exact")
+
+  let pins_txt = "abc123  10 B  operator, source:comma-drive  comma-drive/docs/a.md\ndef456  20 B  source:comma-drive  comma-drive/docs/b.md\n"
+  debug_assert(parse_synch_pins(pins_txt) == ["comma-drive/docs/a.md"], "only operator pins counted")
+
+  let peers_txt = "peer1  key:one, key:two  connected\npeer2  (untrusted)  idle\n"
+  debug_assert(parse_synch_peer_origins(peers_txt) == ["key:one", "key:two"], "untrusted peers skipped")
+
+  let adopt_c = parse_synch_adopt_tree("would adopt 3 · current 5 · differing 1 · skipped 2")
+  debug_assert(adopt_c == SynchAdoptCounts::{ adopt: 3, current: 5, differing: 1, skipped: 2 }, "adopt counts")
+
+  let rep_c = parse_synch_replica_sync("checkout comma-drive  written 2 · current 1 · removed 0 · blocked 4")
+  debug_assert(rep_c == SynchReplicaCounts::{ written: 2, current: 1, removed: 0, blocked: 4 }, "replica counts")
+
+  let (orig, dom, wait) = parse_synch_id("origin: key:abc\nnamed by: team.example (zone)\n")
+  debug_assert(orig == "key:abc" && dom == "team.example" && wait == "", "id parsed")
+
+  debug_assert(safe_drive_rel_path(["docs"], "plan.md") == Some("docs/plan.md"), "safe rel path")
+  debug_assert(safe_drive_rel_path([".."], "plan.md") == None, "rejects parent traversal")
+  debug_assert(safe_drive_rel_path([], "a/b.md") == None, "rejects slash in filename")
+  debug_assert(SynchWorkerState::parse_file_id("synch:comma-drive:docs/a.md") == Some(("comma-drive", "docs/a.md")), "parses synch file id")
+  debug_assert(split_name_ext("report.pdf") == ("report", ".pdf"), "split_name_ext normal")
+  debug_assert(split_name_ext("archive.tar.gz") == ("archive.tar", ".gz"), "split_name_ext multi-dot")
+  debug_assert(split_name_ext(".env") == (".env", ""), "split_name_ext dotfile")
+  debug_assert(split_name_ext("README") == ("README", ""), "split_name_ext no ext")
+  debug_assert(parse_local_space_seq("local-42") == 42, "parse_local_space_seq")
+  debug_assert(parse_local_space_seq("comma-drive") == 0, "parse_local_space_seq non-local")
+
+  // Verbatim `synch v0.1.20` `render.rs:115-125` `ls --all` output (entry + K 4-space version lines)
+  let ls_txt =
+    "           6  file      notes.txt\n" +
+    "    aaaa1111           file                6  seq 1      key:mac-local\n" +
+    "        1024  file      docs/my report.md  \u{2442}2\n" +
+    "    bbbb2222           file             1024  seq 10     key:mac-local\n" +
+    "    cccc3333           file             1100  seq 12     key:studio-peer\n" +
+    "           0  dir       archive\n" +
+    "    dddd4444           dir                 0  seq 1      key:mac-local\n" +
+    "          16  symlink   link.txt\n" +
+    "    eeee5555           symlink            16  seq 1      key:mac-local\n" +
+    "           0  deleted   gone.md\n" +
+    "    (deleted)          deleted             0  seq 4      key:mac-local\n"
+  let ls_entries = parse_synch_ls_all(ls_txt)
+  debug_assert(ls_entries.length() == 5, "parse_synch_ls_all parses verbatim v0.1.20 rows")
+  debug_assert(ls_entries[0] == SynchLsEntry::{ kind: "file", size: 6L, versions: 1, rel_path: "notes.txt" }, "3-column plain file")
+  debug_assert(ls_entries[1] == SynchLsEntry::{ kind: "file", size: 1024L, versions: 2, rel_path: "docs/my report.md" }, "spaced path + conflict ⑂2 suffix")
+  debug_assert(ls_entries[2] == SynchLsEntry::{ kind: "dir", size: 0L, versions: 1, rel_path: "archive" }, "dir row")
+  debug_assert(ls_entries[3] == SynchLsEntry::{ kind: "symlink", size: 16L, versions: 1, rel_path: "link.txt" }, "symlink row")
+  debug_assert(ls_entries[4] == SynchLsEntry::{ kind: "deleted", size: 0L, versions: 1, rel_path: "gone.md" }, "deleted row")
+
+  // Bijection regression: single-version literal `"report.md  ⑂2"` vs `"report.md"` vs true 2-version `"conflict.md"`
+  // plus a true 2-version literal `"report.md  ⑂2"` (emits `"report.md  ⑂2  ⑂2"`).
+  let biject_ls =
+    "           4  file      report.md\n" +
+    "    1111aaaa           file                4  seq 1      key:mac-local\n" +
+    "           4  file      report.md  \u{2442}2\n" +
+    "    2222bbbb           file                4  seq 1      key:mac-local\n" +
+    "          40  file      conflict.md  \u{2442}2\n" +
+    "    3333cccc           file               40  seq 3      key:mac-local\n" +
+    "    4444dddd           file               44  seq 4      key:studio-peer\n"
+  let biject = parse_synch_ls_all(biject_ls)
+  debug_assert(biject.length() == 3, "bijection parses all 3 entries")
+  debug_assert(biject[0] == SynchLsEntry::{ kind: "file", size: 4L, versions: 1, rel_path: "report.md" }, "plain single-version report.md")
+  debug_assert(biject[1] == SynchLsEntry::{ kind: "file", size: 4L, versions: 1, rel_path: "report.md  \u{2442}2" }, "literal ⑂2 filename kept intact when K=1")
+  debug_assert(biject[2] == SynchLsEntry::{ kind: "file", size: 40L, versions: 2, rel_path: "conflict.md" }, "true 2-version conflict stripped once when K=2")
+  let bid0 = "synch:comma-drive:" + biject[0].rel_path
+  let bid1 = "synch:comma-drive:" + biject[1].rel_path
+  let bid2 = "synch:comma-drive:" + biject[2].rel_path
+  debug_assert(bid0 != bid1 && bid1 != bid2 && bid0 != bid2, "all 3 bijection Drive IDs distinct")
+  let biject_double =
+    "          40  file      report.md  \u{2442}2  \u{2442}2\n" +
+    "    3333cccc           file               40  seq 3      key:mac-local\n" +
+    "    4444dddd           file               44  seq 4      key:studio-peer\n"
+  let dbl_entries = parse_synch_ls_all(biject_double)
+  debug_assert(dbl_entries == [SynchLsEntry::{ kind: "file", size: 40L, versions: 2, rel_path: "report.md  \u{2442}2" }], "divergent literal ⑂2 filename strips only the single appended suffix")
+
+  // Single-origin view (`synch ls <origin>:<space>`) has `mark: None` and NEVER strips literal `  ⑂<N>`
+  let origin_ls = "           4  file      report.md  \u{2442}2\n"
+  let origin_entries = parse_synch_ls_origin(origin_ls)
+  debug_assert(origin_entries == [SynchLsEntry::{ kind: "file", size: 4L, versions: 1, rel_path: "report.md  \u{2442}2" }], "origin view never strips literal ⑂ suffix")
+
+  // Verbatim `synch v0.1.20` `render.rs:128-169` `status` output
+  let v0120_status = "comma-drive/docs/my report.md  2 versions  \u{2442}2\n    6019afd609cb9521   file             1024  seq 10     key:mac-local\n    9988aabbccddeeff   file             1100  seq 12     key:studio-peer\n"
+  let v0120_vers = parse_synch_versions(v0120_status)
+  debug_assert(v0120_vers.length() == 2, "v0.1.20 status parses 2 versions")
+  debug_assert(v0120_vers[0].size == 1024L && v0120_vers[0].seq == 10L && v0120_vers[0].attestors == ["key:mac-local"], "v0.1.20 version 0")
+  debug_assert(v0120_vers[1].size == 1100L && v0120_vers[1].seq == 12L && v0120_vers[1].attestors == ["key:studio-peer"], "v0.1.20 version 1")
+
+  // Leading-space filename preservation (`kind_start + 10`) & segment-level `..` check (`draft..final.md` allowed)
+  let edge_ls =
+    "           5  file       report.md\n" +
+    "    aaaa1111           file                5  seq 1      key:mac-local\n" +
+    "           5  file      report.md\n" +
+    "    bbbb2222           file                5  seq 1      key:mac-local\n" +
+    "           5  file      draft..final.md\n" +
+    "    cccc3333           file                5  seq 1      key:mac-local\n" +
+    "           5  file      ../escape.md\n" +
+    "    dddd4444           file                5  seq 1      key:mac-local\n"
+  let edge_entries = parse_synch_ls_all(edge_ls)
+  debug_assert(edge_entries.length() == 3, "preserves leading-space and double-dot filenames while rejecting .. segment")
+  debug_assert(edge_entries[0].rel_path == " report.md", "leading space preserved")
+  debug_assert(edge_entries[1].rel_path == "report.md", "plain filename distinct")
+  debug_assert(edge_entries[2].rel_path == "draft..final.md", "double-dot inside filename allowed")
+  let id0 = "synch:comma-drive:" + edge_entries[0].rel_path
+  let id1 = "synch:comma-drive:" + edge_entries[1].rel_path
+  let id2 = "synch:comma-drive:" + edge_entries[2].rel_path
+  debug_assert(id0 != id1 && id1 != id2 && id0 != id2, "all 3 Drive IDs distinct")
+  debug_assert(SynchWorkerState::parse_file_id(id0) == Some(("comma-drive", " report.md")), "round-trips leading-space ID")
+  debug_assert(SynchWorkerState::parse_file_id(id1) == Some(("comma-drive", "report.md")), "round-trips plain ID")
+  debug_assert(SynchWorkerState::parse_file_id(id2) == Some(("comma-drive", "draft..final.md")), "round-trips double-dot ID")
+}

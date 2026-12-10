@@ -89,8 +89,8 @@ defmodule CommaSSH.ModelTest do
       )
 
     assert lost.task_count == nil
-    assert_receive {:chat_ui, _, {:task_count, nil}}
-    refute_receive {:chat_close, _}
+    assert_received {:chat_ui, _, {:task_count, nil}}
+    refute_received {:chat_close, _}
 
     stream = SystemsRuntime.Proc.spawn(fn -> :ok end)
 
@@ -100,8 +100,8 @@ defmodule CommaSSH.ModelTest do
                ui: SystemsRuntime.Proc.self()
              })
 
-    assert_receive {:ui, {:task_count, nil}}
-    assert_receive {:ui, {:notice, _}}
+    assert_received {:ui, {:task_count, nil}}
+    assert_received {:ui, {:notice, _}}
   end
 
   test "input history restores drafts, preserves multiline movement and allows edited resubmission" do
@@ -208,7 +208,7 @@ defmodule CommaSSH.ModelTest do
     }
 
     {:ok, state} = CommaSSH.Channel.handle_msg(:check, state)
-    assert_receive {:"$gen_cast", :check}
+    assert_received {:"$gen_cast", :check}
     {:ok, state} = CommaSSH.Channel.handle_msg({:ui, {:notice, "Connection updated"}}, state)
 
     {:ok, state} =
@@ -218,7 +218,7 @@ defmodule CommaSSH.ModelTest do
       )
 
     assert state.model.editor.text == "hello"
-    refute_receive {:"$gen_cast", {:submit, _, _}}
+    refute_received {:"$gen_cast", {:submit, _, _}}
 
     {:ok, state} = CommaSSH.Channel.handle_msg(:done, state)
 
@@ -228,7 +228,7 @@ defmodule CommaSSH.ModelTest do
         state
       )
 
-    assert_receive {:"$gen_cast", {:submit, :chat, "hello"}}
+    assert_received {:"$gen_cast", {:submit, :chat, "hello"}}
     assert state.model.editor.text == ""
     Process.cancel_timer(state.pending)
   end

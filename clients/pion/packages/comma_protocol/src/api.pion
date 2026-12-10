@@ -8,8 +8,9 @@ import "url"
 pub let REQUEST_TIMEOUT_MS : Int64 = 30000L
 pub let AUTH_REQUEST_TIMEOUT_MS : Int64 = 5000L
 
-// `CLIENT_CAPABILITIES` (api.ts:36).
-pub let CLIENT_CAPABILITIES : String = "device-plugins,blender-plugin"
+// `CLIENT_CAPABILITIES` (api.ts:38): `plugin-oauth-code` is the code pasted back after a sign-in (`format: "oauth_code"`,
+// to install and to reconnect: plugins.pion, comma_app's oauth_code_dialog), which Google Colab needs to be listed.
+pub let CLIENT_CAPABILITIES : String = "device-plugins,blender-plugin,plugin-oauth-code"
 
 // `ClientIdentity` (host.ts:718).
 pub struct ClientIdentity {
@@ -198,6 +199,17 @@ pub fn messages_path(group : String, conversation : String, limit : Int, before 
   sb.to_string()
 }
 
+// `listMessages` with `view: "activity"` (chat/http.ts:407, conversationChannel.ts `readActivityHistory`): a page of a
+// Task's history before seq `before`, each message cut to what its Activity reads.
+pub fn activity_messages_path(group : String, conversation : String, limit : Int, before : Int64) -> String {
+  messages_path(group, conversation, limit, Some(before), None) + "&view=activity"
+}
+
+// `chat.messageContext` (chat/message-context.ts `readMessageContext`): the messages around one message.
+pub fn message_context_path(group : String, conversation : String, message : String) -> String {
+  conversation_path(group, conversation) + "/messages/" + enc(message) + "/context"
+}
+
 // `sendMessage` (chat/http.ts:466).
 pub fn send_message_path(group : String, conversation : String) -> String {
   conversation_path(group, conversation) + "/messages?message_limit=" + STREAM_MESSAGE_LIMIT.to_string()
@@ -234,9 +246,94 @@ pub fn station_tasks_path(group : String) -> String {
   "/v1/comma/groups/" + enc(group) + "/station-tasks"
 }
 
+// Personal meeting bot settings & join endpoints (`personal-meetings.ts:77,325`):
+// `PUT /v1/comma/groups/:group/personal-meetings/settings` and `POST /v1/comma/groups/:group/personal-meetings/join`.
+pub fn personal_meetings_settings_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/personal-meetings/settings"
+}
+
+pub fn personal_meetings_enable_body(revision : Int) -> json::Json {
+  jobj([("enabled", json::Json::Bool(true)), ("revision", json::Json::Int(revision.to_int64()))])
+}
+
+pub fn personal_meetings_join_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/personal-meetings/join"
+}
+
+pub fn personal_meetings_leave_path(group : String, meeting_id : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/personal-meetings/" + enc(meeting_id) + "/leave"
+}
+
+pub fn personal_meetings_join_body(meet_url : String, title : String) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("meet_url", jstr(meet_url))]
+  let clean_title = title.trim(" ").to_string()
+  if clean_title != "" {
+    pairs.push(("title", jstr(clean_title)))
+  }
+  jobj(pairs)
+}
+
 // `ensureGroupChat` (chat/http.ts:254): the workspace's assistant chat.
 pub fn assistant_chat_path(group : String) -> String {
   "/v1/comma/groups/" + enc(group) + "/assistant-chat"
+}
+
+fn iso_pad2(n : Int64) -> String {
+  let s = n.to_string()
+  if s.length() < 2 { "0" + s } else { s }
+}
+
+fn iso_pad4(n : Int64) -> String {
+  let s = n.to_string()
+  if s.length() == 1 { "000" + s }
+  else if s.length() == 2 { "00" + s }
+  else if s.length() == 3 { "0" + s }
+  else { s }
+}
+
+///|
+/// Formats Unix epoch milliseconds as an RFC3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`),
+/// accepted by Elixir's `DateTime.from_iso8601/1` (`conversations.ex:3223`).
+pub fn iso8601_utc(epoch_ms : Int64) -> String {
+  let secs = if epoch_ms >= 0L { epoch_ms / 1000L } else { 0L }
+  let z = secs / 86400L + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y0 = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = mp + (if mp < 10L { 3L } else { -9L })
+  let y = y0 + (if m <= 2L { 1L } else { 0L })
+  let rem = secs % 86400L
+  let hh = rem / 3600L
+  let mm = (rem % 3600L) / 60L
+  let ss = rem % 60L
+  iso_pad4(y) + "-" + iso_pad2(m) + "-" + iso_pad2(d) + "T" + iso_pad2(hh) + ":" + iso_pad2(mm) + ":" + iso_pad2(ss) + "Z"
+}
+
+// `ClientLocation` (location-sharing.ts:26-33): the device's coordinates attached to outgoing messages when the
+// target workspace has Share location enabled (`chat/http.ts:75-79, 593`).
+#derive(Eq, Debug)
+pub struct ClientLocation {
+  pub latitude : Double
+  pub longitude : Double
+  pub accuracy_m : Option[Double]
+  pub read_at : String
+}
+
+pub fn client_location_json(loc : ClientLocation) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [
+    ("latitude", json::Json::Float(loc.latitude)),
+    ("longitude", json::Json::Float(loc.longitude)),
+    ("read_at", jstr(loc.read_at)),
+  ]
+  match loc.accuracy_m {
+    Some(acc) => if acc >= 0.0 { pairs.push(("accuracy_m", json::Json::Float(acc))) }
+    None => ()
+  }
+  jobj(pairs)
 }
 
 // `sendMessage`'s body for a text message (chat/http.ts:466): `{message:{type,text}, client_request_id, ...}`.
@@ -246,6 +343,7 @@ pub fn send_text_body(
   reply_to_message_id : Option[String],
   client_timezone : Option[String],
   skills~ : Array[String] = [],
+  client_location~ : Option[ClientLocation] = None,
 ) -> json::Json {
   let pairs : Array[(String, json::Json)] = [
     ("message", jobj([("type", jstr("text")), ("text", jstr(text))])),
@@ -257,6 +355,10 @@ pub fn send_text_body(
   }
   match client_timezone {
     Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
+    None => ()
+  }
+  match client_location {
+    Some(loc) => if loc.read_at != "" { pairs.push(("client_location", client_location_json(loc))) }
     None => ()
   }
   // (the skills the words tag, each `{location}`, only where there are some: http.ts:595

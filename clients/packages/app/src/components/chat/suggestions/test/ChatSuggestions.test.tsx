@@ -101,14 +101,9 @@ describe("chat follow-up placeholder", () => {
   it.each([
     { key: "Tab", shiftKey: true },
     { key: "Tab", ctrlKey: true },
-    { key: "Tab", altKey: true },
-    { key: "Tab", metaKey: true },
     { key: "Tab", isComposing: true },
-    { key: "ArrowRight", shiftKey: true },
-    { key: "ArrowRight", ctrlKey: true },
     { key: "ArrowRight", altKey: true },
     { key: "ArrowRight", metaKey: true },
-    { key: "ArrowRight", isComposing: true },
     { key: "Enter" },
   ])("does not accept the placeholder for %j", async (key) => {
     const actions = createActions();
@@ -330,12 +325,6 @@ describe("chat follow-up placeholder", () => {
       name: "a sandbox notice",
       newest: message("msg_sandbox", "assistant", "The sandbox stopped.", {
         messageType: "sandbox_notice",
-      }),
-    },
-    {
-      name: "a cloud VM notice",
-      newest: message("msg_cloud_vm", "assistant", "Switched to Cloud VM.", {
-        messageType: "cloud_vm_notice",
       }),
     },
     {

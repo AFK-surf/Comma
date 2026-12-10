@@ -387,7 +387,7 @@ export function useComposerMentionSources({
         : shownModels?.catalog
           ? {
               items: shownModels.models
-                .filter((model) => model.serving.length > 0)
+                .filter((model) => model.serving.length > 0 && model.listed !== false)
                 .map((model) => ({
                   id: model.id,
                   name: model.name,

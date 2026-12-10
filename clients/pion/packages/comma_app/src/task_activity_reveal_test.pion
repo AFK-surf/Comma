@@ -1,0 +1,107 @@
+// A Task's Activity and its thread (TaskActivitySection.tsx `onRevealStep` / `onReadEarlier`, ConversationView.tsx
+// `revealActivityStep`, `readEarlierActivity`, useConversationThread.ts `revealMessageHandle`): a milestone pressed
+// brings a message the thread holds into view; one it does not hold is asked for with the messages around it
+// (`chat.messageContext`) and brought into view once the thread holds it; the Task's earlier history is read for the
+// Activity while the server has more, and the Activity says where that read stands.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn tar_milestone(m : comma_app_state::AppModel, title : String, message : String, earlier~ : String = "") -> Unit {
+  let row = comma_app_state::TaskActivityRow::{ request: "brief", text: "", at_ms: 1L, entries: [(title, 2L, message)] }
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), activity: [row], activity_earlier: earlier })
+}
+
+fn tar_count(fx : Array[comma_app_state::Effect], cmd : comma_app_state::MoreCmd) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(cmd) {
+      n += 1
+    }
+  }
+  n
+}
+
+fn tar_in_view(t : ui::Tester, words : String) -> Bool {
+  let bounds = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  match rect_of_words(t, words) {
+    Some(r) => r.1 + r.3 > bounds.1 && r.1 < bounds.1 + bounds.3
+    None => false
+  }
+}
+
+test "Task Activity: a milestone whose message the thread holds scrolls it into view" {
+  let m = cas_task_model("t-q4", cas_messages(70))
+  let (t, areas) = cas_tester(m, w=1200.0)
+  let sc = areas[areas.length() - 1]
+  tar_milestone(m, "Review milestone", "a-3")
+  let foot = sc.drawn_now()
+  t.click(view::Role::Button, label=msg("task_panel_toggle"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label="Review milestone")
+  t.run_for(700.0)
+  debug_assert(foot > sc.drawn_now() + 100.0 && tar_in_view(t, "Answer 3: the build passed."), "its message in view")
+  cas_done(t)
+}
+
+test "Task Activity: a milestone whose message the thread does not hold asks for the messages around it, then shows it" {
+  let m = cas_task_model("t-q4", cas_messages(70))
+  let fx = cas_effects(m)
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-q4", status: None, activity: None, older: true }])
+  let (t, _) = cas_tester(m, w=1200.0)
+  tar_milestone(m, "Earlier milestone", "previous-turn")
+  t.click(view::Role::Button, label=msg("task_panel_toggle"))
+  t.run_for(400.0)
+  fx.clear()
+  t.click(view::Role::Button, label="Earlier milestone")
+  t.run_for(700.0)
+  let asked = tar_count(fx, comma_app_state::MoreCmd::MessageContext("t-q4", "previous-turn"))
+  debug_assert(asked == 1, "the messages around it asked for once: \{fx.length()} effects")
+  // (the core's answer: the thread holds it now, before what it held)
+  let earlier = comma_app_state::Message::{ id: "previous-turn", from: "Worker", at_ms: comma_app_state::fixture_now_ms - 3600000L, parts: [comma_app_state::Part::Markdown("Earlier answer: the plan was drafted.")] }
+  let all = [earlier]
+  for x in cas_messages(70) {
+    all.push(x)
+  }
+  m.act(comma_app_state::AppAction::ChatLoaded("t-q4", all))
+  t.run_for(900.0)
+  debug_assert(tar_in_view(t, "Earlier answer: the plan was drafted."), "shown once the thread holds it")
+  cas_done(t)
+}
+
+test "Task Activity: its earlier history read while the server has more; reading said, and a stopped read read on when pressed" {
+  let m = cas_task_model("t-q4", cas_messages(4))
+  let fx = cas_effects(m)
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-q4", status: None, activity: None, older: true }])
+  let (t, _) = cas_tester(m, w=1200.0)
+  tar_milestone(m, "Drafted the plan", "a-1", earlier="reading")
+  t.click(view::Role::Button, label=msg("task_panel_toggle"))
+  t.run_for(400.0)
+  let reads = fn() { tar_count(fx, comma_app_state::MoreCmd::ReadTaskActivity("t-q4")) }
+  debug_assert(reads() >= 1, "read for the Activity while the server has more")
+  debug_assert(rect_of_words(t, msg("task_activity_reading_earlier")) is Some(_), "reading said")
+  debug_assert(t.query(view::Role::Button, label=msg("task_activity_read_earlier")) is None, "no press while reading")
+  tar_milestone(m, "Drafted the plan", "a-1", earlier="unread")
+  t.run_for(300.0)
+  let before = reads()
+  t.click(view::Role::Button, label=msg("task_activity_read_earlier"))
+  t.run_for(300.0)
+  debug_assert(reads() == before + 1, "pressed, it reads on")
+  tar_milestone(m, "Drafted the plan", "a-1")
+  t.run_for(300.0)
+  debug_assert(rect_of_words(t, msg("task_activity_reading_earlier")) is None && t.query(view::Role::Button, label=msg("task_activity_read_earlier")) is None, "read: no row for it")
+  cas_done(t)
+}
+
+test "Thread: messages read around one not held end where the held ones begin: a new group, after the words that later messages follow" {
+  let m = cas_task_model("t-q4", cas_messages(6))
+  let (t, _) = cas_tester(m, w=1200.0)
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("chat_reply_later_messages")), "no boundary, no words")
+  // (useReplyHistory.ts `historyBoundaryMessageId`: the first held message once a context prefix came before it)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::HistoryBoundaries(["u-0"]))))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("chat_reply_later_messages")), "the words over the boundary's row (DefaultTurns.tsx `.comma-chat-history-gap`)")
+  cas_done(t)
+}

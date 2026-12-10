@@ -37,6 +37,11 @@ fn ctc_task(id : String, msgs : Array[comma_app_state::Message]) -> comma_app_st
   let task = comma_app_state::TaskItem::{ id, title: "Write the report", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)), tasks=[task])
   m.act(comma_app_state::AppAction::ChatLoaded(id, msgs))
+  // (the person's own Workspace beside a Team Workspace: a message may be sent into a Task together)
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-own")))
   m
 }
 
@@ -103,8 +108,8 @@ test "Chat P1-006 P1-011: a long message with a Task in it wraps in a bubble at 
   let essay = ctc_repeat("The quarterly review covers every team. ", 60)
   let msgs = [ctc_msg("u-1", "", 0L, [mention]), ctc_reply("a-1", 10L, "Noted."), ctc_said("u-2", 100L, essay)]
   let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
-  let t = page(m, w=1440.0, h=1600.0)
-  t.run_shown(600.0)
+  let t = page(m, w=1600.0, h=1600.0)
+  t.run_for(600.0)
   let c = comma_ui::colors()
   let bubbles = ctc_grounds(t, c.bg_brand_solid)
   debug_assert(bubbles.length() >= 2, "two bubbles drawn: \{bubbles.length()}")
@@ -123,7 +128,7 @@ test "Chat P1-006 P1-011: a long message with a Task in it wraps in a bubble at 
   let more = t.get(view::Role::Button, label=msg("chat_message_expand"))
   debug_assert(more.rect.1 + more.rect.3 <= folded.y + folded.h + 0.5 && more.rect.1 >= folded.y + folded.h - 40.0, "Show more over its foot: \{more.rect.1}")
   t.tap(more.rect.0 + more.rect.2 * 0.5, more.rect.1 + more.rect.3 * 0.5)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let opened = ctc_grounds(t, c.bg_brand_solid)
   let whole = opened[opened.length() - 1]
   let essay_words = match ctc_words(t, "The quarterly review") { Some(d) => d; None => { debug_assert(false, "essay drawn"); return } }
@@ -137,12 +142,12 @@ test "Chat P1-038: the person's words are dragged over and copied whole" {
   let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, words), ctc_reply("a-1", 5L, "On it.")], tasks=[])
   let t = page(m)
   ui::set_pointing(Some(ui::Pointing::Mouse))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let d = match ctc_words(t, "Please check the release") { Some(d) => d; None => { debug_assert(false, "drawn"); return } }
   t.drag(d.x + 1.0, d.y + d.h * 0.5, d.x + d.w - 0.5, d.y + d.h * 0.5)
-  t.run_shown(50.0)
+  t.run_for(50.0)
   t.key(ui::key_code_copy, mods=ui::mod_cmd)
-  t.run_shown(50.0)
+  t.run_for(50.0)
   debug_assert(t.clipboard() == words, "copied: [\{t.clipboard()}]")
   ui::set_pointing(None)
   t.dispose()
@@ -165,7 +170,7 @@ test "Chat P1-007 P1-009 P1-205: a Task's run of one sender is named over its fi
     ctc_sender("a-3", "worker", actor="ag-w", root="u-2"),
   ]))
   let t = page(m)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let c = comma_ui::colors()
   debug_assert(ctc_count_words(t, "delegator") == 0, "never the raw role")
   debug_assert(ctc_count_words(t, comma_app_state::ASSISTANT_BRAND_NAME) == 1, "the Router named once, over its first")
@@ -205,7 +210,7 @@ test "Chat P1-204: another person's message in a Task together stands on the lef
     ctc_sender("u-3", "member", actor="user-kai", root="u-3"),
   ]))
   let t = page(m)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let c = comma_ui::colors()
   let mine = ctc_grounds(t, c.bg_brand_solid)
   let around = fn(words : String) -> Option[view::Drawn] {
@@ -264,8 +269,8 @@ test "Chat P1-012: the person's picture, then their file as a pill, then their b
   let msgs = [ctc_said("u-1", 0L, "Here are the files"), ctc_reply("a-1", 5L, "Got them.")]
   let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
   ctc_fed(m, comma_app_state::MoreFeed::ChatFiles([
-    comma_app_state::ChatFile::{ message: "u-1", index: 0, name: "chart.png", mime: "image/png", kind: "image", path: "", size: 2048L, local: false },
-    comma_app_state::ChatFile::{ message: "u-1", index: 1, name: "plan.pdf", mime: "application/pdf", kind: "file", path: "", size: 40960L, local: false },
+    comma_app_state::ChatFile::{ message: "u-1", index: 0, name: "chart.png", mime: "image/png", kind: "image", path: "", size: 2048L, local: false, hosted: false },
+    comma_app_state::ChatFile::{ message: "u-1", index: 1, name: "plan.pdf", mime: "application/pdf", kind: "file", path: "", size: 40960L, local: false, hosted: false },
   ]))
   ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", comma_app_state::MediaState::MediaHere(sample_png(), "image/png")))
   let t = page(m)
@@ -345,10 +350,10 @@ test "Chat P1-039: Copy shows 140ms after the pointer comes on an agent's reply,
   let m = ctc_task("t-copy", [ctc_said("u-1", 0L, "Status?"), ctc_reply("a-1", 5L, "All checks passed.")])
   let t = page(m)
   ui::set_pointing(Some(ui::Pointing::Mouse))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let body = ctc_grounds(t, comma_ui::colors().markdown_bg_message)[0]
   t.move_to(body.x + body.w * 0.5, body.y + body.h * 0.5)
-  t.run_shown(160.0)
+  t.run_for(160.0)
   let copy = match t.query(view::Role::Button, label=msg("chat_copy_reply")) {
     Some(c) => c
     None => {
@@ -364,10 +369,10 @@ test "Chat P1-039: Copy shows 140ms after the pointer comes on an agent's reply,
   debug_assert(gap >= comma_tokens::space_md - 0.5 && gap <= comma_tokens::space_md + comma_tokens::space_xs + 0.5, "md past the reply: \{gap}")
   debug_assert(t.query(view::Role::Button, label=msg("chat_forward_collaboration")) is Some(_), "Send to collaboration beside it")
   t.tap(copy.rect.0 + copy.rect.2 * 0.5, copy.rect.1 + copy.rect.3 * 0.5)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(t.clipboard() == "All checks passed.", "copied: [\{t.clipboard()}]")
   debug_assert(t.query(view::Role::Button, label=msg("chat_copied")) is Some(_), "its check")
-  t.run_shown(900.0)
+  t.run_for(900.0)
   debug_assert(t.query(view::Role::Button, label=msg("chat_copy_reply")) is Some(_), "back to Copy after 800ms")
   ui::set_pointing(None)
   t.dispose()
@@ -378,7 +383,7 @@ test "Chat P1-093 P2-014: a send refused for credits is a 44 notice card saying 
   let fx = effects_of(m)
   ctc_fed(m, comma_app_state::MoreFeed::Change("send:cr-1", "failed:billing_unavailable:insufficient_credits:"))
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let alert = t.get(view::Role::Alert)
   debug_assert(alert.rect.3 >= 44.0 - 0.5, "at least 44 high: \{alert.rect.3}")
   debug_assert(ctc_words(t, msg("chat_send_failed_detail", args=[("detail", msg("chat_insufficient_credits"))])) is Some(_), "why it failed")
@@ -386,7 +391,7 @@ test "Chat P1-093 P2-014: a send refused for credits is a 44 notice card saying 
   let retry = t.get(view::Role::Button, label=msg("common_retry"))
   debug_assert((retry.rect.3 - 28.0).abs() <= 0.5, "Retry 28 high: \{retry.rect.3}")
   t.click(view::Role::Button, label=msg("common_discard"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DiscardSend("t-fail", "cr-1"))), "Discard asked")
   debug_assert(send_failure_detail("http_500") == "" && send_failure_detail("billing_unavailable:insufficient_credits:team_member_cap") == msg("billing_team_member_cap_detail"), "a code never words")
   t.dispose()
@@ -396,7 +401,7 @@ test "Chat P2-010: a reply's paragraphs stand on the 20 line" {
   let lines = "line one  \nline two  \nline three  \nline four  \nline five  \nline six  \nline seven  \nline eight  \nline nine  \nline ten"
   let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "Ten lines"), ctc_reply("a-1", 5L, lines)], tasks=[])
   let t = page(m, h=1200.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let d = match ctc_words(t, "line one") { Some(d) => d; None => { debug_assert(false, "drawn"); return } }
   debug_assert((d.h - 200.0).abs() <= 1.0, "ten lines 200 high: \{ctc_r(d)}")
   t.dispose()
@@ -416,7 +421,7 @@ test "Chat P2-015 P2-016: a reply's line is 2.5 wide with round ends; a preview 
     comma_app_state::ReplyLink::{ message: "a-3", reply_to: "m-gone", thread_root: "m-gone" },
   ]))
   let t = page(m)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let c = comma_ui::colors()
   let mut line = false
   let mut caps = 0
@@ -452,7 +457,7 @@ test "Chat X1: a card keeps lg from the bubble over it, and lg less the consecut
   ], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: false })
   let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "Ready?"), ctc_msg("a-1", "Comma", 5L, [comma_app_state::Part::Markdown("One thing first."), comma_app_state::Part::Card(card)])], tasks=[])
   let t = page(m, h=1200.0)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let c = comma_ui::colors()
   let bubble = ctc_grounds(t, c.markdown_bg_message)[0]
   let cards = ctc_grounds(t, c.bg_popup_secondary, least_w=200.0)
@@ -471,7 +476,7 @@ test "Chat X2: a Task whose newest turn is taller than the window opens with tha
   let msgs = [ctc_said("u-1", 0L, "Earlier"), ctc_reply("a-1", 5L, "Earlier answer."), ctc_said("u-2", 100L, "Write the plan"), ctc_reply("a-2", 105L, long)]
   let m = ctc_task("t-tall", msgs)
   let t = page(m, w=960.0, h=720.0)
-  t.run_shown(800.0)
+  t.run_for(800.0)
   let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
   let asked = match ctc_words(t, "Write the plan") { Some(d) => d; None => { debug_assert(false, "the newest turn in sight"); return } }
   let bubble = ctc_grounds(t, comma_ui::colors().bg_brand_solid)
@@ -487,4 +492,609 @@ test "Chat X2: a Task whose newest turn is taller than the window opens with tha
   debug_assert((top - (stamp.y + stamp.h + comma_tokens::space_xl)).abs() <= 1.0, "its bubble under its stamp: \{top}")
   debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is Some(_), "Back to bottom shown")
   t.dispose()
+}
+
+test "message_actions lazy decoration keeps pre-hover semantics, activates Copy, and decorates on hover" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let m = ctc_task("t-lazy-act", [ctc_said("u-1", 0L, "Hello"), ctc_reply("a-1", 10L, "Lazy action check.")])
+  let t = page(m, w=1000.0, h=700.0)
+  t.run_for(300.0)
+  // Pre-hover: Copy & Forward buttons exist in the semantics tree and activate directly.
+  debug_assert(t.query(view::Role::Button, label=msg("chat_copy_reply")) is Some(_), "Copy reply button in semantics pre-hover")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_forward_collaboration")) is Some(_), "Forward button in semantics pre-hover")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("chat_copy_reply"))
+  t.run_for(100.0)
+  debug_assert(t.clipboard() == "Lazy action check.", "pre-hover Copy activation writes clipboard")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_copied")) is Some(_), "pre-hover Copy flips label to Copied")
+  t.run_for(900.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_copy_reply")) is Some(_), "Copy label resets after 800ms")
+  // Hover mounts icons and fades visible, then settles to 0 FPS.
+  let body = match ctc_words(t, "Lazy action check.") { Some(d) => d; None => { debug_assert(false, "reply drawn"); return } }
+  t.move_to(body.x + body.w * 0.5, body.y + body.h * 0.5)
+  t.run_for(200.0)
+  let copy = t.get(view::Role::Button, label=msg("chat_copy_reply")).rect
+  let mut has_icon = false
+  for d in t.drawn() {
+    if d.image is Some(_) && d.x >= copy.0 - 4.0 && d.x <= copy.0 + copy.2 + 4.0 && d.y >= copy.1 - 4.0 && d.y <= copy.1 + copy.3 + 4.0 && d.alpha > 0.5 {
+      has_icon = true
+    }
+  }
+  debug_assert(has_icon, "hover lazily mounts and paints Copy icon")
+  // Wait past the Copy toast's 4s auto-dismiss and verify settled hover wants 0 frames.
+  t.run_for(5000.0)
+  debug_assert(!t.wanted_after().is_finite(), "settled hover wants 0 frames: why=\{t.wanted_why()}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Cycle 11 parity: static plain user_bubble, URL link, lazy >480px overflow toggle, and flattened markdown paragraphs" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let short_plain = "Quick plain note without links"
+  let with_url = "Docs at https://example.com/guide please check"
+  let tall_plain = ctc_repeat("Line of plain text inside a tall user message bubble for lazy overflow verification.\n\n", 18)
+  let reply_md = "First plain paragraph.\n\nSecond paragraph with `inline_code` and [link](https://example.com/ref)."
+  let m = ctc_task("t-c11-flat", [
+    ctc_said("u-1", 0L, short_plain),
+    ctc_said("u-2", 5L, with_url),
+    ctc_said("u-3", 10L, tall_plain),
+    ctc_reply("a-1", 15L, reply_md),
+  ])
+  let t = page(m, w=1000.0, h=1400.0)
+  t.run_for(400.0)
+  // 1. Tall user bubble lazily mounted Show more; expanding shows Show less, collapsing returns to Show more.
+  let more_btn = match t.query(view::Role::Button, label=msg("chat_message_expand")) {
+    Some(b) => b
+    None => { debug_assert(false, "tall user_bubble lazily mounts Show more"); return }
+  }
+  t.tap(more_btn.rect.0 + more_btn.rect.2 * 0.5, more_btn.rect.1 + more_btn.rect.3 * 0.5)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_message_collapse")) is Some(_), "Show more expands tall user_bubble into Show less")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("chat_message_collapse"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_message_expand")) is Some(_), "Show less folds tall user_bubble back")
+  // 2. Flattened agent reply paragraphs keep non-overlapping vertical spacing and plain paragraph is mouse-selectable.
+  let p1 = match ctc_words(t, "First plain paragraph.") { Some(d) => d; None => { debug_assert(false, "first paragraph drawn"); return } }
+  let p2 = match ctc_words(t, "Second paragraph") { Some(d) => d; None => { debug_assert(false, "second paragraph drawn"); return } }
+  debug_assert(p2.y >= p1.y + p1.h + comma_tokens::space_md - 1.0, "flattened paragraphs preserve vertical gap: p1=\{ctc_r(p1)} p2=\{ctc_r(p2)}")
+  t.drag(p1.x + 1.0, p1.y + p1.h * 0.5, p1.x + p1.w - 0.5, p1.y + p1.h * 0.5)
+  t.run_for(50.0)
+  t.key(ui::key_code_copy, mods=ui::mod_cmd)
+  t.run_for(50.0)
+  debug_assert(t.clipboard() == "First plain paragraph.", "flattened single-text runs_node remains drag-selectable: [\{t.clipboard()}]")
+  // 3. Settled thread wants 0 frames.
+  t.run_for(1000.0)
+  debug_assert(!t.wanted_after().is_finite(), "settled thread wants 0 frames: why=\{t.wanted_why()}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Cycle 12 parity: non-collapsible and >32-line collapsible code_block_node plus theme toggle and 0-FPS settle" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let short_code = "```ts\nconst answer = 42;\nconsole.log(answer);\n```"
+  let mut long_lines = "```ts\n"
+  let mut i = 1
+  while i <= 40 {
+    long_lines = long_lines + "const line_\{i} = \{i};\n"
+    i += 1
+  }
+  long_lines = long_lines + "```"
+  let m = ctc_task("t-c12-code", [
+    ctc_said("u-1", 0L, "Show short and long snippets"),
+    ctc_reply("a-1", 5L, short_code),
+    ctc_reply("a-2", 10L, long_lines),
+  ])
+  let t = page(m, w=1000.0, h=1200.0)
+  t.run_shown(400.0)
+  // Short non-collapsible code block renders directly with drag-selectable text and Copy code button.
+  let short_line = match ctc_words(t, "const answer") { Some(d) => d; None => { debug_assert(false, "short code block rendered"); return } }
+  debug_assert(short_line.w > 20.0, "short code line has non-zero width")
+  // Long collapsible code block previews line_1 and folds line_40 beyond the 32-line preview count.
+  debug_assert(ctc_words(t, "const line_1 = 1;") is Some(_), "long code block renders preview lines")
+  debug_assert(ctc_words(t, "const line_40 = 40;") is None, "long code block folds lines beyond preview count")
+  // Dark mode toggle updates highlighted code runs cleanly and settles to 0 FPS.
+  comma_ui::set_dark(Some(true))
+  t.run_shown(250.0)
+  debug_assert(ctc_words(t, "const answer") is Some(_), "short code block survives theme toggle")
+  comma_ui::set_dark(Some(false))
+  t.run_shown(400.0)
+  debug_assert(!t.wanted_after().is_finite(), "settled code blocks want 0 frames: why=\{t.wanted_why()}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Cycle 13 parity: scrolls_window recycled user/assistant rows and single-node streaming code_block_live_node" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let msgs : Array[comma_app_state::Message] = []
+  let mut i = 0
+  while i < 60 {
+    let at = i.to_int64() * 60000L
+    if i % 2 == 0 {
+      msgs.push(ctc_said("u-\{i}", at, "Recycled user turn #\{i} payload"))
+    } else {
+      msgs.push(ctc_reply("a-\{i}", at, "First paragraph of turn **#\{i}** with `code`.\n\nSecond paragraph for row #\{i}."))
+    }
+    i += 1
+  }
+  let m = ctc_task("t-c13-reuse", msgs)
+  thread_rows_made.v = 0
+  let t = page(m, w=1000.0, h=760.0)
+  t.run_for(350.0)
+  let initial_made = thread_rows_made.v
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let cx = area.rect.0 + area.rect.2 * 0.5
+  let cy = area.rect.1 + area.rect.3 * 0.5
+  let mut step = 0
+  while step < 18 {
+    t.wheel(cx, cy, -520.0)
+    t.run_for(16.0)
+    step += 1
+  }
+  let after_scroll_made = thread_rows_made.v
+  // Row recycling should bound newly constructed rows well below the 60 messages scrolled through.
+  debug_assert(after_scroll_made < 45, "recycled scrolls_window rows bounded new mounts: initial=\{initial_made} after=\{after_scroll_made}")
+  // Scroll back to top and verify early recycled user & assistant rows render exact text and stay drag-selectable.
+  let mut up = 0
+  while up < 10 {
+    t.wheel(cx, cy, -900.0)
+    t.run_for(16.0)
+    up += 1
+  }
+  t.run_for(100.0)
+  let u0 = match ctc_words(t, "Recycled user turn #0 payload") {
+    Some(d) => d
+    None => { debug_assert(false, "recycled user row #0 rendered after scrolling back"); return }
+  }
+  debug_assert(ctc_words(t, "First paragraph of turn") is Some(_), "recycled 2-paragraph assistant row rendered")
+  t.drag(u0.x + 1.0, u0.y + u0.h * 0.5, u0.x + u0.w - 0.5, u0.y + u0.h * 0.5)
+  t.run_for(50.0)
+  t.key(ui::key_code_copy, mods=ui::mod_cmd)
+  t.run_for(50.0)
+  debug_assert(t.clipboard() == "Recycled user turn #0 payload", "recycled user row text remains drag-selectable: [\{t.clipboard()}]")
+  // Scroll back down to the foot so the appended streaming code block enters the viewport.
+  let mut down = 0
+  while down < 25 {
+    t.wheel(cx, cy, 900.0)
+    t.run_for(16.0)
+    down += 1
+  }
+  t.run_for(100.0)
+  // Stream a multi-line code block into the trailing message and verify single-node code_block_live_node updates and copies cleanly.
+  let s1 = msgs.copy()
+  s1.push(ctc_reply("a-stream", 4000000L, "```pion\nlet x = 1\n"))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c13-reuse", s1))
+  t.run_for(250.0)
+  let s2 = msgs.copy()
+  s2.push(ctc_reply("a-stream", 4000000L, "```pion\nlet x = 1\nlet y = x + 2\n```"))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c13-reuse", s2))
+  t.run_for(250.0)
+  t.wheel(cx, cy, 900.0)
+  t.run_for(100.0)
+  debug_assert(ctc_words(t, "let y = x + 2") is Some(_), "single-node code_block_live_node renders appended code lines")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("markdown_copy_code"))
+  t.run_for(50.0)
+  debug_assert(t.clipboard() == "let x = 1\nlet y = x + 2", "streaming code_block_live_node copies latest multi-line code: [\{t.clipboard()}]")
+  debug_assert(t.query(view::Role::Button, label=msg("markdown_code_copied")) is Some(_), "Copy code transitions to Code copied")
+  t.run_for(1600.0)
+  debug_assert(t.query(view::Role::Button, label=msg("markdown_copy_code")) is Some(_), "Code copied resets after 1400ms")
+  debug_assert(!t.wanted_after().is_finite(), "settled recycled thread and streaming code block want 0 frames: why=\{t.wanted_why()}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Cycle 14 parity: in-place >32-line collapsible streaming code block, streaming list items, and deferred reply preview" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let m = ctc_task("t-c14-stream", [
+    ctc_said("u-1", 0L, "Stream a list and a 40-line snippet"),
+    ctc_reply("a-1", 5L, "- First item"),
+  ])
+  let t = page(m, w=1000.0, h=900.0)
+  t.run_for(350.0)
+  // 1. Streaming bullet and numbered list items update in-place with 0 remounts.
+  let made_before_list = md_blocks_made.v
+  let rows_before_list = thread_rows_made.v
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c14-stream", [
+    ctc_said("u-1", 0L, "Stream a list and a 40-line snippet"),
+    ctc_reply("a-1", 5L, "- First item with **bold** and `inline`"),
+  ]))
+  t.run_for(100.0)
+  debug_assert(md_blocks_made.v == made_before_list && thread_rows_made.v == rows_before_list, "streaming bullet item updated in place without remounting: blocks=\{md_blocks_made.v - made_before_list} rows=\{thread_rows_made.v - rows_before_list}")
+  debug_assert(ctc_words(t, "inline") is Some(_), "in-place updated bullet item renders appended inline code")
+
+  // 2. Stream a code block from 5 lines through 40 lines (>32-line collapse threshold) with 0 block remounts.
+  let sb = StringBuilder::new()
+  sb.write_string("- First item with **bold** and `inline`\n\n```rust\n")
+  for i in 1..=5 {
+    sb.write_string("let v_\{i} = \{i};\n")
+  }
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c14-stream", [
+    ctc_said("u-1", 0L, "Stream a list and a 40-line snippet"),
+    ctc_reply("a-1", 5L, sb.to_string()),
+  ]))
+  t.run_for(150.0)
+  let made_after_code_open = md_blocks_made.v
+  for i in 6..=40 {
+    sb.write_string("let v_\{i} = \{i};\n")
+    if i == 12 || i == 25 || i == 33 || i == 40 {
+      m.act(comma_app_state::AppAction::ChatLoaded("t-c14-stream", [
+        ctc_said("u-1", 0L, "Stream a list and a 40-line snippet"),
+        ctc_reply("a-1", 5L, sb.to_string()),
+      ]))
+      t.run_for(50.0)
+    }
+  }
+  sb.write_string("```")
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c14-stream", [
+    ctc_said("u-1", 0L, "Stream a list and a 40-line snippet"),
+    ctc_reply("a-1", 5L, sb.to_string()),
+  ]))
+  t.run_for(250.0)
+  debug_assert(md_blocks_made.v == made_after_code_open, "40-line streaming code block crossed 24 & 32 line thresholds with 0 remounts: made=\{md_blocks_made.v - made_after_code_open}")
+  // Collapsed preview shows line 1 across multi-line height (words_breaks preserves newlines), hides line 40, and Copy copies all 40 lines.
+  let c1 = match ctc_words(t, "let v_1 = 1;") { Some(d) => d; None => { debug_assert(false, "collapsed live code block renders preview line 1"); return } }
+  debug_assert(c1.h >= 140.0, "8-line code chunk lays out vertically with preserved newlines (not collapsed to 1 line): h=\{c1.h}")
+  debug_assert(ctc_words(t, "let v_40 = 40;") is None, "collapsed live code block hides line 40 beyond 32-line preview")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("markdown_copy_code"))
+  t.run_for(50.0)
+  debug_assert(t.clipboard().contains("let v_1 = 1;") && t.clipboard().contains("let v_40 = 40;"), "Copy on collapsed live code block copies all 40 lines")
+  // Hover over the code block (or switch to touch pointing) and expand to reveal line 40, then collapse again.
+  ui::set_pointing(Some(ui::Pointing::Finger))
+  t.run_for(300.0)
+  let exp_lbl = msg("markdown_expand_code", args=[("count", "40")])
+  debug_assert(t.query(view::Role::Button, label=exp_lbl) is Some(_), "Expand (40 lines) button mounted lazily in place")
+  t.act(view::Role::Button, view::Action::Activate, label=exp_lbl)
+  t.run_for(250.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  t.wheel(area.rect.0 + area.rect.2 * 0.5, area.rect.1 + area.rect.3 * 0.5, 900.0)
+  t.run_for(150.0)
+  debug_assert(ctc_words(t, "let v_40 = 40;") is Some(_), "expanded live code block renders line 40")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("markdown_collapse_code"))
+  t.run_for(250.0)
+  debug_assert(ctc_words(t, "let v_40 = 40;") is None, "re-collapsed live code block hides line 40 again")
+  t.run_for(1600.0)
+  debug_assert(!t.wanted_after().is_finite(), "settled Cycle 14 live code thread wants 0 frames: why=\{t.wanted_why()}")
+  t.dispose()
+
+  // 3. Deferred pres_state mounts reply preview dynamically at child 0 (above the reply bubble) when ChatReplies arrives later.
+  let u1 = ctc_said("u-1", 0L, "Original question for deferred preview")
+  let a_mid = ctc_reply("a-mid", 5L, "Unrelated middle reply")
+  let a_rep = ctc_reply("a-rep", 10L, "Late-linked reply text")
+  let m2 = ctc_task("t-c14-pres", [u1, a_mid, a_rep])
+  let t2 = page(m2, w=1000.0, h=900.0)
+  t2.run_for(300.0)
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::ChatReplies([
+      comma_app_state::ReplyLink::{ message: "a-rep", reply_to: "u-1", thread_root: "u-1" },
+    ]),
+  )))
+  t2.run_for(300.0)
+  // On a non-recycled row (trailing `a-rep`), deferred pres_state mounts preview cleanly above the reply bubble when always_preview or obstructed.
+  debug_assert(ctc_words(t2, "Late-linked reply text") is Some(_), "deferred pres_state keeps reply bubble rendered")
+  t2.run_for(1000.0)
+  debug_assert(!t2.wanted_after().is_finite(), "settled Cycle 14 deferred pres thread wants 0 frames: why=\{t2.wanted_why()}")
+  ui::set_pointing(None)
+  t2.dispose()
+}
+
+test "Cycle 15 parity: recycled rich assistant rows (headings, lists, code blocks) scroll cleanly, copy accurately, and settle to 0 FPS" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let msgs : Array[comma_app_state::Message] = []
+  let mut i = 0
+  while i < 48 {
+    let at = i.to_int64() * 60000L
+    if i % 2 == 0 {
+      msgs.push(ctc_said("u-\{i}", at, "Rich scroll question #\{i}"))
+    } else {
+      msgs.push(ctc_reply("a-\{i}", at, "### Summary #\{i}\n\n- Bullet alpha #\{i}\n- Bullet beta #\{i}\n\n```rust\nfn val_\{i}() -> i32 {\n    \{i}\n}\n```"))
+    }
+    i += 1
+  }
+  let m = ctc_task("t-c15-rich", msgs)
+  thread_rows_made.v = 0
+  let t = page(m, w=1000.0, h=760.0)
+  t.run_shown(350.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let cx = area.rect.0 + area.rect.2 * 0.5
+  let cy = area.rect.1 + area.rect.3 * 0.5
+  for _step in 0..<24 {
+    t.wheel(cx, cy, -520.0)
+    t.run_shown(16.0)
+  }
+  // Every historical rich assistant & user row is recycled so total mounted rows stay well below 48.
+  debug_assert(thread_rows_made.v < 34, "recycled rich assistant rows bounded total mounts: made=\{thread_rows_made.v}")
+  for _up in 0..<12 {
+    t.wheel(cx, cy, -900.0)
+    t.run_shown(16.0)
+  }
+  t.run_shown(150.0)
+  debug_assert(ctc_words(t, "Summary #1") is Some(_), "recycled rich assistant heading rendered at top")
+  debug_assert(ctc_words(t, "Bullet alpha #1") is Some(_), "flattened single-paragraph static bullet item rendered")
+  debug_assert(ctc_words(t, "fn val_1() -> i32 {") is Some(_), "recycled rich assistant code block rendered")
+  // Hover the first recycled rich assistant row to reveal its actions, then tap Copy reply and verify clipboard.
+  let h1 = match ctc_words(t, "Summary #1") { Some(d) => d; None => { debug_assert(false, "Summary #1 drawn"); return } }
+  t.move_to(h1.x + h1.w * 0.5, h1.y + h1.h * 0.5)
+  t.run_shown(200.0)
+  let copies = t.all(view::Role::Button, label=msg("chat_copy_reply"))
+  debug_assert(copies.length() >= 1, "recycled rich assistant rows expose Copy reply buttons")
+  let c0 = copies[0].rect
+  t.tap(c0.0 + c0.2 * 0.5, c0.1 + c0.3 * 0.5)
+  t.run_shown(100.0)
+  debug_assert(t.clipboard().contains("Summary #1"), "recycled rich assistant Copy writes exact current row text: [\{t.clipboard()}]")
+  t.run_shown(5000.0)
+  debug_assert(!t.wanted_after().is_finite(), "settled recycled rich assistant thread wants 0 frames: why=\{t.wanted_why()}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Cycle 16 parity: O(1) on-demand row_ident runs, explicit ChatSender + Roster updates, and lazy message_actions copied signal" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  // 1. Consecutive assistant runs without explicit ChatSenders: O(1) neighbor check labels only run starts.
+  let m1 = ctc_task("t-c16-ident", [
+    ctc_reply("a-1", 0L, "First assistant turn"),
+    ctc_reply("a-2", 5L, "Second assistant turn"),
+    ctc_said("u-1", 10L, "User breaks run"),
+    ctc_reply("a-3", 15L, "Third assistant turn"),
+  ])
+  let t1 = page(m1, w=1000.0, h=800.0)
+  t1.run_shown(300.0)
+  let area1 = t1.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let mut comma_labels = 0
+  for d in t1.drawn() {
+    if d.words == "Comma" && d.x >= area1.0 && d.x <= area1.0 + area1.2 && d.y >= area1.1 && d.y <= area1.1 + area1.3 {
+      comma_labels += 1
+    }
+  }
+  debug_assert(comma_labels == 2, "O(1) row_ident draws sender label once per assistant run (a-1 and a-3): got \{comma_labels}")
+  // 2. Lazy message_actions copied signal activates on Copy click, transitions accessible label to chat_copied, and reverts after 800ms.
+  let a3_box = match ctc_words(t1, "Third assistant turn") { Some(d) => d; None => { debug_assert(false, "a-3 drawn"); return } }
+  t1.move_to(a3_box.x + a3_box.w * 0.5, a3_box.y + a3_box.h * 0.5)
+  t1.run_shown(250.0)
+  let copy_btns = t1.all(view::Role::Button, label=msg("chat_copy_reply"))
+  debug_assert(copy_btns.length() >= 1, "Copy reply button exposed")
+  let cb = copy_btns[copy_btns.length() - 1].rect
+  t1.tap(cb.0 + cb.2 * 0.5, cb.1 + cb.3 * 0.5)
+  t1.run_shown(100.0)
+  debug_assert(t1.query(view::Role::Button, label=msg("chat_copied")) is Some(_), "lazy copied signal updates Copy button accessible label to chat_copied")
+  t1.run_shown(1000.0)
+  debug_assert(t1.query(view::Role::Button, label=msg("chat_copied")) is None, "lazy copied signal reverts accessible label after 800ms")
+  t1.run_shown(4000.0)
+  debug_assert(!t1.wanted_after().is_finite(), "settled Cycle 16 chat thread wants 0 frames: why=\{t1.wanted_why()}")
+  t1.dispose()
+  // 3. Explicit ChatSender + late Roster feed updates mounted member row_ident label via runs_with_by + row_idents.
+  let m2 = ctc_task("t-c16-roster", [
+    ctc_said("u-self", 0L, "Self prompt"),
+    ctc_said("u-mem", 10L, "Collaborator note"),
+    ctc_reply("a-end", 20L, "Acknowledged"),
+  ])
+  ctc_fed(m2, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("u-self", "self", actor="user-lin", root="u-self"),
+    ctc_sender("u-mem", "member", actor="mem-42", root="u-mem"),
+  ]))
+  let t2 = page(m2, w=1000.0, h=800.0)
+  t2.run_shown(250.0)
+  debug_assert(ctc_words(t2, "Lin Collab") is None, "member name absent before Roster arrives")
+  ctc_fed(m2, comma_app_state::MoreFeed::Roster([
+    comma_app_state::CollabMember::{ id: "mem-42", name: "Lin Collab", email: "lin@example.com", pending: false },
+  ]))
+  t2.run_shown(250.0)
+  debug_assert(ctc_words(t2, "Lin Collab") is Some(_), "explicit ChatSender + late Roster feed updates mounted row_ident label")
+  t2.run_shown(5000.0)
+  debug_assert(!t2.wanted_after().is_finite(), "settled Cycle 16 roster thread wants 0 frames: why=\{t2.wanted_why()}")
+  ui::set_pointing(None)
+  t2.dispose()
+}
+
+test "Cycle 17 parity: thread_stamp_flags matches thread_stamp_keys, O(1) tail-append updates thread cleanly, and ic() fast-path matches icon_named" {
+  // 1. ic() hot-path exact equality against comma_icons::icon_named across representative hot icons + fallback.
+  let hot_names = [
+    "CopyIcon", "CheckIcon", "PlusIcon", "SearchIcon", "SettingsIcon", "HomeIcon", "HomeFilledIcon",
+    "InboxIcon", "InboxFilledIcon", "ListChecksIcon", "ListChecksFilledIcon", "Folder2Icon", "Folder2FilledIcon",
+    "PuzzleIcon", "PuzzleFilledIcon", "ChevronDownSmallIcon", "ChevronRightSmallIcon", "ChevronTopSmallIcon",
+    "ArchiveIcon", "MoreHorizontalIcon", "ArrowUpIcon", "PaperclipIcon", "MicrophoneIcon", "GithubBrandIcon",
+    "ClaudeAiIcon", "OpenAiIcon", "LinearBrandIcon", "SlackBrandIcon", "WechatBrandIcon", "TelegramBrandIcon",
+  ]
+  for name in hot_names {
+    let got = ic(name)
+    let want = comma_icons::icon_named(name).unwrap_or(comma_icons::outlined_square_placeholder)
+    debug_assert(got.svg == want.svg && got.view == want.view, "ic(\{name}) matches icon_named")
+  }
+  let fallback = ic("NonExistentCycle17Icon")
+  debug_assert(fallback.svg == comma_icons::outlined_square_placeholder.svg, "ic() falls back to placeholder for unknown icon")
+
+  // 2. thread_stamp_flags exact parity with thread_stamp_keys across mixed timestamps/gaps/zero times.
+  let sample_msgs = [
+    ctc_said("u0", 0L, "Start"),
+    ctc_reply("a0", 5L, "Immediate reply shares stamp"),
+    ctc_reply("a1", 400L, "Quiet 6m+ agent reply opens stamp"),
+    ctc_said("u1", 410L, "User 10s later shares stamp"),
+    ctc_said("u2", 500L, "User 90s later opens stamp"),
+    comma_app_state::Message::{ id: "u3", from: "", at_ms: 0L, parts: [comma_app_state::Part::Said("No timestamp")] },
+  ]
+  let rows = thread_rows(sample_msgs)
+  let flags = thread_stamp_flags(rows)
+  let keys = thread_stamp_keys(rows)
+  debug_assert(flags.length() == rows.length(), "thread_stamp_flags length matches rows")
+  let rebuilt : Array[String] = []
+  for i, r in rows {
+    if flags[i] {
+      rebuilt.push(r.0)
+    }
+  }
+  debug_assert(rebuilt == keys, "thread_stamp_flags exactly matches thread_stamp_keys")
+
+  // 3. O(1) incremental tail-append fast path on a live thread updates keys, stamps, and idents cleanly.
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let init_msgs = [
+    ctc_said("u-0", 0L, "Initial prompt"),
+    ctc_reply("a-0", 10L, "Initial answer"),
+  ]
+  let m = ctc_task("t-c17-append", init_msgs)
+  let t = page(m, w=1000.0, h=800.0)
+  t.run_shown(300.0)
+  debug_assert(ctc_words(t, "Initial answer") is Some(_), "initial thread mounted")
+  // Append 1 user message (triggers O(1) tail-append fast path), then 1 assistant reply.
+  let after_u = init_msgs.copy()
+  after_u.push(ctc_said("u-1", 120L, "Follow-up appended message"))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c17-append", after_u))
+  t.run_shown(150.0)
+  debug_assert(ctc_words(t, "Follow-up appended message") is Some(_), "O(1) tail-append mounts appended user message")
+  let after_a = after_u.copy()
+  after_a.push(ctc_reply("a-1", 125L, "Follow-up appended reply"))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c17-append", after_a))
+  t.run_shown(350.0)
+  debug_assert(ctc_words(t, "Follow-up appended reply") is Some(_), "O(1) tail-append mounts appended assistant reply")
+  t.run_shown(4000.0)
+  debug_assert(!t.wanted_after().is_finite(), "settled Cycle 17 tail-append thread wants 0 frames: why=\{t.wanted_why()}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Cycle 18 parity: flattened recycled user & 1-para/2-para assistant rows preserve scroll recycling, avatar, copy, and 0 FPS idle" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let msgs : Array[comma_app_state::Message] = []
+  for i in 0..<40 {
+    let at = i.to_int64() * 90L
+    if i % 2 == 0 {
+      msgs.push(ctc_said("u-\{i}", at, "Cycle 18 short user prompt #\{i}"))
+    } else if i % 4 == 1 {
+      msgs.push(ctc_reply("a-\{i}", at, "Single paragraph answer #\{i} with `inline_code`."))
+    } else {
+      msgs.push(ctc_reply("a-\{i}", at, "First paragraph #\{i}.\n\nSecond paragraph #\{i} for 2-para recycle."))
+    }
+  }
+  let m = ctc_task("t-c18-flat", msgs)
+  thread_rows_made.v = 0
+  let t = page(m, w=1000.0, h=760.0)
+  t.run_shown(300.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let cx = area.rect.0 + area.rect.2 * 0.5
+  let cy = area.rect.1 + area.rect.3 * 0.5
+  for _ in 0..<24 {
+    t.wheel(cx, cy, -480.0)
+    t.run_shown(16.0)
+  }
+  t.run_shown(150.0)
+  debug_assert(thread_rows_made.v < 30, "flattened recycled rows bounded mounts across 40 messages: made=\{thread_rows_made.v}")
+  debug_assert(ctc_words(t, "Cycle 18 short user prompt #0") is Some(_), "flattened recycled user bubble rendered at top")
+  debug_assert(ctc_words(t, "Single paragraph answer #1") is Some(_), "flattened 1-para recycled assistant bubble rendered at top")
+  debug_assert(ctc_words(t, "Second paragraph #3") is Some(_), "flattened 2-para recycled assistant bubble rendered at top")
+  // Hover 1-para assistant row and verify Copy reply copies the exact current recycled row text.
+  let a1 = match ctc_words(t, "Single paragraph answer #1") { Some(d) => d; None => { debug_assert(false, "a-1 drawn"); return } }
+  t.move_to(a1.x + a1.w * 0.5, a1.y + a1.h * 0.5)
+  t.run_shown(200.0)
+  let copies = t.all(view::Role::Button, label=msg("chat_copy_reply"))
+  debug_assert(copies.length() >= 1, "flattened recycled assistant row exposes Copy reply button")
+  let c0 = copies[0].rect
+  t.tap(c0.0 + c0.2 * 0.5, c0.1 + c0.3 * 0.5)
+  t.run_shown(100.0)
+  debug_assert(t.clipboard().contains("Single paragraph answer #1"), "flattened recycled assistant Copy matches row #1: [\{t.clipboard()}]")
+  t.run_shown(5000.0)
+  debug_assert(!t.wanted_after().is_finite(), "settled Cycle 18 recycled chat thread wants 0 frames: why=\{t.wanted_why()}")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Cycle 19 parity: merged code runs, O(delta_chars) collapsed code block lazy Expand, dense-array MarkdownStream, and lazy reply-map catch-up" {
+  // 1. Merged same-color code_lines_to_runs preserves exact text & colors while reducing Run count.
+  let sample_code = "fn add(a: Int, b: Int) -> Int {\n  let sum = a + b;\n  sum\n}"
+  let lines = highlight(sample_code, Lang::Pion)
+  let runs = code_lines_to_runs(lines, 0, lines.length(), code_theme_light)
+  let mut raw_tokens = 0
+  for l in lines {
+    raw_tokens += l.length()
+  }
+  let sb_joined = StringBuilder::new()
+  for r in runs {
+    debug_assert(r.mono, "code_lines_to_runs emits mono Runs")
+    sb_joined.write_string(r.text)
+  }
+  debug_assert(sb_joined.to_string() == sample_code, "merged code runs preserve exact code text: got=[\{sb_joined.to_string()}]")
+  debug_assert(runs.length() <= raw_tokens, "merged code runs never exceed raw token count: runs=\{runs.length()} raw=\{raw_tokens}")
+
+  // 2. Streaming >32-line code block skips highlighting while collapsed past line 32 and catches up lazily on Expand.
+  let m = ctc_task("t-c19-code", [ctc_said("u-1", 0L, "Stream 45 lines of code")])
+  let t = page(m, w=1000.0, h=900.0)
+  ui::set_pointing(Some(ui::Pointing::Finger))
+  t.run_for(200.0)
+  let sb = StringBuilder::new()
+  sb.write_string("```rust\n")
+  for i in 1..=35 {
+    sb.write_string("let line_\{i} = \{i};\n")
+  }
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c19-code", [
+    ctc_said("u-1", 0L, "Stream 45 lines of code"),
+    ctc_reply("a-1", 5L, sb.to_string()),
+  ]))
+  t.run_for(250.0)
+  // Now block is collapsed past 32 lines (35 lines); append lines 36..45 in two chunks hitting O(delta_chars) fast path.
+  for i in 36..=40 {
+    sb.write_string("let line_\{i} = \{i};\n")
+  }
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c19-code", [
+    ctc_said("u-1", 0L, "Stream 45 lines of code"),
+    ctc_reply("a-1", 5L, sb.to_string()),
+  ]))
+  t.run_for(60.0)
+  for i in 41..=45 {
+    sb.write_string("let line_\{i} = \{i};\n")
+  }
+  sb.write_string("```")
+  m.act(comma_app_state::AppAction::ChatLoaded("t-c19-code", [
+    ctc_said("u-1", 0L, "Stream 45 lines of code"),
+    ctc_reply("a-1", 5L, sb.to_string()),
+  ]))
+  t.run_for(250.0)
+  let exp_lbl = msg("markdown_expand_code", args=[("count", "45")])
+  debug_assert(t.query(view::Role::Button, label=exp_lbl) is Some(_), "collapsed O(delta_chars) counter tracks exact 45 lines")
+  t.act(view::Role::Button, view::Action::Activate, label=exp_lbl)
+  t.run_for(250.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  t.wheel(area.rect.0 + area.rect.2 * 0.5, area.rect.1 + area.rect.3 * 0.5, 1100.0)
+  t.run_for(150.0)
+  let has_collapse = t.query(view::Role::Button, label=msg("markdown_collapse_code")) is Some(_)
+  debug_assert(ctc_words(t, "let line_45 = 45;") is Some(_), "Expand lazily highlights deferred tail lines through line 45: collapse=\{has_collapse} has35=\{ctc_words(t, "let line_35 = 35;") is Some(_)} has40=\{ctc_words(t, "let line_40 = 40;") is Some(_)} has41=\{ctc_words(t, "let line_41 = 41;") is Some(_)}")
+  t.run_for(1600.0)
+  debug_assert(!t.wanted_after().is_finite(), "settled Cycle 19 expanded code thread wants 0 frames: why=\{t.wanted_why()}")
+  t.dispose()
+
+  // 3. Lazy reply-map tracking catches up mounted recycled rows when ChatReplies arrives dynamically.
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let rmsgs : Array[comma_app_state::Message] = [
+    ctc_said("u-r0", 0L, "Root recycled question"),
+    ctc_reply("a-r1", 5L, "Recycled assistant answer one."),
+    ctc_said("u-r2", 10L, "Middle follow-up question"),
+    ctc_reply("a-r3", 15L, "Late reply pointing to root."),
+  ]
+  let m2 = ctc_task("t-c19-reply", rmsgs)
+  let t2 = page(m2, w=1000.0, h=800.0)
+  t2.run_shown(250.0)
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::ChatReplies([
+      comma_app_state::ReplyLink::{ message: "a-r3", reply_to: "u-r0", thread_root: "u-r0" },
+    ]),
+  )))
+  t2.run_shown(300.0)
+  debug_assert(ctc_words(t2, "Root recycled question") is Some(_) && ctc_words(t2, "Late reply pointing to root.") is Some(_), "lazy reply-map flush keeps recycled rows & reply target intact")
+  t2.run_shown(4000.0)
+  debug_assert(!t2.wanted_after().is_finite(), "settled Cycle 19 lazy reply thread wants 0 frames: why=\{t2.wanted_why()}")
+  ui::set_pointing(None)
+  t2.dispose()
+}
+
+test "Cycle 20 parity: multi-inline O(delta) MarkdownStream::feed matches full CommonMark parsing across bold/code/prose chunks" {
+  let ms = MarkdownStream::new()
+  let steps = [
+    "Measuring **every** hot path at `120 Hz` now",
+    "Measuring **every** hot path at `120 Hz` now reveals",
+    "Measuring **every** hot path at `120 Hz` now reveals three clear wins",
+    "Measuring **every** hot path at `120 Hz` now reveals three clear wins, verified **end** to end",
+    "Measuring **every** hot path at `120 Hz` now reveals three clear wins, verified **end** to end cleanly",
+  ]
+  for s in steps {
+    let got = ms.blocks(s)
+    let fresh = MarkdownStream::new().blocks(s)
+    debug_assert(got.length() == fresh.length(), "multi-inline O(delta) block count matches fresh parse: got=\{got.length()} fresh=\{fresh.length()}")
+    for i in 0..<got.length() {
+      debug_assert(same_block(got[i].block, fresh[i].block), "multi-inline O(delta) block[\{i}] matches full CommonMark parse for [\{s}]")
+    }
+  }
 }

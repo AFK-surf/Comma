@@ -1056,6 +1056,7 @@ pub enum MeetingEvent {
   RecordDetected(Int64, String, String)
   // manual start recording entry (application menu / tray / settings)
   StartManual(Int64)
+  StartManualFor(Int64, String)
   MicDropped
   MicBack
   // stop at
@@ -1074,7 +1075,7 @@ pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
     (MeetingRecorder::Detected(_), MeetingEvent::MeetingGone) | (MeetingRecorder::Detected(_), MeetingEvent::DismissDetected) | (MeetingRecorder::Detected(_), MeetingEvent::DismissOffer(_)) => MeetingRecorder::NotRecording
     (MeetingRecorder::NotRecording, MeetingEvent::Record(at)) | (MeetingRecorder::Detected(_), MeetingEvent::Record(at)) | (MeetingRecorder::Saved(_), MeetingEvent::Record(at)) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::NotRecording, MeetingEvent::RecordDetected(at, _, _)) | (MeetingRecorder::Detected(_), MeetingEvent::RecordDetected(at, _, _)) | (MeetingRecorder::Saved(_), MeetingEvent::RecordDetected(at, _, _)) => MeetingRecorder::Recording(at, false)
-    (MeetingRecorder::NotRecording, MeetingEvent::StartManual(at)) | (MeetingRecorder::Detected(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::Saved(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::StartManual(at)) => MeetingRecorder::Recording(at, false)
+    (MeetingRecorder::NotRecording, MeetingEvent::StartManual(at)) | (MeetingRecorder::Detected(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::Saved(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::StartManual(at)) | (MeetingRecorder::NotRecording, MeetingEvent::StartManualFor(at, _)) | (MeetingRecorder::Detected(_), MeetingEvent::StartManualFor(at, _)) | (MeetingRecorder::Saved(_), MeetingEvent::StartManualFor(at, _)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::StartManualFor(at, _)) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::Recording(at, _), MeetingEvent::MicDropped) => MeetingRecorder::Recording(at, true)
     (MeetingRecorder::Recording(at, _), MeetingEvent::MicBack) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::Recording(at, _), MeetingEvent::StopRecording(end)) => MeetingRecorder::Uploading(if end > at { end - at } else { 0L })
@@ -1104,8 +1105,10 @@ pub enum AttachmentStatus {
   // waiting for its turn to upload
   Queued
   Uploading
-  // the path it uploaded to
+  // the path it uploaded to (remote workspace upload only — never a local host path)
   Uploaded(String)
+  // staged for local-file snapshot & opaque `lfi1_` ref registration (never interpolated into message text)
+  LocalStaged
   AttachFailed(String)
 }
 
@@ -1184,6 +1187,18 @@ pub fn Attachments::uploaded(self : Attachments, key : String, r : Result[String
 }
 
 ///|
+/// Marks `key` as staged for local-file snapshot registration (never carries a host path into message text).
+pub fn Attachments::mark_local_staged(self : Attachments, key : String) -> Attachments {
+  self.set(key, AttachmentStatus::LocalStaged)
+}
+
+///|
+/// Marks `key` as in-flight while local-file snapshotting/registration runs.
+pub fn Attachments::mark_uploading(self : Attachments, key : String) -> Attachments {
+  self.set(key, AttachmentStatus::Uploading)
+}
+
+///|
 /// A failed one sent again: whether it goes now.
 pub fn Attachments::retry(self : Attachments, key : String) -> (Attachments, Bool) {
   for it in self.items {
@@ -1208,11 +1223,11 @@ pub fn Attachments::remove(self : Attachments, key : String) -> Attachments {
 }
 
 ///|
-/// Whether the message may be sent: every attachment uploaded (none under way or failed).
+/// Whether the message may be sent: every attachment uploaded or locally staged (none under way or failed).
 pub fn Attachments::ready(self : Attachments) -> Bool {
   for it in self.items {
     match it.status {
-      AttachmentStatus::Uploaded(_) => ()
+      AttachmentStatus::Uploaded(_) | AttachmentStatus::LocalStaged => ()
       _ => return false
     }
   }

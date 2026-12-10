@@ -142,12 +142,14 @@ defmodule SalixWeb.E2EReportsTest do
   end
 
   defp seed_run(opts \\ []) do
+    today_date = DateTime.to_date(SystemsClock.utc_now())
+
     finished_date =
-      Date.utc_today()
+      today_date
       |> Date.add(Keyword.get(opts, :finished_offset_days, 0))
       |> Date.to_iso8601()
 
-    today = Date.utc_today() |> Date.to_iso8601()
+    today = Date.to_iso8601(today_date)
     status = Keyword.get(opts, :status, "failure")
     run_id = Keyword.get(opts, :run_id, "9001")
     attempt = "2"

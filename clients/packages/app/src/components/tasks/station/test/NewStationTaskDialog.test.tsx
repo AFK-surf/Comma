@@ -2526,8 +2526,9 @@ it("keeps New task preference separate from accepting a Task request", async () 
   );
 });
 
-it("offers a Team Workspace's Tasks only the cloud: none of the person's machines, which it does not read", async () => {
+it("offers a Team Workspace's Tasks both the cloud and connected machines and submits via Cloud computer when online stations have no local CLI profiles", async () => {
   const read: string[] = [];
+  const sent: [string, unknown][] = [];
   const core = createScriptedCore({
     onSubscribe: (topic) => read.push(String(topic.topic)),
     values: (topic) =>
@@ -2545,16 +2546,173 @@ it("offers a Team Workspace's Tasks only the cloud: none of the person's machine
               loading: false,
               stations: [station("st_studio", "Studio", "online")],
             }
-          : undefined,
+          : topic.topic === "models"
+            ? {
+                workspace: "w_team",
+                catalog: { sources: {}, models: [] },
+                presets: [],
+                profiles: [],
+                moreProfiles: false,
+                models: [],
+                cloudTaskModels: [
+                  { id: null, explicit: true },
+                  { id: "gpt-5.5", name: "GPT-5.5", vendor: "openai" },
+                ],
+                error: false,
+              }
+            : undefined,
+    calls: (name, params) => {
+      sent.push([name, params]);
+      if (name === "chat.startTask") {
+        return { conversationId: "task_team_1", groupId: "g_team" };
+      }
+      return {};
+    },
   });
   renderDialog(core, "w_team");
   await flush();
-  expect(read).not.toContain("stations");
-  expect(read).not.toContain("pluginStations");
+  expect(read).toContain("stations");
+  expect(read).toContain("pluginStations");
+  // Machine picker lists both Cloud computer and the online Studio, with Cloud computer selected by default.
   await user().click(screen.getByRole("button", { name: "Machine" }));
   await flush();
-  expect(screen.getByRole("menuitemradio", { name: "Cloud computer" })).toBeVisible();
-  expect(screen.queryByRole("menuitemradio", { name: /Studio/ })).toBeNull();
+  const cloudRadio = screen.getByRole("menuitemradio", { name: "Cloud computer" });
+  expect(cloudRadio).toBeVisible();
+  expect(cloudRadio).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("menuitemradio", { name: /Studio/ })).toBeVisible();
+  await user().keyboard("{Escape}");
+  await flush();
+  // Typing a prompt submits cleanly without needing any local CLI profile.
+  await user().type(screen.getByRole("textbox"), "Summarize local report");
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(sent.some(([name]) => name === "chat.startTask")).toBe(true);
+});
+
+it("runs a Team Workspace's Task on a member's computer in its cloud: the org's model, the computer as where it works", async () => {
+  const read: string[] = [];
+  const sent: [string, unknown][] = [];
+  const core = createScriptedCore({
+    onSubscribe: (topic) => read.push(String(topic.topic)),
+    values: (topic) =>
+      topic.topic === "workspaces"
+        ? {
+            status: "ready",
+            activeWorkspaceId: "w_team",
+            workspaces: [
+              { id: "w_team", groupId: "g_team", name: "Acme", kind: "team" },
+            ],
+          }
+        : topic.topic === "stations"
+          ? {
+              workspace: "w_team",
+              loading: false,
+              stations: [],
+              ownComputers: [
+                {
+                  id: "st_studio",
+                  name: "Studio",
+                  deviceId: "dev_studio",
+                  link: { state: "online" },
+                },
+              ],
+            }
+          : topic.topic === "models"
+            ? {
+                workspace: "w_team",
+                catalog: { sources: {}, models: [] },
+                presets: [],
+                profiles: [],
+                moreProfiles: false,
+                models: [],
+                cloudTaskModels: [{ id: null, explicit: true }],
+                error: false,
+              }
+            : undefined,
+    calls: (name, params) => {
+      sent.push([name, params]);
+      if (name === "chat.startTask")
+        return { conversationId: "task_team_2", groupId: "g_team" };
+      return {};
+    },
+  });
+  renderDialog(core, "w_team");
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await flush();
+  await user().click(screen.getByRole("menuitemradio", { name: /Studio/ }));
+  await flush();
+  await user().type(screen.getByRole("textbox"), "Open my report folder");
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  // No personal CLI profile is read or used: the Task is made in the cloud and works on the computer.
+  expect(sent.map(([name]) => name)).not.toContain("stations.profiles");
+  expect(sent.map(([name]) => name)).not.toContain("stations.newTask");
+  expect(sent.find(([name]) => name === "chat.startTask")?.[1]).toMatchObject({
+    workspaceId: "w_team",
+    model: null,
+    computer: { deviceId: "dev_studio" },
+    text: "Open my report folder",
+  });
+});
+
+it("runs a Team Workspace's Task on a connected computer that has no station, without installing one", async () => {
+  const sent: [string, unknown][] = [];
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "workspaces"
+        ? {
+            status: "ready",
+            activeWorkspaceId: "w_team",
+            workspaces: [
+              { id: "w_team", groupId: "g_team", name: "Acme", kind: "team" },
+            ],
+          }
+        : topic.topic === "stations"
+          ? { workspace: "w_team", loading: false, stations: [] }
+          : topic.topic === "devices"
+            ? {
+                devices: [
+                  {
+                    device_id: "dev_laptop",
+                    name: "Laptop",
+                    status: "connected",
+                    tasks_readiness: "device_needs_station",
+                  },
+                ],
+              }
+            : topic.topic === "models"
+              ? {
+                  workspace: "w_team",
+                  catalog: { sources: {}, models: [] },
+                  presets: [],
+                  profiles: [],
+                  moreProfiles: false,
+                  models: [],
+                  cloudTaskModels: [{ id: null, explicit: true }],
+                  error: false,
+                }
+              : undefined,
+    calls: (name, params) => {
+      sent.push([name, params]);
+      if (name === "chat.startTask")
+        return { conversationId: "task_team_3", groupId: "g_team" };
+      return {};
+    },
+  });
+  renderDialog(core, "w_team");
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await flush();
+  await user().click(screen.getByRole("menuitemradio", { name: /Laptop/ }));
+  await flush();
+  await user().type(screen.getByRole("textbox"), "Open my report folder");
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(sent.find(([name]) => name === "chat.startTask")?.[1]).toMatchObject({
+    workspaceId: "w_team",
+    computer: { deviceId: "dev_laptop" },
+  });
 });
 
 it("collapses multi-version cloud model families into submenus while keeping single-version models flat", async () => {

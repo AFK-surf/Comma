@@ -234,18 +234,18 @@ test "Wave 8A web: Public Task Share /s/<43-char-token> resolves, formats, and o
   debug_assert(format_web_hash(b) == Some("#/s/" + tok), "format_web_hash formats PublicShare")
 }
 
-test "auditR2Parity workspace-only Home link opens Router" {
+test "auditR2Parity workspace-only Home link lands on Home with embedded Router Chat" {
   let b = start_app("home", Some(false), false)
-  debug_assert(!b.model.router_open(), "fixture starts folded")
+  debug_assert(!b.model.router_open(), "Home has no floating Router")
   debug_assert(apply_web_location(b, "/", "#/?workspace=ws_demo"), "handled workspace-only link")
-  debug_assert(b.model.router_open(), "WORKSPACE_LINK_STAYED_FOLDED")
+  debug_assert(b.model.router_chat_shown() && !b.model.router_open(), "Home embeds Router Chat without floating window")
 }
 
 test "auditR2Parity plugin Try in Chat goes to Home" {
   let b = start_app("plugins", Some(false), false)
   debug_assert(route_name(b.model.route.get()) == "plugins", "fixture starts on plugins")
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat("demo text")))
-  debug_assert(b.model.router_open(), "Router opens")
+  debug_assert(b.model.router_chat_shown() && !b.model.router_open(), "Home embeds Router Chat")
   debug_assert(route_name(b.model.route.get()) == "home", "PLUGIN_STAYED_ON_PLUGINS")
 }
 
@@ -267,16 +267,16 @@ test "audit6877 switching view replaces explicit view without adding a history e
   debug_assert(hash == "#/tasks?view=list" && replaced.contains(hash), "PICKER_PUSHED_HISTORY=" + hash)
 }
 
-test "Tasks Board view link preserves explicit view=board for a fresh reader defaulting to Split" {
+test "Tasks List view link preserves explicit view=list for a fresh reader defaulting to Board" {
   let b = start_app("home", Some(false), false)
-  let mut hash = "#/tasks?view=list"
+  let mut hash = "#/tasks?view=board"
   let r = WebRouter::new(b, "/", hash)
   let put = fn(h : String, _replace : Bool) { hash = h }
   r.tick(b, "/", hash, put)
-  b.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::Board))
+  b.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::List))
   r.tick(b, "/", hash, put)
   let reader = start_app("home", Some(false), false)
-  debug_assert(reader.model.resolve_tasks_view(None) == comma_app_state::TasksView::Inbox, "reader defaults to Split")
+  debug_assert(reader.model.resolve_tasks_view(None) == comma_app_state::TasksView::Board, "reader defaults to Board")
   debug_assert(apply_web_location(reader, "/", hash), "copied link applied")
-  debug_assert(reader.model.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "COPIED_EXPLICIT_BOARD_LINK_LOST_VIEW=" + hash)
+  debug_assert(reader.model.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), "COPIED_EXPLICIT_LIST_LINK_LOST_VIEW=" + hash)
 }

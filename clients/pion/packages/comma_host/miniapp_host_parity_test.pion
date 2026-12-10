@@ -90,10 +90,10 @@ test "mini app P1-187: only files of the types the app accepts" {
   debug_assert(picked(files, "{\"accept\":[\"application/pdf\"]}").length() == 1, "by an exact type")
 }
 
-test "mini app P1-187: the host offers the frame what it runs, never a device it has no API for" {
-  debug_assert(host_runs("files.pick") && host_runs("clipboard.read"), "the picker and the clipboard read")
-  for c in ["camera", "location", "calendar.read", "microphone", "screen.wake", "fullscreen", "share", "haptics", "midi"] {
-    debug_assert(!host_runs(c), c + " is not offered: supports() says false, a call is refused unsupported")
+test "mini app P1-187: every host runs the picker, the clipboard read and its camera sheet; the rest only where given" {
+  debug_assert(host_runs("files.pick") && host_runs("clipboard.read") && host_runs("camera"), "the picker, the clipboard read and the camera sheet")
+  for c in ["microphone", "location", "calendar.read", "screen.wake", "fullscreen", "share", "haptics", "midi"] {
+    debug_assert(!host_runs(c), c + " is no host's own: MiniAppHost::runs offers it where the host runs it")
   }
 }
 

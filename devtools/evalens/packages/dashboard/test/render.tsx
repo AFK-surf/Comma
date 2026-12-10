@@ -1,4 +1,5 @@
 import {
+  act,
   render as renderWithTestingLibrary,
   type RenderOptions,
   type RenderResult,
@@ -16,4 +17,12 @@ export function render(
       <LocaleProvider>{children}</LocaleProvider>
     ),
   });
+}
+
+export async function settle(rounds = 4): Promise<void> {
+  for (let round = 0; round < rounds; round += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
 }

@@ -1,11 +1,8 @@
 import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { useBrowserSettingsCategory } from "./chat/useBrowserSettingsCategory";
-import {
-  setFloatingLayoutEnabled,
-  useFloatingLayoutEnabled,
-} from "./home/floatingLayoutPreference";
 import { useAirDropNameSetting } from "./useAirDropNameSetting";
 import { useProactiveSetting } from "./recommendations/useProactiveSetting";
+import { useProactivitySettingsCategory } from "./proactivity/useProactivitySettingsCategory";
 import {
   isSingleGrant,
   useSystemPermissions,
@@ -45,6 +42,7 @@ import {
   resolveQuickChatShortcut,
   type CommaClientSettings,
   type GlobalShortcut,
+  type ProactivityState,
   type QuickChatShortcut,
 } from "@comma/native-bridge";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -338,8 +336,8 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   const guest = auth.isGuest === true;
   // Every category reader below keys off this id, so a guest never loads the
   // account-wide categories it cannot open.
-  // A Team Workspace has none of the personal-machine and personal-billing pages: a link to one lands on its place in
-  // the Team group. Outside a Team Workspace, the Team group's pages fall back to General.
+  // A Team Workspace has none of the personal-billing, personal-model, voice, or public-share pages: a link to one
+  // lands on its place in the Team group. Outside a Team Workspace, the Team group's pages fall back to General.
   const unavailableSetting = unavailableWorkspaceSetting(
     selectedCategoryId,
     workspaceGrants
@@ -440,7 +438,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   const proactive = useProactiveSetting(
     activeCategoryId === "recommendations" && personalRecommendations
   );
-  const floatingLayoutEnabled = useFloatingLayoutEnabled();
   const locationSharing = useLocationSharing(activeCategoryId === "privacy" && !guest);
   // The account's profile as the core keeps it, read while Profile shows.
   const { value: profileShown } = useTopic(
@@ -602,6 +599,70 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   // Quick Chat starts with a double tap of ⌘ on macOS and of Ctrl on Windows,
   // unless the person chose another modifier or a global shortcut.
   const quickChatOnWindows = detectAppKeybindingPlatform() === "windows";
+  const proactivitySupported = electronRuntime && !quickChatOnWindows;
+  const [proactivityRuntime, setProactivityRuntime] = useState<
+    ProactivityState | undefined
+  >();
+  const [proactivitySaveFailed, setProactivitySaveFailed] = useState(false);
+  useEffect(() => {
+    if (!proactivitySupported || activeCategoryId !== "proactivity") return;
+    let active = true;
+    const bridge = getNativeBridge();
+    const unsubscribe = bridge.proactivity.state.subscribe((snapshot) => {
+      if (active) setProactivityRuntime(snapshot);
+    });
+    void bridge.proactivity.state
+      .get()
+      .then((snapshot) => {
+        if (active) setProactivityRuntime(snapshot);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [activeCategoryId, proactivitySupported]);
+  const proactivityCategory = useProactivitySettingsCategory({
+    value: clientSettings.settings.proactivity,
+    runtime: proactivityRuntime,
+    supported: proactivitySupported,
+    pending: clientSettingsPending,
+    ...(proactivitySaveFailed ? { failure: "save" as const } : {}),
+    onChange: async (next) => {
+      setProactivitySaveFailed(false);
+      try {
+        await clientSettings.update({ proactivity: next }, { throwOnError: true });
+      } catch {
+        setProactivitySaveFailed(true);
+      }
+    },
+    ...(proactivitySupported
+      ? {
+          onPickApp: () => getNativeBridge().proactivity.pickExcludedApp({}),
+          onSetPaused: (paused) =>
+            getNativeBridge()
+              .proactivity.setPaused({ paused })
+              .then(() => undefined),
+          onUnmuteApp: (bundleId) =>
+            getNativeBridge()
+              .proactivity.unmuteApp({ bundleId })
+              .then(() => undefined),
+          onRequestAccessibility: () => {
+            void getNativeBridge().proactivity.openAccessibilityPermission({});
+          },
+          onPreviewOnDesktop: (
+            variant,
+            anchorRect?: { x: number; y: number; width: number; height: number }
+          ) => {
+            void getNativeBridge().proactivity.previewFileCard({
+              variant,
+              allowAutoPaste: true,
+              ...(anchorRect ? { anchorRect } : {}),
+            });
+          },
+        }
+      : {}),
+  });
   const quickChatPlatform = quickChatOnWindows ? "windows" : "macos";
   const quickChatShortcut = resolveQuickChatShortcut(
     clientSettings.settings.quickChatShortcut,
@@ -1339,24 +1400,15 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                     description: m.settings_default_home_view_description(),
                     control: {
                       type: "dropdown",
-                      // When the floating layout flag is on, Notifications is a
-                      // popover beside the rail, not a page to start on: a saved
-                      // "inbox" shows as Home.
                       value:
-                        (!effectivePeopleEnabled &&
-                          clientSettings.settings.defaultHomeView === "people") ||
-                        (floatingLayoutEnabled &&
-                          clientSettings.settings.defaultHomeView === "inbox")
+                        !effectivePeopleEnabled &&
+                        clientSettings.settings.defaultHomeView === "people"
                           ? "home"
                           : clientSettings.settings.defaultHomeView,
                       placeholder: m.settings_default_home_view(),
                       disabled: clientSettingsPending,
                       items: commaDefaultHomeViewSchema.options
-                        .filter(
-                          (id) =>
-                            (!floatingLayoutEnabled || id !== "inbox") &&
-                            (effectivePeopleEnabled || id !== "people")
-                        )
+                        .filter((id) => effectivePeopleEnabled || id !== "people")
                         .map((id) => ({
                           id,
                           label: defaultHomeViewLabels[id],
@@ -2640,6 +2692,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
               },
             ],
           },
+          proactivityCategory,
           {
             id: "channels",
             icon: "channels" as const,
@@ -2802,23 +2855,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                         void clientSettings.update({
                           condensedWorkspaceSettingsVisible: event.target.checked,
                         }),
-                    },
-                  },
-                ],
-              },
-              {
-                id: "debug.floating-layout",
-                title: m.settings_debug_floating_layout_title(),
-                items: [
-                  {
-                    id: "debug.floating-layout.enabled",
-                    title: m.settings_debug_floating_layout(),
-                    description: m.settings_debug_floating_layout_description(),
-                    control: {
-                      type: "toggle",
-                      checked: floatingLayoutEnabled,
-                      onChange: (event) =>
-                        setFloatingLayoutEnabled(event.target.checked),
                     },
                   },
                 ],

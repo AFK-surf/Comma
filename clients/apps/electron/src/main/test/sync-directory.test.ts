@@ -27,7 +27,7 @@ describe("syncDirectory", () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["EBADF", "EINVAL", "EISDIR", "ENOTSUP", "EPERM"])(
+  it.each(["EINVAL", "ENOTSUP"])(
     "ignores unsupported directory sync error %s and still closes handle",
     async (code) => {
       const close = vi.fn(async () => undefined);

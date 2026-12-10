@@ -269,6 +269,12 @@ fn Core::forget_team_files(self : Core) -> Unit {
 
 fn Core::close_team(self : Core) -> Unit {
   self.team.epoch = self.team.epoch + 1
+  // (the answers of a System Files load under way are dropped with the old epoch: it waits on none of them and is said
+  // to have failed for the connection, so its page offers Try again and is never left loading)
+  if self.team.sys_waiting > 0 {
+    self.team.sys_waiting = 0
+    self.sys_fail("network")
+  }
   for k in self.team.changes.keys() {
     match self.team.changes.get(k) {
       Some(SendState::Sending) => self.team.changes.set(k, SendState::SendFailed("signed_out"))
@@ -882,6 +888,7 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
                 self.workspaces.push(created.0)
               }
               self.ws_meta.set(created.0.id, ("team", created.1.name, ""))
+              self.ws_roles.set(created.0.id, "owner")
               self.request_workspaces()
               self.select_workspace(created.0.id)
             }

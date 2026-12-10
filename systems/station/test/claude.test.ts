@@ -60,7 +60,7 @@ function options(extra: Partial<OpenOptions> & { machine?: boolean } = {}): Open
     cwd: data,
     instructions: "be brief",
     mcpToken: "tok",
-    mcpUrl: "http://127.0.0.1:4750/mcp",
+    mcpUrl: "https://station.example.test/mcp",
     route: `route${i}`,
     dump,
     ...rest,
@@ -267,7 +267,7 @@ describe("the Claude Code driver", { concurrency: true }, () => {
   });
 
   test("a machine profile runs on the machine's token, and is not prompted once it is about to run out", async () => {
-    let expiresAt = Date.now() + 3600_000;
+    let expiresAt = 4_102_444_800_000;
     const d = driver(async () => ({ token: "machine-token", expiresAt }));
     const o = options({ machine: true });
     const { events, push, until } = listen();
@@ -278,7 +278,7 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, "machine-token");
     if (process.platform === "darwin") assert.doesNotMatch(env.PATH.split(":")[0], /comma-station-no-keychain/);
     await session.dispose();
-    expiresAt = Date.now() + 60_000;
+    expiresAt = 1;
     const soon = await d.open(options({ machine: true }), () => {});
     await assert.rejects(soon.prompt("say:hi"), /token runs out/);
     await soon.dispose();

@@ -1,0 +1,52 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "hostapi"
+import "signals"
+
+test "Cycle 15 parity: TrayMenuHost skips redundant set_frame on cold & unchanged warm reopen, repositions on moved anchor, and toggles open_sig" {
+  let opens : Array[String] = []
+  let frames : Array[(Double, Double, Double, Double)] = []
+  let vis : Array[Bool] = []
+  let mut alive = false
+  let ports = TrayPanelPorts::{
+    open: fn(spec : String) { opens.push(spec); alive = true; 42 },
+    set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) { frames.push((x, y, w, h)) },
+    set_visible: fn(_wid : Int, on : Bool) { vis.push(on) },
+    focus_no_activate: fn(_wid : Int) { () },
+    close: fn(_wid : Int) { alive = false },
+    is_open: fn(_wid : Int) { alive },
+  }
+  let host = TrayMenuHost::new(ports~)
+  let m = comma_app_state::AppModel::new()
+  let ev1 = hostapi::TrayActivate::{
+    kind: "click",
+    x: 1200.0,
+    y: 0.0,
+    w: 24.0,
+    h: 24.0,
+    work_x: 0.0,
+    work_y: 25.0,
+    work_w: 1440.0,
+    work_h: 875.0,
+    scale: 2.0,
+  }
+  let no_dispatch = fn(_cmd : comma_core::CoreCmd) { () }
+  // 1. Cold open creates the panel directly at `(x, y, w, h)` -> zero redundant `set_frame` calls, `open_sig` becomes true.
+  debug_assert(host.on_activate(ev1, 1000L, m, comma_app::tray_menu_extras_default, no_dispatch), "cold open succeeds")
+  debug_assert(opens.length() == 1 && frames.length() == 0, "cold open skips redundant set_frame: opens=\{opens.length()} frames=\{frames.length()}")
+  debug_assert(signals::untracked(fn() { host.open_sig.get() }) == true, "open_sig true when open")
+  // 2. Hide sets `open_sig` back to false.
+  host.hide(2000L)
+  debug_assert(signals::untracked(fn() { host.open_sig.get() }) == false, "open_sig false after hide")
+  // 3. Warm reopen at identical anchor & height reuses warm panel with ZERO redundant `set_frame` calls.
+  debug_assert(host.on_activate(ev1, 3000L, m, comma_app::tray_menu_extras_default, no_dispatch), "warm reopen succeeds")
+  debug_assert(opens.length() == 1 && frames.length() == 0, "unchanged warm reopen skips redundant set_frame: frames=\{frames.length()}")
+  debug_assert(signals::untracked(fn() { host.open_sig.get() }) == true, "open_sig true on warm reopen")
+  // 4. Hide and reopen at a moved anchor -> calls `set_frame` once to reposition.
+  host.hide(4000L)
+  let ev2 = hostapi::TrayActivate::{ ..ev1, x: 900.0 }
+  debug_assert(host.on_activate(ev2, 5000L, m, comma_app::tray_menu_extras_default, no_dispatch), "moved-anchor reopen succeeds")
+  debug_assert(opens.length() == 1 && frames.length() == 1, "moved-anchor reopen calls set_frame once: frames=\{frames.length()}")
+  debug_assert(vis.length() == 5, "visibility toggled cleanly: \{vis.length()}")
+}

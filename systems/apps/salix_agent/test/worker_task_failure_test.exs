@@ -10,6 +10,7 @@ defmodule SalixAgent.WorkerTaskFailureTest do
   """
 
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
 
   alias SalixAgent.{Fleet, Server}
   alias SalixAgent.LLM.Mock
@@ -20,6 +21,8 @@ defmodule SalixAgent.WorkerTaskFailureTest do
   @group_id "grp1_0000000000000000977"
   @encoded_source "groupconv:#{@task}:#{@source_message_id}:par1_0000000000000000977"
   @owner_key {__MODULE__, :owner}
+  # The model request time limit in the lost-call tests (600 s in production).
+  @llm_limit_ms 60_000
 
   # The scripted model, recording each request's messages.
   defmodule RecordingLLM do
@@ -38,11 +41,11 @@ defmodule SalixAgent.WorkerTaskFailureTest do
 
     @impl true
     def complete_stream(messages, tools, on_delta, opts) do
-      record(messages)
+      record(messages, on_delta)
       Mock.complete_stream(messages, tools, on_delta, opts)
     end
 
-    defp record(messages) do
+    defp record(messages, on_delta \\ nil) do
       SystemsRuntime.Proc.send(
         SystemsRuntime.PersistentTerm.get({SalixAgent.WorkerTaskFailureTest, :owner}),
         {:llm, messages}
@@ -51,10 +54,17 @@ defmodule SalixAgent.WorkerTaskFailureTest do
       case SystemsRuntime.PersistentTerm.get({SalixAgent.WorkerTaskFailureTest, :lost}, nil) do
         # The model accepts the request and never answers.
         :silent -> SystemsClock.sleep(3_600_000)
+        # The model starts its answer and is still writing it at the limit.
+        :writes -> keep_writing(on_delta)
         # The job that makes the request dies.
         :dies -> SystemsRuntime.Proc.exit(self(), :kill)
         nil -> :ok
       end
+    end
+
+    defp keep_writing(on_delta) do
+      on_delta.("Part of a long answer. ")
+      SystemsClock.sleep(3_600_000)
     end
   end
 
@@ -387,22 +397,46 @@ defmodule SalixAgent.WorkerTaskFailureTest do
   end
 
   # A model call that the request time limit kills has no round that reports
-  # a model failure. With a model that accepted each request and never
-  # answered, such a Worker stopped without a message to its Task.
+  # a model failure. Each such call takes the whole limit, and the Worker
+  # stops after the third and reports to its Task.
   test "a Worker whose model never answers reports to its Task", %{agent: agent} do
     SystemsRuntime.PersistentTerm.put({__MODULE__, :lost}, :silent)
-    SystemsRuntime.put_env(:salix_agent, :dependency_job_timeout_ms, %{llm: 1})
+    SystemsRuntime.put_env(:salix_agent, :dependency_job_timeout_ms, %{llm: @llm_limit_ms})
     count_interruptions()
+    started = SystemsClock.monotonic_time(:millisecond)
 
     deliver_task_message(agent)
-    run(agent)
 
-    assert [{"internal", "internal.send_message", %{"params" => params}}] = im_calls(agent)
-    assert params["conversation_id"] == @task
-    assert [%{"type" => "text", "text" => text}] = params["content"]
-    assert text =~ "I stopped without a result: the model service could not continue this request"
-    assert text =~ "(the model did not answer in time)"
+    report = await_final_report(agent)
+
+    assert (SystemsClock.monotonic_time(:millisecond) - started) in (3 * @llm_limit_ms)..(3 *
+                                                                                            @llm_limit_ms +
+                                                                                            30_000)
+
+    assert report =~
+             "I stopped without a result: the model service could not continue this request"
+
+    assert report =~ "(the model did not answer in time)"
     assert_received {:interrupted, %{kind: :worker, reason: :model_failed}}
+  end
+
+  # GLM at its highest reasoning effort wrote one answer for more than ten
+  # minutes (#eval, 2026-11-16). The time limit ended it while it was still
+  # streaming, and the report said the model did not answer.
+  test "a Worker whose model is still producing output at the time limit reports that",
+       %{agent: agent} do
+    SystemsRuntime.PersistentTerm.put({__MODULE__, :lost}, :writes)
+    SystemsRuntime.put_env(:salix_agent, :dependency_job_timeout_ms, %{llm: @llm_limit_ms})
+
+    deliver_task_message(agent)
+
+    report = await_final_report(agent)
+
+    assert report =~
+             "(the model was still producing output (its answer or reasoning) " <>
+               "when the time limit for one request ended it)"
+
+    refute report =~ "did not answer in time"
   end
 
   # A call whose job died is lost for a cause of the runtime's own. The Task
@@ -709,6 +743,36 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     if rounds > 0 and SalixAgent.InternalSession.derived_state(session) in [:queued, :active],
       do: run(agent, rounds - 1),
       else: :ok
+  end
+
+  # The text of the next message the Worker sends its Task.
+  defp await_task_message(agent) do
+    SystemsClock.settle(until: fn -> task_message(agent) end, within: @llm_limit_ms + 60_000)
+  end
+
+  defp task_message(agent) do
+    SystemsRuntime.Proc.receive do
+      {:im_provider_call, ^agent, "internal", "internal.send_message", %{"params" => params}} ->
+        assert params["conversation_id"] == @task
+        assert [%{"type" => "text", "text" => text}] = params["content"]
+        text
+    after
+      0 -> nil
+    end
+  end
+
+  # The text of the Worker's one message to its Task, sent after its third lost
+  # call. After each lost call the recovery sweep starts the idle agent again
+  # and wakes it; nothing is sent to the Task before the last.
+  defp await_final_report(agent) do
+    for _lost_call <- 1..2 do
+      SystemsClock.run_for(@llm_limit_ms + 10_000)
+      assert task_message(agent) == nil
+      {:ok, _pid} = Fleet.ensure_started(agent)
+      :ok = Server.wake(agent)
+    end
+
+    await_task_message(agent)
   end
 
   defp llm_requests do

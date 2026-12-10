@@ -53,63 +53,74 @@ defmodule Comma.Workers.TeamWorkspaceSuspension do
       %Workspace{kind: "team"} = workspace ->
         suspended_at = parse_suspended_at(args["suspended_at"], workspace.updated_at)
 
-        # Always apply the monotonic station revocation for this suspension event's
-        # persisted `suspended_at` cutoff, even if the workspace was already
-        # reactivated at a newer binding_version: pre-suspension credentials MUST
-        # be revoked, while post-reactivation credentials (`iat > suspended_at`)
-        # remain valid and `GREATEST` ensures watermarks never regress.
-        :ok = revoke_group_stations(workspace, user_id, suspended_at)
+        # Always apply monotonic station AND connector revocations for this
+        # suspension event's `suspended_at` / `binding_version` cutoff, even if
+        # the workspace was already reactivated at a newer binding_version:
+        # pre-suspension credentials MUST be revoked, while post-reactivation
+        # credentials (`iat > suspended_at`, `binding_version > binding_version`)
+        # remain valid and watermarks never regress.
+        station_revocation = revoke_group_stations(workspace, user_id, suspended_at)
+        connector_revocation = revoke_group_connectors(workspace, binding_version)
+        vmm_revocation = revoke_group_agent_vmm_registrations(workspace, binding_version)
 
-        if workspace.status == "suspended" and workspace.binding_version <= binding_version do
-          # Hold the per-workspace lifecycle advisory lock across the re-check,
-          # Salix scope teardown, and Drive key revocation so concurrent reactivation
-          # at a higher binding_version is strictly serialized against teardown.
-          # The teardown calls L4ES a few times per Group (the Workspace's and
-          # each Collaborative Task Group it hosts), each call bounded, so the
-          # lock's transaction has no overall timeout.
-          case TeamWorkspaces.with_workspace_lifecycle_lock(
-                 workspace_id,
-                 fn ->
-                   case Repo.get(Workspace, workspace_id) do
-                     %Workspace{kind: "team", status: "suspended", binding_version: current_v} =
-                         locked_ws
-                     when current_v <= binding_version ->
-                       payload = %{
-                         "id" => locked_ws.id,
-                         "salix_tenant_id" => locked_ws.salix_tenant_id,
-                         "default_group_id" => locked_ws.salix_group_id,
-                         "binding_id" => binding_id,
-                         "binding_version" => binding_version
-                       }
+        teardown_result =
+          if workspace.status == "suspended" and workspace.binding_version <= binding_version do
+            # Hold the per-workspace lifecycle advisory lock across the re-check,
+            # Salix scope teardown, and Drive key revocation so concurrent reactivation
+            # at a higher binding_version is strictly serialized against teardown.
+            # The teardown calls L4ES a few times per Group (the Workspace's and
+            # each Collaborative Task Group it hosts), each call bounded, so the
+            # lock's transaction has no overall timeout.
+            case TeamWorkspaces.with_workspace_lifecycle_lock(
+                   workspace_id,
+                   fn ->
+                     case Repo.get(Workspace, workspace_id) do
+                       %Workspace{kind: "team", status: "suspended", binding_version: current_v} =
+                           locked_ws
+                       when current_v <= binding_version ->
+                         payload = %{
+                           "id" => locked_ws.id,
+                           "salix_tenant_id" => locked_ws.salix_tenant_id,
+                           "default_group_id" => locked_ws.salix_group_id,
+                           "binding_id" => binding_id,
+                           "binding_version" => binding_version,
+                           "skip_connector_revocation" => true
+                         }
 
-                       # The Drive key is revoked whatever the Salix teardown answered;
-                       # the first error is retried.
-                       case suspend_salix_scope(payload) do
-                         {:skip, :reactivated} = skip ->
-                           skip
+                         # The Drive key is revoked whatever the Salix teardown answered;
+                         # the first error is retried.
+                         case suspend_salix_scope(payload) do
+                           {:skip, :reactivated} = skip ->
+                             skip
 
-                         salix ->
-                           case {salix, revoke_drive_key(locked_ws, payload)} do
-                             {:ok, drive} -> drive
-                             {error, _drive} -> error
-                           end
-                       end
+                           salix ->
+                             case {salix, revoke_drive_key(locked_ws, payload)} do
+                               {:ok, drive} -> drive
+                               {error, _drive} -> error
+                             end
+                         end
 
-                     _reactivated_or_deleted ->
-                       {:skip, :reactivated}
-                   end
-                 end,
-                 timeout: :infinity
-               ) do
-            {:ok, :ok} -> :ok
-            {:ok, {:skip, :reactivated}} -> :ok
-            {:ok, {:error, reason}} -> {:error, reason}
-            {:error, reason} -> {:error, reason}
+                       _reactivated_or_deleted ->
+                         {:skip, :reactivated}
+                     end
+                   end,
+                   timeout: :infinity
+                 ) do
+              {:ok, :ok} -> :ok
+              {:ok, {:skip, :reactivated}} -> :ok
+              {:ok, {:error, reason}} -> {:error, reason}
+              {:error, reason} -> {:error, reason}
+            end
+          else
+            # Workspace was deleted or reactivated at a newer binding_version: skip IM/VM/Drive teardown.
+            :ok
           end
-        else
-          # Workspace was deleted or reactivated at a newer binding_version: skip IM/VM/Drive teardown.
-          :ok
-        end
+
+        Enum.find(
+          [teardown_result, station_revocation, connector_revocation, vmm_revocation],
+          :ok,
+          &(&1 != :ok)
+        )
 
       _other ->
         :ok
@@ -134,6 +145,7 @@ defmodule Comma.Workers.TeamWorkspaceSuspension do
        when is_binary(tenant_id) and is_binary(group_id) and is_binary(user_id) do
     opts = if(is_integer(suspended_at), do: [revoked_before: suspended_at], else: [])
     _ = Comma.Stations.Revocations.revoke_group_member(tenant_id, group_id, user_id, opts)
+    _ = SalixStore.Stations.Events.group_authority_changed(group_id)
     :ok
   end
 
@@ -145,6 +157,37 @@ defmodule Comma.Workers.TeamWorkspaceSuspension do
   end
 
   defp revoke_group_stations(_workspace, _user_id, _suspended_at), do: :ok
+
+  defp revoke_group_connectors(%Workspace{salix_group_id: group_id}, binding_version)
+       when is_binary(group_id) and group_id != "" do
+    opts = if(is_integer(binding_version), do: [max_binding_version: binding_version], else: [])
+
+    case Salix.revoke_group_device_credentials(group_id, opts) do
+      :ok -> :ok
+      {:error, :salix_client_not_configured} -> :ok
+      {:error, :not_implemented} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp revoke_group_connectors(_workspace, _binding_version), do: :ok
+
+  defp revoke_group_agent_vmm_registrations(
+         %Workspace{salix_tenant_id: tenant_id, salix_group_id: group_id},
+         binding_version
+       )
+       when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    opts = if(is_integer(binding_version), do: [max_binding_version: binding_version], else: [])
+
+    case Salix.revoke_group_agent_vmm_registrations(tenant_id, group_id, opts) do
+      :ok -> :ok
+      {:error, :salix_client_not_configured} -> :ok
+      {:error, :not_implemented} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp revoke_group_agent_vmm_registrations(_workspace, _binding_version), do: :ok
 
   defp parse_suspended_at(unix, _fallback) when is_integer(unix), do: unix
 

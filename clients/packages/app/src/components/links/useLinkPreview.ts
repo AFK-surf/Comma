@@ -13,6 +13,34 @@ const OUTLOOK_LINK_SHAPE =
   /^https:\/\/(?:outlook\.office(?:365)?\.com|outlook\.live\.com)\//;
 const GMAIL_LINK_SHAPE = /^https:\/\/mail\.google\.com\//;
 
+const SYSTEM_FILE_LINK_SHAPE =
+  /^comma:system-file\/((?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+)$/;
+
+export type SystemFileLink = {
+  path: string;
+  name: string;
+  driveFileId: string;
+};
+
+export function parseSystemFileLink(href: string): SystemFileLink | null {
+  const trimmed = href.trim();
+  if (trimmed.length > 256) return null;
+  const match = SYSTEM_FILE_LINK_SHAPE.exec(trimmed);
+  const path = match?.[1];
+  if (!path) return null;
+  const segments = path.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) {
+    return null;
+  }
+  const name = segments[segments.length - 1];
+  if (!name) return null;
+  return {
+    path,
+    name,
+    driveFileId: `system:${path}`,
+  };
+}
+
 export function isStillfailChatLink(href: string) {
   return STILLFAIL_CHAT_LINK_SHAPE.test(href.trim());
 }

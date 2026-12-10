@@ -36,12 +36,18 @@ const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 
 describe("a screen's frames", () => {
   it("come whole however the stream cuts them", () => {
-    const bytes = [
+    const parts = [
       encodeScreenJson(ScreenKind.state, { control: true }),
       encodeScreenVideo(true, 2 ** 40, new Uint8Array(70_000).fill(7)),
       encodeScreenFrame(ScreenKind.keyframe),
       encodeScreenAck(2 ** 40),
-    ].reduce((all, next) => new Uint8Array([...all, ...next]), new Uint8Array(0));
+    ];
+    const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let offset = 0;
+    for (const part of parts) {
+      bytes.set(part, offset);
+      offset += part.length;
+    }
     for (const cut of [1, 3, 5, 6, 4096, 65_536, bytes.length]) {
       const reader = new ScreenFrameReader(1 << 20);
       const frames = [];
@@ -171,15 +177,17 @@ describe("a screen's clipboard and sound", () => {
       type: "text",
       text: "复制的",
     });
-    expect(
-      parseClip(new Uint8Array([0, 2, ...new Uint8Array(CLIP_PNG_MAX)]))
-    ).not.toBeNull();
-    expect(
-      parseClip(new Uint8Array([0, 2, ...new Uint8Array(CLIP_PNG_MAX + 1)]))
-    ).toBeNull();
-    expect(
-      parseClip(new Uint8Array([1, 1, ...new Uint8Array(CLIP_TEXT_MAX + 1).fill(0x61)]))
-    ).toBeNull();
+    const pngAtLimit = new Uint8Array(2 + CLIP_PNG_MAX);
+    pngAtLimit[1] = 2;
+    expect(parseClip(pngAtLimit)).not.toBeNull();
+    const pngOverLimit = new Uint8Array(2 + CLIP_PNG_MAX + 1);
+    pngOverLimit[1] = 2;
+    expect(parseClip(pngOverLimit)).toBeNull();
+    const textOverLimit = new Uint8Array(2 + CLIP_TEXT_MAX + 1);
+    textOverLimit[0] = 1;
+    textOverLimit[1] = 1;
+    textOverLimit.fill(0x61, 2);
+    expect(parseClip(textOverLimit)).toBeNull();
     expect(parseClip(new Uint8Array([1, 9, 0x78]))).toBeNull();
     expect(parseClip(new Uint8Array([1, 1]))).toBeNull();
     expect(clipFits({ type: "text", text: "" })).toBe(false);

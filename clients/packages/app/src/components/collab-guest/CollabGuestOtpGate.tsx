@@ -67,8 +67,8 @@ export function CollabGuestStatusScreen({
 }
 
 /**
- * The invite's sign-in: the app's own login (the email, then its six-digit code), naming who invited the guest to
- * which Task, with the name they will go by asked once beside the email.
+ * The invite's sign-in: shows the masked invited email read-only with an optional display name so one click sends
+ * the six-digit code to the invited address, then verifies it on the app's own code step.
  */
 export function CollabGuestOtpGate({
   client,
@@ -83,8 +83,8 @@ export function CollabGuestOtpGate({
 }) {
   const messages = useCommaMessages();
   const [step, setStep] = useState<"email" | "code">("email");
-  const [email, setEmail] = useState("");
   const [displayName, setDisplayName] = useState("");
+  const invitedEmailHint = invite.email_hint.trim() || "***";
   const [code, setCode] = useState("");
   const [challengeId, setChallengeId] = useState<string | null>(null);
   const [resendSeconds, setResendSeconds] = useState(0);
@@ -122,12 +122,12 @@ export function CollabGuestOtpGate({
     return messages.collab_guest_otp_error_generic();
   };
 
-  const requestOtp = async (address: string) => {
+  const requestOtp = async () => {
     if (submitting) return;
     setSubmitting(true);
     setErrorText(null);
     try {
-      const challenge = await client.requestOtp(address.trim() || undefined);
+      const challenge = await client.requestOtp(undefined);
       setChallengeId(challenge.challenge_id);
       setResendSeconds(Math.max(0, Math.round(challenge.resend_after_seconds)));
       setCode("");
@@ -166,7 +166,7 @@ export function CollabGuestOtpGate({
       googleAction: messages.auth_sign_in_google(),
       appleAction: messages.auth_sign_in_apple(),
       label: messages.collab_guest_otp_email_label(),
-      placeholder: invite.email_hint || messages.collab_guest_otp_email_placeholder(),
+      placeholder: messages.collab_guest_otp_email_placeholder(),
       continueAction: submitting
         ? messages.collab_guest_otp_sending()
         : messages.collab_guest_otp_send_code(),
@@ -191,7 +191,7 @@ export function CollabGuestOtpGate({
           <Login
             continueDisabled={submitting}
             copy={copy}
-            email={email}
+            fixedEmail={invitedEmailHint}
             {...(errorText ? { errorMessage: errorText } : {})}
             fields={
               <InputField
@@ -206,11 +206,7 @@ export function CollabGuestOtpGate({
               />
             }
             mode="email"
-            onContinueWithEmail={(address) => void requestOtp(address)}
-            onEmailChange={(next) => {
-              setEmail(next);
-              setErrorText(null);
-            }}
+            onContinueWithEmail={() => void requestOtp()}
             secondaryAction={{
               label: messages.collab_guest_use_full_comma(),
               onPress: () => window.location.assign(FULL_COMMA_HREF),
@@ -221,7 +217,7 @@ export function CollabGuestOtpGate({
             code={code}
             copy={copy}
             disabled={submitting}
-            email={email.trim() || invite.email_hint}
+            email={invitedEmailHint}
             {...(errorText ? { errorMessage: errorText } : {})}
             mode="verification"
             onCodeChange={(next) => {
@@ -229,11 +225,7 @@ export function CollabGuestOtpGate({
               if (errorText) setErrorText(null);
             }}
             onCodeComplete={(next) => void verifyOtp(next)}
-            onResend={() => void requestOtp(email)}
-            onUseDifferentEmail={() => {
-              setStep("email");
-              setErrorText(null);
-            }}
+            onResend={() => void requestOtp()}
             resendSeconds={resendSeconds}
           />
         )}

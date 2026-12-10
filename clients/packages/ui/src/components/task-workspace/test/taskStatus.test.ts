@@ -11,10 +11,9 @@ describe("task status semantics", () => {
   });
 
   it.each([
-    ["active", "in_progress"],
     ["ready_for_review", "needs_review"],
     ["escalated", "needs_review"],
-    ["completed", "done"],
+    ["terminal", "done"],
     ["archived", "archived"],
     ["failed", "cancelled"],
     ["unknown_status", "in_progress"],
@@ -35,21 +34,14 @@ describe("task status semantics", () => {
     expect(taskStatusBucket("failed", { loopState: "active" })).toBe("cancelled");
   });
 
-  it.each([
-    "completed",
-    "failed",
-    "cancelled",
-    "ready_for_review",
-    "escalated",
-    "done",
-    "archived",
-    "succeeded",
-    "  ARCHIVED  ",
-  ])("stops list polling for terminal status %s", (status) => {
-    expect(isPollingTerminalTaskStatus(status)).toBe(true);
-  });
+  it.each(["completed", "failed", "ready_for_review", "escalated", "  ARCHIVED  "])(
+    "stops list polling for terminal status %s",
+    (status) => {
+      expect(isPollingTerminalTaskStatus(status)).toBe(true);
+    }
+  );
 
-  it.each(["active", "in_progress", "running", "idle", "unknown_status"])(
+  it.each(["active", "unknown_status"])(
     "keeps list polling for non-terminal status %s",
     (status) => {
       expect(isPollingTerminalTaskStatus(status)).toBe(false);

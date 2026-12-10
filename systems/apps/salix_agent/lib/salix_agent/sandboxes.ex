@@ -49,7 +49,30 @@ defmodule SalixAgent.Sandboxes do
   """
   @spec cloud_vm_retired?(String.t() | map() | nil) :: boolean()
   def cloud_vm_retired?(group),
-    do: deployment_retired?() or group_retired?(group)
+    do: deployment_retired?() or group_retired?(group) or team_group_retired?(group)
+
+  @doc """
+  Like `cloud_vm_retired?/1`, but returns `{:error, :unavailable}` if neither
+  deployment nor persisted Group state marks the Cloud VM retired and the
+  fallback Team Workspace lookup fails.
+  """
+  @spec cloud_vm_retired_status(String.t() | map() | nil) ::
+          {:ok, boolean()} | {:error, :unavailable}
+  def cloud_vm_retired_status(group) do
+    if deployment_retired?() or group_retired?(group) do
+      {:ok, true}
+    else
+      case group_id_of(group) do
+        group_id when is_binary(group_id) -> SalixAgent.TeamWorkspace.team_group_status(group_id)
+        nil -> {:ok, false}
+      end
+    end
+  end
+
+  defp group_id_of(%{"group_id" => group_id}) when is_binary(group_id), do: group_id
+  defp group_id_of(%{"id" => group_id}) when is_binary(group_id), do: group_id
+  defp group_id_of(group_id) when is_binary(group_id), do: group_id
+  defp group_id_of(_other), do: nil
 
   defp deployment_retired?, do: SystemsRuntime.get_env(:salix_agent, :cloud_vm_retired) == true
 
@@ -61,6 +84,17 @@ defmodule SalixAgent.Sandboxes do
   end
 
   defp group_retired?(_none), do: false
+
+  defp team_group_retired?(%{"group_id" => group_id}),
+    do: SalixAgent.TeamWorkspace.team_group?(group_id)
+
+  defp team_group_retired?(%{"id" => group_id}),
+    do: SalixAgent.TeamWorkspace.team_group?(group_id)
+
+  defp team_group_retired?(group_id) when is_binary(group_id),
+    do: SalixAgent.TeamWorkspace.team_group?(group_id)
+
+  defp team_group_retired?(_none), do: false
 
   @doc """
   Whether the Group's own VM (`dev-cloudvm-<group>`) is a retired Cloud VM:

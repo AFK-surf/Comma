@@ -447,3 +447,27 @@ test "filmstrip geometry: fitted to the stage on one strip, the window the union
   let (l, w, top, h, tx) = filmstrip_window(fits, 1, 500.0)
   debug_assert(l == 375.0 && w == 250.0 && top == 0.0 && h == 500.0 && tx == 375.0 - 800.0, "the window on the tall one")
 }
+
+// React: chat-messages.css `.comma-chat-inline-video` over `.chat-panel-video` (an agent's video in its message, Cue
+// c05_task2_detail): its ratio within 3:4 … 21:9, at most `container-sm` wide and `container-xs` tall, no narrower than
+// the controls' least, no wider than its column; MessageInlineVideo.tsx gives it Download.
+test "inline video: a 480 × 270 frame for 16:9, 3:4 at most 384 tall, narrowed by its column, with Download" {
+  debug_assert(inline_video_frame_size(1920.0, 1080.0, 820.0) == (480.0, 270.0), "16:9: \{inline_video_frame_size(1920.0, 1080.0, 820.0).0}")
+  debug_assert(inline_video_frame_size(1080.0, 1920.0, 820.0) == (288.0, 384.0), "9:16 held at 3:4, 384 tall")
+  debug_assert(inline_video_frame_size(0.0, 0.0, 820.0) == (480.0, 270.0), "not known yet: 16:9")
+  debug_assert(inline_video_frame_size(1920.0, 1080.0, 300.0) == (300.0, 168.75), "no wider than its column")
+  let m = player::Media::new(key="gate-inline")
+  m.pin(media_status_at(0.0, -1.0, width=1920.0, height=1080.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0)))
+      let _ = media_player_node(row, layer, m, label="talk.mp4", inline=true, download=fn() { () })
+    })
+  })
+  let (_, _, vw, vh) = rect_of(t, view::Role::Group, "talk.mp4")
+  debug_assert(near(vw, 480.0) && near(vh, 270.0), "the frame: \{vw}×\{vh}")
+  // (Download and Full window in its bar)
+  let _ = t.get(view::Role::Button, label="Download video")
+  let _ = t.get(view::Role::Button, label="Full window")
+  t.dispose()
+}

@@ -68,15 +68,30 @@ test(
           deviceCopyProbe?: {
             failCopy: boolean;
             opened: { url: string; text: string }[];
+            waitForOpenedCount(minCount: number): Promise<void>;
             restore(): void;
           };
         };
         const { writeText } = clipboard;
         const { openExternal } = shell;
+        const observers = new Set<() => void>();
         const probe = {
           failCopy: false,
           opened: [] as { url: string; text: string }[],
+          waitForOpenedCount(minCount: number) {
+            if (probe.opened.length >= minCount) return Promise.resolve();
+            return new Promise<void>((done) => {
+              const observe = () => {
+                if (probe.opened.length < minCount) return;
+                observers.delete(observe);
+                done();
+              };
+              observers.add(observe);
+              observe();
+            });
+          },
           restore() {
+            observers.clear();
             // Back as they were: own properties of the module, or its prototype's.
             Reflect.deleteProperty(clipboard, "writeText");
             if (clipboard.writeText !== writeText) clipboard.writeText = writeText;
@@ -93,6 +108,7 @@ test(
         };
         shell.openExternal = async (url) => {
           probe.opened.push({ url, text: await clipboard.readText() });
+          for (const observe of observers) observe();
         };
       });
       await page.getByRole("button", { name: "Account", exact: true }).click();
@@ -115,13 +131,26 @@ test(
               }
             ).deviceCopyProbe.opened
         );
+      const waitForOpenedCount = (minCount: number) =>
+        app.evaluate(
+          (_, count) =>
+            (
+              globalThis as typeof globalThis & {
+                deviceCopyProbe: {
+                  waitForOpenedCount(min: number): Promise<void>;
+                };
+              }
+            ).deviceCopyProbe.waitForOpenedCount(count),
+          minCount
+        );
       await copy.click();
-      await expect
-        .poll(opened)
-        .toEqual([{ url: "https://github.com/login/device", text: "ABCD-1234" }]);
-      await expect
-        .poll(() => app.evaluate(({ clipboard }) => clipboard.readText()))
-        .toBe("ABCD-1234");
+      await waitForOpenedCount(1);
+      expect(await opened()).toEqual([
+        { url: "https://github.com/login/device", text: "ABCD-1234" },
+      ]);
+      expect(await app.evaluate(({ clipboard }) => clipboard.readText())).toBe(
+        "ABCD-1234"
+      );
 
       await app.evaluate(async ({ clipboard }) => {
         await clipboard.writeText("previous clipboard");
@@ -148,7 +177,8 @@ test(
         ).deviceCopyProbe.failCopy = false;
       });
       await copy.click();
-      await expect.poll(opened).toHaveLength(2);
+      await waitForOpenedCount(2);
+      expect(await opened()).toHaveLength(2);
       expect((await opened())[1]).toEqual({
         url: "https://github.com/login/device",
         text: "ABCD-1234",

@@ -232,13 +232,6 @@ body {
   left: 50%;
 }
 
-.comma-inbox-empty-composer {
-  border: 0;
-  box-shadow:
-    0 0 0 var(--border-width-0-5) var(--color-border-primary),
-    var(--shadow-sm);
-}
-
 .comma-chat-sidebar-chat,
 .comma-chat-sidebar-browser {
   display: flex;

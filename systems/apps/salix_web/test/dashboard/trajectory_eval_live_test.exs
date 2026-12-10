@@ -12,7 +12,7 @@ defmodule SalixWeb.Dashboard.TrajectoryEvalLiveTest do
   # of the window and stop reaching the chart as the calendar moves.
   defmodule Days do
     @moduledoc false
-    def ago(n), do: Date.utc_today() |> Date.add(-n) |> Date.to_iso8601()
+    def ago(n), do: DateTime.to_date(SystemsClock.utc_now()) |> Date.add(-n) |> Date.to_iso8601()
   end
 
   defmodule StubQueries do
@@ -169,7 +169,6 @@ defmodule SalixWeb.Dashboard.TrajectoryEvalLiveTest do
         else: SystemsRuntime.delete_env(:salix_web, :trajectory_eval_queries_mod)
     end)
   end
-
 
   test "the per-tenant judge toggle writes the tenant setting and persists" do
     with_queries(StubQueries)

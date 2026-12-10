@@ -388,16 +388,7 @@ defmodule Salix.Bindings.AgentConversations do
   # Salix has it up (`SalixWeb.StationTasks`). A Loop Task never asks: it runs
   # inside Salix.
   #
-  # A Team Workspace runs only in the cloud (`SalixAgent.TeamWorkspace`): it
-  # refuses a station and the Cloud VM (`team_workspace_cloud_only`), and
-  # automatic placement gives it a sandbox.
   @impl SalixIM.Ports.TaskCreate
-  def runs_on(scope, %{"kind" => kind} = request) when kind in ["station", "cloud_vm"] do
-    if SalixAgent.TeamWorkspace.cloud_only?(scope.group_id),
-      do: {:error, :team_workspace_cloud_only},
-      else: resolve_runs_on(scope, request)
-  end
-
   def runs_on(scope, request), do: resolve_runs_on(scope, request)
 
   @impl SalixIM.Ports.TaskCreate
@@ -621,9 +612,11 @@ defmodule Salix.Bindings.AgentConversations do
   # decides; a binding only makes the Cloud VM the Worker's default Task
   # location.
   defp resolve_runs_on(scope, %{"kind" => "cloud_vm"} = request) when map_size(request) == 1 do
-    if SalixAgent.Sandboxes.cloud_vm_retired?(scope.group_id),
-      do: {:error, :cloud_vm_retired},
-      else: cloud_vm_place(scope)
+    case SalixAgent.Sandboxes.cloud_vm_retired_status(scope.group_id) do
+      {:ok, true} -> {:error, :cloud_vm_retired}
+      {:ok, false} -> cloud_vm_place(scope)
+      {:error, :unavailable} -> {:error, :unavailable}
+    end
   end
 
   defp resolve_runs_on(scope, %{"kind" => "automatic", "model" => model}),
@@ -806,9 +799,11 @@ defmodule Salix.Bindings.AgentConversations do
              do: {:ok, %{"kind" => "station", "device_id" => device_id}}
 
       {:ok, false} ->
-        if SalixAgent.Sandboxes.cloud_vm_retired?(scope.group_id),
-          do: {:error, :cloud_vm_retired},
-          else: {:error, :use_cloud_vm_kind}
+        case SalixAgent.Sandboxes.cloud_vm_retired_status(scope.group_id) do
+          {:ok, true} -> {:error, :cloud_vm_retired}
+          {:ok, false} -> {:error, :use_cloud_vm_kind}
+          {:error, :unavailable} -> {:error, :unavailable}
+        end
 
       {:error, _} = error ->
         error

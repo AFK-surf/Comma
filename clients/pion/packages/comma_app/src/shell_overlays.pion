@@ -1,6 +1,7 @@
 // What floats over the frame from the app's lifecycles (`AppModel::more`, comma_app_state more_state.pion): the Lost
 // Workspace notice and the App Reset confirmation (comma_ui's dialog), the call's and the meeting recorder's bars in
-// the window's bottom-right corner, and the in-window notice where something runs in a window of its own.
+// the window's bottom-right corner, the due meetings' reminder at its top right, and the in-window notice where
+// something runs in a window of its own.
 
 import "comma_app_state"
 import "comma_icons"
@@ -199,20 +200,35 @@ pub fn call_bar(parent : view::View, f : Frame) -> Unit {
 /// where no capture is wired to the window, so no waveform is drawn and no silence is suspected.
 pub let meeting_level_port : signals::Signal[Option[Double]] = signals::signal(None)
 
+///|
+/// The independent system-audio track RMS level (0..1) reported by the desktop dual-track capture.
+/// When `Some`, silence/permission detection (`saw_signal` / `suspected_denied`) tracks the system
+/// track exclusively so microphone speech cannot suppress a missing system-audio permission warning.
+pub let meeting_sys_level_port : signals::Signal[Option[Double]] = signals::signal(None)
+
 // (each level told, so the same level twice is two bars)
 let meeting_level_beat : signals::Signal[Int] = signals::signal(0)
 
 ///|
+/// One capture beat heard: `combined` drives the waveform bar; `sys` (when present) drives system-audio
+/// silence/permission detection (`saw_signal` / `suspected_denied`), falling back to `combined` when `None`.
+pub fn meeting_levels_heard(combined : Double, sys : Option[Double]) -> Unit {
+  meeting_level_port.set(Some(combined))
+  meeting_sys_level_port.set(sys)
+  meeting_level_beat.set(signals::untracked(fn() { meeting_level_beat.get() }) + 1)
+}
+
+///|
 /// One level heard by the capture (its RMS over 100 ms, 0..1): a bar of the waveform, and silence counted.
 pub fn meeting_level_heard(level : Double) -> Unit {
-  meeting_level_port.set(Some(level))
-  meeting_level_beat.set(signals::untracked(fn() { meeting_level_beat.get() }) + 1)
+  meeting_levels_heard(level, None)
 }
 
 ///|
 /// No capture wired to the window any more: no waveform, no silence suspected.
 pub fn meeting_level_unwired() -> Unit {
   meeting_level_port.set(None)
+  meeting_sys_level_port.set(None)
 }
 
 ///|
@@ -224,7 +240,7 @@ pub let meeting_open_mic_settings_port : signals::Ref[Option[() -> Unit]] = sign
 /// The system's microphone privacy settings as a link on `platform` ("" where the system has none).
 pub fn meeting_mic_settings_url(platform : comma_app_state::Platform) -> String {
   match platform {
-    comma_app_state::Platform::MacOS => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+    comma_app_state::Platform::MacOS => "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"
     comma_app_state::Platform::Windows => "ms-settings:privacy-microphone"
     comma_app_state::Platform::Linux => ""
   }
@@ -344,6 +360,9 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
     match m.more.meeting.get() {
       comma_app_state::MeetingRecorder::NotRecording => false
       comma_app_state::MeetingRecorder::Detected(_) | comma_app_state::MeetingRecorder::UploadFailed(_, _) => true
+      comma_app_state::MeetingRecorder::Recording(_, _) =>
+        local_recording_has_warning(m.more.meeting.get(), m.more.meeting_capture_issue.get(), m.more.meeting_silent_denied.get()) ||
+          (!m.pref_on("meetingHideRecorder", false) && !reminder_owns_local_recording(m))
       _ => !m.pref_on("meetingHideRecorder", false)
     }
   }
@@ -364,6 +383,7 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
   // (the waveform's levels, the newest last; the zero levels heard in a row)
   let wave : signals::Signal[Array[Double]] = signals::signal([])
   let zeros : signals::Signal[Int] = signals::signal(0)
+  let saw_signal : signals::Signal[Bool] = signals::signal(false)
   let host = parent
   let live_running = fn() {
     match m.more.meeting.get() {
@@ -384,6 +404,7 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
           ran_from.v = -1.0
           wave.set([])
           zeros.set(0)
+          saw_signal.set(false)
         }
         if k.1 {
           if signals::untracked(fn() { paused_at.get() }) is None {
@@ -413,6 +434,7 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
         paused_total.set(0L)
         ran_from.v = -1.0
         zeros.set(0)
+        saw_signal.set(false)
       }
     }
   })
@@ -432,10 +454,25 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
       next.push(was[i])
     }
     next.push(meeting_waveform_level(level))
+    let sys_level = match signals::untracked(fn() { meeting_sys_level_port.get() }) {
+      Some(s) => s
+      None => level
+    }
     // (a cause: what the silence says comes and goes making its way, as RecorderMotion's FLIP)
     comma_ui::cause(fn() {
-      wave.set(next)
-      zeros.set(if level <= 0.0 { signals::untracked(fn() { zeros.get() }) + 1 } else { 0 })
+      let next_saw = signals::untracked(fn() { saw_signal.get() }) || sys_level > 0.0
+      if next_saw != signals::untracked(fn() { saw_signal.get() }) {
+        saw_signal.set(next_saw)
+      }
+      let next_zeros = if !next_saw && sys_level <= 0.0 { signals::untracked(fn() { zeros.get() }) + 1 } else { 0 }
+      zeros.set(next_zeros)
+      let will_silent = !next_saw && signals::untracked(live_running) && next_zeros >= silent_beats
+      if will_silent != signals::untracked(fn() { m.more.meeting_silent_denied.get() }) {
+        m.more.meeting_silent_denied.set(will_silent)
+      }
+      if signals::untracked(shown) {
+        wave.set(next)
+      }
     })
   }, at_start=false)
   // (a second's tick while it records, so the length moves where the model's clock is coarser; not waited for)
@@ -450,8 +487,13 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
     let by_view = ran.get().to_int64()
     if by_view > by_clock { by_view } else { by_clock }
   }
-  // (the capture's 4 s of silence while it records, where a capture is wired: suspected denied)
-  let silent = fn() { live_running() && meeting_level_port.get() is Some(_) && zeros.get() >= silent_beats }
+  // (the capture's 4 s of silence while it records, where a capture is wired: suspected denied — shared with reminder host)
+  let silent = fn() { !saw_signal.get() && live_running() && meeting_level_port.get() is Some(_) && zeros.get() >= silent_beats }
+  host.reacts(silent, fn(on : Bool) {
+    if signals::untracked(fn() { m.more.meeting_silent_denied.get() }) != on {
+      m.more.meeting_silent_denied.set(on)
+    }
+  })
   // (the holder's place dragged from its corner, kept in the window `8` from its edges (DraggableRecorder clamp))
   let dragged : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
   let drag_from : signals::Ref[Option[(Double, Double, Double, Double, (Double, Double, Double, Double))]] = signals::ref_new(None)
@@ -561,16 +603,47 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
           }
         }
       }
-      let compact = fn() { live_running() && (menu_dismissed.get() || (!hovered.get() && !card.focus_within())) && !menu_open() && ui::pointing() == ui::Pointing::Mouse && notice() == "" }
+      let frozen_silent : signals::Ref[Bool] = signals::ref_new(false)
+      let shown_silent = fn() -> Bool {
+        if shown() {
+          let cur = silent()
+          frozen_silent.v = cur
+          cur
+        } else {
+          frozen_silent.v
+        }
+      }
+      let frozen_notice : signals::Ref[String] = signals::ref_new("")
+      let shown_notice = fn() -> String {
+        if shown() {
+          let cur = notice()
+          frozen_notice.v = cur
+          cur
+        } else {
+          frozen_notice.v
+        }
+      }
+      let compact = fn() { shown() && live_running() && (menu_dismissed.get() || (!hovered.get() && !card.focus_within())) && !menu_open() && ui::pointing() == ui::Pointing::Mouse && notice() == "" }
       let k = comma_ui::eased_by(card, compact, recorder_resize_ms, comma_tokens::ease_surface_smooth_out)
       // (another phase, or something said under it: the card's height and width make their way over `--resize-dur` on
       // surface-smooth-out (RecorderMotion.tsx's FLIP of the card))
       card.reacts(fn() { (rec_shows(m.more.meeting.get(), m.more.meeting_paused.get(), m.more.meeting_detected_key.get(), m.more.meeting_capture_issue.get()), notice()) }, fn(_k : (RecShows, String)) {
-        let spec = (recorder_resize_ms, comma_ui::curve(comma_tokens::ease_surface_smooth_out))
-        let _ = card.resizes(spec~)
+        if signals::untracked(shown) {
+          let spec = (recorder_resize_ms, comma_ui::curve(comma_tokens::ease_surface_smooth_out))
+          let _ = card.resizes(spec~)
+        }
       }, at_start=false)
       let kc = fn() { k.shown(card) }
-      let phase = fn() { rec_shows(m.more.meeting.get(), m.more.meeting_paused.get(), m.more.meeting_detected_key.get(), m.more.meeting_capture_issue.get()) }
+      let frozen_phase : signals::Ref[RecShows] = signals::ref_new(RecShows::RecNone)
+      let phase = fn() {
+        if shown() {
+          let cur = rec_shows(m.more.meeting.get(), m.more.meeting_paused.get(), m.more.meeting_detected_key.get(), m.more.meeting_capture_issue.get())
+          frozen_phase.v = cur
+          cur
+        } else {
+          frozen_phase.v
+        }
+      }
       let live = fn() { match phase() { RecShows::RecLive(_, _) => true; _ => false } }
       let detected = fn() { match phase() { RecShows::RecDetected(_, _) => true; _ => false } }
       // (`.comma-recorder-motion`: the shared `--meeting-recorder-width`, compact `--meeting-recorder-compact-width`; a
@@ -881,8 +954,18 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
           }
         })
       })
+      let frozen_wave_on : signals::Ref[Bool] = signals::ref_new(false)
+      let shown_wave_on = fn() -> Bool {
+        if shown() {
+          let cur = live() && meeting_level_port.get() is Some(_) && !compact()
+          frozen_wave_on.v = cur
+          cur
+        } else {
+          frozen_wave_on.v
+        }
+      }
       // (MeetingRecordingBlock waveform strip: full-width `h-6` row beneath the header row while live & capture wired)
-      card.show(fn() { live() && meeting_level_port.get() is Some(_) && !compact() }, fn(w : view::View) -> Unit {
+      card.show(shown_wave_on, fn(w : view::View) -> Unit {
         words(w)
         let _ = w
         .height(view::Live::Is(Some(comma_tokens::space_3xl)))
@@ -920,14 +1003,14 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
       // (`.comma-recorder-notice` under the row: `text-mini text-secondary gap-xs`, the silence's link to the system's
       // settings `link-gray xs`; lay out at full expanded width inside a clipping box so notice text never re-wraps
       // mid-expand and causes a height bounce while the card widens from compact 227 to 370)
-      card.show(fn() { notice() != "" }, fn(n : view::View) -> Unit {
+      card.show(fn() { shown_notice() != "" }, fn(n : view::View) -> Unit {
         words(n)
         let _ = n.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
         let _ = n.box(fn(ni : view::View) -> Unit {
-          let _ = ni.width(view::Live::Is(Some(comma_tokens::meeting_recorder_width - comma_tokens::space_xl * 2.0))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=notice())) }))
-          let _ = words_node(ni, notice, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+          let _ = ni.width(view::Live::Is(Some(comma_tokens::meeting_recorder_width - comma_tokens::space_xl * 2.0))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=shown_notice())) }))
+          let _ = words_node(ni, shown_notice, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
           if can_open_settings {
-            ni.show(silent, fn(l : view::View) -> Unit {
+            ni.show(shown_silent, fn(l : view::View) -> Unit {
               let _ = comma_ui::button_node(l, fn() { msg("ui_meeting_recorder_open_settings") }, open_settings, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Xs)
             })
           }
@@ -937,12 +1020,784 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
   })
 }
 
+// Upcoming calendar meeting reminder cards mounted globally across all signed-in routes (#6856, #6908),
+// surfacing meetings starting within 15 minutes or currently in progress with one-click Join, Record, and Dismiss.
+fn local_recording_has_warning(rec : comma_app_state::MeetingRecorder, issue : String, silent_denied : Bool) -> Bool {
+  match rec {
+    comma_app_state::MeetingRecorder::Recording(_, mic_unavail) =>
+      mic_unavail || silent_denied || issue != ""
+    _ => false
+  }
+}
+
+fn due_upcoming_meetings(m : comma_app_state::AppModel) -> Array[comma_app_state::UpcomingMeetingItem] {
+  let feed = m.upcoming_meetings.get()
+  let dismissed = m.ui.upcoming_dismissed.get()
+  let now = m.clock.get()
+  let yield_started = local_recording_has_warning(
+    m.more.meeting.get(),
+    m.more.meeting_capture_issue.get(),
+    m.more.meeting_silent_denied.get(),
+  )
+  let lead_ms = 15L * 60L * 1000L
+  let out : Array[comma_app_state::UpcomingMeetingItem] = []
+  for it in feed.meetings {
+    if dismissed.contains(it.occurrence_key) {
+      continue
+    }
+    if yield_started && it.start_ms <= now {
+      continue
+    }
+    let end_ms = if it.end_ms > it.start_ms { it.end_ms } else { it.start_ms + 30L * 60L * 1000L }
+    if it.start_ms - lead_ms <= now && now < end_ms {
+      out.push(it)
+    }
+  }
+  out
+}
+
+fn reminder_owns_local_recording(m : comma_app_state::AppModel) -> Bool {
+  let occ = m.more.meeting_occurrence_key.get()
+  if occ == "" || local_recording_has_warning(m.more.meeting.get(), m.more.meeting_capture_issue.get(), m.more.meeting_silent_denied.get()) {
+    return false
+  }
+  for it in due_upcoming_meetings(m) {
+    if it.occurrence_key == occ {
+      return true
+    }
+  }
+  false
+}
+
+// (how far off a meeting is (UpcomingMeetingReminderCard.tsx formatCountdown): under a minute, its minutes rounded up,
+// its hours and minutes from an hour on; started, now under a minute, else the minutes since)
+fn upcoming_countdown(start_ms : Int64, now_ms : Int64) -> String {
+  let diff = start_ms - now_ms
+  if diff > 0L {
+    if diff < 60000L {
+      return msg("upcoming_meeting_in_less_than_min")
+    }
+    let total = (diff + 59999L) / 60000L
+    if total >= 60L {
+      return msg("upcoming_meeting_in_hours_minutes", args=[("hours", (total / 60L).to_string()), ("minutes", (total % 60L).to_string())])
+    }
+    return msg("upcoming_meeting_in_minutes", args=[("minutes", total.to_string())])
+  }
+  let started = (-diff) / 60000L
+  if started < 1L {
+    msg("upcoming_meeting_now")
+  } else {
+    msg("upcoming_meeting_started_minutes_ago", args=[("minutes", started.to_string())])
+  }
+}
+
+// (the front card's meta line: its countdown, then how many are invited where any are (`{countdown} • {n} people
+// invited`, one person, or none said))
+fn upcoming_meta_line(start_ms : Int64, now_ms : Int64, attendees : Int) -> String {
+  let countdown = upcoming_countdown(start_ms, now_ms)
+  if attendees > 1 {
+    countdown + " • " + msg("upcoming_meeting_people_invited", args=[("count", attendees.to_string())])
+  } else if attendees == 1 {
+    countdown + " • " + msg("upcoming_meeting_one_person_invited")
+  } else {
+    countdown
+  }
+}
+
+// (its urgency (meetingUrgency): "live" from its start, "soon" within 5 minutes of it, else none)
+fn upcoming_urgency(start_ms : Int64, now_ms : Int64) -> String {
+  let diff = start_ms - now_ms
+  if diff <= 0L {
+    "live"
+  } else if diff <= 5L * 60000L {
+    "soon"
+  } else {
+    ""
+  }
+}
+
+// (Join's words (formatJoinLabel): its platform's, the calendar's where it has no meeting link)
+fn upcoming_join_label(it : comma_app_state::UpcomingMeetingItem) -> String {
+  if it.meeting_url == "" {
+    return msg("upcoming_meeting_open_calendar")
+  }
+  match it.meeting_platform {
+    "google_meet" => msg("upcoming_meeting_join_google_meet")
+    "zoom" => msg("upcoming_meeting_join_zoom")
+    "teams" => msg("upcoming_meeting_join_teams")
+    "lark" => msg("upcoming_meeting_join_lark")
+    _ => msg("upcoming_meeting_join_generic")
+  }
+}
+
+fn bot_status_active(status : String) -> Bool {
+  status == "joining" || status == "waiting_room" || status == "in_meeting" || status == "leaving"
+}
+
+fn bot_status_label(status : String) -> String {
+  match status {
+    "waiting_room" => msg("personal_meeting_bot_status_waiting_room")
+    "in_meeting" => msg("personal_meeting_bot_status_in_meeting")
+    "leaving" => msg("personal_meeting_bot_status_leaving")
+    _ => msg("personal_meeting_bot_status_joining")
+  }
+}
+
+fn active_bot_for_meeting(
+  it : comma_app_state::UpcomingMeetingItem,
+  bots : Array[comma_app_state::PersonalMeetingBot],
+) -> Option[comma_app_state::PersonalMeetingBot] {
+  let target_url = it.meeting_url.trim(" ").to_string()
+  if target_url == "" {
+    return None
+  }
+  for b in bots {
+    if !bot_status_active(b.status) {
+      continue
+    }
+    let bu = b.meet_url.trim(" ").to_string()
+    if (bu != "" && bu == target_url) || (b.meet_code != "" && target_url.contains(b.meet_code)) {
+      return Some(b)
+    }
+  }
+  None
+}
+
+// (`.comma-upcoming-meeting-status-dot`'s core ink by its tone: live success, soon warning, a bot joining brand, else
+// fg-quaternary)
+fn upcoming_dot_ink(tone : String) -> Int64 {
+  let c = comma_ui::colors()
+  match tone {
+    "live" => c.fg_success_primary
+    "soon" => c.fg_warning_secondary
+    "joining" => c.bg_brand_solid
+    _ => c.fg_quaternary
+  }
+}
+
+// (StatusDot: an md square, its sm core round in its tone's ink; `pulses`, its halo going out round it
+// (`comma-upcoming-meeting-dot-pulse`: 0.45 → 0 opacity, 1 → 2.4 scale over loading-shine in 24 steps), none while
+// motion is reduced or muted)
+fn upcoming_dot(parent : view::View, tone : String, pulses : Bool) -> Unit {
+  let _ = parent.box(fn(d : view::View) -> Unit {
+    let _ = d
+    .width(view::Live::Is(Some(comma_tokens::space_md)))
+    .height(view::Live::Is(Some(comma_tokens::space_md)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .points(view::Live::Is(false))
+    let inset = (comma_tokens::space_md - comma_tokens::space_sm) / 2.0
+    if pulses && tone != "muted" {
+      let _ = d.box(fn(h : view::View) -> Unit {
+        let at = fn() { if ui::reduced_motion() { 1.0 } else { h.cycle_resident(comma_tokens::ms_loading_shine) } }
+        let _ = h
+        .over(view::Live::Is(true), edges=(Some(inset), Some(inset), None, None))
+        .width(view::Live::Is(Some(comma_tokens::space_sm)))
+        .height(view::Live::Is(Some(comma_tokens::space_sm)))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::By(fn() { upcoming_dot_ink(tone) }))
+        .alpha(view::Live::By(fn() { 0.45 * (1.0 - at()) }))
+        .scale(view::Live::By(fn() { 1.0 + 1.4 * at() }))
+      })
+    }
+    let _ = d.box(fn(core : view::View) -> Unit {
+      let _ = core
+      .width(view::Live::Is(Some(comma_tokens::space_sm)))
+      .height(view::Live::Is(Some(comma_tokens::space_sm)))
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .ground(view::Live::By(fn() { upcoming_dot_ink(tone) }))
+    })
+  })
+}
+
+// (MeetingPlatformTile: the meeting's app as a tile (`.comma-upcoming-meeting-tile`: 4xl + xs square; `small`, the
+// peek's, xl + xxs): Google Meet, Zoom and Teams their own app tiles; Feishu (lark) or, with no meeting link, its
+// calendar's logo on a white tile (meetingAppTile: 2.5 in of 24, its 0.5 hairline border-primary, rounded 6 of 24);
+// else `.comma-upcoming-meeting-tile-fallback` (rounded lg, sm: xs; 0.5 border-primary on bg-secondary) round a
+// VideoIcon (CalendarIcon with no meeting link) in fg-secondary, `size-4` (sm: `size-3`); `badge`, its status dot at
+// its foot's right (`.comma-upcoming-meeting-tile-badge`: xs out, xxs round it on bg-popup-secondary))
+fn upcoming_tile(parent : view::View, it : comma_app_state::UpcomingMeetingItem, small~ : Bool = false, badge~ : Option[(String, Bool)] = None) -> Unit {
+  let side = if small { comma_tokens::space_xl + comma_tokens::space_xxs } else { comma_tokens::space_4xl + comma_tokens::space_xs }
+  let own = if it.meeting_url == "" {
+    ""
+  } else {
+    match it.meeting_platform {
+      "google_meet" => "GoogleMeetAppTileLogo"
+      "zoom" => "ZoomAppTileLogo"
+      "teams" => "MicrosoftTeamsAppTileLogo"
+      _ => ""
+    }
+  }
+  let provider = if it.meeting_url == "" { it.source_toolkit } else if it.meeting_platform == "lark" { "feishu" } else { "" }
+  let _ = parent.box(fn(t : view::View) -> Unit {
+    let _ = t
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .points(view::Live::Is(false))
+    if own != "" {
+      let _ = comma_ui::brand_logo_node(t, own, side)
+    } else if provider != "" && comma_icons::brand_logo_for(provider) is Some(_) {
+      let unit = side / 24.0
+      comma_ui::face(t, fn() { 6.0 * unit }, fn() { comma_tokens::palette_alpha_white100 }, edge=fn() { (unit, comma_ui::colors().border_primary) })
+      let _ = comma_ui::brand_logo_node(t, provider, 19.0 * unit)
+    } else {
+      comma_ui::face(
+        t,
+        fn() { if small { comma_tokens::radius_xs } else { comma_tokens::radius_lg } },
+        fn() { comma_ui::colors().bg_secondary },
+        edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+      )
+      let _ = comma_ui::icon_node(t, ic(if it.meeting_url != "" { "VideoIcon" } else { "CalendarIcon" }), comma_ui::tw(if small { 3.0 } else { 4.0 }), fn() { comma_ui::colors().fg_secondary })
+    }
+    match badge {
+      Some((tone, pulses)) => {
+        let _ = t.box(fn(b : view::View) -> Unit {
+          let _ = b
+          .over(view::Live::Is(true), edges=(None, None, Some(-comma_tokens::space_xs), Some(-comma_tokens::space_xs)))
+          .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .ground(view::Live::By(fn() { comma_ui::colors().bg_popup_secondary }))
+          upcoming_dot(b, tone, pulses)
+        })
+      }
+      None => ()
+    }
+  })
+}
+
+// (the waveform's bars in a session well (`.comma-upcoming-meeting-waveform`: all of its width, 3xl high), the levels
+// as the recorder's strip draws them)
+fn upcoming_waveform(parent : view::View, levels : () -> Array[Double], paused : () -> Bool) -> Unit {
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let _ = w
+    .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+    .clips(view::Live::Is(true))
+    .row(view::Live::Is(true))
+    .gap(view::Live::Is(wave_gap))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .points(view::Live::Is(false))
+    .says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("ui_meeting_recorder_block_recording")))))
+    for i in 0..<wave_bars {
+      let at = i
+      let level = fn() -> Option[Double] {
+        let all = levels()
+        let from = wave_bars - all.length()
+        if at < from { None } else { Some(if paused() { 0.0 } else { all[at - from] }) }
+      }
+      let _ = w.box(fn(b : view::View) -> Unit {
+        let _ = b
+        .width(view::Live::Is(Some(wave_bar)))
+        .shrink(view::Live::Is(0.0))
+        .radius(view::Live::Is(wave_bar / 2.0))
+        .height(view::Live::By(fn() {
+          match level() {
+            Some(l) => Some(wave_bar + l * (comma_tokens::space_3xl - wave_bar))
+            None => Some(wave_bar)
+          }
+        }))
+        .ground(view::Live::By(fn() { comma_ui::colors().fg_primary }))
+        .alpha(view::Live::By(fn() { if level() is Some(_) { 1.0 } else { 0.4 } }))
+      })
+    }
+  })
+}
+
+// (a button of the card's own size (`.comma-upcoming-meeting-session-action`: 3xl + xs high, `px-md`, rounded md,
+// text-xs; `.comma-upcoming-meeting-capture-primary` / `-join-secondary`: 4xl high, centred) taking `grows` of its row)
+fn upcoming_button(
+  parent : view::View,
+  label : () -> String,
+  press : () -> Unit,
+  hierarchy~ : comma_ui::Hierarchy = comma_ui::Hierarchy::SecondaryGray,
+  high~ : Double = comma_tokens::space_4xl,
+  glyph~ : Double = comma_ui::tw(3.5),
+  leading? : comma_icons::Icon,
+  trailing? : comma_icons::Icon,
+  disabled~ : () -> Bool = fn() { false },
+  hover_ground? : () -> Int64,
+) -> Unit {
+  let _ = parent.box(fn(cell : view::View) -> Unit {
+    let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    let _ = comma_ui::button_node(
+      cell,
+      label,
+      press,
+      hierarchy~,
+      size=comma_ui::Size::Xs,
+      leading?=leading,
+      trailing?=trailing,
+      disabled~,
+      full_width=true,
+      hover_ground?=hover_ground,
+      height=high,
+      words=comma_tokens::type_mini,
+      icon_side=glyph,
+    )
+  })
+}
+
+///|
+/// The meetings that are due (UpcomingMeetingReminderHost.tsx) as UpcomingMeetingReminderCard.tsx and
+/// upcoming-meeting-reminder.css draw them, at the window's top right (`.comma-upcoming-meeting-host`: meeting-recorder-
+/// viewport-inset-top down, toast-viewport-inset in) as a deck `meeting-recorder-width` wide: the front card
+/// (`.comma-upcoming-meeting-card`: 0.5 border-primary, rounded 2xl, bg-popup-secondary, shadow-xl, `p-xl`, its parts
+/// `lg` apart): its app's tile, its title (text-sm semibold, one line) over its meta row (`xxs` under: its urgency's dot
+/// while no session runs, then its countdown, text-xs secondary), and its dismiss X (3xl square, `size-4`
+/// fg-quaternary, rounded sm, bg-quaternary and primary under the pointer, `xxs` up and `xs` out) at its top right; then
+/// its stage (`md` apart): a session running for it (this device recording it, or the Comma Bot in it) in its well
+/// (`.comma-upcoming-meeting-session`: `py-md px-lg`, 0.5 border-secondary, rounded xl, bg-secondary, `md` apart: the
+/// Comma mark, its status (text-mini medium, shining while it runs, tertiary while paused or waiting) and the length;
+/// the waveform; its two actions in a grid) with Join as a quiet secondary under it; else Join (primary, sm, all of its
+/// width) over the capture row: Have Comma Bot join and Record locally (each secondary-gray, 4xl, text-xs, centred), or
+/// both as one split control (`.comma-upcoming-meeting-capture-split`: 1px button-secondary-border, rounded md,
+/// button-secondary-bg, a 1px divider) where both are offered. More due: the next one peeks from under it
+/// (`.comma-upcoming-meeting-peek`: `lg` in, `xl` under it, rounded 2xl, bg-tertiary, shadow-xs; its small tile, title
+/// text-xs medium, countdown, `+N` more, chevron), pressed to bring it to the front.
+pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
+  let m = f.model
+  let active_key : signals::Signal[String] = signals::signal("")
+  // (the arrows moved the deck from the peek: the peek made anew keeps the keyboard, as the one button it is in React)
+  let peek_keeps_focus : signals::Ref[Bool] = signals::ref_new(false)
+  // (the levels this device hears while it records a meeting from here, the newest last)
+  let wave : signals::Signal[Array[Double]] = signals::signal([])
+  let _ = f.layer.node().box(fn(host : view::View) -> Unit {
+    let _ = host
+    .over(view::Live::Is(true), edges=(None, Some(comma_tokens::meeting_recorder_viewport_inset_top), Some(comma_tokens::toast_viewport_inset), None))
+    .points(view::Live::Is(false))
+    host.reacts(fn() { m.more.meeting.get() }, fn(r : comma_app_state::MeetingRecorder) {
+      match r {
+        comma_app_state::MeetingRecorder::Recording(_, _) => ()
+        _ => if signals::untracked(fn() { wave.get() }).length() > 0 { wave.set([]) }
+      }
+    })
+    host.reacts(fn() { meeting_level_beat.get() }, fn(_b : Int) {
+      let live = signals::untracked(fn() {
+        match m.more.meeting.get() {
+          comma_app_state::MeetingRecorder::Recording(_, _) => !m.more.meeting_paused.get() && reminder_owns_local_recording(m)
+          _ => false
+        }
+      })
+      if !live {
+        return
+      }
+      match signals::untracked(fn() { meeting_level_port.get() }) {
+        Some(level) => {
+          let was = signals::untracked(fn() { wave.get() })
+          let next : Array[Double] = []
+          let from = if was.length() >= wave_bars { was.length() - wave_bars + 1 } else { 0 }
+          for i in from..<was.length() {
+            next.push(was[i])
+          }
+          next.push(meeting_waveform_level(level))
+          wave.set(next)
+        }
+        None => ()
+      }
+    }, at_start=false)
+    host.switch_by(fn() {
+      let items = due_upcoming_meetings(m)
+      if items.length() == 0 {
+        return (items, comma_app_state::MeetingRecorder::NotRecording, false, "", "", false, false, false, "", [], [])
+      }
+      let rec = m.more.meeting.get()
+      let local_recording = match rec {
+        comma_app_state::MeetingRecorder::Recording(_, _) | comma_app_state::MeetingRecorder::Uploading(_) => true
+        _ => false
+      }
+      let can_local = !local_recording && m.more.abilities.get().contains("meeting")
+      let bot_supported = !m.workspace_team.get() && m.pref_on("personalMeetingBotEnabled", false)
+      (items, rec, m.more.meeting_paused.get(), m.more.meeting_occurrence_key.get(), m.more.meeting_capture_issue.get(), m.more.meeting_silent_denied.get(), can_local, bot_supported, active_key.get(), m.personal_meeting_bots.get(), m.personal_meeting_joining_urls.get())
+    }, fn(slot : view::View, st : (Array[comma_app_state::UpcomingMeetingItem], comma_app_state::MeetingRecorder, Bool, String, String, Bool, Bool, Bool, String, Array[comma_app_state::PersonalMeetingBot], Array[String])) -> Unit {
+      let (items, rec, local_paused, local_occ_key, local_issue, local_silent, can_local, bot_supported, selected_key, bots, joining_urls) = st
+      if items.length() == 0 {
+        return
+      }
+      let mut safe_index = 0
+      if selected_key != "" {
+        for i, cand in items {
+          if cand.occurrence_key == selected_key {
+            safe_index = i
+            break
+          }
+        }
+      }
+      let it = items[safe_index]
+      let local_rec_start : Option[Int64] = match rec {
+        comma_app_state::MeetingRecorder::Recording(at, _) if local_occ_key != "" && local_occ_key == it.occurrence_key && !local_recording_has_warning(rec, local_issue, local_silent) => Some(at)
+        _ => None
+      }
+      let show_bot = bot_supported && it.bot_eligible && it.meeting_url != ""
+      let matched_bot = if local_rec_start.is_none() && show_bot { active_bot_for_meeting(it, bots) } else { None }
+      let join_url = if it.meeting_url != "" { it.meeting_url } else { it.html_link }
+      let occ_key = it.occurrence_key
+      let title = it.title
+      let start_ms = it.start_ms
+      let attendees = it.attendee_count
+      let join = fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(join_url))) }
+      let session = local_rec_start is Some(_) || matched_bot is Some(_)
+      let badge : Option[(String, Bool)] = match (local_rec_start, matched_bot) {
+        (Some(_), _) => Some((if local_paused { "muted" } else { "live" }, !local_paused))
+        (None, Some(bot)) => {
+          let tone = match bot.status {
+            "in_meeting" => "live"
+            "waiting_room" => "soon"
+            "leaving" => "muted"
+            _ => "joining"
+          }
+          Some((tone, bot.status == "joining" || bot.status == "in_meeting"))
+        }
+        _ => None
+      }
+      let peek_h = comma_tokens::space_xl + comma_tokens::space_md + comma_tokens::type_mini.line + comma_tokens::space_md + 2.0 * comma_tokens::border_width_0_5
+      let _ = slot
+      .width(view::Live::Is(Some(comma_tokens::meeting_recorder_width)))
+      .max_width(view::Live::Is(Some(comma_tokens::meeting_recorder_width)), within=true)
+      // (the next one due, under the front card: made first so the card lies over its top)
+      if items.length() > 1 {
+        let next_it = items[(safe_index + 1) % items.length()]
+        let next_key = next_it.occurrence_key
+        let prev_key = items[(safe_index - 1 + items.length()) % items.length()].occurrence_key
+        let extra = items.length() - 2
+        let next_tone = if occ_key != next_it.occurrence_key && local_occ_key == next_it.occurrence_key && local_rec_start.is_none() {
+          match rec {
+            comma_app_state::MeetingRecorder::Recording(_, _) => if local_paused { "muted" } else { "live" }
+            _ => ""
+          }
+        } else if bot_supported && next_it.bot_eligible && next_it.meeting_url != "" && active_bot_for_meeting(next_it, bots) is Some(_) {
+          "live"
+        } else {
+          ""
+        }
+        let _ = slot.box(fn(under : view::View) -> Unit {
+          let _ = under
+          .over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), None, Some(comma_tokens::space_lg), Some(0.0)))
+          .height(view::Live::Is(Some(peek_h)))
+          let _ = plain_button(under, fn() { msg("upcoming_meeting_stack_switch", args=[("title", next_it.title)]) }, fn() {
+            comma_ui::cause(fn() { active_key.set(next_key) })
+          }, fn(peek : view::View) {
+            let hand = comma_ui::eased_by(peek, fn() { comma_ui::lit(peek, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            // (the arrows go through the deck from it (handlePeekKeyDown): right or down the next, left or up the one
+            // before)
+            let _ = peek.on_focused_key(fn(k : view::Key) -> Bool {
+              if k.mods != 0 {
+                return false
+              }
+              if k.code == ui::key_code_right || k.code == ui::key_code_down {
+                peek_keeps_focus.v = true
+                comma_ui::cause(fn() { active_key.set(next_key) })
+                true
+              } else if k.code == ui::key_code_left || k.code == ui::key_code_up {
+                peek_keeps_focus.v = true
+                comma_ui::cause(fn() { active_key.set(prev_key) })
+                true
+              } else {
+                false
+              }
+            })
+            if peek_keeps_focus.v {
+              peek_keeps_focus.v = false
+              // (once the deck made anew is in the tree: at the moment the arrow was pressed, after it is committed)
+              let _ = peek.at_moment(0.0, fn() { let _ = peek.ask_focus(visible=true) })
+            }
+            let _ = peek
+            .fill()
+            .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl + comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(comma_tokens::space_md))
+            comma_ui::face(
+              peek,
+              fn() { comma_tokens::radius_2xl },
+              fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(peek), c.bg_tertiary) },
+              edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+              shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+            )
+            upcoming_tile(peek, next_it, small=true)
+            let _ = peek.box(fn(tw : view::View) -> Unit {
+              let _ = tw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(tw, fn() { next_it.title }, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(peek), c.text_tertiary) }, weight=comma_tokens::weight_medium, max_lines=1)
+            })
+            if next_tone != "" {
+              upcoming_dot(peek, next_tone, next_tone == "live")
+            }
+            let tm = words_node(peek, fn() { upcoming_countdown(next_it.start_ms, m.clock.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+            let _ = tm.shrink(view::Live::Is(0.0))
+            if extra > 0 {
+              let _ = peek.box(fn(more : view::View) -> Unit {
+                let _ = more
+                .shrink(view::Live::Is(0.0))
+                .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs)))
+                .radius(view::Live::Is(comma_tokens::radius_full))
+                .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+                let _ = words_node(more, fn() { msg("upcoming_meeting_stack_more", args=[("count", extra.to_string())]) }, comma_tokens::type_micro, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+              })
+            }
+            let _ = comma_ui::icon_node(peek, ic("ChevronRightSmallIcon"), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(peek), c.fg_quaternary) })
+          }, hover_ground=false)
+        })
+      }
+      let _ = slot.box(fn(card : view::View) -> Unit {
+        let _ = card
+        .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+        .gap(view::Live::Is(comma_tokens::space_lg))
+        .points(view::Live::Is(true))
+        .says(view::Live::Is(Some(view::said(view::Role::Region, label=title))))
+        comma_ui::face(
+          card,
+          fn() { comma_tokens::radius_2xl },
+          fn() { comma_ui::colors().bg_popup_secondary },
+          edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+          shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl) },
+        )
+        // (`.comma-upcoming-meeting-header`: its tile, its words, its X, from the top, `lg` apart)
+        let _ = card.box(fn(head : view::View) -> Unit {
+          let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_lg))
+          upcoming_tile(head, it, badge~)
+          let _ = head.box(fn(copy : view::View) -> Unit {
+            let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1)
+            let _ = copy.box(fn(meta : view::View) -> Unit {
+              let _ = meta
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .min_width(view::Live::Is(Some(0.0)))
+              .margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+              if !session {
+                // (its dot `sm` before the countdown, no room kept while it has none)
+                meta.show(fn() { upcoming_urgency(start_ms, m.clock.get()) != "" }, fn(g : view::View) -> Unit {
+                  g.switch_by(fn() { upcoming_urgency(start_ms, m.clock.get()) }, fn(d : view::View, tone : String) -> Unit {
+                    let _ = d.box(fn(w : view::View) -> Unit {
+                      let _ = w.margin(view::Live::Is((0.0, 0.0, comma_tokens::space_sm, 0.0)))
+                      upcoming_dot(w, tone, tone == "live")
+                    })
+                  })
+                })
+              }
+              let _ = meta.box(fn(mw : view::View) -> Unit {
+                let _ = mw.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let w = words_node(mw, fn() { upcoming_meta_line(start_ms, m.clock.get(), attendees) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+                let _ = w.words_tabular(view::Live::Is(Some(true)))
+              })
+            })
+          })
+          let _ = plain_button(head, fn() { msg("upcoming_meeting_dismiss") }, fn() {
+            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissUpcomingMeeting(occ_key)))
+          }, fn(b : view::View) {
+            let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = b
+            .width(view::Live::Is(Some(comma_tokens::space_3xl)))
+            .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+            .shrink(view::Live::Is(0.0))
+            .margin(view::Live::Is((0.0, -comma_tokens::space_xxs, -comma_tokens::space_xs, 0.0)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .radius(view::Live::Is(comma_tokens::radius_sm))
+            .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, hand.shown(b)) }))
+            let _ = comma_ui::icon_node(b, ic("XIcon"), comma_ui::tw(4.0), fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.fg_quaternary) })
+          }, hover_ground=false)
+        })
+        // (`.comma-upcoming-meeting-stage`)
+        let _ = card.box(fn(stage : view::View) -> Unit {
+          let _ = stage.gap(view::Live::Is(comma_tokens::space_md))
+          let well = fn(body : (view::View) -> Unit) {
+            let _ = stage.box(fn(w : view::View) -> Unit {
+              let _ = w
+              .gap(view::Live::Is(comma_tokens::space_md))
+              .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+              comma_ui::face(w, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+              body(w)
+            })
+          }
+          // (`.comma-upcoming-meeting-session-header`: the mark (lg; disabled ink while paused or waiting), its status
+          // (flex 1, one line), then the length)
+          let session_head = fn(w : view::View, status : () -> String, muted : Bool, shines : Bool, timer : Option[() -> String]) {
+            let _ = w.box(fn(h : view::View) -> Unit {
+              let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+              let _ = comma_mark_node(h, comma_tokens::space_lg, fn() { if muted { comma_ui::colors().ai_input_panel_icon_disabled } else { comma_ui::colors().text_primary } })
+              let _ = h.box(fn(sw : view::View) -> Unit {
+                let _ = sw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = words_node(sw, status, comma_tokens::type_mini, fn() { if muted { comma_ui::colors().text_tertiary } else { shine_ink(sw, fn() { shines }) } }, weight=comma_tokens::weight_medium, max_lines=1)
+              })
+              match timer {
+                Some(words) => {
+                  let _ = h.box(fn(tm : view::View) -> Unit {
+                    let _ = tm.shrink(view::Live::Is(0.0)).says(view::Live::By(fn() { Some(view::said(view::Role::Timer, label=msg("ui_meeting_recorder_elapsed", args=[("time", words())]))) }))
+                    let tw = words_node(tm, words, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+                    let _ = tw.words_tabular(view::Live::Is(Some(true)))
+                  })
+                }
+                None => ()
+              }
+            })
+          }
+          let actions = fn(w : view::View, body : (view::View) -> Unit) {
+            let _ = w.box(fn(a : view::View) -> Unit {
+              let _ = a.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+              body(a)
+            })
+          }
+          let session_high = comma_tokens::space_3xl + comma_tokens::space_xs
+          match (local_rec_start, matched_bot) {
+            (Some(rec_at), _) => {
+              well(fn(w : view::View) {
+                let dur = fn() {
+                  let paused_total = m.more.meeting_paused_total.get()
+                  let elapsed = match m.more.meeting_paused_at.get() {
+                    Some(p) => p - rec_at - paused_total
+                    None => m.clock.get() - rec_at - paused_total
+                  }
+                  meeting_clock_words(if elapsed > 0L { elapsed } else { 0L })
+                }
+                session_head(w, fn() { msg(if local_paused { "ui_meeting_recorder_paused" } else { "ui_meeting_recorder_block_recording" }) }, local_paused, !local_paused, Some(dur))
+                upcoming_waveform(w, fn() { wave.get() }, fn() { local_paused })
+                actions(w, fn(a : view::View) {
+                  upcoming_button(a, fn() { msg(if local_paused { "ui_meeting_recorder_block_resume" } else { "ui_meeting_recorder_block_pause" }) }, fn() {
+                    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::MeetingPause(!local_paused)))
+                  }, high=session_high, leading=ic(if local_paused { "PlayIcon" } else { "PauseIcon" }))
+                  upcoming_button(a, fn() { msg("ui_meeting_recorder_block_stop") }, fn() {
+                    let at = signals::untracked(fn() { m.clock.get() })
+                    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(at))))
+                  }, hierarchy=comma_ui::Hierarchy::Destructive, high=session_high, glyph=comma_ui::tw(3.0), leading=ic("StopIcon"))
+                })
+              })
+            }
+            (None, Some(bot)) => {
+              let status_now = bot.status
+              let mid = bot.meeting_id
+              let cid = bot.conversation_id
+              let leaving = status_now == "leaving"
+              well(fn(w : view::View) {
+                session_head(w, fn() { bot_status_label(status_now) }, status_now == "waiting_room", status_now != "waiting_room", None)
+                actions(w, fn(a : view::View) {
+                  if cid != "" {
+                    upcoming_button(a, fn() { msg("personal_meeting_bot_view_task") }, fn() {
+                      let tv = signals::untracked(fn() { m.tasks_view.get() })
+                      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(tv, None, Some(cid))))
+                    }, high=session_high, leading=ic("ArrowUpRightIcon"))
+                  }
+                  upcoming_button(a, fn() { msg("personal_meeting_bot_leave_action") }, fn() {
+                    if !leaving {
+                      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::LeavePersonalMeeting(mid)))
+                    }
+                  }, hierarchy=comma_ui::Hierarchy::Destructive, high=session_high, glyph=comma_ui::tw(3.0), leading=ic("StopIcon"), disabled=fn() { leaving })
+                })
+              })
+            }
+            (None, None) => ()
+          }
+          if session {
+            // (`.comma-upcoming-meeting-join-secondary`: under the well, all of its width, 4xl, text-xs, its arrow after)
+            if join_url != "" {
+              let _ = stage.box(fn(row : view::View) -> Unit {
+                let _ = row.row(view::Live::Is(true))
+                upcoming_button(row, fn() { upcoming_join_label(it) }, join, trailing=ic("ArrowUpRightIcon"))
+              })
+            }
+          } else {
+            // (`.comma-upcoming-meeting-actions`: Join over the capture row, `sm` apart)
+            let _ = stage.box(fn(acts : view::View) -> Unit {
+              let _ = acts.gap(view::Live::Is(comma_tokens::space_sm))
+              if join_url != "" {
+                let _ = comma_ui::button_node(acts, fn() { upcoming_join_label(it) }, join, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, full_width=true)
+              }
+              let sending_bot = joining_urls.contains(it.meeting_url.trim(" ").to_string())
+              // (no bot sent while this device records (UpcomingMeetingReminderHost.tsx: no onSendBot while local is active))
+              let local_active = match rec {
+                comma_app_state::MeetingRecorder::Recording(_, _) | comma_app_state::MeetingRecorder::Uploading(_) => true
+                _ => false
+              }
+              let can_send = show_bot && !local_active
+              // (any due meeting, with a meeting link or not (a room on the calendar), can be recorded here)
+              let can_start_local = can_local
+              if can_send || can_start_local {
+                let split = can_send && can_start_local
+                let send_bot = fn(a : view::View, hierarchy : comma_ui::Hierarchy, high : Double, hover : Option[() -> Int64]) {
+                  let bot_url = it.meeting_url
+                  upcoming_button(
+                    a,
+                    fn() { msg(if sending_bot { "upcoming_meeting_sending_bot" } else { "upcoming_meeting_send_bot" }) },
+                    fn() {
+                      if !sending_bot {
+                        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(bot_url, title)))
+                      }
+                    },
+                    hierarchy~,
+                    high~,
+                    glyph=comma_ui::tw(4.0),
+                    leading=comma_icons::brand_comma_mark,
+                    disabled=fn() { sending_bot },
+                    hover_ground?=hover,
+                  )
+                }
+                let record = fn() {
+                  let at = signals::untracked(fn() { m.clock.get() })
+                  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManualFor(at, occ_key))))
+                }
+                let _ = acts.box(fn(rail : view::View) -> Unit {
+                  let _ = rail.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+                  if split {
+                    // (one control: both segments tertiary on the rail's ground, the bot's taking the room, a 1px rule
+                    // between, each lit bg-secondary-hover under the pointer)
+                    let _ = rail
+                    .height(view::Live::Is(Some(comma_tokens::space_4xl)))
+                    .gap(view::Live::Is(0.0))
+                    .lines_up(view::Live::Is(None))
+                    .clips(view::Live::Is(true))
+                    .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("upcoming_meeting_reminder_label")))))
+                    comma_ui::face(rail, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().button_secondary_bg }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) })
+                    let hover = Some(fn() { comma_ui::colors().bg_secondary_hover })
+                    send_bot(rail, comma_ui::Hierarchy::TertiaryGray, comma_tokens::space_4xl - 2.0 * comma_tokens::border_width_default, hover)
+                    let _ = rail.box(fn(rule : view::View) -> Unit {
+                      let _ = rule.width(view::Live::Is(Some(comma_tokens::border_width_default))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().button_secondary_border }))
+                    })
+                    let _ = rail.box(fn(cell : view::View) -> Unit {
+                      let _ = cell.shrink(view::Live::Is(0.0))
+                      let _ = comma_ui::button_node(
+                        cell,
+                        fn() { msg("upcoming_meeting_record_locally") },
+                        fn() { if !sending_bot { record() } },
+                        hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                        size=comma_ui::Size::Xs,
+                        leading=ic("MicrophoneIcon"),
+                        disabled=fn() { sending_bot },
+                        hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
+                        height=comma_tokens::space_4xl - 2.0 * comma_tokens::border_width_default,
+                        words=comma_tokens::type_mini,
+                        icon_side=comma_ui::tw(3.5),
+                        words_shown=fn() { msg("upcoming_meeting_record_short") },
+                      )
+                    })
+                  } else if can_send {
+                    send_bot(rail, comma_ui::Hierarchy::SecondaryGray, comma_tokens::space_4xl, None)
+                  } else {
+                    upcoming_button(rail, fn() { msg("upcoming_meeting_record_locally") }, fn() { if !sending_bot { record() } }, leading=ic("MicrophoneIcon"), disabled=fn() { sending_bot })
+                  }
+                })
+              }
+            })
+          }
+        })
+      })
+      if items.length() > 1 {
+        // (the room the peek takes under the card, less the `xl` of it the card lies over)
+        let _ = gap_node(slot, h=peek_h - comma_tokens::space_xl)
+      }
+    })
+  })
+}
+
 ///|
 /// The status bars in the window's bottom-right corner (the call, then the recorder), in the frame's layer, clear of
 /// the window bar, Settings' card and the composer's column; taking presses only where a bar is. The floating Comma
 /// Router over the route's corner (`floating_router`) is made first: where it shares the bars' corner (the Chat Sidebar
 /// closed) they stand over its launcher, and beside its window while that is open (the corner it claims, as
-/// FloatingRouterChat.tsx's toast obstruction does).
+/// FloatingRouterChat.tsx's toast obstruction does). The due meetings' reminder stands at its top right after them.
 pub fn status_bars(f : Frame) -> Unit {
   let m = f.model
   floating_router(f)
@@ -953,7 +1808,7 @@ pub fn status_bars(f : Frame) -> Unit {
     .lines_up(view::Live::Is(Some(view::Along::End)))
     .gap(view::Live::Is(comma_tokens::space_sm))
     .margin(view::Live::By(fn() {
-      if !m.floating_router_on() || m.right_sidebar_open.get() {
+      if !m.floating_router_visible() || m.right_sidebar_open.get() {
         (0.0, 0.0, 0.0, 0.0)
       } else if m.router_open() {
         (0.0, 0.0, comma_tokens::space_xs + router_window_now(m).0 + comma_tokens::space_sm, 0.0)
@@ -961,9 +1816,10 @@ pub fn status_bars(f : Frame) -> Unit {
         (0.0, 0.0, 0.0, comma_tokens::space_xs + comma_app_state::router_fab_size + comma_tokens::space_sm)
       }
     }))
-    call_bar(h, f)
     meeting_bar(h, f)
+    call_bar(h, f)
   })
+  upcoming_meeting_reminder_host(f)
 }
 
 ///|

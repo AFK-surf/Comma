@@ -251,7 +251,7 @@ function teamSettings({
 }
 
 describe("Settings › Team Workspace", () => {
-  it("adds the organization group in a Team Workspace and leaves out the personal-machine and personal-billing pages", async () => {
+  it("adds the organization group in a Team Workspace, keeps local-computer pages, and leaves out personal-billing and voice pages", async () => {
     teamSettings({ overview: teamOverview("owner") });
     await flush();
     // The org-wide pages are named for the organization; the member's own copy of the workspace is "Your workspace".
@@ -277,14 +277,10 @@ describe("Settings › Team Workspace", () => {
       "MCP",
       "Usage",
     ]);
-    // Personal AI accounts and the logins on personal computers stay out of a Team Workspace.
-    for (const hidden of [
-      "Devices",
-      "Model & API",
-      "Tailscale",
-      "Usage & billing",
-      "Voice",
-    ])
+    // Local-computer pages stay available in a Team Workspace; personal AI accounts, personal billing, and voice stay out.
+    for (const shown of ["Devices", "Tailscale"])
+      expect(within(sidebar()).getByRole("button", { name: shown })).toBeVisible();
+    for (const hidden of ["Model & API", "Usage & billing", "Voice", "Shared tasks"])
       expect(within(sidebar()).queryByRole("button", { name: hidden })).toBeNull();
   });
 

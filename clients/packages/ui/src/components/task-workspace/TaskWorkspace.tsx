@@ -1,12 +1,6 @@
 import { TaskArchiveMenu } from "./TaskArchiveMenu";
-import {
-  formatDate,
-  formatNumber,
-  messages as i18nCatalog,
-  type CommaLocale,
-} from "@comma/i18n";
+import { type CommaLocale } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { uiClock } from "../../clock";
 import {
   memo,
   startTransition,
@@ -19,7 +13,6 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
-  type RefObject,
 } from "react";
 import { Focusable } from "react-aria-components";
 import { Button } from "../Button";
@@ -55,7 +48,6 @@ import {
 import { TaskListGroup, TaskListItem, type TaskListGroupProps } from "../TaskListItem";
 import { Tooltip } from "../tooltip";
 import { cx } from "../utils";
-import { useTaskProgress } from "./taskProgress";
 import {
   TASK_STATUS_COLUMNS,
   TASK_WORKERS,
@@ -91,11 +83,6 @@ export type TaskWorkspaceProps = {
   filterSections?: readonly (TaskFilterSection | TaskFilterSectionGroup)[] | undefined;
   /** Chips under a card's title, e.g. its labels and where it was asked for. */
   renderTaskBadges?: ((task: TaskWorkspaceTask) => ReactNode) | undefined;
-  /**
-   * What the split Inbox rail shows beside a Task's title, such as the faces of
-   * the people on it. Nothing when it returns nothing.
-   */
-  renderInboxRowBadges?: ((task: TaskWorkspaceTask) => ReactNode) | undefined;
   hasMore?: boolean | undefined;
   initialTaskId?: string;
   initialStatus?: TaskStatusBucket | undefined;
@@ -148,212 +135,12 @@ export type TaskWorkspaceProps = {
    * control.
    */
   workerFilterOptions?: readonly TaskWorker[];
-  /** Controlled selection for the split-pane Tasks `inbox` view (matches `task.id` or `task.conversationId`). */
-  inboxSelectedTaskId?: string | undefined;
-  /** Called when the user selects or clears a Task in the split-pane Tasks `inbox` view. */
-  onInboxSelectTask?: ((task: TaskWorkspaceTask | undefined) => void) | undefined;
-  /** Optional full-height detail node shown in the Tasks `inbox` right pane while a newly created Task is arriving in the list. */
-  inboxDetailOverride?: ReactNode;
-  /** Renders the live Task conversation on the right side of the Tasks `inbox` view. */
-  renderInboxDetail?:
-    | ((
-        task: TaskWorkspaceTask,
-        context: {
-          onSelectTask: (next: TaskWorkspaceTask | undefined) => void;
-          orderedTasks: readonly TaskWorkspaceTask[];
-        }
-      ) => ReactNode)
-    | undefined;
-  /** Renders the right pane of the Tasks `inbox` view when empty or no Task is selected (e.g. inline New Task composer). */
-  renderInboxEmpty?: (() => ReactNode) | undefined;
-  /** Increment to focus the inline New Task prompt in the split `inbox` view (e.g. from the `⌘N` shortcut). */
-  inboxNewTaskFocusRequest?: number | undefined;
-  /** Called when the split `inbox` toolbar reveals the inline New Task panel. */
-  onShowInlineNewTask?: (() => void) | undefined;
   /** One line shown under the toolbar, above the Tasks (the sandbox keepalive), or nothing. */
   notice?: ReactNode;
 };
 
 const TASKS_NOT_CONNECTED_TOAST_ID = "tasks-not-connected";
 const TASKS_SYNC_ERROR_TOAST_ID = "tasks-sync-error";
-const TASKS_INBOX_RAIL_STORAGE_KEY = "comma.tasksInboxRailWidth";
-const DEFAULT_INBOX_RAIL_WIDTH = 312;
-const MIN_INBOX_RAIL_WIDTH = 240;
-const RAIL_RESIZE_CLICK_SLOP = 3;
-const RAIL_RESIZE_KEY_STEP = 16;
-
-function maxInboxRailWidth() {
-  return Math.max(
-    DEFAULT_INBOX_RAIL_WIDTH,
-    Math.floor((globalThis.window?.innerWidth ?? 0) / 2)
-  );
-}
-
-function clampInboxRailWidth(width: number) {
-  return Math.min(
-    Math.max(Math.round(width), MIN_INBOX_RAIL_WIDTH),
-    maxInboxRailWidth()
-  );
-}
-
-function readStoredInboxRailWidth(): number | undefined {
-  try {
-    const raw = globalThis.localStorage?.getItem(TASKS_INBOX_RAIL_STORAGE_KEY);
-    const width = raw ? Number(raw) : Number.NaN;
-    return Number.isFinite(width) &&
-      width >= MIN_INBOX_RAIL_WIDTH &&
-      width !== DEFAULT_INBOX_RAIL_WIDTH
-      ? width
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function storeInboxRailWidth(width: number | undefined) {
-  try {
-    if (width === undefined) {
-      globalThis.localStorage?.removeItem(TASKS_INBOX_RAIL_STORAGE_KEY);
-    } else {
-      globalThis.localStorage?.setItem(TASKS_INBOX_RAIL_STORAGE_KEY, String(width));
-    }
-  } catch {
-    // A blocked storage write still keeps the width for this session.
-  }
-}
-
-function useTaskInboxRailWidth() {
-  const [chosen, setChosen] = useState<number | undefined>(() =>
-    readStoredInboxRailWidth()
-  );
-  const [, setWindowWidth] = useState(() => globalThis.window?.innerWidth ?? 0);
-  useEffect(() => {
-    if (chosen === undefined) return;
-    const follow = () => setWindowWidth(window.innerWidth);
-    window.addEventListener("resize", follow);
-    return () => window.removeEventListener("resize", follow);
-  }, [chosen]);
-  const setWidth = useCallback((width: number | undefined) => {
-    const next =
-      width === undefined || Math.round(width) === DEFAULT_INBOX_RAIL_WIDTH
-        ? undefined
-        : clampInboxRailWidth(width);
-    storeInboxRailWidth(next);
-    setChosen(next);
-  }, []);
-  return {
-    setWidth,
-    width:
-      chosen === undefined ? DEFAULT_INBOX_RAIL_WIDTH : clampInboxRailWidth(chosen),
-  };
-}
-
-function preventRailResizeSelection(event: Event) {
-  event.preventDefault();
-}
-
-function applyInboxRailWidth(rail: HTMLElement, width: number) {
-  rail.style.flexBasis = `${width}px`;
-  rail.style.width = `${width}px`;
-}
-
-function TaskInboxRailResizeHandle({
-  hint,
-  label,
-  onWidthChange,
-  rail,
-  width,
-}: {
-  hint: string;
-  label: string;
-  onWidthChange: (width: number | undefined) => void;
-  rail: RefObject<HTMLElement | null>;
-  width: number;
-}) {
-  const stop = useRef<(() => void) | null>(null);
-  const [resizing, setResizing] = useState(false);
-  useEffect(() => () => stop.current?.(), []);
-
-  return (
-    <button
-      aria-label={label}
-      className="comma-rail-resize absolute inset-y-0 -right-1 z-[3] w-2 cursor-col-resize border-0 bg-transparent p-0"
-      data-comma-functional-cursor=""
-      data-edge="border"
-      data-resizing={resizing ? "true" : undefined}
-      data-testid="tasks-inbox-rail-resize"
-      onKeyDown={(event) => {
-        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-          event.preventDefault();
-          onWidthChange(
-            clampInboxRailWidth(
-              width +
-                (event.key === "ArrowRight"
-                  ? RAIL_RESIZE_KEY_STEP
-                  : -RAIL_RESIZE_KEY_STEP)
-            )
-          );
-        } else if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onWidthChange(undefined);
-        }
-      }}
-      onPointerDown={(event) => {
-        const element = rail.current;
-        if (event.button !== 0 || !element) return;
-        event.preventDefault();
-        stop.current?.();
-        const target = event.currentTarget;
-        const pointerId = event.pointerId;
-        const startX = event.clientX;
-        const startWidth = width;
-        let dragged = false;
-        let next = startWidth;
-        target.setPointerCapture?.(pointerId);
-        document.addEventListener("selectstart", preventRailResizeSelection);
-        const move = (moved: PointerEvent) => {
-          if (moved.pointerId !== pointerId) return;
-          const dx = moved.clientX - startX;
-          if (!dragged && Math.abs(dx) < RAIL_RESIZE_CLICK_SLOP) return;
-          if (!dragged) {
-            dragged = true;
-            element.dataset.railResizing = "true";
-            setResizing(true);
-          }
-          next = clampInboxRailWidth(startWidth + dx);
-          applyInboxRailWidth(element, next);
-        };
-        const finish = () => {
-          target.removeEventListener("pointermove", move);
-          target.removeEventListener("pointerup", end);
-          target.removeEventListener("pointercancel", end);
-          document.removeEventListener("selectstart", preventRailResizeSelection);
-          if (target.hasPointerCapture?.(pointerId)) {
-            target.releasePointerCapture(pointerId);
-          }
-          delete element.dataset.railResizing;
-          setResizing(false);
-          stop.current = null;
-        };
-        const end = (ended: PointerEvent) => {
-          if (ended.pointerId !== pointerId) return;
-          finish();
-          if (ended.type !== "pointerup") {
-            if (dragged) applyInboxRailWidth(element, startWidth);
-            return;
-          }
-          onWidthChange(dragged ? next : undefined);
-        };
-        target.addEventListener("pointermove", move);
-        target.addEventListener("pointerup", end);
-        target.addEventListener("pointercancel", end);
-        stop.current = finish;
-      }}
-      title={hint}
-      type="button"
-    />
-  );
-}
 const FEED_COLUMN_IDS: readonly TaskFeedColumnId[] = [
   "needs_review",
   "in_progress",
@@ -371,14 +158,10 @@ export function TaskWorkspace({
   className,
   feed,
   filterSections = [],
-  renderInboxRowBadges,
   renderTaskBadges,
   hasMore = false,
-  inboxDetailOverride,
-  inboxNewTaskFocusRequest,
-  inboxSelectedTaskId,
   initialTaskId,
-  initialView = "inbox",
+  initialView = "board",
   initialStatus,
   isDark = false,
   loadError,
@@ -390,8 +173,6 @@ export function TaskWorkspace({
   onChatWithComma,
   onCreateTask,
   onExpand,
-  onInboxSelectTask,
-  onShowInlineNewTask,
   onLoadMore,
   onAskComma,
   onOpenTask,
@@ -400,8 +181,6 @@ export function TaskWorkspace({
   onVisibleTasksChange,
   onRetry,
   onSendMessage,
-  renderInboxDetail,
-  renderInboxEmpty,
   taskOrder,
   onTaskOrderChange,
   tasks = [],
@@ -410,30 +189,10 @@ export function TaskWorkspace({
   notice,
 }: TaskWorkspaceProps) {
   const rootRef = useRef<HTMLElement | null>(null);
-  const inboxRailRef = useRef<HTMLDivElement | null>(null);
-  const { setWidth: setInboxRailWidth, width: inboxRailWidth } =
-    useTaskInboxRailWidth();
   const locale = useCommaLocale();
   const messages = useCommaMessages();
   const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>(
     initialTaskId
-  );
-  const [internalInboxTaskId, setInternalInboxTaskId] = useState<string | undefined>(
-    initialTaskId
-  );
-  const isInboxControlled =
-    inboxSelectedTaskId !== undefined || onInboxSelectTask !== undefined;
-  const activeInboxTaskKey = isInboxControlled
-    ? inboxSelectedTaskId
-    : internalInboxTaskId;
-  const selectInboxTask = useCallback(
-    (task: TaskWorkspaceTask | undefined) => {
-      if (!isInboxControlled) {
-        setInternalInboxTaskId(task?.id);
-      }
-      onInboxSelectTask?.(task);
-    },
-    [isInboxControlled, onInboxSelectTask]
   );
   const [view, setView] = useState<TaskView>(initialView);
   useEffect(() => {
@@ -485,18 +244,6 @@ export function TaskWorkspace({
       setSelectedTaskId(undefined);
     }
   }, [selectedTaskId, tasks]);
-
-  useEffect(() => {
-    if (
-      internalInboxTaskId &&
-      !tasks.some(
-        (task) =>
-          task.id === internalInboxTaskId || task.conversationId === internalInboxTaskId
-      )
-    ) {
-      setInternalInboxTaskId(undefined);
-    }
-  }, [internalInboxTaskId, tasks]);
 
   const isStatusFiltered = selectedStatuses.size < TASK_STATUS_COLUMNS.length;
   const isWorkerFiltered =
@@ -735,33 +482,6 @@ export function TaskWorkspace({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [clearChecked, selecting]);
 
-  // In the split Inbox, New task shows the inline New task panel on the right
-  // instead of a dialog: it lets go of the selected Task (or the one just
-  // created) and puts the cursor in the panel's prompt.
-  const [inlineNewTaskFocus, setInlineNewTaskFocus] = useState(0);
-  const lastExternalInlineFocusRef = useRef(inboxNewTaskFocusRequest ?? 0);
-  const showInlineNewTask = useCallback(() => {
-    if (activeInboxTaskKey !== undefined || inboxDetailOverride) {
-      selectInboxTask(undefined);
-    }
-    onShowInlineNewTask?.();
-    setInlineNewTaskFocus((count) => count + 1);
-  }, [activeInboxTaskKey, inboxDetailOverride, onShowInlineNewTask, selectInboxTask]);
-  useEffect(() => {
-    if (inlineNewTaskFocus === 0) return;
-    rootRef.current
-      ?.querySelector<HTMLElement>('[data-testid="tasks-inbox-empty-detail"] textarea')
-      ?.focus();
-  }, [inlineNewTaskFocus]);
-  useEffect(() => {
-    const next = inboxNewTaskFocusRequest ?? 0;
-    if (next === lastExternalInlineFocusRef.current) return;
-    lastExternalInlineFocusRef.current = next;
-    rootRef.current
-      ?.querySelector<HTMLElement>('[data-testid="tasks-inbox-empty-detail"] textarea')
-      ?.focus();
-  }, [inboxNewTaskFocusRequest]);
-
   const toolbarActions = (
     <>
       <TaskWorkspaceToolbarActions
@@ -787,19 +507,14 @@ export function TaskWorkspace({
         workerCounts={workerCounts}
       />
       {/* The board and list empty states offer task creation themselves. */}
-      {onCreateTask &&
-      ((view === "inbox" && renderInboxEmpty !== undefined) ||
-        view === "feed" ||
-        !showEmptyState) ? (
+      {onCreateTask && (view === "feed" || !showEmptyState) ? (
         // Sized as Drive's Transfer button, the toolbar button beside its filters.
         <Button
           className="h-auto gap-xs py-xs pr-lg pl-sm text-xs"
           data-testid="tasks-toolbar-new-task"
           hierarchy="secondary-gray"
           iconLeading={<PlusSmallIcon className="size-4 text-quaternary" />}
-          onPress={
-            view === "inbox" && renderInboxEmpty ? showInlineNewTask : onCreateTask
-          }
+          onPress={onCreateTask}
           size="sm"
         >
           {messages.tasks_create_new()}
@@ -906,67 +621,6 @@ export function TaskWorkspace({
     };
   }, [onVisibleTasksChange, sections, tasks, view]);
 
-  const orderedInboxTasks = useMemo(
-    () =>
-      filteredTasks.toSorted(
-        (a, b) =>
-          normalizeTaskTimestamp(b.updatedAt) - normalizeTaskTimestamp(a.updatedAt)
-      ),
-    [filteredTasks]
-  );
-  const inboxDay = new Date(uiClock.now()).setHours(0, 0, 0, 0);
-  const inboxGroups = useMemo(
-    () =>
-      groupTasksByDate(
-        orderedInboxTasks,
-        locale,
-        inboxDay,
-        messages.inbox_today(),
-        messages.inbox_yesterday()
-      ),
-    [inboxDay, locale, messages, orderedInboxTasks]
-  );
-  const activeInboxTask = useMemo(
-    () =>
-      activeInboxTaskKey
-        ? orderedInboxTasks.find(
-            (task) =>
-              task.id === activeInboxTaskKey ||
-              task.conversationId === activeInboxTaskKey
-          )
-        : undefined,
-    [activeInboxTaskKey, orderedInboxTasks]
-  );
-  const pressInboxTask = useCallback(
-    (task: TaskWorkspaceTask, event: MouseEvent | KeyboardEvent) => {
-      if (onAskComma && (event.shiftKey || selectingRef.current)) {
-        toggleChecked(task);
-        return;
-      }
-      selectInboxTask(task);
-    },
-    [onAskComma, selectInboxTask, toggleChecked]
-  );
-  const handleInboxRowKeyDown = useCallback(
-    (task: TaskWorkspaceTask, event: KeyboardEvent) => {
-      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-      if (orderedInboxTasks.length === 0) return;
-      event.preventDefault();
-      const currentIndex = orderedInboxTasks.findIndex((item) => item.id === task.id);
-      const nextIndex =
-        event.key === "ArrowDown"
-          ? currentIndex < orderedInboxTasks.length - 1
-            ? currentIndex + 1
-            : 0
-          : currentIndex > 0
-            ? currentIndex - 1
-            : orderedInboxTasks.length - 1;
-      const nextTask = orderedInboxTasks[nextIndex];
-      if (nextTask) selectInboxTask(nextTask);
-    },
-    [orderedInboxTasks, selectInboxTask]
-  );
-
   return (
     <section
       ref={rootRef}
@@ -983,160 +637,12 @@ export function TaskWorkspace({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <TaskBoardToolbar
             actions={toolbarActions}
-            className={
-              view === "inbox"
-                ? "shadow-[inset_0_-0.5px_0_0_var(--color-border-primary)]"
-                : undefined
-            }
             label={isFiltered ? messages.tasks_filtered() : messages.tasks_all()}
           />
           {notice}
 
           <div className="min-h-0 min-w-0 flex-1">
-            {view === "inbox" ? (
-              <div
-                className="flex size-full min-h-0 min-w-0"
-                data-slot="task-inbox-view"
-                data-testid="tasks-inbox-view"
-              >
-                <div
-                  aria-label={messages.tasks_inbox_rail_label()}
-                  className="relative flex min-h-0 shrink-0 flex-col bg-main-panel-bg shadow-[inset_-0.5px_0_0_0_var(--color-border-primary)]"
-                  data-slot="task-inbox-rail"
-                  data-testid="tasks-inbox-rail"
-                  ref={inboxRailRef}
-                  style={{ flexBasis: inboxRailWidth, width: inboxRailWidth }}
-                >
-                  <TaskInboxRailResizeHandle
-                    hint={messages.rail_resize_hint()}
-                    label={messages.tasks_split_rail_resize()}
-                    onWidthChange={setInboxRailWidth}
-                    rail={inboxRailRef}
-                    width={inboxRailWidth}
-                  />
-                  {showLoadingState ? (
-                    <TaskWorkspaceLoadingState />
-                  ) : showErrorState ? (
-                    <TaskWorkspaceErrorState onRetry={onRetry} />
-                  ) : showEmptyState ? (
-                    renderInboxEmpty ? (
-                      <>
-                        <TaskWorkspaceCenteredState
-                          className="gap-md"
-                          slot="task-inbox-rail-empty"
-                        >
-                          <ListChecksIcon className="size-7 shrink-0 text-markdown-icon-primary" />
-                          <h2 className="m-0 text-sm font-medium leading-5 tracking-[-0.14px] text-primary">
-                            {messages.tasks_empty()}
-                          </h2>
-                          <p className="m-0 max-w-[220px] text-xs font-regular leading-4 text-tertiary">
-                            {messages.tasks_empty_description()}
-                          </p>
-                        </TaskWorkspaceCenteredState>
-                        {pageEnd()}
-                      </>
-                    ) : (
-                      pageEnd()
-                    )
-                  ) : orderedInboxTasks.length === 0 ? (
-                    <>
-                      <TaskWorkspaceFilterEmptyState />
-                      {pageEnd()}
-                    </>
-                  ) : (
-                    <ScrollArea
-                      className="size-full"
-                      contentClassName="flex min-h-full flex-col gap-md p-md"
-                      data-testid="tasks-inbox-list"
-                      edgeEffect="mask"
-                      orientation="vertical"
-                    >
-                      {inboxGroups.map((group) => (
-                        <div className="flex flex-col gap-xxs" key={group.key}>
-                          <div className="px-sm pt-xs pb-xxs text-xs font-medium text-tertiary">
-                            {group.label}
-                          </div>
-                          {group.tasks.map((task) => (
-                            <TaskWorkspaceInboxRow
-                              renderBadges={renderInboxRowBadges}
-                              checked={checkedIds.has(task.id)}
-                              key={task.id}
-                              locale={locale}
-                              onKeyDown={handleInboxRowKeyDown}
-                              onPress={pressInboxTask}
-                              selected={task.id === activeInboxTask?.id}
-                              task={task}
-                            />
-                          ))}
-                        </div>
-                      ))}
-                      {pageEnd()}
-                    </ScrollArea>
-                  )}
-                </div>
-
-                <div
-                  className="flex min-h-0 min-w-0 flex-1 flex-col bg-main-panel-bg"
-                  data-slot="task-inbox-detail"
-                  data-testid="tasks-inbox-detail"
-                >
-                  {activeInboxTask ? (
-                    renderInboxDetail ? (
-                      renderInboxDetail(activeInboxTask, {
-                        onSelectTask: selectInboxTask,
-                        orderedTasks: orderedInboxTasks,
-                      })
-                    ) : (
-                      <TaskDetailPanel
-                        {...(codeClipboard ? { codeClipboard } : {})}
-                        className="size-full w-full flex-1"
-                        isDark={isDark}
-                        onClose={() => selectInboxTask(undefined)}
-                        {...(onCopyLink
-                          ? { onCopyLink: () => onCopyLink(activeInboxTask) }
-                          : {})}
-                        onError={setActionError}
-                        {...(onOpenTask
-                          ? {
-                              onExpand: () =>
-                                onOpenTask(activeInboxTask, orderedInboxTasks),
-                            }
-                          : onExpand
-                            ? { onExpand: () => onExpand(activeInboxTask) }
-                            : {})}
-                        {...(onSendMessage
-                          ? {
-                              onSendMessage: (text: string) =>
-                                onSendMessage(activeInboxTask, text),
-                            }
-                          : {})}
-                        task={activeInboxTask}
-                        userEmail={userEmail ?? messages.task_you()}
-                      />
-                    )
-                  ) : inboxDetailOverride ? (
-                    inboxDetailOverride
-                  ) : renderInboxEmpty ? (
-                    <div
-                      className="flex min-h-0 flex-1 items-center-safe justify-center overflow-y-auto p-2xl"
-                      data-testid="tasks-inbox-empty-detail"
-                    >
-                      {renderInboxEmpty()}
-                    </div>
-                  ) : !showLoadingState && !showErrorState ? (
-                    <div
-                      className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-2xl"
-                      data-testid="tasks-inbox-empty-detail"
-                    >
-                      <TaskWorkspaceEmptyState
-                        onChatWithComma={onChatWithComma}
-                        onCreateTask={onCreateTask}
-                      />
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-            ) : view === "feed" ? (
+            {view === "feed" ? (
               showFeedFilterEmptyState ? (
                 <TaskWorkspaceFilterEmptyState />
               ) : (
@@ -1240,7 +746,7 @@ export function TaskWorkspace({
           </div>
         </div>
 
-        {view !== "inbox" && selectedTask ? (
+        {selectedTask ? (
           <TaskDetailPanel
             {...(codeClipboard ? { codeClipboard } : {})}
             isDark={isDark}
@@ -1641,154 +1147,6 @@ const TaskWorkspaceListRow = memo(function TaskWorkspaceListRow({
     </TaskArchiveMenu>
   );
 });
-
-const TaskWorkspaceInboxRow = memo(function TaskWorkspaceInboxRow({
-  renderBadges,
-  checked,
-  locale,
-  onKeyDown,
-  onPress,
-  selected,
-  task,
-}: Omit<TaskWorkspaceRowProps, "renderTaskBadges"> & {
-  /** A stable callback, called here, so the memoized row keeps its props from render to render. */
-  renderBadges?: TaskWorkspaceProps["renderInboxRowBadges"];
-  onKeyDown?: ((task: TaskWorkspaceTask, event: KeyboardEvent) => void) | undefined;
-}) {
-  const followed = useTaskProgress(task.id);
-  const subtitle = followed ?? task.latestAgentText ?? task.lastMessage?.content;
-  const isActiveBucket =
-    task.statusBucket === "in_progress" || task.statusBucket === "loops";
-  const standing = isActiveBucket && !task.loopStop ? task.loopStanding : undefined;
-  const compactTime = task.updatedAt
-    ? formatCompactTaskRelativeTime(task.updatedAt, locale)
-    : null;
-
-  return (
-    <TaskArchiveMenu
-      action={task.archiveAction}
-      openExternalAction={task.openExternalAction}
-      overlay="sidebar-item"
-    >
-      <TaskListItem
-        aria-current={selected ? "true" : undefined}
-        aria-label={task.title}
-        as="button"
-        badges={renderBadges?.(task)}
-        checked={checked}
-        className="hover:bg-sidebar-bg-item"
-        data-task-navigation-id={task.id}
-        data-testid="tasks-inbox-row"
-        icon={taskStatusIcon(standing && followed ? "in_progress" : task.statusBucket, {
-          loopStop: task.loopStop,
-          loopStanding: standing && !followed ? standing : undefined,
-        })}
-        iconKey={
-          task.loopStop
-            ? task.loopStop.failed
-              ? "loop-failed"
-              : "loop-paused"
-            : standing && !followed
-              ? `loop-standing-${standing.kind}`
-              : task.statusBucket
-        }
-        layout="sidebar"
-        onClick={(event: MouseEvent) => onPress(task, event)}
-        onKeyDown={(event: KeyboardEvent) => onKeyDown?.(task, event)}
-        selected={selected}
-        subtitle={subtitle}
-        tail={
-          compactTime ? (
-            <span className="shrink-0 whitespace-nowrap font-normal text-quaternary">
-              {compactTime}
-            </span>
-          ) : null
-        }
-        title={task.title}
-        titleIdentity={task.id}
-      />
-    </TaskArchiveMenu>
-  );
-});
-
-function formatCompactTaskRelativeTime(
-  timestamp: number,
-  locale: CommaLocale,
-  now = uiClock.now()
-): string {
-  const seconds = Math.max(
-    0,
-    Math.round((now - normalizeTaskTimestamp(timestamp)) / 1000)
-  );
-  if (seconds < 60) return i18nCatalog.inbox_time_now(undefined, { locale });
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) {
-    return i18nCatalog.inbox_time_minutes(
-      { formattedCount: formatNumber(minutes, locale) },
-      { locale }
-    );
-  }
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) {
-    return i18nCatalog.inbox_time_hours(
-      { formattedCount: formatNumber(hours, locale) },
-      { locale }
-    );
-  }
-  return i18nCatalog.inbox_time_days(
-    { formattedCount: formatNumber(Math.round(hours / 24), locale) },
-    { locale }
-  );
-}
-
-function normalizeTaskTimestamp(timestamp: number): number {
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return 0;
-  return timestamp < 1_000_000_000_000 ? timestamp * 1000 : timestamp;
-}
-
-function groupTasksByDate(
-  tasks: readonly TaskWorkspaceTask[],
-  locale: CommaLocale,
-  todayStartMs: number,
-  todayLabel: string,
-  yesterdayLabel: string
-): Array<{ key: string; label: string; tasks: TaskWorkspaceTask[] }> {
-  const yesterdayStart = new Date(todayStartMs);
-  yesterdayStart.setDate(yesterdayStart.getDate() - 1);
-  const yesterdayStartMs = yesterdayStart.getTime();
-  const groups = new Map<
-    string,
-    { key: string; label: string; tasks: TaskWorkspaceTask[] }
-  >();
-
-  for (const task of tasks) {
-    const timestamp = normalizeTaskTimestamp(task.updatedAt);
-    const key =
-      timestamp >= todayStartMs
-        ? "today"
-        : timestamp >= yesterdayStartMs
-          ? "yesterday"
-          : timestamp > 0
-            ? new Date(timestamp).toISOString().slice(0, 10)
-            : "earlier";
-    const existing = groups.get(key);
-    if (existing) {
-      existing.tasks.push(task);
-    } else {
-      const label =
-        key === "today"
-          ? todayLabel
-          : key === "yesterday"
-            ? yesterdayLabel
-            : timestamp > 0
-              ? formatDate(timestamp, locale, { day: "numeric", month: "short" })
-              : yesterdayLabel;
-      groups.set(key, { key, label, tasks: [task] });
-    }
-  }
-
-  return [...groups.values()];
-}
 
 function TaskDetailPanel({
   className,

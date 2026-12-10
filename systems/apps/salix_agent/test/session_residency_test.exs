@@ -174,4 +174,31 @@ defmodule SalixAgent.SessionResidencyTest do
     assert is_binary(top.current_function)
     refute inspect(report) =~ "tenant-secret"
   end
+
+  test "the memory report sums memory spread over many small processes by initial call" do
+    holders =
+      for _ <- 1..200 do
+        {:ok, pid} = :proc_lib.start(__MODULE__, :hold, [List.duplicate(:x, 16_000)])
+        pid
+      end
+
+    report = SalixAgent.MemoryReport.build(%{used: 85, limit: 100, reclaimable: 0})
+    Enum.each(holders, &SystemsRuntime.Proc.exit(&1, :kill))
+
+    kind =
+      Enum.find(report.top_by_initial_call, &(&1.initial_call == "#{inspect(__MODULE__)}.hold/1"))
+
+    assert kind.process_count == 200
+    assert kind.memory_bytes >= 200 * 16_000 * 2 * :erlang.system_info(:wordsize)
+    assert kind.max_memory_bytes < kind.memory_bytes
+  end
+
+  @doc false
+  def hold(list) do
+    :proc_lib.init_ack({:ok, SystemsRuntime.Proc.self()})
+
+    SystemsRuntime.Proc.receive do
+      :never -> list
+    end
+  end
 end

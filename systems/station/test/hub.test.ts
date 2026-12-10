@@ -168,8 +168,10 @@ test("a turn ending without a state is nudged, then reported after max nudges", 
   await r.close();
 });
 
+const FIXED_NOW = 1_700_000_000_000;
+
 test("a turn ending waiting is not nudged nor evicted, and is asked again when the wait is over", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: FIXED_NOW });
   const r = new Rig({ maxWarmClaude: 0, warmMinutes: 0 });
   const m = message();
   await r.accept(m);
@@ -273,11 +275,11 @@ test("a message that comes while a turn that did not start waits to be tried aga
 
 const watchJob = (session: string) => ({
   id: "job_w", sessionKey: session, name: "盯 CI", command: "sleep 600", cwd: "/", port: null, token: "tw", state: "running",
-  pgid: null, exitCode: null, startedAt: Date.now(), endedAt: null, restarts: 0, log: "/dev/null", watch: true,
+  pgid: null, exitCode: null, startedAt: FIXED_NOW, endedAt: null, restarts: 0, log: "/dev/null", watch: true,
 });
 
 test("a wait does not run out while a watch of its session runs", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: FIXED_NOW });
   const r = new Rig();
   const m = message();
   await r.accept(m);
@@ -301,7 +303,7 @@ test("a wait does not run out while a watch of its session runs", async (t) => {
 });
 
 test("a turn that starts before the wait is over ends it", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: FIXED_NOW });
   const r = new Rig();
   const m = message();
   await r.accept(m);
@@ -356,7 +358,7 @@ test("stop aborts the running turn and confirms once it ends", async () => {
 });
 
 test("stop while waiting ends the wait and its process", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: FIXED_NOW });
   const r = new Rig();
   const m = message();
   await r.accept(m);
@@ -455,6 +457,20 @@ test("claude auth retries once, then reports the profile and does not loop", asy
   await settle();
   assert.ok(matches(r.chat.lastText(), ["意外退出"]));
   assert.equal(last().profile, null);
+  await r.close();
+});
+
+test("a failure answered with a web page tells the thread its status in one short line, not the page", async () => {
+  const r = new Rig();
+  await r.accept(message());
+  await settle();
+  const page = `unexpected status 403 Forbidden: <!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title><meta http-equiv="refresh" content="390"></head><body><div class="main-wrapper"><h1>chatgpt.com</h1><p>Enable JavaScript and cookies to continue</p>${"<script>window._cf_chl_opt={cvId:'3'};</script>".repeat(20)}</div></body></html>`;
+  r.claude.last().end({ kind: "failed", reason: "model", message: page });
+  await settle();
+  const notice = r.chat.lastText();
+  assert.ok(notice.includes("403"), notice);
+  assert.ok(!/<\/?[a-z!][^>]*>/i.test(notice), notice);
+  assert.ok(notice.length < 120, notice);
   await r.close();
 });
 
@@ -1016,7 +1032,8 @@ test("deleting a session ends its process and removes its workspace and the thre
   await r.close();
 });
 
-test("archiving hands an idle session to cold storage, never on a timer for what was archived before", async () => {
+test("archiving hands an idle session to cold storage, never on a timer for what was archived before", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
   const packed: string[] = [];
   const restored: string[] = [];
   const r = new Rig({ cold: { isCold: () => false, restore: (key) => void restored.push(key), pack: (key) => void packed.push(key) } });
@@ -1028,7 +1045,7 @@ test("archiving hands an idle session to cold storage, never on a timer for what
   r.claude.last().complete();
   await settle();
   r.store.setArchived(key, true, MANUAL);
-  autoArchive(r.hub, Date.now() + 3 * 86_400_000);
+  autoArchive(r.hub, FIXED_NOW + 3 * 86_400_000);
   await settle();
   assert.deepEqual(packed, [], "a timer must not pack old archives");
   archive(r.hub, key, true);
@@ -1040,7 +1057,8 @@ test("archiving hands an idle session to cold storage, never on a timer for what
   await r.close();
 });
 
-test("idle chats that are done are archived by the station; busy, blocked, unread and bound ones stay", async () => {
+test("idle chats that are done are archived by the station; busy, blocked, unread and bound ones stay", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
   const r = new Rig();
   const day = 86_400_000;
   const m = message();
@@ -1071,9 +1089,9 @@ test("idle chats that are done are archived by the station; busy, blocked, unrea
   r.claude.last().complete();
   await settle();
 
-  autoArchive(r.hub, Date.now());
+  autoArchive(r.hub, FIXED_NOW);
   assert.ok(r.store.listSessions().every((s) => s.archivedAt === null), "nothing has idled a day yet");
-  const later = Date.now() + 2 * day;
+  const later = FIXED_NOW + 2 * day;
   autoArchive(r.hub, later);
   assert.equal(r.session(idle).archivedBy, AUTO);
   assert.equal(r.session(blocked).archivedAt, null, "stopped at a block");
@@ -1111,16 +1129,17 @@ test("idle chats that are done are archived by the station; busy, blocked, unrea
   await r.close();
 });
 
-test("kept chats survive idle archiving but can be archived by hand", async () => {
+test("kept chats survive idle archiving but can be archived by hand", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
   const r = new Rig();
   const [key, thread] = newSession(r.hub, chat());
   r.store.keepChat("alice", thread.id);
-  autoArchive(r.hub, Date.now() + 3 * 86_400_000);
+  autoArchive(r.hub, FIXED_NOW + 3 * 86_400_000);
   assert.equal(r.session(key).archivedAt, null);
   assert.equal(r.store.getThread(thread.id)!.hiddenAt, null);
   const second = openChat(r.hub, key, "alice", null);
   r.store.keepChat("alice", second.id);
-  autoArchive(r.hub, Date.now() + 3 * 86_400_000);
+  autoArchive(r.hub, FIXED_NOW + 3 * 86_400_000);
   assert.equal(r.store.getThread(second.id)!.hiddenAt, null);
   archiveChat(r.hub, second.id, true);
   assert.ok(r.store.getThread(second.id)!.hiddenAt !== null);

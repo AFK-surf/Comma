@@ -91,3 +91,62 @@ export function prependOlder(
     detached: thread.detached || trimmed,
   };
 }
+
+/** Gap between two messages that starts a new centered time separator. */
+export const timestampGapMs = 15 * 60 * 1000;
+
+export interface MessageDisplayMeta {
+  /** Parsed timestamp in ms, or NaN when absent/invalid. */
+  time: number;
+  /** Whether a centered time separator should sit above this message. */
+  showTimestamp: boolean;
+  /** First message in a consecutive run by the same sender. */
+  groupFirst: boolean;
+  /** Last message in a consecutive run by the same sender. */
+  groupLast: boolean;
+}
+
+function sameSender(
+  a: BftTaskMessage | undefined,
+  b: BftTaskMessage | undefined
+): boolean {
+  return Boolean(a && b && a.from_person === b.from_person && a.author === b.author);
+}
+
+/**
+ * Computes Comma-style turn timestamps and consecutive-sender grouping for
+ * rendered task messages.
+ */
+export function computeMessageDisplayMeta(
+  messages: readonly BftTaskMessage[]
+): MessageDisplayMeta[] {
+  const times = messages.map((message) =>
+    message.created_at ? Date.parse(message.created_at) : Number.NaN
+  );
+  let lastShownTime = Number.NaN;
+  const showTimestamps = times.map((time, index) => {
+    if (Number.isNaN(time)) return false;
+    if (index === 0 || Number.isNaN(lastShownTime)) {
+      lastShownTime = time;
+      return true;
+    }
+    if (Math.abs(time - lastShownTime) >= timestampGapMs) {
+      lastShownTime = time;
+      return true;
+    }
+    return false;
+  });
+
+  return messages.map((message, index) => {
+    const showTimestamp = showTimestamps[index] ?? false;
+    const nextShowsTimestamp = showTimestamps[index + 1] ?? false;
+    const prev = messages[index - 1];
+    const next = messages[index + 1];
+    return {
+      time: times[index] ?? Number.NaN,
+      showTimestamp,
+      groupFirst: showTimestamp || !sameSender(prev, message),
+      groupLast: nextShowsTimestamp || !sameSender(message, next),
+    };
+  });
+}

@@ -38,6 +38,7 @@ defmodule CommaWeb.SalixClient do
              "name" => workspace["name"],
              "billing_owner" => billing_owner
            }),
+         :ok <- maybe_retire_team_cloud_vm(workspace, group_id, tenant_id),
          :ok <-
            ensure_salix_agent(
              router_agent_id,
@@ -391,14 +392,12 @@ defmodule CommaWeb.SalixClient do
              %{
                "place" => task_place || TaskPlace.salix(),
                "sandboxes" => SalixAgent.Sandboxes.enabled?(),
-               # A Team Workspace runs only in the cloud: no Cloud VM to offer.
+               # A Team Workspace retires its legacy Cloud VM (it uses sandboxes,
+               # an Agent VMM Host, or connected Stations).
                "cloud_vm_retired" =>
                  resolved_workspace["kind"] == "team" or
                    SalixAgent.Sandboxes.cloud_vm_retired?(resolved_workspace["default_group_id"]),
-               "cloud_vm_station" =>
-                 if(resolved_workspace["kind"] != "team",
-                   do: cloud_vm_station(resolved_workspace["default_group_id"])
-                 )
+               "cloud_vm_station" => cloud_vm_station(resolved_workspace["default_group_id"])
              }
              |> maybe_put("sandbox_runtimes", sandbox_runtimes(resolved_workspace)),
            # Kept only for old clients: desktop apps already shipped require
@@ -884,27 +883,39 @@ defmodule CommaWeb.SalixClient do
       tenant_id = workspace["salix_tenant_id"]
       group_id = workspace["default_group_id"]
 
-      # The Group API keys (Router `inbound` and `voice`) go first: a departed
-      # member's key must not keep writing into the retained workspace. The
-      # caller holds the lifecycle lock, and the re-check above fences a
-      # rebound workspace, so keys minted after reactivation are never touched.
-      # The coding sandboxes stop with the Cloud VM and keep their disks; the
-      # L4ES workspace loses its members, so no terminal opens.
-      with :ok <- revoke_group_api_keys(group_id, tenant_id),
-           :ok <-
-             connects_retired(
-               SalixIM.ProviderConnects.delete_group_im_connects(tenant_id, group_id)
-             ),
-           :ok <- SalixStore.Compute.request_group_stop(group_id) do
-        # The Collaborative Task Groups it hosts run sandboxes of their own.
-        [group_id | hosted_collaboration_groups(workspace)]
-        |> Enum.map(
-          &SalixWeb.CodingSandboxes.suspend_group(tenant_id, &1,
-            binding_version: workspace["binding_version"]
-          )
-        )
-        |> Enum.find(:ok, &(&1 != :ok))
-      end
+      # Run every independent offboarding step (API keys, connector credentials,
+      # IM disconnects, Cloud VM stop, and coding sandboxes of this Group and
+      # hosted Collaborative Task Groups) even when one step fails, returning the
+      # first error so Oban retries without starving other revocations.
+      connector_revocation =
+        if workspace["skip_connector_revocation"] == true do
+          :ok
+        else
+          connector_opts =
+            if is_integer(workspace["binding_version"]),
+              do: [max_binding_version: workspace["binding_version"]],
+              else: []
+
+          revoke_group_device_credentials(group_id, connector_opts)
+        end
+
+      results =
+        [
+          revoke_group_api_keys(group_id, tenant_id),
+          connector_revocation,
+          connects_retired(
+            SalixIM.ProviderConnects.delete_group_im_connects(tenant_id, group_id)
+          ),
+          SalixStore.Compute.request_group_stop(group_id)
+          | Enum.map(
+              [group_id | hosted_collaboration_groups(workspace)],
+              &SalixWeb.CodingSandboxes.suspend_group(tenant_id, &1,
+                binding_version: workspace["binding_version"]
+              )
+            )
+        ]
+
+      Enum.find(results, :ok, &(&1 != :ok))
     end
   end
 
@@ -936,6 +947,97 @@ defmodule CommaWeb.SalixClient do
   end
 
   defp hosted_collaboration_groups(_workspace), do: []
+
+  # Revoke active connector credentials for every user-owned computer connected
+  # to a suspended Team Workspace's Group (station credentials are revoked
+  # monotonically by `TeamWorkspaceSuspension`). Paginates until the registry
+  # confirms the final page (guarding against repeated cursors) and continues
+  # across per-device failures so one unreachable node never starves revoking
+  # the remaining devices; the first error is returned so Oban retries cleanly.
+  @suspend_device_page_limit 100
+
+  def revoke_group_device_credentials(group_id, opts \\ [])
+
+  def revoke_group_device_credentials(group_id, opts)
+      when is_binary(group_id) and group_id != "" and is_list(opts) do
+    page_limit = Keyword.get(opts, :page_limit, @suspend_device_page_limit)
+    revoke_opts = Keyword.take(opts, [:max_binding_version])
+    revoke_group_device_page(group_id, nil, page_limit, revoke_opts, MapSet.new(), :ok)
+  end
+
+  def revoke_group_device_credentials(_group_id, _opts), do: :ok
+
+  def revoke_group_agent_vmm_registrations(tenant_id, group_id, opts \\ [])
+
+  def revoke_group_agent_vmm_registrations(tenant_id, group_id, opts)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
+             is_list(opts) do
+    SalixStore.AgentVMM.revoke_group_registrations(tenant_id, group_id, opts)
+  end
+
+  def revoke_group_agent_vmm_registrations(_tenant_id, _group_id, _opts), do: :ok
+
+  defp revoke_group_device_page(
+         group_id,
+         cursor,
+         page_limit,
+         revoke_opts,
+         seen_cursors,
+         first_error
+       ) do
+    opts =
+      [coding_sandboxes: :exclude, limit: page_limit, on_read_error: :collect] ++
+        if(is_binary(cursor) and cursor != "", do: [cursor: cursor], else: [])
+
+    case SalixEnv.Registry.page_by_group(group_id, opts) do
+      {:ok, %{records: records, next_cursor: next_cursor} = page} ->
+        read_error =
+          case Map.get(page, :errors, []) do
+            [err | _] -> {:error, err}
+            [] -> :ok
+          end
+
+        acc_error = if(first_error == :ok, do: read_error, else: first_error)
+
+        page_error =
+          Enum.reduce(records, acc_error, fn device, acc ->
+            case SalixEnv.ConnectorTokens.revoke_device_credentials(device, revoke_opts) do
+              :ok -> acc
+              {:error, _} = err -> if(acc == :ok, do: err, else: acc)
+            end
+          end)
+
+        cond do
+          not is_binary(next_cursor) or next_cursor == "" ->
+            page_error
+
+          MapSet.member?(seen_cursors, next_cursor) ->
+            if(page_error == :ok, do: {:error, :device_page_cursor_loop}, else: page_error)
+
+          true ->
+            revoke_group_device_page(
+              group_id,
+              next_cursor,
+              page_limit,
+              revoke_opts,
+              MapSet.put(seen_cursors, next_cursor),
+              page_error
+            )
+        end
+
+      {:error, :not_found} ->
+        first_error
+
+      {:error, _} = error ->
+        if(first_error == :ok, do: error, else: first_error)
+    end
+  end
+
+  defp maybe_retire_team_cloud_vm(%{"kind" => "team"}, group_id, tenant_id) do
+    cloud_vm_retired(Salix.Control.Groups.retire_cloud_vm(group_id, tenant_id))
+  end
+
+  defp maybe_retire_team_cloud_vm(_workspace, _group_id, _tenant_id), do: :ok
 
   defp workspace_reactivated?(%{"id" => ws_id, "binding_version" => job_version})
        when is_binary(ws_id) and is_integer(job_version) do

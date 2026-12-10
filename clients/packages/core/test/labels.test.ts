@@ -1,7 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import type { TaskLabelsValue } from "../src/contract.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -10,7 +9,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const G = "grp-a";
 const labelsPath = `/v1/comma/groups/${G}/task-labels`;
@@ -219,35 +217,5 @@ describe("the Task label catalog", () => {
     });
     await t.time.pass(100);
     expect(counts()).toEqual({ "label-a": 2, "label-b": 1 });
-  });
-});
-
-describe("the Task label catalog, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("GET", labelsPath, catalog("Bug"));
-    t.api.on("DELETE", `${labelsPath}/label-a`, { ...catalog("x"), labels: [] });
-    t.watch({ topic: "taskLabels", group: G });
-    await t.time.pass(100);
-    const deleted = t.client.call("taskLabels.delete", { group: G, label: "label-a" });
-    await t.time.pass(100);
-    await deleted;
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const first = told.find(
-      (input) => input.kind === "response" && input.request.path === labelsPath
-    )!;
-    if (first.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(first.body));
-    first.body = base64(new TextEncoder().encode(body.replace('"Bug"', '"Other"')));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

@@ -150,3 +150,81 @@ test "task feed e2e: Mark caught up keeps the watermark on the device, never mov
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + tf_task("t1", "active", "1720000009000") + "],\"has_more\":false}"), "the list read")
   debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/task-feed"), "not shown: no read")
 }
+
+test "task feed e2e: a read the session's change dropped is read again under the new session, never loading forever" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set("acct:u_1:workspaces", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}")
+  h.store.set("acct:u_1:current_ws", "ws_1")
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  // (the Feed is the page the app was left on: shown at once, under the session the device kept)
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  let first = match h.find("GET", "/v1/comma/groups/g_1/task-feed") {
+    Some(r) => r.id
+    None => {
+      debug_assert(false, "the feed read at once from the kept session")
+      return
+    }
+  }
+  // (the server confirms the device under another session: the lease the read went out under is closed)
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_9\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  let mut still = false
+  for r in h.waiting() {
+    if r.id == first {
+      still = true
+    }
+  }
+  if still {
+    h.answer_id(first, 200, [], ("{\"entries\":[" + tf_entry("e0", "t1", "completed", 1720000000) + "],\"has_more\":false}").to_bytes())
+  }
+  let mut again = false
+  for r in h.waiting() {
+    if r.id != first && r.req.method == "GET" && r.req.path.starts_with("/v1/comma/groups/g_1/task-feed") {
+      again = true
+    }
+  }
+  debug_assert(again, "read again under the new session (loaded \{tf_feed(h).loaded}, loading \{tf_feed(h).loading}, error \{tf_feed(h).error})")
+  let page = "{\"entries\":[" + tf_entry("e1", "t1", "completed", 1720000000) + "],\"has_more\":false}"
+  let mut answered = false
+  for r in h.waiting() {
+    if r.id != first && r.req.path.starts_with("/v1/comma/groups/g_1/task-feed") && !answered {
+      h.answer_id(r.id, 200, [], page.to_bytes())
+      answered = true
+    }
+  }
+  let v = tf_feed(h)
+  debug_assert(v.loaded && v.entries.length() == 1 && v.entries[0].id == "e1", "read: \{v.loaded} \{v.entries.length()}")
+}
+
+test "task feed: hidden while the session changes, reopened: only the new read's answer is taken" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set("acct:u_1:workspaces", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}")
+  h.store.set("acct:u_1:current_ws", "ws_1")
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  // (the Feed is the page the app was left on: shown at once, under the session the device kept)
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  let first = match h.find("GET", "/v1/comma/groups/g_1/task-feed") {
+    Some(r) => r.id
+    None => {
+      debug_assert(false, "the feed read at once from the kept session")
+      return
+    }
+  }
+  // (the server confirms the device under another session: the lease the read went out under is closed)
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_9\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  for r in h.waiting() {
+    debug_assert(r.id == first || !r.req.path.starts_with("/v1/comma/groups/g_1/task-feed?"), "hidden feed reissued a read")
+  }
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  let mut current = -1
+  for r in h.waiting() {
+    if r.id != first && r.req.path.starts_with("/v1/comma/groups/g_1/task-feed?") { current = r.id }
+  }
+  debug_assert(current >= 0, "reopen reads the feed")
+  h.answer_id(current, 200, [], ("{\"entries\":[" + tf_entry("new", "t1", "completed", 1720000000) + "],\"has_more\":false}").to_bytes())
+  h.answer_id(first, 200, [], ("{\"entries\":[" + tf_entry("old", "t1", "completed", 1720000000) + "],\"has_more\":false}").to_bytes())
+  let v = tf_feed(h)
+  debug_assert(v.loaded && v.entries.length() == 1 && v.entries[0].id == "new", "stale read replaced reopened feed")
+}

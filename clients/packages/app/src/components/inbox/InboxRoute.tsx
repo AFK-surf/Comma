@@ -12,22 +12,13 @@ import { InboxState, InboxView } from "./InboxView";
 import { InboxLaunchProvider, useInboxLaunch } from "./TaskRequestInbox";
 
 /** Product inbox route backed by the host-owned cross-platform projection. */
-export function InboxRoute({
-  active = true,
-  variant = "page",
-}: {
-  /** Whether the surface is currently open and visible (popover re-opens refresh requests). */
-  active?: boolean;
-  variant?: "page" | "popover";
-} = {}) {
+export function InboxRoute() {
   const locale = useCommaLocale();
-  const routeParams = useParams({ strict: false }) as {
+  const params = useParams({ strict: false }) as {
     conversationId?: string;
     requestId?: string;
     invitationId?: string;
   };
-  // The popover opens over any page: what that page's address names is not selected in it.
-  const params: typeof routeParams = variant === "popover" ? {} : routeParams;
   const [loadMoreState, setLoadMoreState] = useState<{
     error?: string;
     pending: boolean;
@@ -87,9 +78,7 @@ export function InboxRoute({
     return (
       <div data-testid="inbox-loading">
         <InboxView
-          active={active}
           result={null}
-          variant={variant}
           selectedConversationId={params.conversationId}
           selectedInvitationId={params.invitationId}
           selectedRequestId={params.requestId}
@@ -100,9 +89,7 @@ export function InboxRoute({
 
   return (
     <InboxView
-      active={active}
       loadMoreError={loadMoreState.error}
-      variant={variant}
       loadMorePending={loadMoreState.pending}
       onLoadMore={handleLoadMore}
       result={result}

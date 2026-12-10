@@ -380,14 +380,15 @@ class TaskToolsTest {
     }
 
     @Test
-    fun aTeamWorkspaceDisablesLocalMachinesAndSendsExplicitBuiltInNull() = runBlocking {
+    fun aTeamWorkspaceAllowsLocalMachinesAndDefaultsToSalixWhenOnlineStationHasNoProfiles() = runBlocking {
         val core = Core()
         val store = NewTaskChoiceStore.memory()
-        store.update("wsp_1") { it.copy(machine = NewTaskForm.RETIRED_PLAIN_SANDBOX) }
         val form = form(core, workspaceKind = "team", choiceStore = store)
-        assertFalse(form.localMachines)
+        assertTrue(form.localMachines)
+        val onlineStudio = JSONObject().put("id", "st_studio").put("name", "Studio").put("link", JSONObject().put("state", "online"))
+        form.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1").put("stations", JSONArray().put(onlineStudio))))
         assertEquals(NewTaskForm.SALIX, form.environmentId)
-        assertEquals(listOf(NewTaskForm.SALIX, NewTaskForm.SANDBOX), form.environments.map { it.id })
+        assertEquals(listOf(NewTaskForm.SALIX, NewTaskForm.SANDBOX, "st_studio"), form.environments.map { it.id })
         form.modelsChanged(TopicValue.Value<JSONObject?>(JSONObject().put("workspace", "wsp_1").put("catalog", JSONObject())
             .put("models", JSONArray())
             .put("cloudTaskModels", JSONArray()
@@ -400,6 +401,50 @@ class TaskToolsTest {
         val sent = core.named("chat.startTask").single()
         assertTrue(sent.has("model"))
         assertTrue(sent.isNull("model"))
+    }
+
+    @Test
+    fun aTeamWorkspaceRunsATaskOnAMembersComputerInItsCloud() = runBlocking {
+        val core = Core()
+        val form = form(core, workspaceKind = "team", choiceStore = NewTaskChoiceStore.memory())
+        val studio = JSONObject().put("id", "st_studio").put("name", "Studio").put("deviceId", "dev_studio")
+            .put("link", JSONObject().put("state", "online"))
+        form.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1").put("stations", JSONArray())
+            .put("ownComputers", JSONArray().put(studio))))
+        form.modelsChanged(TopicValue.Value<JSONObject?>(JSONObject().put("workspace", "wsp_1").put("catalog", JSONObject())
+            .put("models", JSONArray())
+            .put("cloudTaskModels", JSONArray().put(JSONObject().put("id", JSONObject.NULL).put("explicit", true)))))
+        form.chooseEnvironment("st_studio")
+        assertTrue(form.inCloud)
+        form.loadEnvironment()
+        assertTrue(core.named("stations.profiles").isEmpty())
+        form.text = "Open my report folder"
+        assertTrue(form.canStart)
+        core.answer = { _, _ -> JSONObject().put("conversationId", "task_on_studio") }
+        assertEquals("task_on_studio", form.start())
+        val sent = core.named("chat.startTask").single()
+        assertTrue(sent.isNull("model"))
+        assertEquals("dev_studio", sent.getJSONObject("computer").getString("deviceId"))
+    }
+
+    @Test
+    fun aTeamWorkspaceRunsATaskOnAConnectedComputerWithoutAStation() = runBlocking {
+        val core = Core()
+        val form = form(core, workspaceKind = "team", choiceStore = NewTaskChoiceStore.memory())
+        form.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1").put("stations", JSONArray())))
+        form.devicesChanged(TopicValue.Value(JSONObject().put("devices", JSONArray()
+            .put(JSONObject().put("device_id", "dev_laptop").put("name", "Laptop").put("status", "connected")
+                .put("tasks_readiness", "device_needs_station")))))
+        form.modelsChanged(TopicValue.Value<JSONObject?>(JSONObject().put("workspace", "wsp_1").put("catalog", JSONObject())
+            .put("models", JSONArray())
+            .put("cloudTaskModels", JSONArray().put(JSONObject().put("id", JSONObject.NULL).put("explicit", true)))))
+        val laptop = form.environments.single { it.name == "Laptop" }
+        form.chooseEnvironment(laptop.id)
+        form.text = "Open my report folder"
+        assertTrue(form.canStart)
+        core.answer = { _, _ -> JSONObject().put("conversationId", "task_on_laptop") }
+        assertEquals("task_on_laptop", form.start())
+        assertEquals("dev_laptop", core.named("chat.startTask").single().getJSONObject("computer").getString("deviceId"))
     }
 
     @Test

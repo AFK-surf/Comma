@@ -1,8 +1,8 @@
 // End-to-end runs of a Task's details and the sidebar's tabs through `FakeHost` (the host, its test clock and the server's
 // scripted answers): a coding Task's changes and pull request with the requests coding.ts makes, a watched pull request
 // read again while it settles; a Task together's folder with its snapshots, one imported, a sandbox's change reviewed
-// and opened; the Tasks joined, read and written through the member's route, one left; a file stored for a message; a
-// link's preview. No network, no sleep.
+// and opened; the Tasks joined, read and written through the member's route, a Task's line following its participants,
+// one left; a file stored for a message; a link's preview. No network, no sleep.
 
 import "comma_protocol"
 
@@ -223,6 +223,70 @@ test "task work e2e: a Task the account joined waits for its memberships, then i
   debug_assert(tw_last(h).op == "leave" && tw_last(h).ok && tw_last(h).task == "t9", "said")
   debug_assert(!h.stream_open("/v1/comma/collaborations/g_h/t9/events"), "no longer followed")
   debug_assert(h.has_request("GET", "/v1/comma/collaborations?workspace_id=ws_1"), "the memberships read again")
+}
+
+// (a `task_participant_statuses` frame of Task `conv` in `group`, its Worker w_1 bound: its participants as (id, state))
+fn tw_statuses_of(group : String, conv : String, parts : Array[(String, String)]) -> String {
+  let ps : Array[String] = []
+  for p in parts {
+    let role = if p.0 == "w_1" { "worker" } else { "router" }
+    ps.push("{\"conversation_id\":\"" + conv + "\",\"participant_id\":\"" + p.0 + "\",\"name\":\"Comma\",\"actor_role\":\"" + role + "\",\"state\":\"" + p.1 + "\",\"status\":\"is thinking...\",\"updated_at\":1720000000}")
+  }
+  let mut joined = ""
+  for i, x in ps {
+    joined = joined + (if i > 0 { "," } else { "" }) + x
+  }
+  "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"" + group + "\",\"conversation_id\":\"" + conv + "\",\"bound_worker\":{\"participant_id\":\"w_1\",\"name\":\"Comma\"},\"participants\":[" + joined + "]}\n\n"
+}
+
+// (a member's frame of Task t9: its Worker in `state`, or no one reporting)
+fn tw_statuses(state : String) -> String {
+  tw_statuses_of("g_h", "t9", if state == "" { [] } else { [("w_1", state)] })
+}
+
+// (what Task `conv`'s line has: its participant and state, "" nothing)
+fn tw_line(h : FakeHost, conv~ : String = "t9") -> String {
+  match h.core.chat_view(conv) {
+    Some(v) => match v.participant_status { Some(ps) => ps.participant_id + ":" + ps.state; None => "" }
+    None => "no chat"
+  }
+}
+
+test "task work e2e: a member's stream of a joined Task gives its Worker's status to the line, and reads its messages again only as the Task changes" {
+  let h = tw_host()
+  h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "the memberships read first")
+  debug_assert(h.respond("GET", "/v1/comma/collaborations/g_h/t9/messages?limit=50", 200, "{\"data\":[],\"has_more\":false}"), "read as a member")
+  debug_assert(h.stream_accept("/v1/comma/collaborations/g_h/t9/events", 200, ""), "followed as a member")
+  debug_assert(tw_line(h) == "", "no one reports yet")
+  debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", tw_statuses("active")), "the Worker works")
+  debug_assert(tw_line(h) == "w_1:active", "the line has the Worker at work: \{tw_line(h)}")
+  debug_assert(h.core.task_participants("t9").length() == 1, "its participants kept as the host's are")
+  debug_assert(!h.has_request("GET", "/v1/comma/collaborations/g_h/t9/messages"), "a status is no change of the Task's messages")
+  debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", tw_statuses("")), "the Worker idle")
+  debug_assert(tw_line(h) == "", "the line empty again: \{tw_line(h)}")
+  debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", tw_statuses_of("g_other", "t9", [("w_1", "active")])), "another Group's frame")
+  debug_assert(tw_line(h) == "", "another Group's frame changes nothing: \{tw_line(h)}")
+  debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", "event: message\ndata: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_h\",\"version\":\"2\"}\n\n"), "it changed")
+  debug_assert(h.has_request("GET", "/v1/comma/collaborations/g_h/t9/messages"), "a change is read")
+}
+
+test "task work e2e: the host's open Task's line follows its participants, from the Tasks stream and its Worker's feed; a stopped bound Worker gives the line to the one at work" {
+  let h = tw_host()
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "the Tasks stream")
+  h.cmd(CoreCmd::OpenTaskIn("g_1", "t1"))
+  debug_assert(tw_line(h, conv="t1") == "", "no one reports yet")
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events", tw_statuses_of("g_1", "t1", [("w_1", "active")])), "the Worker works")
+  debug_assert(tw_line(h, conv="t1") == "w_1:active", "the Tasks stream gives the line: \{tw_line(h, conv="t1")}")
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events", tw_statuses_of("g_1", "t1", [("w_1", "stopped"), ("r_1", "active")])), "the Worker stopped, the Router at work")
+  debug_assert(tw_line(h, conv="t1") == "r_1:active", "the one at work has the line: \{tw_line(h, conv="t1")}")
+  h.cmd(CoreCmd::WatchActiveTaskWorker("t1"))
+  let feed = "/v1/comma/groups/g_1/conversations/events?wait=30000&conversation_id=t1"
+  debug_assert(h.stream_accept(feed, 200, ""), "the Worker's feed")
+  debug_assert(h.stream_push(feed, tw_statuses_of("g_1", "t1", [("w_1", "error")])), "the Worker stopped on an error")
+  debug_assert(tw_line(h, conv="t1") == "w_1:error", "the feed gives the line: \{tw_line(h, conv="t1")}")
+  debug_assert(h.stream_push(feed, tw_statuses_of("g_1", "t1", [])), "no one reports")
+  debug_assert(tw_line(h, conv="t1") == "", "the line empty: \{tw_line(h, conv="t1")}")
 }
 
 test "task work e2e: a Task's file stored for a message; an email's and a still.fail chat's preview read as link-previews.ts reads them, another kind none a tab shows" {

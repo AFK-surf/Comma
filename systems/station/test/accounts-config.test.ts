@@ -100,7 +100,7 @@ test("a provider is set up for each runtime from where it speaks", () => {
   assert.equal(azure["model_providers.api.base_url"], '"https://r.openai.azure.com/openai/v1"');
   assert.deepEqual(accessEnv("claude", "api-provider", "k", undefined, { provider: "groq" }), {});
   assert.equal(codexOverrides("api-provider", undefined, { provider: "groq" }).length, 3);
-  assert.equal(accessEnv("codex", "api-provider", "", undefined, { provider: "custom", endpoint: "http://localhost:4000/v1", protocol: "responses" }).EMBER_API_KEY, "none");
+  assert.equal(accessEnv("codex", "api-provider", "", undefined, { provider: "custom", endpoint: "https://provider.example.test/v1", protocol: "responses" }).EMBER_API_KEY, "none");
   assert.ok(!needsKey("api-provider", "custom") && needsKey("api-provider", "groq") && needsKey("opencode-go", undefined));
 });
 

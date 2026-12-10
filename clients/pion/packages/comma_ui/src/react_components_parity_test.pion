@@ -97,8 +97,22 @@ test "dialog: a disabled primary action is said disabled and runs by neither Ent
   t.tap(sx + sw / 2.0, sy + sh / 2.0)
   t.run_shown(100.0)
   debug_assert(saved.v == 0 && open.get(), "nothing ran, still open")
+  // (DialogActions.tsx `resolveShortcutTone`: a disabled primary's keycap is the muted one, bg-quaternary edged
+  // border-disabled, legible on bg-disabled; enabled, the white overlay again)
+  let cap_in_save = fn(ground : Int64) {
+    let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Save")
+    let mut found = false
+    for d in t.drawn() {
+      if d.ground == ground && (d.w - comma_tokens::space_3xl).abs() < 0.5 && d.x >= bx - 0.5 && d.x + d.w <= bx + bw + 0.5 && d.y >= by - 0.5 && d.y + d.h <= by + bh + 0.5 {
+        found = true
+      }
+    }
+    found
+  }
+  debug_assert(cap_in_save(colors().bg_quaternary) && !cap_in_save(colors().dialog_shortcut_on_primary_bg), "disabled: the muted keycap, not the white overlay on bg-disabled")
   cause(fn() { off.set(false) })
   t.run_shown(200.0)
+  debug_assert(cap_in_save(colors().dialog_shortcut_on_primary_bg), "enabled: the white overlay")
   t.key(ui::key_enter)
   t.run_shown(100.0)
   debug_assert(saved.v == 1, "enabled, Enter saves")

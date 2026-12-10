@@ -1350,6 +1350,57 @@ export const commaDefaultHomeViewSchema = z.enum([
   "plugins",
 ]);
 
+// Cross-space proactivity on this device (Settings › Proactivity). Everything starts off or local: the sensor is off,
+// the local file match runs only while it is on, and nothing goes to the cloud ranker. PR 1 reads native chat and
+// mail apps only; browsers stay off until real-device data can tell a web message box from an editor. Local CLI runtimes are not
+// a device setting: they are scoped to (user, workspace, device, runtime) on the server (REQ-GOV-05, PR 2).
+/** The most exclusions a patch may save; the sensor refuses (and reads nothing) past them. */
+export const PROACTIVITY_MAX_BLOCKED_APPS = 256;
+export const PROACTIVITY_MAX_BLOCKED_WINDOW_PATTERNS = 128;
+export const proactivitySettingsSchema = z
+  .object({
+    sensorEnabled: z.boolean().default(false),
+    fileLocalMatchEnabled: z.boolean().default(true),
+    fileCloudRankEnabled: z.boolean().default(false),
+    blockedAppBundleIds: z.array(z.string()).default([]),
+    /**
+     * Window titles, matched by containment, of the apps lane F reads. A saved list over the limits is kept as it
+     * is: the sensor then reads nothing until it fits, rather than apply part of it.
+     */
+    blockedWindowPatterns: z.array(z.string()).default([]),
+  })
+  .strict();
+export type ProactivitySettings = z.output<typeof proactivitySettingsSchema>;
+export const defaultProactivitySettings: ProactivitySettings =
+  proactivitySettingsSchema.parse({});
+// A patch names only the fields it changes; no default fills the rest, so merging a patch never resets a field it
+// does not name (`mergeProactivitySettings`).
+export const proactivitySettingsPatchSchema = z
+  .object({
+    sensorEnabled: z.boolean().optional(),
+    fileLocalMatchEnabled: z.boolean().optional(),
+    fileCloudRankEnabled: z.boolean().optional(),
+    blockedAppBundleIds: z
+      .array(z.string().max(255))
+      .max(PROACTIVITY_MAX_BLOCKED_APPS)
+      .optional(),
+    blockedWindowPatterns: z
+      .array(z.string().max(255))
+      .max(PROACTIVITY_MAX_BLOCKED_WINDOW_PATTERNS)
+      .optional(),
+  })
+  .strict();
+export type ProactivitySettingsPatch = z.output<typeof proactivitySettingsPatchSchema>;
+/** `current` with the fields `patch` names replaced. */
+export function mergeProactivitySettings(
+  current: ProactivitySettings | undefined,
+  patch: ProactivitySettingsPatch | undefined
+): ProactivitySettings {
+  const base = current ?? defaultProactivitySettings;
+  if (!patch) return base;
+  return proactivitySettingsSchema.parse({ ...base, ...patch });
+}
+
 export const commaClientSettingsSchema = z
   .object({
     appShortcutOverrides: commaClientAppShortcutOverridesSchema,
@@ -1392,6 +1443,7 @@ export const commaClientSettingsSchema = z
     // Sends this device's product analytics and error reports (PostHog). Read
     // before analytics starts, so a switched-off app sends nothing at launch.
     usageAnalyticsEnabled: z.boolean().default(true),
+    proactivity: proactivitySettingsSchema.default(defaultProactivitySettings),
   })
   .strict();
 export const commaClientSettingsPatchSchema = z
@@ -1428,6 +1480,7 @@ export const commaClientSettingsPatchSchema = z
     onboardingCompletedUserIds: z.array(z.string()).optional(),
     routerProfileNoticeSeen: z.boolean().optional(),
     usageAnalyticsEnabled: z.boolean().optional(),
+    proactivity: proactivitySettingsPatchSchema.optional(),
   })
   .strict()
   .refine((patch) => Object.keys(patch).length > 0, {
@@ -3996,8 +4049,11 @@ export const shellOpenExternalInputSchema = z
           /^https?:\/\//i.test(value) ||
           /^sms:(?:[a-z0-9+_.@-]|%40|%2b)+&body=(?:[a-z0-9_.~-]|%[0-9a-f]{2})*$/i.test(
             value
+          ) ||
+          /^mailto:[a-z0-9+_.-]+@[a-z0-9.-]+(?:\?subject=(?:[a-z0-9_.~!'()*-]|%[0-9a-f]{2})*(?:&body=(?:[a-z0-9_.~!'()*-]|%[0-9a-f]{2})*)?)?$/i.test(
+            value
           ),
-        "External URLs must use http, https, or a single-recipient SMS compose link."
+        "External URLs must use http, https, or a single-recipient SMS or mail compose link."
       ),
   })
   .strict();
@@ -4031,7 +4087,7 @@ export const shellOpenExternalCapability = defineNativeCapability({
   permission: "shell.open-external",
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
-    "Opens an http(s) URL or SMS compose link in its operating-system application without Session state or authenticated transport.",
+    "Opens an http(s) URL or SMS or mail compose link in its operating-system application without Session state or authenticated transport.",
   webFallback: { ok: true },
 });
 
@@ -6762,6 +6818,241 @@ export const meetingPresenceStateLeaf = defineNativeState({
   id: "meetingPresence.state",
   subscribe: meetingPresenceStateChangedEvent,
 });
+
+// -- proactivity ----------------------------------------------------------------
+//
+// Cross-space proactivity, lane F (a file card beside the focused input box). Main owns the engine, the sensor
+// process (`CommaComputerUseDaemon --proactivity-sensor`, started as the Computer Use helper so it uses that app's
+// Accessibility grant) and the card host; Settings reads this state and calls these commands. Nothing here is a
+// Session read: the engine's one cloud call (`/v1/comma/proactive/file-decide`) goes through Main's credential.
+export const proactivityStateSchema = z
+  .object({
+    sensorStatus: z.enum([
+      "off",
+      "starting",
+      "running",
+      "permission_required",
+      "paused_screen_share",
+      "error",
+    ]),
+    accessibilityGranted: z.boolean(),
+    /** Only Main reads the file system (Files & Folders); the sensor never does. */
+    filesAndFoldersScope: z.literal("electron_main"),
+    /** Proactivity never asks for Screen Recording. */
+    screenRecordingRequested: z.literal(false),
+    mutedApps: z
+      .array(
+        z
+          .object({
+            bundleId: z.string().max(255),
+            appName: z.string().max(160),
+            mutedUntilMs: z.number().int().nonnegative(),
+          })
+          .strict()
+      )
+      .max(64),
+    allowlistedPasteApps: z
+      .array(
+        z
+          .object({
+            bundleId: z.string().max(255),
+            appName: z.string().max(160),
+            verified: z.boolean(),
+          })
+          .strict()
+      )
+      .max(64),
+    todayStats: z
+      .object({
+        shownCount: z.number().int().nonnegative(),
+        dailyShowLimit: z.number().int().nonnegative(),
+        t1Calls: z.number().int().nonnegative(),
+        dailyT1Limit: z.number().int().nonnegative(),
+      })
+      .strict(),
+    authEpoch: z.number().int().nonnegative(),
+    /** The person paused suggestions from Settings: no sampling and no card until they resume. */
+    pausedByUser: z.boolean().default(false),
+  })
+  .strict();
+export type ProactivityState = z.infer<typeof proactivityStateSchema>;
+export const offProactivityState: ProactivityState = {
+  sensorStatus: "off",
+  accessibilityGranted: false,
+  filesAndFoldersScope: "electron_main",
+  screenRecordingRequested: false,
+  mutedApps: [],
+  allowlistedPasteApps: [],
+  todayStats: { shownCount: 0, dailyShowLimit: 8, t1Calls: 0, dailyT1Limit: 120 },
+  authEpoch: 0,
+  pausedByUser: false,
+};
+export const proactivityStateCapability = defineNativeCapability({
+  bridge: { method: "state", namespace: "proactivity" },
+  channel: "comma:proactivity:state",
+  handler: {
+    exportName: "ProactivityProvider",
+    member: "state",
+    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
+    provider: "proactivity",
+  },
+  id: "proactivity.state",
+  input: z.void(),
+  mock: offProactivityState,
+  output: proactivityStateSchema,
+  permission: "proactivity.read",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Reads this device's sensor status, mutes and daily counters; no Session state or screen text.",
+  webFallback: offProactivityState,
+});
+export const proactivityStateChangedEvent = defineNativeEvent({
+  channel: "comma:proactivity:state-changed",
+  id: "proactivity.state.changed",
+  mock: offProactivityState,
+  payload: proactivityStateSchema,
+  permission: proactivityStateCapability.permission,
+  target: { type: "all" },
+});
+export const proactivityStateLeaf = defineNativeState({
+  bridge: { method: "state", namespace: "proactivity" },
+  get: proactivityStateCapability,
+  id: "proactivity.state",
+  subscribe: proactivityStateChangedEvent,
+});
+const proactivityOkSchema = z.object({ ok: z.boolean() }).strict();
+export const proactivityUnmuteAppCapability = defineNativeCapability({
+  bridge: { method: "unmuteApp", namespace: "proactivity" },
+  channel: "comma:proactivity:unmute-app",
+  handler: {
+    exportName: "ProactivityProvider",
+    member: "unmuteApp",
+    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
+    provider: "proactivity",
+  },
+  id: "proactivity.unmuteApp",
+  input: z.object({ bundleId: z.string().min(1).max(255) }).strict(),
+  mock: { ok: false },
+  output: proactivityOkSchema,
+  permission: "proactivity.control",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Lifts a local per-app mute Main keeps in memory; no Session state.",
+  webFallback: { ok: false },
+});
+export const proactivityResetCooldownsCapability = defineNativeCapability({
+  bridge: { method: "resetCooldowns", namespace: "proactivity" },
+  channel: "comma:proactivity:reset-cooldowns",
+  handler: {
+    exportName: "ProactivityProvider",
+    member: "resetCooldowns",
+    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
+    provider: "proactivity",
+  },
+  id: "proactivity.resetCooldowns",
+  input: z.object({}).strict(),
+  mock: { ok: false },
+  output: proactivityOkSchema,
+  permission: "proactivity.control",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Clears local dismissals, cooldowns and mutes Main keeps in memory; daily limits stay.",
+  webFallback: { ok: false },
+});
+export const proactivityOpenAccessibilityPermissionCapability = defineNativeCapability({
+  bridge: { method: "openAccessibilityPermission", namespace: "proactivity" },
+  channel: "comma:proactivity:open-accessibility-permission",
+  handler: {
+    exportName: "ProactivityProvider",
+    member: "openAccessibilityPermission",
+    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
+    provider: "proactivity",
+  },
+  id: "proactivity.openAccessibilityPermission",
+  input: z.object({}).strict(),
+  mock: { opened: false },
+  output: z.object({ opened: z.boolean() }).strict(),
+  permission: "proactivity.control",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Opens the Computer Use helper's Accessibility permission flow; no Session state.",
+  webFallback: { opened: false },
+});
+export const proactivityPreviewFileCardCapability = defineNativeCapability({
+  bridge: { method: "previewFileCard", namespace: "proactivity" },
+  channel: "comma:proactivity:preview-file-card",
+  handler: {
+    exportName: "ProactivityProvider",
+    member: "previewFileCard",
+    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
+    provider: "proactivity",
+  },
+  id: "proactivity.previewFileCard",
+  input: z
+    .object({
+      variant: z.enum(["image", "file"]),
+      allowAutoPaste: z.boolean(),
+      /** The preview box's frame in screen points (top-left origin); absent: inside the focused Comma window. */
+      anchorRect: z
+        .object({
+          x: z.number().finite(),
+          y: z.number().finite(),
+          width: z.number().finite().nonnegative(),
+          height: z.number().finite().nonnegative(),
+        })
+        .strict()
+        .optional(),
+    })
+    .strict(),
+  mock: { shown: false },
+  output: z.object({ shown: z.boolean() }).strict(),
+  permission: "proactivity.control",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Shows a sample file card from Settings with built-in sample data; reads no file and no Session state.",
+  webFallback: { shown: false },
+});
+export const proactivityPickExcludedAppCapability = defineNativeCapability({
+  bridge: { method: "pickExcludedApp", namespace: "proactivity" },
+  channel: "comma:proactivity:pick-excluded-app",
+  handler: {
+    exportName: "ProactivityProvider",
+    member: "pickExcludedApp",
+    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
+    provider: "proactivity",
+  },
+  id: "proactivity.pickExcludedApp",
+  input: z.object({}).strict(),
+  mock: null,
+  output: z
+    .object({ bundleId: z.string().min(1).max(255), appName: z.string().max(160) })
+    .strict()
+    .nullable(),
+  permission: "proactivity.control",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Opens the macOS app chooser and reads the chosen app's bundle id and name from its Info.plist; no Session state.",
+  webFallback: null,
+});
+export const proactivitySetPausedCapability = defineNativeCapability({
+  bridge: { method: "setPaused", namespace: "proactivity" },
+  channel: "comma:proactivity:set-paused",
+  handler: {
+    exportName: "ProactivityProvider",
+    member: "setPaused",
+    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
+    provider: "proactivity",
+  },
+  id: "proactivity.setPaused",
+  input: z.object({ paused: z.boolean() }).strict(),
+  mock: { ok: false, pausedByUser: false },
+  output: z.object({ ok: z.boolean(), pausedByUser: z.boolean() }).strict(),
+  permission: "proactivity.control",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Pauses or resumes this device's sensor until changed again or Comma restarts; no Session state.",
+  webFallback: { ok: false, pausedByUser: false },
+});
 // The recorder window's geometry and pointer handling: Main owns the accessory window. What the recorder shows and
 // does is the client core's (its `meetingRecorder` topic and calls).
 export const meetingRecorderSetInteractiveCapability = defineNativeCapability({
@@ -8413,6 +8704,13 @@ export const nativeCapabilityRegistry = [
   audioCaptureOpenRecordingsFolderCapability,
   meetingPresenceStateCapability,
   meetingPresenceIconCapability,
+  proactivityStateCapability,
+  proactivityUnmuteAppCapability,
+  proactivityResetCooldownsCapability,
+  proactivityOpenAccessibilityPermissionCapability,
+  proactivityPreviewFileCardCapability,
+  proactivityPickExcludedAppCapability,
+  proactivitySetPausedCapability,
   meetingRecorderSetInteractiveCapability,
   meetingRecorderLayoutWindowCapability,
   meetingRecorderDragWindowCapability,
@@ -8470,6 +8768,7 @@ export const nativeEventRegistry = [
   audioCaptureTranscriptionFailedEvent,
   voiceCallAudioEvent,
   meetingPresenceStateChangedEvent,
+  proactivityStateChangedEvent,
   surfacesWindowResizeSettledEvent,
   airDropStateChangedEvent,
   nearbyStateChangedEvent,
@@ -8489,6 +8788,7 @@ export const nativeStateRegistry = [
   computeNodeStateLeaf,
   audioCaptureStateLeaf,
   meetingPresenceStateLeaf,
+  proactivityStateLeaf,
   airDropStateLeaf,
   nearbyStateLeaf,
 ] as const;

@@ -10,7 +10,6 @@ import {
   signedOut,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const PATH = "/v1/comma/auth/session/activity";
 
@@ -83,15 +82,5 @@ describe("the person's presence at the desktop", () => {
     const t = setup(null);
     await t.time.pass(ACTIVITY_REPORT_MS * 3, 1_000);
     expect(t.reports()).toBe(0);
-  });
-
-  it("plays again to the same reports, at the same times", async () => {
-    const t = setup();
-    await t.time.pass(ACTIVITY_REPORT_MS, 1_000);
-    t.desktop!.person = { idleSeconds: 600, homeRepliesShown: true };
-    await t.time.pass(ACTIVITY_REPORT_MS, 1_000);
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });

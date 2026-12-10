@@ -302,7 +302,7 @@ export function HomeRailFolds({
   // step, so the chat column lays out once for both.
   useLayoutEffect(() => {
     const route = routeRef.current;
-    if (!active || !route || typeof ResizeObserver === "undefined") return undefined;
+    if (!active || !route) return undefined;
     const layout = route.querySelector<HTMLElement>(".comma-home-layout");
     const greetRail = layout?.querySelector<HTMLElement>(
       ":scope > .comma-home-greet-rail"
@@ -321,6 +321,7 @@ export function HomeRailFolds({
       );
     };
     measure();
+    if (typeof ResizeObserver === "undefined") return undefined;
     const observer = new ResizeObserver(measure);
     observer.observe(route);
     if (greetRail) observer.observe(greetRail);

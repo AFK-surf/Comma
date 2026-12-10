@@ -66,7 +66,10 @@ async function setup(
   serve: (before: number, limit: number) => ReturnType<typeof message>[] | "fail" = (
     before,
     limit
-  ) => messages.filter((m) => m.seq < before).slice(-limit)
+  ) => {
+    const end = Math.max(0, Math.min(messages.length, before - messages[0]!.seq));
+    return messages.slice(Math.max(0, end - limit), end);
+  }
 ) {
   const host = new FakeHost();
   const pages: URLSearchParams[] = [];

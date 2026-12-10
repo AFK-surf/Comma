@@ -794,7 +794,7 @@ defmodule SalixStore.StationTaskSessions do
   At most `limit` active Tasks (`salix_conversations`: kind `agent_task`,
   status `active`, not deleted) that a station takes part in, as
   `{group_id, conversation_id}` in key order after `cursor` (the last pair
-  read, or nil from the first): what `SalixIM.StationTaskWatchRecovery`
+  read, or nil from the first): what `SalixIM.TaskWatchRecovery`
   starts the owners of when a node starts. One page per call; a Task with
   several stations is one pair. `group: group_id` keeps to one Group.
   """

@@ -13,7 +13,7 @@ fn dp_drive() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui:
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   (m, fx, t)
 }
 
@@ -33,7 +33,7 @@ fn dp_checked(t : ui::Tester, label : String) -> Bool {
 test "drive: select all checks every entry into the selection bar; Download all saves each file, not folders" {
   let (m, fx, t) = dp_drive()
   t.click(view::Role::Checkbox, label=msg("drive_select_all"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(dp_checked(t, msg("drive_select_all")), "select all on")
   let mut shown = 0
   for f in m.files.get() {
@@ -44,7 +44,7 @@ test "drive: select all checks every entry into the selection bar; Download all 
   debug_assert(shows(t, msg("drive_selected_count", args=[("count", "\{shown}")])), "\{shown} selected: \{joined(drawn_words(t))}")
   debug_assert(t.query(view::Role::Toolbar, label=msg("drive_selection_toolbar")) is Some(_), "the selection bar")
   t.click(view::Role::Button, label=msg("drive_download_all"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(asked_download(fx, "f-brief") && asked_download(fx, "f-greet"), "each file saved")
   debug_assert(!asked_download(fx, "f-reports"), "a folder not")
   debug_assert(t.query(view::Role::Toolbar, label=msg("drive_selection_toolbar")) is None, "cleared after")
@@ -66,17 +66,17 @@ fn asked_download(fx : Array[comma_app_state::Effect], id : String) -> Bool {
 test "drive: Ask Comma Agent attaches the checked files to Home's composer; clearing the bar unchecks select all" {
   let (m, fx, t) = dp_drive()
   t.click(view::Role::Checkbox, label=msg("drive_select_all"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("drive_clear_selection"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(!dp_checked(t, msg("drive_select_all")) && t.query(view::Role::Toolbar, label=msg("drive_selection_toolbar")) is None, "cleared")
   t.click(view::Role::Checkbox, label=msg("drive_select_all"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("drive_ask_comma_agent"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // (old: "@smoke-brief.md @greet.ts" written into the draft; now each file read and attached, the draft untouched)
   let attached = fn(id : String) { fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AttachDriveFile("home", id, if id == "f-brief" { "smoke-brief.md" } else { "greet.ts" }))) }
-  debug_assert(m.route.get() == comma_app_state::Route::Home && attached("f-brief") && attached("f-greet") && m.ui.draft.get().1 == "", "on Home with the files attached")
+  debug_assert(m.router_open() && attached("f-brief") && attached("f-greet") && m.ui.draft.get().1 == "", "Floating Router opened with the files attached")
   t.dispose()
 }
 
@@ -91,24 +91,25 @@ test "drive: a Markdown preview's toolbar lists its outline, copies its Markdown
   files.push(dp_md_file("f-plan-md", "plan.md", body))
   m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
   m.act(comma_app_state::AppAction::PreviewFile(Some("f-plan-md")))
-  t.run_shown(400.0)
-  debug_assert(t.query(view::Role::TabList, label=msg("drive_preview_sidebar")) is Some(_), "the preview's tab strip")
+  t.run_for(400.0)
+  // (the file's tab in the Chat Sidebar's strip, as DrivePreviewPanel's in RightSidebar.tsx)
+  debug_assert(t.query(view::Role::TabList, label=msg("settings_toggle_right_sidebar")) is Some(_), "the preview's tab strip")
   t.click(view::Role::Button, label=msg("file_preview_document_outline"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   for h in ["Plan", "Risks", "Owners"] {
     debug_assert(t.query(view::Role::MenuItem, label=h) is Some(_), "outline row \{h}")
   }
   t.key(ui::key_escape)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("file_preview_document_copy_markdown"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(t.clipboard() == body, "the Markdown copied as it is")
   debug_assert(shows(t, msg("file_preview_document_copied")), "and said: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "plan.md")]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::MenuItem, label=msg("file_download_reveal_in_finder")) is Some(_), "Reveal offered")
   t.click(view::Role::MenuItem, label=msg("ui_file_download"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(asked_download(fx, "f-plan-md"), "downloaded")
   t.dispose()
 }
@@ -122,11 +123,11 @@ test "drive: Outline needs two headings, and Copy as Markdown is a Markdown file
   files.push(dp_md_file("f-one", "one.md", "# Only\n\nText."))
   m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
   m.act(comma_app_state::AppAction::PreviewFile(Some("f-one")))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_outline")) is None, "one heading: no outline")
   debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_copy_markdown")) is Some(_), "Markdown: Copy as Markdown")
   m.act(comma_app_state::AppAction::PreviewFile(Some("f-greet")))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_copy_markdown")) is None, "code: no Copy as Markdown")
   debug_assert(t.query(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "greet.ts")])) is Some(_), "Download for every file")
   t.dispose()
@@ -146,7 +147,7 @@ fn dp_plugins() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], u
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   (m, fx, t)
 }
 
@@ -154,10 +155,10 @@ fn dp_plugins() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], u
 test "plugins: an installed plugin's page names its tools; Uninstall asks the host to remove it" {
   let (m, fx, t) = dp_plugins()
   m.act(comma_app_state::AppAction::OpenPlugin(Some("linear")))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, "Linear") && shows(t, "Search issues") && shows(t, "Create issue"), "its name and tools: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("plugins_uninstall"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("linear", false)), "uninstalled")
   t.dispose()
 }
@@ -167,9 +168,9 @@ test "plugins: an installed plugin's page names its tools; Uninstall asks the ho
 test "plugins: Try in Chat closes the plugin's page and puts its prompt in Home's composer" {
   let (m, _fx, t) = dp_plugins()
   m.act(comma_app_state::AppAction::OpenPlugin(Some("linear")))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.click(view::Role::Button, label=msg("plugins_try_in_chat"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let want = msg("plugins_try_in_chat_prompt", args=[("name", "Linear")])
   let words = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) {
     Some(f) => f.value + m.ui.draft.get().1
@@ -185,15 +186,15 @@ test "plugins: View all lists every installed plugin; one opens its page, Back r
   let (m, _fx, t) = dp_plugins()
   debug_assert(t.query(view::Role::ScrollArea, label=msg("plugins_installed")) is Some(_), "the installed row scrolls across")
   t.click(view::Role::Button, label=msg("plugins_view_all_installed"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   for name in ["Slack", "Feishu / Lark", "Linear"] {
     debug_assert(shows(t, name), "installed \{name}: \{joined(drawn_words(t))}")
   }
   t.tap_text("Linear")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.plugin_open.get() == Some("linear"), "its page")
   t.click(view::Role::Button, label=msg("plugins_back"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.plugin_open.get() is None, "back")
   t.dispose()
 }
@@ -206,14 +207,14 @@ test "plugins: each MCP server says its state; Sign in for one waiting, Reconnec
     comma_app_state::McpServerItem::{ id: "s2", name: "Ticket desk", url: "https://mcp.example.com/tickets", status: "needs_authorization", tools: 0 },
     comma_app_state::McpServerItem::{ id: "s3", name: "Old wiki", url: "https://mcp.example.com/wiki", status: "failed", tools: 0 },
   ]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("plugins_mcp_status_connected", args=[("count", "3")])), "connected with its tools: \{joined(drawn_words(t))}")
   debug_assert(shows(t, msg("team_settings_mcp_needs_authorization")) && shows(t, msg("team_settings_mcp_failed")), "the other states said")
   t.click(view::Role::Button, label=msg("plugins_mcp_sign_in"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::ConnectMcp("s2")), "Sign in through the core")
   t.click(view::Role::Button, label=msg("plugins_mcp_reconnect"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::ConnectMcp("s3")), "Reconnect through the core")
   t.dispose()
 }
@@ -223,19 +224,19 @@ test "plugins: each MCP server says its state; Sign in for one waiting, Reconnec
 test "plugins: Add MCP server waits for a URL, stays while it is asked, keeps what was typed with the server's refusal" {
   let (m, fx, t) = plugins_at("plugins_mcps")
   t.click(view::Role::Button, label=msg("plugins_mcp_add"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "the dialog")
   debug_assert(shows(t, msg("plugins_mcp_url")) && shows(t, msg("plugins_mcp_name")), "the fields' labels")
   debug_assert(t.get(view::Role::Button, label=msg("plugins_mcp_connect")).disabled, "no URL: Connect disabled")
   t.click(view::Role::TextField, label=msg("plugins_mcp_url"))
   t.type_text("   ")
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(t.get(view::Role::Button, label=msg("plugins_mcp_connect")).disabled, "blank: still disabled")
   t.type_text("https://bad/mcp")
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(!t.get(view::Role::Button, label=msg("plugins_mcp_connect")).disabled, "typed: enabled")
   t.click(view::Role::Button, label=msg("plugins_mcp_connect"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // (the server judges the address; until it answers the dialog waits, its fields and Cancel disabled)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::AddMcp("https://bad/mcp", "")), "asked")
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "still open while asked")
@@ -243,7 +244,7 @@ test "plugins: Add MCP server waits for a URL, stays while it is asked, keeps wh
   debug_assert(t.get(view::Role::TextField, label=msg("plugins_mcp_url")).disabled && t.get(view::Role::TextField, label=msg("plugins_mcp_name")).disabled, "its fields wait")
   debug_assert(t.get(view::Role::Button, label=msg("plugins_personal_source_cancel")).disabled, "Cancel waits")
   more_fed(m, comma_app_state::MoreFeed::McpAdded("mcp_server_unreachable"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "refused: the form kept")
   debug_assert(t.query(view::Role::Alert, label=msg("plugins_mcp_error_unreachable")) is Some(_), "and why: \{joined(drawn_words(t))}")
   debug_assert(t.get(view::Role::TextField, label=msg("plugins_mcp_url")).value == "   https://bad/mcp", "what was typed kept")
@@ -252,17 +253,17 @@ test "plugins: Add MCP server waits for a URL, stays while it is asked, keeps wh
     debug_assert(mcp_add_failure_words(c.0) == msg(c.1), c.0)
   }
   t.click(view::Role::Button, label=msg("plugins_personal_source_cancel"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is None, "Cancel closes it")
   // (opened again: nothing said of the add before)
   t.click(view::Role::Button, label=msg("plugins_mcp_add"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Alert, label=msg("plugins_mcp_error_unreachable")) is None, "no refusal of before")
   // (added: it closes)
   t.click(view::Role::Button, label=msg("plugins_mcp_connect"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   more_fed(m, comma_app_state::MoreFeed::McpAdded(""))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is None, "added: closed")
   t.dispose()
 }
@@ -273,8 +274,21 @@ fn dp_inbox(rows : Array[comma_app_state::TaskItem], unread : Array[String]) -> 
   m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more: false, loading_more: false, more_error: "" }))
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   (m, fx, t)
+}
+
+// (a row's own "···": every row has one, a Tab stop after the row (InboxGroup.tsx:153), pressed where it is drawn)
+fn dp_row_more(t : ui::Tester, title : String) -> Unit {
+  let (_, ry, _, rh) = t.get(view::Role::Button, label=title).rect
+  for b in t.all(view::Role::Button, label=msg("inbox_item_actions")) {
+    let (x, y, w, h) = b.rect
+    if y >= ry && y + h <= ry + rh + 0.5 {
+      t.tap(x + w / 2.0, y + h / 2.0)
+      return
+    }
+  }
+  debug_assert(false, "no ··· on the row \{title}")
 }
 
 fn dp_row(id : String, title : String, state : comma_app_state::TaskState) -> comma_app_state::TaskItem {
@@ -294,10 +308,10 @@ test "inbox: no notifications says so, and nothing is open" {
 test "inbox: the rail's actions menu closes on a press elsewhere, deleting nothing" {
   let (m, _fx, t) = dp_inbox([dp_row("i1", "Kickoff sync", comma_app_state::TaskState::NeedsReview)], ["i1"])
   t.click(view::Role::Button, label=msg("inbox_actions"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_delete_all")) is Some(_), "the menu")
   t.tap(1200.0, 600.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_delete_all")) is None, "closed")
   debug_assert(shows(t, "Kickoff sync") && m.inbox_unread.get().contains("i1"), "nothing deleted or marked")
   t.dispose()
@@ -308,17 +322,17 @@ test "inbox: the rail's actions menu closes on a press elsewhere, deleting nothi
 test "inbox: a row's ··· opens its menu; Delete notification on the open row closes it" {
   let (m, _fx, t) = dp_inbox([dp_row("i1", "Finish release checklist", comma_app_state::TaskState::Done), dp_row("i2", "Nightly run", comma_app_state::TaskState::Done)], [])
   t.tap_text("Finish release checklist")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("i1"), "open")
   let (x, y) = drawn_at(t, "Finish release checklist")
   t.move_to(x, y)
-  t.run_shown(200.0)
-  t.click(view::Role::Button, label=msg("inbox_item_actions"))
-  t.run_shown(300.0)
+  t.run_for(200.0)
+  dp_row_more(t, "Finish release checklist")
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Menu, label=msg("inbox_item_actions")) is Some(_), "its menu")
   debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_mark_as_unread")) is Some(_) && t.query(view::Role::MenuItem, label=msg("inbox_delete_notification")) is Some(_), "Mark as unread, Delete notification")
   t.click(view::Role::MenuItem, label=msg("inbox_delete_notification"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && !shows(t, "Finish release checklist"), "deleted and closed")
   debug_assert(shows(t, "Nightly run") && shows(t, msg("inbox_no_selection")), "the rest kept, nothing open")
   t.dispose()
@@ -328,10 +342,10 @@ test "inbox: a row's ··· opens its menu; Delete notification on the open row 
 test "plugins: an available plugin's page offers Add to Comma, which asks the host to install it" {
   let (m, fx, t) = dp_plugins()
   m.act(comma_app_state::AppAction::OpenPlugin(Some("notion")))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Button, label=msg("plugins_uninstall")) is None, "not installed: no Uninstall")
   t.click(view::Role::Button, label=msg("plugins_add_to_comma"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("notion", true)), "installed")
   t.dispose()
 }
@@ -343,7 +357,7 @@ test "plugins: a catalog row's Add installs that plugin alone" {
   debug_assert(adds.length() >= 2, "Add on each available plugin: \{adds.length()}")
   let (x, y, w, h) = adds[0].rect
   t.tap(x + w / 2.0, y + h / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let mut installs = 0
   for e in fx {
     match e {
@@ -360,19 +374,19 @@ test "inbox: a row's ··· marks it read, and then offers Mark as unread" {
   let (m, _fx, t) = dp_inbox([dp_row("i1", "Kickoff sync", comma_app_state::TaskState::Done), dp_row("i2", "Nightly run", comma_app_state::TaskState::Done)], ["i1"])
   let (x, y) = drawn_at(t, "Kickoff sync")
   t.move_to(x, y)
-  t.run_shown(200.0)
-  t.click(view::Role::Button, label=msg("inbox_item_actions"))
-  t.run_shown(300.0)
+  t.run_for(200.0)
+  dp_row_more(t, "Kickoff sync")
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("inbox_mark_as_read"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(!m.inbox_unread.get().contains("i1"), "read")
   t.move_to(x, y)
-  t.run_shown(200.0)
-  t.click(view::Role::Button, label=msg("inbox_item_actions"))
-  t.run_shown(300.0)
+  t.run_for(200.0)
+  dp_row_more(t, "Kickoff sync")
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_mark_as_unread")) is Some(_) && t.query(view::Role::MenuItem, label=msg("inbox_mark_as_read")) is None, "now Mark as unread")
   t.click(view::Role::MenuItem, label=msg("inbox_mark_as_unread"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.inbox_unread.get().contains("i1"), "unread again")
   t.dispose()
 }
@@ -381,11 +395,11 @@ test "inbox: a row's ··· marks it read, and then offers Mark as unread" {
 test "drive: a folder opened lists its own entries, and select all checks those alone" {
   let (m, _fx, t) = dp_drive()
   t.tap_text("reports")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.drive.get().path == ["reports"], "in reports")
   debug_assert(shows(t, "Q4-report.docx") && !shows(t, "greet.ts"), "its entries: \{joined(drawn_words(t))}")
   t.click(view::Role::Checkbox, label=msg("drive_select_all"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("drive_selected_count", args=[("count", "1")])), "one selected: \{joined(drawn_words(t))}")
   t.dispose()
 }
@@ -394,12 +408,12 @@ test "drive: a folder opened lists its own entries, and select all checks those 
 test "plugins: a Skills search matching nothing says no skill matches" {
   let (m, _fx, t) = plugins_at("plugins_skills")
   more_fed(m, comma_app_state::MoreFeed::SkillCatalog([comma_app_state::SkillCatalogRow::{ id: "s1", name: "Standup", description: "Write the daily standup", source: "custom" }], comma_app_state::SkillsStatus::SkillsReady))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.act(view::Role::TextField, view::Action::SetText("zzz"), label=msg("plugins_skills_search"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("plugins_skills_no_results")) && !shows(t, "Standup"), "none: \{joined(drawn_words(t))}")
   t.act(view::Role::TextField, view::Action::SetText("daily"), label=msg("plugins_skills_search"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Standup"), "by its description")
   t.dispose()
 }
@@ -411,22 +425,22 @@ test "plugins: the MCPs tab tells reading, a failed read with Retry and no serve
   // (while they are read, nothing is said of them: not that there are none)
   more_fed(m, comma_app_state::MoreFeed::McpLoad("loading"))
   m.act(comma_app_state::AppAction::McpServersLoaded([]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(!shows(t, msg("plugins_mcp_empty")) && !shows(t, msg("plugins_mcp_load_failed")), "being read: \{joined(drawn_words(t))}")
   // (a read that failed says so, with Retry)
   more_fed(m, comma_app_state::MoreFeed::McpLoad("failed"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("plugins_mcp_load_failed")) && !shows(t, msg("plugins_mcp_empty")), "failed: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("common_retry"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReloadMcp), "read again")
   more_fed(m, comma_app_state::MoreFeed::McpLoad("ready"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("plugins_mcp_empty")) && !shows(t, msg("plugins_mcp_load_failed")), "read, none: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::McpServersLoaded([comma_app_state::McpServerItem::{ id: "s1", name: "Docs search", url: "https://mcp.example.com/docs", status: "connected", tools: 2 }]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.act(view::Role::TextField, view::Action::SetText("wiki"), label=msg("plugins_mcp_search"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("plugins_mcp_no_results")) && !shows(t, "Docs search"), "no match: \{joined(drawn_words(t))}")
   t.dispose()
 }

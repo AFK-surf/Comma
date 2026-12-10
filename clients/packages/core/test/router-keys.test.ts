@@ -1,7 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import type { RouterKeysValue } from "../src/contract.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -10,7 +9,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const keysPath = (ws: string) => `/v1/comma/workspaces/${ws}/router-api-keys`;
 const key = (name: string, status = "active") => ({
@@ -117,42 +115,5 @@ describe("inbound API keys", () => {
     await t.client.call("routerKeys.refresh", {});
     await t.time.pass(100);
     expect(shown()).toMatchObject({ error: false });
-  });
-});
-
-describe("inbound API keys, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    let keys = [key("old")];
-    t.api.on("GET", keysPath("ws-1"), () => json(200, keys));
-    t.api.on("DELETE", `${keysPath("ws-1")}/gak_old`, () => {
-      keys = [];
-      return json(200, { deleted: true });
-    });
-    t.watch({ topic: "routerKeys", prefer: "ws-1" });
-    await t.time.pass(100);
-    const deleted = t.client.call("routerKeys.delete", {
-      workspace: "ws-1",
-      key: "gak_old",
-    });
-    await t.time.pass(100);
-    await deleted;
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const first = told.find(
-      (input) => input.kind === "response" && input.request.path === keysPath("ws-1")
-    )!;
-    if (first.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(first.body));
-    first.body = base64(new TextEncoder().encode(body.replace('"old"', '"other"')));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

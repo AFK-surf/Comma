@@ -1,0 +1,16 @@
+// A Colab account's line held to the React app (PluginPersonalSources.tsx `sourceSubtitle`): ready, it says its compute
+// units and its VMs running.
+
+fn pcl_colab(ccu : Option[Double], vms : Int, state~ : String = "ready") -> comma_app_state::PluginSourceRow {
+  comma_app_state::PluginSourceRow::{ connection_id: "google-colab-oauth", binding_id: "b1", toolkit: "google-colab", kind: "oauth_code_paste", state, selected_account_id: "lin@example.com", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [], ccu_balance: ccu, active_vm_count: vms }
+}
+
+test "plugins colab: a ready account says its compute units and VMs; with neither, Ready" {
+  debug_assert(source_subtitle_words(pcl_colab(Some(1234.5678), 2)) == msg("plugins_colab_cu_balance", args=[("balance", "1,234.57")]) + " · " + msg("plugins_colab_active_vms_other", args=[("count", "2")]), source_subtitle_words(pcl_colab(Some(1234.5678), 2)))
+  debug_assert(source_subtitle_words(pcl_colab(Some(12.0), 1)) == msg("plugins_colab_cu_balance", args=[("balance", "12")]) + " · " + msg("plugins_colab_active_vms_one", args=[("count", "1")]), "one VM")
+  debug_assert(source_subtitle_words(pcl_colab(Some(0.5), 0)) == msg("plugins_colab_cu_balance", args=[("balance", "0.5")]), "no VM running: the units alone")
+  debug_assert(source_subtitle_words(pcl_colab(None, 0)) == msg("plugins_personal_source_ready"), "neither: Ready")
+  debug_assert(source_subtitle_words(pcl_colab(Some(3.0), 1, state="needs_reauthorization")) == msg("plugins_personal_source_needs_reauthorization"), "not ready: what it waits on")
+  debug_assert(colab_balance_words(0.0 / 0.0) is None && colab_balance_words(1.0 / 0.0) is None, "no finite number: none")
+  debug_assert(colab_balance_words(0.05) == Some("0.05") && colab_balance_words(2.1) == Some("2.1"), "decimals as written")
+}

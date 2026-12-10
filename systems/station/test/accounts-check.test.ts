@@ -51,7 +51,7 @@ test("a subscription is checked by its runtime's own status command, in the prof
   const home = join(m.home, "profile");
   mkdirSync(home);
   // Its login in the file (so no keychain is looked in), with a token Anthropic lists models for.
-  writeFileSync(join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok", expiresAt: Date.now() + 3_600_000 } }));
+  writeFileSync(join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok", expiresAt: 4_102_444_800_000 } }));
   const p = await provider((asked) => (asked.headers.authorization === "Bearer tok" ? { status: 200, body: { data: [{ id: "claude-opus-5-5" }] } } : { status: 401, body: {} }));
   const urls = { ...URLS, anthropic: p.base };
   const claude = await checkProfile({ ...base, kind: "subscription", home, env: m.env, urls });

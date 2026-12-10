@@ -26,7 +26,6 @@ import {
   type AirDropPresentationPlatform,
 } from "./airdrop/reception";
 import { defaultLocalRoots } from "./synchronicity/default-root";
-import { resolveLocalDriveTarget } from "./synchronicity/local-path";
 import { FileMacAppsSwitches, MacAppsService } from "./mac-apps";
 import { MacAppsEngine } from "./mac-apps/engine";
 import { BlenderService, type BlenderProvider, type JpegEncoder } from "./blender";
@@ -59,6 +58,8 @@ import {
   audioCaptureStateChangedEvent,
   audioCaptureTranscriptionFailedEvent,
   meetingPresenceStateChangedEvent,
+  offProactivityState,
+  proactivityStateChangedEvent,
   computeNodeStateChangedEvent,
   unavailableBrowserSidebarState,
   type AppPreferences,
@@ -66,7 +67,7 @@ import {
 } from "@comma/native-bridge";
 import { existsSync } from "node:fs";
 import { mkdir, rename as renameFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { baseLocale, type CommaLocale } from "@comma/i18n";
 import {
   sessionProductLease,
@@ -207,6 +208,15 @@ import { authorizationReturnCsp } from "../authorization-return";
 import { loopbackAuthorizationPages } from "../subscription-authorization-page";
 import { MeetingPresenceService } from "./meeting-presence";
 import {
+  createMacProactivityService,
+  type MacProactivityOptions,
+  type ProactivityProvider,
+  type ProactivityService,
+} from "../proactivity";
+import { createFileDecideClient } from "../proactivity/file-decide-client";
+import { proxyCommaApiRequest } from "../protocol";
+import { proactivityLabels } from "../proactivity/proactivity-labels";
+import {
   createNativeAudioCaptureLoader,
   type NativeAudioLogger,
 } from "./audio-capture/native-audio";
@@ -255,6 +265,23 @@ export interface ElectronMainRuntimeDeps {
   loadMeetingPresenceNative?: (() => Promise<MicrophoneWatch | undefined>) | undefined;
   appPreferencesFilePath: string;
   appPreferencesPlatform: AppPreferencesPlatform;
+  /**
+   * macOS: what lane F (cross-space proactivity) needs from Electron: the helper app the sensor runs as, the card
+   * host, thumbnails and the clipboard. Absent: proactivity stays off and Settings shows it unavailable.
+   */
+  proactivity?:
+    | Pick<
+        MacProactivityOptions,
+        | "prepareHelperApp"
+        | "cardHostPath"
+        | "createThumbnail"
+        | "copyFileFallback"
+        | "appearance"
+        | "chooseApp"
+        | "previewAnchor"
+        | "sampleThumbnail"
+      >
+    | undefined;
   /** Bundle id used to open this app's row in the macOS Notifications pane. */
   appBundleId?: string | undefined;
   decorateAppPreferencesProvider?:
@@ -273,6 +300,10 @@ export interface ElectronMainRuntimeDeps {
    * the core), `core.open` fails and no core process starts.
    */
   coreDataDir?: string | undefined;
+  /** Test-only injection of the client core host. */
+  createCoreHost?:
+    | ((options: { session: ElectronMainContext["session"] }) => CoreHostService)
+    | undefined;
   /** The core's utility bundle; next to Main's by default. */
   coreModulePath?: string | undefined;
   /** An Electron e2e's: the core's clock moves only when the test says (`CoreHostService.advanceClock`). */
@@ -487,6 +518,7 @@ export interface ElectronMainContext {
   appPreferences: AppPreferencesRuntime;
   audioCapture: AudioCaptureRuntime;
   meetingPresence: MeetingPresenceService;
+  proactivity: ProactivityService | undefined;
   meetingRecorder: MeetingRecorderMain;
   voiceCall: VoiceCallSocket | undefined;
   browserSidebar: BrowserSidebarProvider;
@@ -762,6 +794,7 @@ export async function createElectronMainContext(
   let chatLocaleChanged: ((locale: CommaLocale) => void) | undefined;
   const currentMainLocale = () => mainLocale;
   let quickChat: QuickChatService | undefined;
+  let proactivity: ProactivityService | undefined;
   /** The menu-bar menu has a Quick Chat row while it runs. */
   let quickChatAvailable = false;
   const appPreferencesService = await AppPreferencesService.open({
@@ -778,6 +811,11 @@ export async function createElectronMainContext(
       }
       nativeEventBus.emit(appPreferencesChangedEvent, preferences);
       applyNotchPreferences(preferences);
+      void proactivity
+        ?.applySettings(
+          (preferences.clientSettings ?? defaultCommaClientSettings).proactivity
+        )
+        .catch(() => undefined);
       quickChat?.setEnabled(preferences.quickChatEnabled);
       quickChat?.setShortcut(preferences.clientSettings?.quickChatShortcut ?? null);
       statusTrayPreferences = preferences;
@@ -962,6 +1000,10 @@ export async function createElectronMainContext(
     : undefined;
   let browserSidebarService: NativeBrowserSidebarService | undefined;
   let connectorRuntimeRef: WorkspaceConnectorRuntimeLike | undefined;
+  const workspaceKinds = new Map<string, string | undefined>();
+  let confirmedWorkspacesSnapshot:
+    | { userId: string; activeWorkspaceIds: Set<string> }
+    | undefined;
   let clientControlCredentials: { endpoint: string; token: string } | undefined;
   let airdropSender: AirDropSender | undefined;
   let nearby: NearbyService | undefined;
@@ -983,8 +1025,6 @@ export async function createElectronMainContext(
   let activeBrowserPartition = browserSidebarPartition();
   let stopActiveWorkspaceWatch: (() => void) | undefined;
   let stopWorkspacesPartitionWatch: (() => void) | undefined;
-  /** The account's Team Workspaces, as the core lists them: none connects to this computer. */
-  let teamWorkspaceIds: ReadonlySet<string> = new Set();
   /** The account's workspaces as the core last said them: AirDrop names and checks the one it receives for. */
   let latestWorkspaces: WorkspacesValue | undefined;
   const teamBrowserPartitionsPath = join(
@@ -1004,6 +1044,10 @@ export async function createElectronMainContext(
     ...(deps.googleAuth ? { googleAuth: deps.googleAuth } : {}),
     onSnapshotChanged: (state) => {
       computeNodeSession?.sessionChanged(state);
+      proactivity?.setAuthorization({
+        sessionId: state.phase === "signed_in" ? state.session.sessionId : undefined,
+        workspaceId: state.phase === "signed_in" ? proactivity.workspaceId : undefined,
+      });
       quickChat?.sessionChanged(state);
       if (state.generation !== publishedSessionGeneration) {
         publishedSessionGeneration = state.generation;
@@ -1061,74 +1105,76 @@ export async function createElectronMainContext(
     appPreferencesService.state().computerMeshAtLaunch ??
     defaultCommaClientSettings.computerMesh;
   const computerMesh = computerMeshSetting === "off" ? undefined : computerMeshSetting;
-  coreHost = deps.coreDataDir
-    ? new CoreHostService({
-        clock,
-        dataDir: deps.coreDataDir,
-        logger: deps.logger,
-        modulePath: deps.coreModulePath,
-        legacyTasksPath: deps.legacyTasksDatabasePath,
-        legacyMeetingTasksPath,
-        session,
-        appVersion: deps.appVersion,
-        testClock: deps.coreTestClock,
-        stationPeers: deps.coreStationPeers,
-        meshAddon: deps.coreMeshAddon,
-        computerMesh,
-        desktop: {
-          start: {
-            app: {
-              urlScheme: getCommaReleaseConfig().urlScheme,
-              productName: getCommaReleaseConfig().productName,
+  coreHost =
+    deps.createCoreHost?.({ session }) ??
+    (deps.coreDataDir
+      ? new CoreHostService({
+          clock,
+          dataDir: deps.coreDataDir,
+          logger: deps.logger,
+          modulePath: deps.coreModulePath,
+          legacyTasksPath: deps.legacyTasksDatabasePath,
+          legacyMeetingTasksPath,
+          session,
+          appVersion: deps.appVersion,
+          testClock: deps.coreTestClock,
+          stationPeers: deps.coreStationPeers,
+          meshAddon: deps.coreMeshAddon,
+          computerMesh,
+          desktop: {
+            start: {
+              app: {
+                urlScheme: getCommaReleaseConfig().urlScheme,
+                productName: getCommaReleaseConfig().productName,
+              },
+              pages: loopbackAuthorizationPages(deps.authorizationReturn?.url),
+              csp: authorizationReturnCsp,
             },
-            pages: loopbackAuthorizationPages(deps.authorizationReturn?.url),
-            csp: authorizationReturnCsp,
+            // Present means a Router reply in Home reaches the person as a banner
+            // or in the open window; otherwise reminders also go to their
+            // Telegram/WeChat chats.
+            presence: () => {
+              const userActivity = deps.userActivity;
+              const preferences = appPreferencesService.state();
+              return {
+                idleSeconds: userActivity?.systemIdleSeconds() ?? 0,
+                homeRepliesShown:
+                  !!userActivity &&
+                  !!deps.messageNotificationsPlatform &&
+                  userActivity.mainWindowOpen() &&
+                  preferences.systemNotifications &&
+                  preferences.notifyRouterMessages &&
+                  systemNotificationsMayPost(preferences.systemNotificationsStatus),
+              };
+            },
+            openExternal: deps.openExternalUrl,
+            returnToApp: () => deps.authorizationReturn?.open(),
+            pickAttachments: (request, signal) => pickForCore(request, signal),
+            saveDownload: (input) => fileDownloads.saveDownload(input),
+            saveDownloadStream: (input) => fileDownloads.saveDownloadStream(input),
+            updates: deps.appUpdates,
+            reset: deps.resetApp,
           },
-          // Present means a Router reply in Home reaches the person as a banner
-          // or in the open window; otherwise reminders also go to their
-          // Telegram/WeChat chats.
-          presence: () => {
-            const userActivity = deps.userActivity;
-            const preferences = appPreferencesService.state();
-            return {
-              idleSeconds: userActivity?.systemIdleSeconds() ?? 0,
-              homeRepliesShown:
-                !!userActivity &&
-                !!deps.messageNotificationsPlatform &&
-                userActivity.mainWindowOpen() &&
-                preferences.systemNotifications &&
-                preferences.notifyRouterMessages &&
-                systemNotificationsMayPost(preferences.systemNotificationsStatus),
-            };
+          // Asked by the client core, outside any native call: never cut short by one.
+          renderImagePreview: (input) =>
+            localFilePicker.renderImagePreview(input, new AbortController().signal),
+          // Default personal local Drive auto-mount is strictly fail-closed to `kind === "standard"` workspaces
+          // so personal directories are never exposed to organization-managed team workspaces even during cold boot.
+          localDrive: () =>
+            activeWorkspaceGrants.has("localDrive") ? localDrive : undefined,
+          // Set once the snapshot store below is open; a pick needs it first anyway.
+          localFileUpload: (localFileRef) => {
+            if (!localFileStore)
+              return Promise.reject(new Error("Local files are unavailable."));
+            return localFileStore.openUploadSource(localFileRef);
           },
-          openExternal: deps.openExternalUrl,
-          returnToApp: () => deps.authorizationReturn?.open(),
-          pickAttachments: (request, signal) => pickForCore(request, signal),
-          saveDownload: (input) => fileDownloads.saveDownload(input),
-          saveDownloadStream: (input) => fileDownloads.saveDownloadStream(input),
-          updates: deps.appUpdates,
-          reset: deps.resetApp,
-        },
-        // Asked by the client core, outside any native call: never cut short by one.
-        renderImagePreview: (input) =>
-          localFilePicker.renderImagePreview(input, new AbortController().signal),
-        // Default personal local Drive auto-mount is strictly fail-closed to `kind === "standard"` workspaces
-        // so personal directories are never exposed to organization-managed team workspaces even during cold boot.
-        localDrive: () =>
-          activeWorkspaceGrants.has("localDrive") ? localDrive : undefined,
-        // Set once the snapshot store below is open; a pick needs it first anyway.
-        localFileUpload: (localFileRef) => {
-          if (!localFileStore)
-            return Promise.reject(new Error("Local files are unavailable."));
-          return localFileStore.openUploadSource(localFileRef);
-        },
-        localFileRead: (localFileRef, offset, length) => {
-          if (!localFileStore)
-            return Promise.reject(new Error("Local files are unavailable."));
-          return localFileStore.readPart(localFileRef, offset, length);
-        },
-      })
-    : undefined;
+          localFileRead: (localFileRef, offset, length) => {
+            if (!localFileStore)
+              return Promise.reject(new Error("Local files are unavailable."));
+            return localFileStore.readPart(localFileRef, offset, length);
+          },
+        })
+      : undefined);
   coreHost?.start();
   if (coreHost) {
     stopActiveWorkspaceWatch = coreHost.client().subscribe(
@@ -1145,6 +1191,17 @@ export async function createElectronMainContext(
           parsed?.status === "ready" && typeof parsed.workspace?.id === "string"
             ? parsed.workspace.id
             : undefined;
+        if (nextWorkspaceId) {
+          workspaceKinds.set(nextWorkspaceId, kind);
+        }
+        if (proactivity) {
+          const snapshot = session.state();
+          proactivity.setAuthorization({
+            sessionId:
+              snapshot.phase === "signed_in" ? snapshot.session.sessionId : undefined,
+            workspaceId: nextWorkspaceId,
+          });
+        }
         const nextPartition = browserSidebarPartition({
           id: nextWorkspaceId,
           kind,
@@ -1182,15 +1239,24 @@ export async function createElectronMainContext(
           status?: unknown;
           workspaces?: readonly { id?: unknown; kind?: unknown }[];
         } | null;
-        if (
-          parsed?.status !== "ready" ||
-          !Array.isArray(parsed.workspaces) ||
-          parsed.workspaces.length === 0
-        ) {
+        if (parsed?.status !== "ready" || !Array.isArray(parsed.workspaces)) {
           return;
         }
         const snapshot = session.state();
-        if (snapshot.phase !== "signed_in") return;
+        if (snapshot.phase !== "signed_in") {
+          workspaceKinds.clear();
+          confirmedWorkspacesSnapshot = undefined;
+          return;
+        }
+        workspaceKinds.clear();
+        for (const workspace of parsed.workspaces) {
+          if (typeof workspace?.id === "string" && workspace.id.length > 0) {
+            workspaceKinds.set(
+              workspace.id,
+              typeof workspace.kind === "string" ? workspace.kind : undefined
+            );
+          }
+        }
         const activeTeamIds = parsed.workspaces
           .filter(
             (workspace): workspace is { id: string; kind?: unknown } =>
@@ -1202,7 +1268,18 @@ export async function createElectronMainContext(
               workspace.id.length > 0
           )
           .map((workspace) => workspace.id);
-        teamWorkspaceIds = new Set(activeTeamIds);
+        const activeWorkspaceIds = new Set(
+          parsed.workspaces
+            .map((workspace) => workspace?.id)
+            .filter((id): id is string => typeof id === "string" && id.length > 0)
+        );
+        confirmedWorkspacesSnapshot = {
+          userId: snapshot.principal.userId,
+          activeWorkspaceIds,
+        };
+        void connectorRuntimeRef
+          ?.pruneWorkspaces?.(activeWorkspaceIds)
+          .catch(() => undefined);
         void teamBrowserPartitions
           .reconcile(snapshot.principal.userId, activeTeamIds)
           .then((removedIds) =>
@@ -1239,7 +1316,6 @@ export async function createElectronMainContext(
     deps.connectorRuntime ??
     new WorkspaceConnectorRuntimeService({
       clock,
-      teamWorkspace: (workspaceId) => teamWorkspaceIds.has(workspaceId),
       station: deps.station,
       computerMesh: computerMesh !== undefined,
       computerUseHelperApp: deps.computerUseHelperApp,
@@ -1251,6 +1327,17 @@ export async function createElectronMainContext(
       systemProxy: deps.connectorSystemProxy,
       synchBinaryPath: deps.synchronicity?.binaryPath,
       synchDataDir: synchronicityDataDir,
+      // Fail-closed for unknown workspaces, while honoring Core's legacy
+      // personal default (confirmed workspace with omitted `kind`) and denying
+      // Team / Guest workspaces via shared `getWorkspaceCapabilities`.
+      localDrive: (workspaceId) => {
+        if (!workspaceKinds.has(workspaceId)) {
+          return false;
+        }
+        return getWorkspaceCapabilities({
+          kind: workspaceKinds.get(workspaceId),
+        }).has("localDrive");
+      },
       core: () => coreHost?.client(),
       localFileIndexRoot: deps.localFileIndexRoot,
       onScopeStateChanged: (snapshot) => {
@@ -1269,6 +1356,16 @@ export async function createElectronMainContext(
       staticStatusFilePath: deps.connectorStaticStatusFilePath,
     });
   connectorRuntimeRef = connectorRuntime;
+  const currentSessionSnapshot = session.state();
+  if (
+    confirmedWorkspacesSnapshot &&
+    currentSessionSnapshot.phase === "signed_in" &&
+    currentSessionSnapshot.principal.userId === confirmedWorkspacesSnapshot.userId
+  ) {
+    void connectorRuntime
+      .pruneWorkspaces?.(confirmedWorkspacesSnapshot.activeWorkspaceIds)
+      .catch(() => undefined);
+  }
   // One node per install, in userData rather than the platform data directory
   // a `synch` the user runs themselves would hold. It comes up in the
   // background: Main does not wait on a daemon to open a window.
@@ -1578,6 +1675,38 @@ export async function createElectronMainContext(
       meetingRecorder?.presenceChanged(state);
     },
   });
+  if (deps.proactivity) {
+    const proactivityDeps = deps.proactivity;
+    proactivity = createMacProactivityService({
+      ...proactivityDeps,
+      clock,
+      governanceStatePath: join(
+        dirname(deps.appPreferencesFilePath),
+        "proactivity-governance.json"
+      ),
+      fileDecide: createFileDecideClient({
+        lease: () => sessionProductLease(session.state()),
+        workspaceId: () => proactivity?.workspaceId,
+        send: (request, url) =>
+          proxyCommaApiRequest(request, url, session, undefined, undefined, clock),
+      }),
+      collapseNotch: () => deps.notch.close(),
+      publish: (state) => nativeEventBus.emit(proactivityStateChangedEvent, state),
+      labels: () => proactivityLabels(currentMainLocale()),
+    });
+    const signedIn = session.state();
+    proactivity.setAuthorization({
+      sessionId:
+        signedIn.phase === "signed_in" ? signedIn.session.sessionId : undefined,
+      workspaceId: undefined,
+    });
+    void proactivity
+      .applySettings(
+        (appPreferencesService.state().clientSettings ?? defaultCommaClientSettings)
+          .proactivity
+      )
+      .catch(() => undefined);
+  }
   void audioCapture
     .state()
     .then((state) => meetingRecorder?.captureChanged(state))
@@ -1794,26 +1923,41 @@ export async function createElectronMainContext(
         if (invite) return invite;
         if (!deps.airDropPresentation) return undefined;
         const boundary = createCurrentMainSessionApiBinding({ session });
-        const intake = await approveAirDropForChat({
-          offer,
-          signal,
-          surfaceId: deps.getAirDropSurfaceId?.(),
-          workspaces: () => latestWorkspaces,
-          locale: currentMainLocale,
-          chat,
-          picker: localFilePicker,
-          reception: airDropReception,
-        });
-        if (!intake) return undefined;
-        return {
-          cancel: (reason) => intake.cancel(reason),
-          progress: (progress) => intake.progress(progress),
-          complete: async (paths) =>
-            sessionAdmissionGuard.runOwned(async () => {
-              boundary.assertCurrent();
-              await intake.complete(paths);
-            }),
-        };
+        proactivity?.setExplicitSurface("airdrop", true);
+        let handedOff = false;
+        try {
+          const intake = await approveAirDropForChat({
+            offer,
+            signal,
+            surfaceId: deps.getAirDropSurfaceId?.(),
+            workspaces: () => latestWorkspaces,
+            locale: currentMainLocale,
+            chat,
+            picker: localFilePicker,
+            reception: airDropReception,
+          });
+          if (!intake) return undefined;
+          handedOff = true;
+          return {
+            cancel: (reason) => {
+              proactivity?.setExplicitSurface("airdrop", false);
+              intake.cancel(reason);
+            },
+            progress: (progress) => intake.progress(progress),
+            complete: async (paths) => {
+              try {
+                await sessionAdmissionGuard.runOwned(async () => {
+                  boundary.assertCurrent();
+                  await intake.complete(paths);
+                });
+              } finally {
+                proactivity?.setExplicitSurface("airdrop", false);
+              }
+            },
+          };
+        } finally {
+          if (!handedOff) proactivity?.setExplicitSurface("airdrop", false);
+        }
       }),
     ...(deps.logger
       ? {
@@ -1847,9 +1991,18 @@ export async function createElectronMainContext(
     switches: new FileMacAppsSwitches(
       join(dirname(deps.secureSessionFilePath), "mac-apps", "switches.json")
     ),
-    driveRoot: async () =>
-      (await resolveLocalDriveTarget(deps.synchronicityProvider ?? synchronicity))
-        .localRoot,
+    driveRoot: async () => {
+      const current = await (deps.synchronicityProvider ?? synchronicity).state();
+      const root =
+        current.status === "ready"
+          ? current.spaces.find((space) => space.id === current.defaultSpace)
+              ?.sourcePath
+          : undefined;
+      if (!root || !isAbsolute(root)) {
+        throw new Error("Drive is unavailable. Open Drive and try again.");
+      }
+      return root;
+    },
     openExternal: deps.openExternalUrl,
     onChange: () => {
       void macApps
@@ -1993,6 +2146,7 @@ export async function createElectronMainContext(
     audioCapture,
     browserSidebar,
     meetingPresence,
+    proactivity,
     meetingRecorder,
     voiceCall,
     chat,
@@ -2035,6 +2189,7 @@ export async function createElectronMainContext(
       deps.lanNearbyPlatform?.close();
       // A live tap must not outlive Main; drop it before the snapshot store goes.
       await meetingPresence.close();
+      await proactivity?.close();
       await audioCapture.close();
       stopLocalFileCleanup();
       await localFileStartupCleanup.close();
@@ -2123,6 +2278,7 @@ export function registerNativeBridgeHandlersFromContext(context: ElectronMainCon
     audioCapture: context.audioCapture,
     browserSidebar: context.browserSidebar,
     meetingPresence: context.meetingPresence,
+    proactivity: context.proactivity ?? unavailableProactivityProvider,
     meetingRecorder: context.meetingRecorder,
     ...(context.voiceCall
       ? {
@@ -2269,6 +2425,17 @@ const unavailableClientControlBrowser: ClientControlBrowser = {
   runClientAgentCommand() {
     throw new Error("In-app browser control is unavailable in this runtime.");
   },
+};
+
+/** Proactivity where this runtime has none (not macOS, or a test app): off, and every command a no-op. */
+const unavailableProactivityProvider: ProactivityProvider = {
+  state: async () => offProactivityState,
+  unmuteApp: async () => ({ ok: false }),
+  resetCooldowns: async () => ({ ok: false }),
+  openAccessibilityPermission: async () => ({ opened: false }),
+  pickExcludedApp: async () => null,
+  setPaused: async () => ({ ok: false, pausedByUser: false }),
+  previewFileCard: async () => ({ shown: false }),
 };
 
 function asBrowserSidebarOwnerWindow(

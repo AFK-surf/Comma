@@ -1053,6 +1053,21 @@ pub fn recommendation_settings_path(workspace : String) -> String {
   recommendations_path(workspace) + "/settings"
 }
 
+// The owner's automatic proactive messages (router.ex `/v1/comma/groups/:group_id/proactive`, recommendations.ts
+// `proactivePath`): `{enabled}` read and put back with a `request_id`; anyone but the owner is refused (403).
+pub fn proactive_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/proactive"
+}
+
+pub fn decode_proactive(v : json::Json, path : String) -> Result[Bool, DecodeError] {
+  let _ = obj_of(v, path)?
+  req_bool(v, "enabled", path)
+}
+
+pub fn proactive_body(enabled : Bool, request_id : String) -> json::Json {
+  jobj([("enabled", json::Json::Bool(enabled)), ("request_id", jstr(request_id))])
+}
+
 #derive(Eq, Debug)
 pub struct BriefingSource {
   pub connection_id : String
@@ -1484,6 +1499,8 @@ pub struct IncomingTaskRequest {
   pub sender_id : String
   pub sender_name : String
   pub sender_email : String
+  // The sender's avatar revision (`sender.avatar_id`, "" none): read as a `sender-avatar` file of the request.
+  pub sender_avatar : String
   pub title : String
   pub content : String
   pub status : String
@@ -1546,9 +1563,9 @@ fn decode_cft_source(v : json::Json, path : String) -> Result[CftSource, DecodeE
 pub fn decode_incoming_task_request(v : json::Json, path : String) -> Result[IncomingTaskRequest, DecodeError] {
   let _ = obj_of(v, path)?
   let sender = opt_person(v, "sender", path)?
-  let (sender_id, sender_name, sender_email) = match sender {
-    Some(p) => (p.id, p.name.unwrap_or(""), p.email.unwrap_or(""))
-    None => ("", "", "")
+  let (sender_id, sender_name, sender_email, sender_avatar) = match sender {
+    Some(p) => (p.id, p.name.unwrap_or(""), p.email.unwrap_or(""), p.avatar_id.unwrap_or(""))
+    None => ("", "", "", "")
   }
   let (task_id, task_group_id) = match v.get("task") {
     Some(t) =>
@@ -1566,6 +1583,7 @@ pub fn decode_incoming_task_request(v : json::Json, path : String) -> Result[Inc
     sender_id,
     sender_name,
     sender_email,
+    sender_avatar,
     title: req_str(v, "title", path)?,
     content: req_str(v, "content", path)?,
     status: req_enum(v, "status", path, ["pending", "accepted", "declined", "withdrawn", "expired"])?,
@@ -1681,6 +1699,8 @@ pub struct SentTaskRequest {
   pub owner_id : String
   pub owner_name : String
   pub owner_email : String
+  // The owner's avatar revision (`workspace.owner.avatar_id`, "" none): read as a `recipient-avatar` file.
+  pub owner_avatar : String
   pub title : String
   pub content : String
   pub status : String
@@ -1695,16 +1715,16 @@ pub struct SentTaskRequest {
 
 pub fn decode_sent_task_request(v : json::Json, path : String) -> Result[SentTaskRequest, DecodeError] {
   let _ = obj_of(v, path)?
-  let (workspace_name, owner_id, owner_name, owner_email) = match v.get("workspace") {
-    Some(json::Json::Null) | None => ("", "", "", "")
+  let (workspace_name, owner_id, owner_name, owner_email, owner_avatar) = match v.get("workspace") {
+    Some(json::Json::Null) | None => ("", "", "", "", "")
     Some(w) => {
       let _ = obj_of(w, path + ".workspace")?
       let owner = opt_person(w, "owner", path + ".workspace")?
-      let (i, n, e) = match owner {
-        Some(p) => (p.id, p.name.unwrap_or(""), p.email.unwrap_or(""))
-        None => ("", "", "")
+      let (i, n, e, a) = match owner {
+        Some(p) => (p.id, p.name.unwrap_or(""), p.email.unwrap_or(""), p.avatar_id.unwrap_or(""))
+        None => ("", "", "", "")
       }
-      (nullish_str(w, "name", path + ".workspace")?.unwrap_or(""), i, n, e)
+      (nullish_str(w, "name", path + ".workspace")?.unwrap_or(""), i, n, e, a)
     }
   }
   Ok(SentTaskRequest::{
@@ -1713,6 +1733,7 @@ pub fn decode_sent_task_request(v : json::Json, path : String) -> Result[SentTas
     owner_id,
     owner_name,
     owner_email,
+    owner_avatar,
     title: req_str(v, "title", path)?,
     content: req_str(v, "content", path)?,
     status: req_enum(v, "status", path, ["pending", "accepted", "declined", "withdrawn", "expired"])?,
@@ -1903,10 +1924,14 @@ pub struct Contact {
   // The grant a request goes through: the first of theirs that takes one now, else their first (PeopleRoute.tsx:477).
   pub receives : Option[String]
   pub blocked : Bool
+  // Their avatar (`TaskRequestContact.avatar`): read through the first of their targets that names one
+  // (`target-avatar`), else through the grant they hold from `workspace` (`grant-avatar`); None: their initials.
+  pub avatar : Option[FileSource]
 }
 
-// `contactsOf` (task-requests.ts:371): each person once, from the targets, the active grants and the blocks.
-pub fn contacts_of(grants : Array[RequestGrant], targets : Array[RequestTarget], blocked : Array[RequestPerson]) -> Array[Contact] {
+// `contactsOf` (task-requests.ts:389): each person once, from the targets, the active grants and the blocks, in the
+// workspace `workspace` ("" not known: no grant's avatar).
+pub fn contacts_of(workspace : String, grants : Array[RequestGrant], targets : Array[RequestTarget], blocked : Array[RequestPerson]) -> Array[Contact] {
   let out : Array[Contact] = []
   let index = fn(p : RequestPerson) -> Int {
     for i, c in out {
@@ -1920,7 +1945,7 @@ pub fn contacts_of(grants : Array[RequestGrant], targets : Array[RequestTarget],
         return i
       }
     }
-    out.push(Contact::{ id: p.id, name: p.name.unwrap_or(""), email: p.email.unwrap_or(""), sends: None, receives: None, blocked: false })
+    out.push(Contact::{ id: p.id, name: p.name.unwrap_or(""), email: p.email.unwrap_or(""), sends: None, receives: None, blocked: false, avatar: None })
     out.length() - 1
   }
   for t in targets {
@@ -1929,6 +1954,12 @@ pub fn contacts_of(grants : Array[RequestGrant], targets : Array[RequestTarget],
         let i = index(o)
         if out[i].receives.is_none() {
           out[i] = Contact::{ ..out[i], receives: Some(t.grant_id) }
+        }
+        // (a target's avatar is read through its grant, which the person holds)
+        match o.avatar_id {
+          Some(r) if r != "" && out[i].avatar.is_none() =>
+            out[i] = Contact::{ ..out[i], avatar: Some(FileSource::TargetAvatar(t.grant_id, r, workspace)) }
+          _ => ()
         }
       }
       None => ()
@@ -1962,6 +1993,11 @@ pub fn contacts_of(grants : Array[RequestGrant], targets : Array[RequestTarget],
       (true, Some(p)) => {
         let i = index(p)
         out[i] = Contact::{ ..out[i], sends: Some((g.id, g.auto)) }
+        match p.avatar_id {
+          Some(r) if r != "" && workspace != "" && out[i].avatar.is_none() =>
+            out[i] = Contact::{ ..out[i], avatar: Some(FileSource::GrantAvatar(workspace, g.id, r)) }
+          _ => ()
+        }
       }
       _ => ()
     }
@@ -2120,6 +2156,8 @@ fn decode_choice(v : Option[json::Json], path : String) -> Result[ModelChoice, D
 #derive(Eq, Debug)
 pub struct AgentModels {
   pub router_agent : String
+  // The Router Agent's stored name (`settingsAgentSchema.name`): what chat rows call it (routerDisplayName.ts).
+  pub router_name : String
   pub reply_style : String
   pub router : ModelChoice
   pub task : ModelChoice
@@ -2147,6 +2185,8 @@ pub fn decode_agent_models(v : json::Json, path : String) -> Result[AgentModels,
   }
   Ok(AgentModels::{
     router_agent: req_str(router, "agent_id", rp)?,
+    // (required by the schema; a fixture of an older read without it names no Router: "Comma" shows)
+    router_name: router.get_str("name").unwrap_or(""),
     reply_style: match router.get_str("reply_style") { Some("default") => "default"; _ => "chat" },
     router: decode_choice(router.get("selection"), rp + ".selection")?,
     task: decode_choice(task.get("selection"), path + ".task_model.selection")?,
@@ -2245,6 +2285,7 @@ pub struct CatalogModel {
   pub name : String
   pub family : String
   pub vendor : String
+  pub listed : Bool
   pub efforts : Array[String]
   pub routes : Array[(String, String)]
 }
@@ -2280,7 +2321,8 @@ pub fn decode_model_catalog(v : json::Json, path : String) -> Result[ModelCatalo
       Some(json::Json::Object(o)) => { for e in o.entries() { routes.push((e.0, req_str(e.1, "protocol", mp + ".routes." + e.0)?)) } }
       _ => return Err(DecodeError::new(mp + ".routes", "expected object"))
     }
-    models.push(CatalogModel::{ id: req_str(m, "id", mp)?, name: req_str(m, "name", mp)?, family: opt_str(m, "family", mp)?.unwrap_or(""), vendor: req_str(m, "vendor", mp)?, efforts: opt_str_array(m, "efforts", mp)?.unwrap_or([]), routes })
+    let listed = m.get_bool("listed").unwrap_or(true)
+    models.push(CatalogModel::{ id: req_str(m, "id", mp)?, name: req_str(m, "name", mp)?, family: opt_str(m, "family", mp)?.unwrap_or(""), vendor: req_str(m, "vendor", mp)?, listed, efforts: opt_str_array(m, "efforts", mp)?.unwrap_or([]), routes })
   }
   Ok(ModelCatalog::{ models, names, endpoint_required: required })
 }
@@ -2330,7 +2372,7 @@ pub fn choosable(c : ModelCatalog, profiles : Array[ModelProfile]) -> Array[Cata
       for id in p.models {
         if !known.contains(id) {
           known.push(id)
-          out.push(CatalogModel::{ id, name: id, family: "", vendor: "custom", efforts: [], routes: [] })
+          out.push(CatalogModel::{ id, name: id, family: "", vendor: "custom", listed: true, efforts: [], routes: [] })
         }
       }
     }
@@ -2561,6 +2603,7 @@ pub fn invite_accept_body(workspace : String) -> json::Json {
 pub struct InvitePreview {
   pub workspace_name : String
   pub owner_name : String
+  pub owner_email : String
   pub own : Bool
   pub back : Option[(String, String, Bool)]
   pub expires_at : Option[Double]
@@ -2588,6 +2631,7 @@ pub fn decode_invite_preview(v : json::Json, path : String) -> Result[InvitePrev
   Ok(InvitePreview::{
     workspace_name: nullish_str(ws, "name", path + ".workspace")?.unwrap_or(""),
     owner_name: match owner { Some(p) => p.name.unwrap_or(""); None => "" },
+    owner_email: match owner { Some(p) => p.email.unwrap_or(""); None => "" },
     own: req_bool(v, "own", path)?,
     back,
     expires_at: nullish_num(v, "expires_at", path)?,

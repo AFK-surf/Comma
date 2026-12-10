@@ -52,9 +52,9 @@ defmodule Comma.MemberSourceItems do
   @source_schemas [MemberSourceItem, MemberSourceState, OpenThread, OpenThreadCursor]
   @content ~w(toolkit url app title excerpt context prompt_context relationship recipient facts provider_ids fingerprint)a
   # Version prefix for the per-item independent fingerprint format. Existing
-  # pre-v2 rows rebase silently once on first collection without triggering
+  # pre-v3 rows rebase silently once on first collection without triggering
   # `changed` or clearing `baseline`/`attention`.
-  @fingerprint_version "v2:"
+  @fingerprint_version "v3:"
 
   # Priority tiers for `pending/2` so high-volume background noise (CI failures,
   # Drive file edits, Notion edits, junk mail) cannot starve direct human DMs,
@@ -431,6 +431,64 @@ defmodule Comma.MemberSourceItems do
     |> Repo.all()
   end
 
+  @doc """
+  Active actionable obligations (`role == "act"` with `outcome` in `quiet` /
+  `deferred` and a non-subscribed link), ordered soonest deadline first so
+  long-horizon tasks are never crowded out of the Notebook or Routine by newer
+  quiet noise.
+  """
+  def active_obligations(profile_id, limit \\ 24)
+      when is_binary(profile_id) and is_integer(limit) and limit > 0 do
+    from(i in MemberSourceItem,
+      where:
+        i.profile_id == ^profile_id and
+          not is_nil(i.attention) and
+          fragment("?->>'role'", i.attention) == "act" and
+          fragment("?->>'outcome'", i.attention) in ["quiet", "deferred"] and
+          fragment(
+            "coalesce(?->'assessment'->>'link', '') NOT IN ('subscribed', 'none')",
+            i.attention
+          ),
+      order_by: [
+        asc_nulls_last: fragment("(?->>'due_at')::bigint", i.attention),
+        desc: fragment("(?->>'at')::bigint", i.attention),
+        desc: i.id
+      ],
+      limit: ^limit
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  Marks any pooled items matching `url` as resolved and clears their `due_at`
+  and `next_at` wakeups so closed obligations stop re-waking.
+  """
+  def clear_due_by_url(profile_id, url, now \\ SystemsClock.utc_now())
+
+  def clear_due_by_url(profile_id, url, %DateTime{} = now)
+      when is_binary(profile_id) and is_binary(url) and url != "" do
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    rows =
+      from(i in MemberSourceItem,
+        where: i.profile_id == ^profile_id and i.url == ^url and not is_nil(i.attention)
+      )
+      |> Repo.all()
+
+    Enum.each(rows, fn row ->
+      updated =
+        (row.attention || %{})
+        |> Map.drop(["due_at", "next_at"])
+        |> Map.merge(%{"outcome" => "resolved", "at" => now_ms})
+
+      row |> Ecto.Changeset.change(attention: updated) |> Repo.update!()
+    end)
+
+    length(rows)
+  end
+
+  def clear_due_by_url(_profile_id, _url, _now), do: 0
+
   @doc "Records the provider trigger that signals changes of one source."
   def put_trigger(%MemberSourceState{id: id}, trigger_id) when is_binary(trigger_id) do
     from(s in MemberSourceState, where: s.id == ^id)
@@ -640,7 +698,8 @@ defmodule Comma.MemberSourceItems do
 
   # The pool stores excerpts. Collection normalizes items; these limits keep
   # every stored item bounded even if a source returns more.
-  defp bounded(item) do
+  @doc false
+  def bounded(item) do
     content = %{
       item_key: item["item_key"],
       toolkit: item["toolkit"],
@@ -648,12 +707,12 @@ defmodule Comma.MemberSourceItems do
       app: String.slice(item["app"] || "", 0, 80),
       title: String.slice(item["title"] || "", 0, 200),
       excerpt: String.slice(item["excerpt"] || "", 0, 1_200),
-      context: bounded_map(item["context"], 1_600),
+      context: bound_context(item["context"], 1_600),
       prompt_context: String.slice(item["prompt_context"] || "", 0, 600),
       quote: bounded_quote(item["quote"]),
       relationship: item["relationship"],
       recipient: item["recipient"],
-      facts: bounded_map(item["facts"], 1_000) || %{},
+      facts: bound_facts(item["facts"], 1_000),
       provider_ids: bounded_map(item["provider_ids"], 1_200) || %{}
     }
 
@@ -712,6 +771,76 @@ defmodule Comma.MemberSourceItems do
 
   defp fingerprint_content(content), do: content
 
+  @envelope_fact_keys ~w(
+    kind trust sender occurredAt messageTimestamp ts updated_at updatedAt
+    modifiedTime start end channelName status isCancelled responseStatus
+    identifier number dueDate priority groupDm attendeeCount allDay isAllDay
+  )
+  @droppable_fact_keys ~w(userNames channelNames botUserIds attendeesSummary)
+
+  # Truncate context per-field so structured metadata (`scope`, `attachments`,
+  # `status`, `truncated`) never collapses into a sliced JSON blob.
+  defp bound_context(value, limit) when is_map(value) do
+    if byte_size(Jason.encode!(value)) <= limit do
+      value
+    else
+      meta = Map.drop(value, ["text"]) |> Map.put("truncated", true)
+      meta_bytes = byte_size(Jason.encode!(meta))
+      text_budget = max(limit - meta_bytes - 32, 0)
+
+      case value["text"] do
+        text when is_binary(text) and text_budget > 0 ->
+          Map.put(meta, "text", clip_utf8_bytes(text, text_budget))
+
+        _ ->
+          meta
+      end
+    end
+  end
+
+  defp bound_context(_value, _limit), do: nil
+
+  # Truncate facts per-field so canonical envelope keys (`kind`, `trust`,
+  # `sender`, `occurredAt`, provider timestamps) are never destroyed when
+  # large lookup maps (`userNames`, `channelNames`) push facts past `limit`.
+  defp bound_facts(value, limit) when is_map(value) do
+    if byte_size(Jason.encode!(value)) <= limit do
+      value
+    else
+      trimmed =
+        Enum.reduce(@droppable_fact_keys, value, fn key, acc ->
+          if byte_size(Jason.encode!(acc)) <= limit, do: acc, else: Map.delete(acc, key)
+        end)
+
+      if byte_size(Jason.encode!(trimmed)) <= limit do
+        trimmed
+      else
+        trimmed
+        |> Map.take(@envelope_fact_keys)
+        |> Map.new(fn
+          {k, v} when is_binary(v) -> {k, clip_utf8_bytes(v, 160)}
+          {k, v} -> {k, v}
+        end)
+      end
+    end
+  end
+
+  defp bound_facts(_value, _limit), do: %{}
+
+  defp clip_utf8_bytes(text, max_bytes) when byte_size(text) <= max_bytes, do: text
+
+  defp clip_utf8_bytes(text, max_bytes) do
+    text
+    |> String.graphemes()
+    |> Enum.reduce_while({[], 0}, fn g, {acc, used} ->
+      sz = byte_size(g)
+      if used + sz > max_bytes, do: {:halt, {acc, used}}, else: {:cont, {[g | acc], used + sz}}
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+  end
+
   defp bounded_map(value, limit) when is_map(value) do
     if byte_size(Jason.encode!(value)) <= limit,
       do: value,
@@ -754,6 +883,9 @@ defmodule Comma.MemberSourceItems do
                (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"] and
                   fragment("(?->>'due_at')::bigint", i.attention) <= ^now)) and
               fragment("? = ANY(?)", i.item_key, s.current_keys)) or
+             (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"] and
+                fragment("(?->>'due_at')::bigint", i.attention) <= ^now and
+                fragment("(?->>'due_at')::bigint", i.attention) >= ^due_overdue_floor) or
              ((i.toolkit not in ["gmail", "outlook"] or
                  fragment("coalesce(?->>'truncated', '') = 'true'", s.bound)) and
                 ((fragment("?->>'outcome'", i.attention) == "retry" and
@@ -774,10 +906,7 @@ defmodule Comma.MemberSourceItems do
                         i.changed_at,
                         s.collected_at,
                         ^@off_window_deferred_s
-                      )) or
-                   (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"] and
-                      fragment("(?->>'due_at')::bigint", i.attention) <= ^now and
-                      fragment("(?->>'due_at')::bigint", i.attention) >= ^due_overdue_floor))))
+                      )))))
     )
   end
 
@@ -791,30 +920,80 @@ defmodule Comma.MemberSourceItems do
       when is_binary(profile_id) and is_integer(now_ms) do
     horizon_ms = now_ms + @wakeup_horizon_ms
 
-    from(i in MemberSourceItem,
-      join: s in MemberSourceState,
-      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
-      where:
-        i.profile_id == ^profile_id and
-          not is_nil(i.attention) and
-          not is_nil(s.collected_at) and
-          (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
-          (fragment("(?->>'next_at') IS NOT NULL", i.attention) or
-             fragment("(?->>'due_at') IS NOT NULL", i.attention) or
-             fragment("(?->>'prep_deferred_until') IS NOT NULL", i.attention)),
-      select: %{
-        baseline: i.baseline,
-        toolkit: i.toolkit,
-        attention: i.attention,
-        changed_at: i.changed_at,
-        in_current: fragment("? = ANY(?)", i.item_key, s.current_keys),
-        truncated: fragment("coalesce(?->>'truncated', '') = 'true'", s.bound)
-      }
-    )
-    |> Repo.all()
-    |> Enum.flat_map(&row_wakeup_candidates(&1, now_ms, horizon_ms))
+    attention_wakes =
+      from(i in MemberSourceItem,
+        join: s in MemberSourceState,
+        on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+        where:
+          i.profile_id == ^profile_id and
+            not is_nil(i.attention) and
+            not is_nil(s.collected_at) and
+            (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+            (fragment("(?->>'next_at') IS NOT NULL", i.attention) or
+               fragment("(?->>'due_at') IS NOT NULL", i.attention) or
+               fragment("(?->>'prep_deferred_until') IS NOT NULL", i.attention)),
+        select: %{
+          baseline: i.baseline,
+          toolkit: i.toolkit,
+          attention: i.attention,
+          changed_at: i.changed_at,
+          in_current: fragment("? = ANY(?)", i.item_key, s.current_keys),
+          truncated: fragment("coalesce(?->>'truncated', '') = 'true'", s.bound)
+        }
+      )
+      |> Repo.all()
+      |> Enum.flat_map(&row_wakeup_candidates(&1, now_ms, horizon_ms))
+
+    # Schedule upcoming non-solo calendar meetings to wake at T-35m so 60-minute
+    # webhook polling profiles never skip the 30-minute meeting prep window.
+    upcoming_prep_wakes = upcoming_meeting_prep_wakes(profile_id, now_ms, horizon_ms)
+
+    (attention_wakes ++ upcoming_prep_wakes)
     |> Enum.min(fn -> nil end)
   end
+
+  @prep_window_open_ms 35 * 60 * 1_000
+
+  defp upcoming_meeting_prep_wakes(profile_id, now_ms, horizon_ms) do
+    profile_id
+    |> current_calendar_items(
+      ~w(googlecalendar outlook),
+      now_ms,
+      @wakeup_horizon_ms + @prep_window_open_ms,
+      20
+    )
+    |> Enum.flat_map(fn item ->
+      att = item.attention || %{}
+      facts = item.facts || %{}
+      start_ms = calendar_start_ms(facts["start"] || facts["occurredAt"])
+      attendees = facts["attendeeCount"]
+      all_day? = facts["allDay"] == true or facts["isAllDay"] == true
+
+      non_solo? =
+        not all_day? and
+          ((is_integer(attendees) and attendees > 0) or
+             (is_list(facts["attendees"]) and length(facts["attendees"]) > 0))
+
+      if is_integer(start_ms) and non_solo? and att["prep_start_ms"] != start_ms and
+           att["prep_deferred_start_ms"] != start_ms do
+        wake_ms = start_ms - @prep_window_open_ms
+        if wake_ms > now_ms and wake_ms <= horizon_ms, do: [wake_ms], else: []
+      else
+        []
+      end
+    end)
+  end
+
+  defp calendar_start_ms(%{"dateTime" => dt}), do: calendar_start_ms(dt)
+
+  defp calendar_start_ms(dt) when is_binary(dt) do
+    case DateTime.from_iso8601(dt) do
+      {:ok, parsed, _offset} -> DateTime.to_unix(parsed, :millisecond)
+      _ -> nil
+    end
+  end
+
+  defp calendar_start_ms(_), do: nil
 
   defp row_wakeup_candidates(row, now_ms, horizon_ms) do
     att = row.attention || %{}
@@ -843,10 +1022,9 @@ defmodule Comma.MemberSourceItems do
     due_at =
       case att["due_at"] do
         at when is_integer(at) and at > now_ms and at <= horizon_ms ->
-          if not row.baseline and outcome in ["deferred", "waiting", "quiet"] and
-               (row.in_current or rolling_eligible?),
-             do: [at],
-             else: []
+          if not row.baseline and outcome in ["deferred", "waiting", "quiet"],
+            do: [at],
+            else: []
 
         _ ->
           []
@@ -1148,12 +1326,34 @@ defmodule Comma.MemberSourceItems do
         select: p.id
       )
 
-  @doc "Deletes up to `batch` items that collection has not seen for the retention period."
+  @due_retention_grace_ms 7 * 86_400 * 1_000
+  @due_retention_max_days 90
+
+  @doc """
+  Deletes up to `batch` items that collection has not seen for the retention
+  period, preserving items that still carry an active future or recently-overdue
+  `due_at` wakeup (bounded to #{@due_retention_max_days} days from first sight).
+  """
   def expire(now \\ SystemsClock.utc_now(), batch \\ 1_000) do
     cutoff = DateTime.add(now, -@retention_days * 86_400, :second)
+    hard_cutoff = DateTime.add(now, -@due_retention_max_days * 86_400, :second)
+    due_floor_ms = DateTime.to_unix(now, :millisecond) - @due_retention_grace_ms
 
     ids =
-      from(i in MemberSourceItem, where: i.last_seen_at < ^cutoff, limit: ^batch, select: i.id)
+      from(i in MemberSourceItem,
+        where:
+          i.last_seen_at < ^cutoff and
+            (i.first_seen_at < ^hard_cutoff or
+               is_nil(i.attention) or
+               fragment(
+                 "coalesce(?->>'outcome', '') NOT IN ('quiet', 'deferred', 'waiting')",
+                 i.attention
+               ) or
+               fragment("(?->>'due_at') IS NULL", i.attention) or
+               fragment("(?->>'due_at')::bigint < ?", i.attention, ^due_floor_ms)),
+        limit: ^batch,
+        select: i.id
+      )
 
     {count, _} = from(i in MemberSourceItem, where: i.id in subquery(ids)) |> Repo.delete_all()
     count

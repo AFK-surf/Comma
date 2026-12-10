@@ -58,20 +58,20 @@ defmodule SalixIM.TriageThreadSubscriptionTest do
            ) == result
 
     route_scope = Map.delete(scope, "agent_id")
-    assert_receive {:owner_lookup, ^route_scope}
-    assert_receive {:owner_claim, ^route_scope, claim_identity}
+    assert_received {:owner_lookup, ^route_scope}
+    assert_received {:owner_claim, ^route_scope, claim_identity}
     assert Regex.match?(~r/\A[0-9a-f]{64}\z/, claim_identity)
 
     obligation_id = claim.obligation_id
 
-    assert_receive {:activate, ^scope,
-                    %{
-                      "obligation_id" => ^obligation_id,
-                      "provider_message_ref" => "slack:101.000001"
-                    }}
+    assert_received {:activate, ^scope,
+                     %{
+                       "obligation_id" => ^obligation_id,
+                       "provider_message_ref" => "slack:101.000001"
+                     }}
 
-    assert_receive {:product_scope, _target, _identity}
-    refute_receive _message
+    assert_received {:product_scope, _target, _identity}
+    refute_received _message
   end
 
   test "temporary activation failure preserves provider success for local-only retry", %{
@@ -88,7 +88,7 @@ defmodule SalixIM.TriageThreadSubscriptionTest do
                continuation_context_port: ContinuationContext
              )
 
-    assert_receive {:activate, ^scope, _provenance}
+    assert_received {:activate, ^scope, _provenance}
   end
 
   test "a foreign owner preserves delivered status but never subscribes", %{scope: scope} do
@@ -101,7 +101,7 @@ defmodule SalixIM.TriageThreadSubscriptionTest do
              continuation_context_port: ContinuationContext
            ) == result
 
-    refute_receive {:activate, _scope, _provenance}
+    refute_received {:activate, _scope, _provenance}
   end
 
   test "ordinary human admission requires the exact immutable admission", %{scope: scope} do

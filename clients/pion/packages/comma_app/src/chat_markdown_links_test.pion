@@ -1,0 +1,47 @@
+// An Agent's Markdown in its bubble: a line ended inside a paragraph stays a line break (MarkdownStream.tsx draws text
+// `whitespace-pre-wrap`); a written link keeps its whole target. (Bare addresses are still the parser's GFM literals
+// here; reading them as the client core's `bareUrl` waits for the parser's inline rules.)
+
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "text"
+
+// (a one-paragraph reply's runs, as its bubble draws them)
+fn cml_runs(src : String) -> Array[text::Run] {
+  let out : Array[text::Run] = []
+  for b in markdown::parse_document(src, comma_ui::markdown_options()).blocks {
+    match b {
+      markdown::Block::Paragraph(inl) => inline_runs(inl, out, comma_tokens::weight_regular, false, false)
+      _ => ()
+    }
+  }
+  out
+}
+
+// (the runs as `text`, a link `[text](href)`)
+fn cml_said(runs : Array[text::Run]) -> String {
+  let sb = StringBuilder::new()
+  for r in runs {
+    if r.link != "" {
+      sb.write_string("[" + r.text + "](" + r.link + ")")
+    } else {
+      sb.write_string(r.text)
+    }
+  }
+  sb.to_string()
+}
+
+test "Chat Markdown: a line ended inside a paragraph stays a line break" {
+  let said = cml_said(cml_runs("原视频在 X 上：\n第二行"))
+  debug_assert(said == "原视频在 X 上：\n第二行", said)
+}
+
+test "Chat Markdown: an address inside code or a written link is left as written; a written link keeps its whole target" {
+  let said = cml_said(cml_runs("`https://x.com/a` and [the post](https://x.com/b)"))
+  debug_assert(said == "https://x.com/a and [the post](https://x.com/b)", said)
+  let code = cml_runs("`https://x.com/a`")
+  debug_assert(code.length() == 1 && code[0].code && code[0].link == "", "code keeps no link")
+  let url = "https://example.org/说明"
+  debug_assert(cml_said(cml_runs("[" + url + "](" + url + ")")) == "[" + url + "](" + url + ")", "the written link whole")
+}

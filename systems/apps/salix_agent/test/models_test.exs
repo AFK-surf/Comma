@@ -36,4 +36,36 @@ defmodule SalixAgent.ModelsTest do
       assert is_integer(value) and value > 0, "#{model["id"]} #{field} is #{inspect(value)}"
     end
   end
+
+  test "recent? and listed hide models older than 3 months while keeping them in list and get" do
+    as_of = ~D[2026-12-10]
+    assert Models.recent?(%{"release_date" => "2026-09-10"}, as_of)
+    refute Models.recent?(%{"release_date" => "2026-09-09"}, as_of)
+    refute Models.recent?(%{}, as_of)
+    refute Models.recent?(%{"release_date" => "not-a-date"}, as_of)
+
+    listed_ids = MapSet.new(Models.listed(as_of), & &1["id"])
+    assert MapSet.member?(listed_ids, "gpt-6.1-sol")
+    assert MapSet.member?(listed_ids, "claude-opus-5-5")
+    assert MapSet.member?(listed_ids, "gemini-4-neon")
+    refute MapSet.member?(listed_ids, "gpt-5.6-sol")
+    refute MapSet.member?(listed_ids, "gpt-4o")
+    refute MapSet.member?(listed_ids, "claude-haiku-4-5")
+
+    assert {:ok, %{"id" => "gpt-5.6-sol"}} = Models.get("gpt-5.6-sol")
+    assert length(Models.listed(as_of)) < length(Models.list())
+
+    annotated = Map.new(Models.with_listed(Models.list(), as_of), &{&1["id"], &1["listed"]})
+    assert map_size(annotated) == length(Models.list())
+    assert annotated["gpt-6.1-sol"] == true
+    assert annotated["gpt-terra-latest"] == true
+    assert annotated["gpt-4o"] == false
+    assert annotated["o1-pro"] == false
+
+    # Crossing past the latest snapshot release_date + 3 months keeps the true cutoff
+    # rather than rolling back and resurfacing older models overnight.
+    assert Enum.map(Models.listed(~D[2027-02-18]), & &1["id"]) == ["gemini-4-neon"]
+    assert Models.listed(~D[2027-02-19]) == []
+    assert Enum.all?(Models.with_listed(Models.list(), ~D[2027-02-19]), &(&1["listed"] == false))
+  end
 end

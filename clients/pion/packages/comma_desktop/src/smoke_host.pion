@@ -21,6 +21,7 @@ import "comma_net"
 import "comma_protocol"
 import "comma_store"
 import "json"
+import "signals"
 import "ui"
 
 fn smoke_tmp(w : World) -> String {
@@ -83,7 +84,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
     spawn(s, fn() -> Unit {
       audio_step(w, AudioCmd::Record("", wav_path, 48000, ctl), fn(ev : AudioEv) {
         match ev {
-          AudioEv::Level(_) => levels.store(levels.load() + 1)
+          AudioEv::Level(_) | AudioEv::MeetingLevels(_, _) => levels.store(levels.load() + 1)
           AudioEv::Saved(p, ms, _) => events.send("saved " + p + " " + ms.to_string())
           AudioEv::NoAudio => events.send("no audio")
           AudioEv::Failed(e) => events.send("failed " + e)
@@ -140,7 +141,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
   // The desk worker: what it keeps, read back; the reset removes the desktop's files and only those.
   let sites = comma_host::SitePermissions::new()
   sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
-  let prefs = DeskPrefs::{ awake_while_working: true, in_menu_bar: false }
+  let prefs = DeskPrefs::{ ..default_desk_prefs(), awake_while_working: true, in_menu_bar: false }
   desk_step(w, DeskCmd::Save(dir + "/site-permissions.json", sites.to_json()), fn(_e : DeskEv) { () })
   desk_step(w, DeskCmd::Save(dir + "/desktop-prefs.json", prefs.to_json()), fn(_e : DeskEv) { () })
   desk_step(w, DeskCmd::Load(dir), fn(e : DeskEv) {
@@ -523,6 +524,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
     Err(e) => failures.push("voice_call_loopback_e2e: " + e)
   }
   smoke_chat_large_upload_and_fit_path(w, dir, mark, failures)
+  smoke_synchronicity_local_drive(w, dir, mark, failures)
   // (nothing left behind: the files, then their folders)
   let gone : Array[String] = []
   let _ = remove_tree(w, dir, gone)
@@ -719,7 +721,7 @@ fn smoke_meeting_inspect(w : World, dir : String, posix : Bool, mark : (String) 
   let saved_next : Array[Bool] = [false]
   audio_step(w, AudioCmd::RecordMeetingLive("", root + "/after-cancel.wav", 9600, c2, ui::EventQueue::new()), fn(ev : AudioEv) {
     match ev {
-      AudioEv::Level(_) => c2.store(2)
+      AudioEv::Level(_) | AudioEv::MeetingLevels(_, _) => c2.store(2)
       AudioEv::Saved(_, _, _) => saved_next[0] = true
       _ => ()
     }
@@ -1036,4 +1038,569 @@ fn smoke_chat_large_upload_and_fit_path(w : World, dir : String, mark : (String)
   } else {
     failures.push("smoke_chat_large_upload failed: parts_ok=" + parts_ok.to_string() + " removed=" + removed_ok.to_string() + " all_eq=" + all_eq.to_string() + " sum=" + sum_len.to_string())
   }
+}
+
+fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> Unit, failures : Array[String]) -> Unit {
+  if desktop_os() == DesktopOs::Windows {
+    mark("synchronicity_local_drive_e2e")
+    return
+  }
+  let base = dir + "/synch-e2e"
+  let data_dir = base + "/data"
+  let local_root = base + "/Comma Drive"
+  let outside_dir = base + "/outside"
+  let bin_dir = base + "/bin"
+  let synch_bin = bin_dir + "/synch"
+  let drop_src1 = base + "/dropped-note.txt"
+  let drop_src2 = base + "/v2/dropped-note.txt"
+  let dir_conflict_src = base + "/dir-src/notes"
+  let link_drop_src = base + "/link_target.txt"
+  let extra1 = base + "/extra1"
+  let extra2 = base + "/extra2"
+  let extra3 = base + "/extra3"
+  let _ = fs_mkdir_p(w, data_dir)
+  let _ = fs_mkdir_p(w, local_root)
+  let _ = fs_mkdir_p(w, outside_dir)
+  let _ = fs_mkdir_p(w, bin_dir)
+  let _ = fs_mkdir_p(w, base + "/v2")
+  let _ = fs_mkdir_p(w, base + "/dir-src")
+  let _ = fs_mkdir_p(w, extra1)
+  let _ = fs_mkdir_p(w, extra2)
+  let _ = fs_mkdir_p(w, extra3)
+  let tok = Bytes::new(32)
+  for i in 0..<32 {
+    tok[i] = (0x2A).to_byte()
+  }
+  let ok_fix = (fs_write_bytes(w, data_dir + "/control.token", tok) is Ok(_)) &&
+    (fs_write(w, data_dir + "/control.sock", "sock") is Ok(_)) &&
+    (fs_write(w, outside_dir + "/secret.txt", "outside-secret") is Ok(_)) &&
+    (fs_write(w, drop_src1, "original-drop-v1\n") is Ok(_)) &&
+    (fs_write(w, drop_src2, "second-drop-v2\n") is Ok(_)) &&
+    (fs_write(w, dir_conflict_src, "file-named-like-dir\n") is Ok(_)) &&
+    (fs_write(w, link_drop_src, "overwrite-attempt\n") is Ok(_))
+  if !ok_fix {
+    failures.push("synchronicity_local_drive_e2e: failed to write fixtures")
+    return
+  }
+  // Strict fake `synch v0.1.20` CLI: rejects unknown commands/subcommands with exit 2 (`unrecognized subcommand`),
+  // enforces `--data-dir`, 32-byte `control.token`, `control.sock`, `adopt path`, `ls --select`, `status`, and `daemon stop|start`.
+  let fake_synch = "#!/bin/sh\n" +
+    "set -eu\n" +
+    "DATA_DIR=\"\"\n" +
+    "if [ \"${1:-}\" = \"--data-dir\" ]; then DATA_DIR=\"$2\"; shift 2; fi\n" +
+    "CMD=\"${1:-}\"; SUB=\"${2:-}\"; ARG3=\"${3:-}\"; ARG4=\"${4:-}\"\n" +
+    "echo \"$CMD $SUB $ARG3 $ARG4\" >> \"$DATA_DIR/cli.log\"\n" +
+    "if [ \"$CMD\" = \"daemon\" ]; then\n" +
+    "  case \"$SUB\" in\n" +
+    "    stop) rm -f \"$DATA_DIR/control.sock\"; echo \"daemon stopped\"; exit 0 ;;\n" +
+    "    start) touch \"$DATA_DIR/control.sock\"; rm -f \"$DATA_DIR/offline\"; echo \"daemon started\"; exit 0 ;;\n" +
+    "    status) ;;\n" +
+    "    *) echo \"error: unrecognized subcommand '$SUB'\" >&2; exit 2 ;;\n" +
+    "  esac\n" +
+    "fi\n" +
+    "if [ -f \"$DATA_DIR/offline\" ] || [ ! -e \"$DATA_DIR/control.sock\" ]; then\n" +
+    "  echo \"no daemon is running for $DATA_DIR\" >&2\n" +
+    "  exit 1\n" +
+    "fi\n" +
+    "TOK_LEN=$(wc -c < \"$DATA_DIR/control.token\" | tr -d ' ')\n" +
+    "if [ \"$TOK_LEN\" != \"32\" ]; then echo \"invalid control token\" >&2; exit 1; fi\n" +
+    "case \"$CMD\" in\n" +
+    "  daemon) echo \"daemon running (pid 999)\" ;;\n" +
+    "  id) printf 'origin: key:mac-local\\nnamed by: local.comma\\n' ;;\n" +
+    "  peer)\n" +
+    "    if [ \"$SUB\" != \"ls\" ]; then echo \"error: unrecognized subcommand '$SUB'\" >&2; exit 2; fi\n" +
+    "    printf 'peer1  key:studio-peer  online\\n'\n" +
+    "    ;;\n" +
+    "  pin)\n" +
+    "    case \"$SUB\" in ls|add|rm) echo \"ok\" ;; *) echo \"error: unrecognized subcommand '$SUB'\" >&2; exit 2 ;; esac\n" +
+    "    ;;\n" +
+    "  source)\n" +
+    "    case \"$SUB\" in\n" +
+    "      ls)\n" +
+    "        if [ -f \"$DATA_DIR/sources.tsv\" ]; then cat \"$DATA_DIR/sources.tsv\"; fi\n" +
+    "        ;;\n" +
+    "      add)\n" +
+    "        SP=\"$3\"; PTH=\"$4\"\n" +
+    "        if [ -z \"$SP\" ] || [ -z \"$PTH\" ]; then echo \"missing space or path\" >&2; exit 2; fi\n" +
+    "        if [ -f \"$DATA_DIR/sources.tsv\" ]; then grep -v \"^$SP[[:space:]]\" \"$DATA_DIR/sources.tsv\" > \"$DATA_DIR/sources.tmp\" || true; mv \"$DATA_DIR/sources.tmp\" \"$DATA_DIR/sources.tsv\"; fi\n" +
+    "        printf '%s  fs  %s\\n' \"$SP\" \"$PTH\" >> \"$DATA_DIR/sources.tsv\"\n" +
+    "        echo \"ok\"\n" +
+    "        ;;\n" +
+    "      rm)\n" +
+    "        SP=\"$3\"\n" +
+    "        if [ -f \"$DATA_DIR/sources.tsv\" ]; then grep -v \"^$SP[[:space:]]\" \"$DATA_DIR/sources.tsv\" > \"$DATA_DIR/sources.tmp\" || true; mv \"$DATA_DIR/sources.tmp\" \"$DATA_DIR/sources.tsv\"; fi\n" +
+    "        echo \"ok\"\n" +
+    "        ;;\n" +
+    "      scan)\n" +
+    "        if [ -f \"$DATA_DIR/fail_scan\" ]; then echo \"source scan failed\" >&2; exit 1; fi\n" +
+    "        echo \"ok\"\n" +
+    "        ;;\n" +
+    "      pause|resume) echo \"ok\" ;;\n" +
+    "      *) echo \"error: unrecognized subcommand '$SUB'\" >&2; exit 2 ;;\n" +
+    "    esac\n" +
+    "    ;;\n" +
+    "  adopt)\n" +
+    "    if [ \"$SUB\" != \"path\" ]; then echo \"error: unrecognized subcommand '$SUB'\" >&2; exit 2; fi\n" +
+    "    # synch adopt path [--select <sel>] <reference>\n" +
+    "    REF=\"\"\n" +
+    "    shift 2\n" +
+    "    while [ \"$#\" -gt 0 ]; do\n" +
+    "      if [ \"$1\" = \"--select\" ]; then shift 2; else REF=\"$1\"; shift 1; fi\n" +
+    "    done\n" +
+    "    if [ \"$REF\" = \"comma-drive/conflict.md\" ]; then touch \"$DATA_DIR/resolved_conflict\"; fi\n" +
+    "    echo \"adopted $REF\"\n" +
+    "    ;;\n" +
+    "  ls)\n" +
+    "    if [ -f \"$DATA_DIR/fail_ls\" ]; then echo \"ls failed\" >&2; exit 1; fi\n" +
+    "    TARGET=\"\"\n" +
+    "    SHOW_ALL=0\n" +
+    "    shift 1\n" +
+    "    while [ \"$#\" -gt 0 ]; do\n" +
+    "      case \"$1\" in\n" +
+    "        --all) SHOW_ALL=1; shift 1 ;;\n" +
+    "        -*) echo \"error: unexpected argument '$1' found\" >&2; exit 2 ;;\n" +
+    "        *) TARGET=\"$1\"; shift 1 ;;\n" +
+    "      esac\n" +
+    "    done\n" +
+    "    CV=2; if [ -f \"$DATA_DIR/resolved_conflict\" ]; then CV=1; fi\n" +
+    "    MARK=\"\"; if [ \"$CV\" -gt 1 ]; then MARK=\"  ⑂$CV\"; fi\n" +
+    "    if [ \"$TARGET\" = \"key:studio-peer:comma-drive\" ]; then\n" +
+    "      printf '%12d  %-8s  %s\\n%12d  %-8s  %s\\n' 144 file conflict.md 88 file peer-only.md\n" +
+    "    elif [ \"$TARGET\" = \"comma-drive\" ]; then\n" +
+    "      if [ ! -f \"$DATA_DIR/sources.tsv\" ] || ! grep -q '^comma-drive[[:space:]]' \"$DATA_DIR/sources.tsv\"; then\n" +
+    "        echo \"no space comma-drive: not a local space, and no origin publishes one\" >&2; exit 1\n" +
+    "      fi\n" +
+    "      printf '%12d  %-8s  %s%s\\n' 120 file conflict.md \"$MARK\"\n" +
+    "      if [ \"$SHOW_ALL\" -eq 1 ]; then\n" +
+    "        printf '    %-18s %-8s %12d  seq %-6d %s\\n' aaaa1111 file 120 10 key:mac-local\n" +
+    "        if [ \"$CV\" -gt 1 ]; then printf '    %-18s %-8s %12d  seq %-6d %s\\n' bbbb2222 file 144 12 key:studio-peer; fi\n" +
+    "      fi\n" +
+    "      printf '%12d  %-8s  %s\\n' 12 file local-only.md\n" +
+    "      if [ \"$SHOW_ALL\" -eq 1 ]; then printf '    %-18s %-8s %12d  seq %-6d %s\\n' cccc3333 file 12 2 key:mac-local; fi\n" +
+    "      printf '%12d  %-8s  %s\\n' 6 file notes.txt\n" +
+    "      if [ \"$SHOW_ALL\" -eq 1 ]; then printf '    %-18s %-8s %12d  seq %-6d %s\\n' dddd4444 file 6 1 key:mac-local; fi\n" +
+    "    elif [ \"$TARGET\" = \"local-bulk\" ]; then\n" +
+    "      i=0; while [ \"$i\" -lt 100 ]; do\n" +
+    "        printf '%12d  %-8s  f%02d.txt\\n' 8 file \"$i\"\n" +
+    "        if [ \"$SHOW_ALL\" -eq 1 ]; then printf '    %-18s %-8s %12d  seq %-6d %s\\n' eeee0000 file 8 1 key:mac-local; fi\n" +
+    "        i=$((i+1))\n" +
+    "      done\n" +
+    "    else\n" +
+    "      echo \"\"\n" +
+    "    fi\n" +
+    "    ;;\n" +
+    "  status)\n" +
+    "    if [ \"$SUB\" = \"comma-drive/conflict.md\" ] && [ ! -f \"$DATA_DIR/resolved_conflict\" ]; then\n" +
+    "      printf 'comma-drive/conflict.md  2 versions  ⑂2\\n    %-18s %-8s %12d  seq %-6d %s\\n    %-18s %-8s %12d  seq %-6d %s\\n' aaaa1111 file 120 10 key:mac-local bbbb2222 file 144 12 key:studio-peer\n" +
+    "    else\n" +
+    "      printf '%s  1 version\\n    %-18s %-8s %12d  seq %-6d %s\\n' \"$SUB\" aaaa1111 file 12 1 key:mac-local\n" +
+    "    fi\n" +
+    "    ;;\n" +
+    "  *) echo \"error: unrecognized subcommand '$CMD'\" >&2; exit 2 ;;\n" +
+    "esac\n"
+  if !(fs_write(w, synch_bin, fake_synch) is Ok(_)) || !(proc_exec_capture(w, ["/bin/chmod", "+x", synch_bin]) is Ok(_)) {
+    failures.push("synchronicity_local_drive_e2e: failed to create fake synch CLI")
+    return
+  }
+  // R3-1 + R4-1: Strict CLI rejects invalid `adopt-path` and `ls --select` with non-zero exit code.
+  if synch_cli_exec(w, synch_bin, data_dir, ["adopt-path", "comma-drive/conflict.md"]) is Ok(_) {
+    failures.push("synchronicity_e2e_r3_strict_cli: fake synch accepted invalid adopt-path subcommand")
+    return
+  }
+  if synch_cli_exec(w, synch_bin, data_dir, ["ls", "--select", "newest", "comma-drive"]) is Ok(_) {
+    failures.push("synchronicity_e2e_r4_strict_ls: fake synch accepted invalid ls --select flag")
+    return
+  }
+  // Create symlinks inside local_root to test OS-level anti-symlink traversal boundary.
+  let _ = proc_exec_capture(w, ["/bin/ln", "-s", outside_dir, local_root + "/escape_dir"])
+  let _ = proc_exec_capture(w, ["/bin/ln", "-s", outside_dir + "/secret.txt", local_root + "/link_target.txt"])
+  // Seed a multi-device conflicted file and a local-only file in local_root.
+  let _ = fs_write(w, local_root + "/conflict.md", "# Local draft")
+  let _ = fs_write(w, local_root + "/local-only.md", "# Only local")
+
+  // Drive through formal AppModel + Bridge + SynchHost.apply_snapshot path!
+  let demo = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let bridge = comma_bridge::Bridge::new(demo.ports(fn(_u : String) { () }, platform_now(), false))
+  let m = bridge.model
+  let remote_space = comma_app_state::DriveSpace::{ id: "remote-tasks", name: "Task Files", remote: true, synced: false, writable: false }
+  let remote_file = comma_app_state::DriveFile::{
+    id: "rf-1", space: "remote-tasks", path: [], name: "brief.pdf", folder: false,
+    size: 4096L, modified_ms: 1000L, versions: 1, kind: comma_app_state::FileKind::KindPdf, body: "",
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([remote_space], [remote_file]))
+  let (worker, _ctx) : (ui::Worker[SynchCmd, SynchEv], ui::WorkerCtx[SynchCmd, SynchEv]) = ui::Worker::pair()
+  let host = SynchHost::{ bridge, worker, local_root }
+  let st = SynchWorkerState::new()
+  let notices : Array[(Bool, String)] = []
+  let emit = fn(ev : SynchEv) {
+    match ev {
+      SynchEv::Notice(ok, msg) => notices.push((ok, msg))
+      _ => ()
+    }
+    host.on_event(ev)
+  }
+
+  // 1. Configure with real `synch` CLI: verify NodeReady, real multi-device list, real 2-version badge from `ls`,
+  // ZERO `synch status` calls during refresh (O(1)), and remote files preserved!
+  synch_worker_step(w, st, SynchCmd::Configure(data_dir, local_root, synch_bin), emit)
+  let loc1 = signals::untracked(fn() { m.ui.drive_local.get() })
+  let mut remote_kept = false
+  let mut conflict_versions_ok = false
+  let mut notes_3col_ok = false
+  for f in signals::untracked(fn() { m.files.get() }) {
+    if f.id == "rf-1" && f.space == "remote-tasks" {
+      remote_kept = true
+    }
+    if f.id == "synch:comma-drive:conflict.md" && f.versions == 2 && f.size == 120L {
+      conflict_versions_ok = true
+    }
+    if f.id == "synch:comma-drive:notes.txt" && f.name == "notes.txt" && f.size == 6L && f.versions == 1 {
+      notes_3col_ok = true
+    }
+  }
+  let cli_after_init = fs_read(w, data_dir + "/cli.log").unwrap_or("")
+  let used_ls_all = cli_after_init.contains("ls --all comma-drive")
+  let registered_default_source = cli_after_init.contains("source ls") &&
+    cli_after_init.contains("source add comma-drive " + local_root) &&
+    cli_after_init.contains("source scan comma-drive")
+  let zero_status_on_refresh = !cli_after_init.contains("\nstatus ") && !cli_after_init.starts_with("status ")
+  let devices_ok = loc1.node == comma_app_state::DriveNodeStatus::NodeReady && loc1.devices.length() == 2
+  if !remote_kept || !conflict_versions_ok || !notes_3col_ok || !devices_ok || !zero_status_on_refresh || !used_ls_all || !registered_default_source {
+    failures.push("synchronicity_e2e_1_init: remote=" + remote_kept.to_string() + " conflict_v=" + conflict_versions_ok.to_string() + " notes3=" + notes_3col_ok.to_string() + " devices=" + devices_ok.to_string() + " zero_status=" + zero_status_on_refresh.to_string() + " ls_all=" + used_ls_all.to_string() + " reg_src=" + registered_default_source.to_string())
+    return
+  }
+
+  // R3-2 + R4-1: Device (`origin`) uses `synch ls <origin>:<space>`, `strict` uses `synch ls <space>` + omits conflicts,
+  // and `synch ls` failure sets `NodeError` fail-closed (never swallowed)!
+  synch_worker_step(w, st, SynchCmd::SetView("key:studio-peer", "newest"), emit)
+  let mut saw_peer_only = false
+  for f in signals::untracked(fn() { m.files.get() }) {
+    if f.id == "synch:comma-drive:peer-only.md" { saw_peer_only = true }
+  }
+  let cli_peer_ls = fs_read(w, data_dir + "/cli.log").unwrap_or("")
+  let used_origin_prefix = cli_peer_ls.contains("ls key:studio-peer:comma-drive")
+  synch_worker_step(w, st, SynchCmd::SetView("key:mac-local", "strict"), emit)
+  let mut strict_omitted_conflict = true
+  for f in signals::untracked(fn() { m.files.get() }) {
+    if f.id == "synch:comma-drive:conflict.md" { strict_omitted_conflict = false }
+  }
+  // Test `synch ls` failure fail-closed -> MUST report NodeError, never ready!
+  let _ = fs_write(w, data_dir + "/fail_ls", "1")
+  synch_worker_step(w, st, SynchCmd::Refresh, emit)
+  let ls_fail_is_error = match signals::untracked(fn() { m.ui.drive_local.get().node }) {
+    comma_app_state::DriveNodeStatus::NodeError(_) => true
+    _ => false
+  }
+  let _ = fs_remove(w, data_dir + "/fail_ls")
+  // Restore newest view on own device
+  synch_worker_step(w, st, SynchCmd::SetView("key:mac-local", "newest"), emit)
+  if !saw_peer_only || !used_origin_prefix || !strict_omitted_conflict || !ls_fail_is_error {
+    failures.push("synchronicity_e2e_r4_ls_view_filter: peer_only=" + saw_peer_only.to_string() + " origin_prefix=" + used_origin_prefix.to_string() + " strict_omitted=" + strict_omitted_conflict.to_string() + " ls_fail_err=" + ls_fail_is_error.to_string())
+    return
+  }
+
+  // R3-3: 100-file space refresh makes O(1) `synch` calls (0 `status` calls); lazy `LoadFileVersions` makes exactly 1 `status` call!
+  let bulk_dir = base + "/bulk100"
+  let _ = fs_mkdir_p(w, bulk_dir)
+  st.spaces.push(("local-bulk", "Bulk 100", bulk_dir, true))
+  let _ = fs_write(w, data_dir + "/cli.log", "")
+  synch_worker_step(w, st, SynchCmd::Refresh, emit)
+  let bulk_log = fs_read(w, data_dir + "/cli.log").unwrap_or("")
+  let mut bulk_lines = 0
+  let mut bulk_status_calls = 0
+  for ln in bulk_log.split("\n") {
+    let t = ln.trim(" \t\r").to_string()
+    if t != "" {
+      bulk_lines = bulk_lines + 1
+      if t.starts_with("status ") { bulk_status_calls = bulk_status_calls + 1 }
+    }
+  }
+  let mut bulk_file_count = 0
+  for f in signals::untracked(fn() { m.files.get() }) {
+    if f.space == "local-bulk" { bulk_file_count = bulk_file_count + 1 }
+  }
+  // Now open versions panel for `conflict.md` -> triggers exactly 1 `status` call!
+  synch_worker_step(w, st, SynchCmd::LoadFileVersions("synch:comma-drive:conflict.md"), emit)
+  let after_load_log = fs_read(w, data_dir + "/cli.log").unwrap_or("")
+  let mut after_status_calls = 0
+  for ln in after_load_log.split("\n") {
+    if ln.starts_with("status ") { after_status_calls = after_status_calls + 1 }
+  }
+  let loaded_vers_count = signals::untracked(fn() { m.ui.drive_local.get().versions_of("synch:comma-drive:conflict.md").length() })
+  // Remove bulk space before continuing
+  let keep_sp : Array[(String, String, String, Bool)] = []
+  for s in st.spaces { if s.0 != "local-bulk" { keep_sp.push(s) } }
+  st.spaces.clear()
+  for s in keep_sp { st.spaces.push(s) }
+  if bulk_file_count != 100 || bulk_status_calls != 0 || bulk_lines > 12 || after_status_calls != 1 || loaded_vers_count != 2 {
+    failures.push("synchronicity_e2e_r3_o1_lazy_versions: bulk=" + bulk_file_count.to_string() + " st0=" + bulk_status_calls.to_string() + " lines=" + bulk_lines.to_string() + " st1=" + after_status_calls.to_string() + " vers=" + loaded_vers_count.to_string())
+    return
+  }
+
+  // 2. Daemon disconnect fail-closed: SetSpacesSynced, KeepVersion, RetrySync MUST fail closed without mutating state!
+  let _ = fs_write(w, data_dir + "/offline", "1")
+  synch_worker_step(w, st, SynchCmd::SetSpacesSynced([(SYNCH_DEFAULT_SPACE, false)].to_imm()), emit)
+  let synced_still_true = st.spaces.length() > 0 && st.spaces[0].3 == true
+  synch_worker_step(w, st, SynchCmd::KeepVersion("synch:comma-drive:conflict.md", "key:studio-peer"), emit)
+  let keep_recorded_fail = st.history.length() > 0 &&
+    st.history[0].status == comma_app_state::DriveSyncStatus::SyncFailed &&
+    !st.history[0].resolved
+  synch_worker_step(w, st, SynchCmd::RetrySync, emit)
+  let retry_stayed_unresolved = st.history.length() > 0 && !st.history[0].resolved
+  if !synced_still_true || !keep_recorded_fail || !retry_stayed_unresolved {
+    failures.push("synchronicity_e2e_2_fail_closed: synced=" + synced_still_true.to_string() + " keep_fail=" + keep_recorded_fail.to_string() + " retry_unres=" + retry_stayed_unresolved.to_string())
+    return
+  }
+
+  // 3. Restart daemon (real stop + start) restores NodeReady; RetrySync replays original `origin=key:studio-peer` (NEVER `newest`)!
+  let _ = fs_write(w, data_dir + "/cli.log", "")
+  synch_worker_step(w, st, SynchCmd::Restart, emit)
+  let loc_restarted = signals::untracked(fn() { m.ui.drive_local.get() })
+  synch_worker_step(w, st, SynchCmd::RetrySync, emit)
+  let retry_now_resolved = st.history.length() > 0 && st.history[0].resolved
+  let retry_cli_log = fs_read(w, data_dir + "/cli.log").unwrap_or("")
+  let retry_used_original_origin = retry_cli_log.contains("adopt path --select origin=key:studio-peer") && !retry_cli_log.contains("--select newest")
+  let mut conflict_resolved_v1 = false
+  for f in signals::untracked(fn() { m.files.get() }) {
+    if f.id == "synch:comma-drive:conflict.md" && f.versions == 1 {
+      conflict_resolved_v1 = true
+    }
+  }
+  let restart_ran_stop_start = retry_cli_log.contains("daemon stop") && retry_cli_log.contains("daemon start") && retry_used_original_origin
+  if loc_restarted.node != comma_app_state::DriveNodeStatus::NodeReady || !retry_now_resolved || !conflict_resolved_v1 || !restart_ran_stop_start {
+    failures.push("synchronicity_e2e_3_restart_versions: ready=" + (loc_restarted.node == comma_app_state::DriveNodeStatus::NodeReady).to_string() + " retry=" + retry_now_resolved.to_string() + " v1=" + conflict_resolved_v1.to_string() + " orig_sel=" + retry_used_original_origin.to_string())
+    return
+  }
+
+  // 4. Custom local spaces: add extra1 (local-1), add extra2 (local-2), delete local-1, add extra3 -> MUST get local-3; cold start restores local-2 & local-3!
+  let _ = st.control_run(w, ["source", "add", "local-1", extra1])
+  st.spaces.push(("local-1", "Extra One", extra1, true))
+  st.next_space_seq = 2
+  st.persist_settings(w)
+  let _ = st.control_run(w, ["source", "add", "local-2", extra2])
+  st.spaces.push(("local-2", "Extra Two", extra2, false))
+  st.next_space_seq = 3
+  st.persist_settings(w)
+  synch_worker_step(w, st, SynchCmd::RemoveSpace("local-1"), emit)
+  let next_id = "local-" + st.next_space_seq.to_string()
+  let _ = st.control_run(w, ["source", "add", next_id, extra3])
+  st.next_space_seq = st.next_space_seq + 1
+  st.spaces.push((next_id, "Extra Three", extra3, true))
+  st.persist_settings(w)
+  let st_cold = SynchWorkerState::new()
+  synch_worker_step(w, st_cold, SynchCmd::Configure(data_dir, local_root, synch_bin), emit)
+  let mut has_l2 = false
+  let mut has_l3 = false
+  for s in st_cold.spaces {
+    if s.0 == "local-2" && s.1 == "Extra Two" && s.2 == extra2 && s.3 == false { has_l2 = true }
+    if s.0 == "local-3" && s.1 == "Extra Three" && s.2 == extra3 && s.3 == true { has_l3 = true }
+  }
+  if next_id != "local-3" || !has_l2 || !has_l3 || st_cold.next_space_seq < 4 {
+    failures.push("synchronicity_e2e_4_custom_spaces: next_id=" + next_id + " l2=" + has_l2.to_string() + " l3=" + has_l3.to_string() + " seq=" + st_cold.next_space_seq.to_string())
+    return
+  }
+
+  // 5. Symlink escape rejection + R4-3 `write_failed` NOT resolved by RetrySync + R4-2 existing-directory name collision
+  //    + R3-4 `scan_failed` resolved by RetrySync + atomic exclusive duplicate drop!
+  synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ["escape_dir"].to_imm(), [drop_src1].to_imm()), emit)
+  let escape_blocked = !fs_exists(w, outside_dir + "/dropped-note.txt")
+  let write_fail_entry_id = if st_cold.history.length() > 0 { st_cold.history[0].id } else { "" }
+  // R4-3: RetrySync while daemon is healthy MUST NOT mark `write_failed` as resolved!
+  synch_worker_step(w, st_cold, SynchCmd::RetrySync, emit)
+  let mut write_fail_still_unresolved = false
+  for h in st_cold.history {
+    if h.id == write_fail_entry_id && h.status == comma_app_state::DriveSyncStatus::SyncFailed && !h.resolved {
+      write_fail_still_unresolved = true
+    }
+  }
+  synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [link_drop_src].to_imm()), emit)
+  let symlink_target_blocked = fs_read(w, outside_dir + "/secret.txt").unwrap_or("") == "outside-secret"
+  // R4-2: Dropping file `notes` when directory `local_root/notes` already exists MUST create regular file `notes (1)` and leave `notes/` empty!
+  let _ = fs_mkdir_p(w, local_root + "/notes")
+  synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [dir_conflict_src].to_imm()), emit)
+  let dir_collision_ok = fs_is_dir(w, local_root + "/notes") &&
+    fs_list_dir(w, local_root + "/notes").length() == 0 &&
+    !fs_is_dir(w, local_root + "/notes (1)") &&
+    fs_read(w, local_root + "/notes (1)").unwrap_or("") == "file-named-like-dir\n"
+  synch_worker_step(w, st_cold, SynchCmd::NewFolder(SYNCH_DEFAULT_SPACE, [].to_imm(), "docs"), emit)
+  // Force `source scan` failure during first drop -> history MUST record SyncFailed (`scan_failed`, unresolved)
+  let _ = fs_write(w, data_dir + "/fail_scan", "1")
+  synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ["docs"].to_imm(), [drop_src1].to_imm()), emit)
+  let scan_fail_entry_id = if st_cold.history.length() > 0 { st_cold.history[0].id } else { "" }
+  let scan_fail_recorded = st_cold.history.length() > 0 &&
+    st_cold.history[0].status == comma_app_state::DriveSyncStatus::SyncFailed &&
+    !st_cold.history[0].resolved
+  // Clear `fail_scan` -> RetrySync resolves `scan_failed` while keeping `write_failed` unresolved!
+  let _ = fs_remove(w, data_dir + "/fail_scan")
+  synch_worker_step(w, st_cold, SynchCmd::RetrySync, emit)
+  let mut scan_retry_resolved = false
+  let mut write_fail_still_unresolved_after = false
+  for h in st_cold.history {
+    if h.id == scan_fail_entry_id && h.resolved { scan_retry_resolved = true }
+    if h.id == write_fail_entry_id && !h.resolved { write_fail_still_unresolved_after = true }
+  }
+  // Second drop with same name -> atomic exclusive create writes `dropped-note (1).txt` without overwriting original!
+  synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ["docs"].to_imm(), [drop_src2].to_imm()), emit)
+  let no_overwrite_ok = fs_read(w, local_root + "/docs/dropped-note.txt").unwrap_or("") == "original-drop-v1\n" &&
+    fs_read(w, local_root + "/docs/dropped-note (1).txt").unwrap_or("") == "second-drop-v2\n"
+  if !escape_blocked || !write_fail_still_unresolved || !write_fail_still_unresolved_after || !symlink_target_blocked || !dir_collision_ok || !scan_fail_recorded || !scan_retry_resolved || !no_overwrite_ok {
+    failures.push("synchronicity_e2e_5_r4: escape=" + escape_blocked.to_string() + " wf1=" + write_fail_still_unresolved.to_string() + " wf2=" + write_fail_still_unresolved_after.to_string() + " sym=" + symlink_target_blocked.to_string() + " dir_col=" + dir_collision_ok.to_string() + " scan_f=" + scan_fail_recorded.to_string() + " scan_r=" + scan_retry_resolved.to_string() + " no_ov=" + no_overwrite_ok.to_string())
+    return
+  }
+
+  // 6. Verify remote Drive files STILL intact after all local mutations & refreshes!
+  let mut remote_still_kept = false
+  for f in signals::untracked(fn() { m.files.get() }) {
+    if f.id == "rf-1" && f.space == "remote-tasks" {
+      remote_still_kept = true
+    }
+  }
+  if !remote_still_kept {
+    failures.push("synchronicity_e2e_6_remote_preserved: remote file rf-1 was cleared by local refresh")
+    return
+  }
+
+  // 7. R8: Daemon with pre-existing custom published `comma-drive` path -> Configure reuses that path
+  //    (no `source add`/`source rm`), updates UI `local_sync_root`, and drops write into the custom dir!
+  let custom_pub = base + "/custom-published-drive"
+  let _ = fs_mkdir_p(w, custom_pub)
+  let _ = fs_write(w, data_dir + "/sources.tsv", "comma-drive  fs  " + custom_pub + "\n")
+  let _ = fs_write(w, data_dir + "/cli.log", "")
+  let st_custom = SynchWorkerState::new()
+  synch_worker_step(w, st_custom, SynchCmd::Configure(data_dir, local_root, synch_bin), emit)
+  let custom_cli_log = fs_read(w, data_dir + "/cli.log").unwrap_or("")
+  let reused_without_readd = !custom_cli_log.contains("source add comma-drive") && !custom_cli_log.contains("source rm comma-drive")
+  let loc_custom = signals::untracked(fn() { m.ui.drive_local.get() })
+  let root_reused_ok = st_custom.local_root == custom_pub && loc_custom.local_sync_root == custom_pub && host.local_root == custom_pub
+  synch_worker_step(w, st_custom, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [drop_src1].to_imm()), emit)
+  let drop_in_custom_ok = fs_read(w, custom_pub + "/dropped-note.txt").unwrap_or("") == "original-drop-v1\n" &&
+    !fs_exists(w, local_root + "/dropped-note.txt")
+  if !reused_without_readd || !root_reused_ok || !drop_in_custom_ok {
+    failures.push("synchronicity_e2e_7_r8_custom_root: no_readd=" + reused_without_readd.to_string() + " root_ok=" + root_reused_ok.to_string() + " drop_custom=" + drop_in_custom_ok.to_string())
+    return
+  }
+
+  // 7b. R9: Daemon with pre-existing API-only `comma-drive` source -> Configure MUST NEVER call `source rm`
+  //     or `source add`, preserves the API source + listed files, marks space read-only (`writable=false`),
+  //     and fails closed on local drop without writing to disk!
+  let _ = fs_write(w, data_dir + "/sources.tsv", "comma-drive  api\n")
+  let _ = fs_write(w, data_dir + "/cli.log", "")
+  let st_api = SynchWorkerState::new()
+  synch_worker_step(w, st_api, SynchCmd::Configure(data_dir, local_root, synch_bin), emit)
+  let api_cli_log = fs_read(w, data_dir + "/cli.log").unwrap_or("")
+  let api_no_rm_add = !api_cli_log.contains("source rm comma-drive") && !api_cli_log.contains("source add comma-drive")
+  let api_still_api = fs_read(w, data_dir + "/sources.tsv").unwrap_or("").contains("comma-drive  api")
+  let mut api_writable_false = false
+  for sp in m.spaces {
+    if sp.id == SYNCH_DEFAULT_SPACE && !sp.writable { api_writable_false = true }
+  }
+  let mut api_drop_failed_notice = false
+  let notices_before = notices.length()
+  synch_worker_step(w, st_api, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [drop_src1].to_imm()), emit)
+  if notices.length() > notices_before && !notices[notices.length() - 1].0 {
+    api_drop_failed_notice = true
+  }
+  let api_no_disk_write = !fs_exists(w, local_root + "/dropped-note.txt")
+  if !api_no_rm_add || !api_still_api || st_api.local_root != "" || !api_writable_false || !api_drop_failed_notice || !api_no_disk_write {
+    failures.push("synchronicity_e2e_7b_r9_api_source: no_rm=" + api_no_rm_add.to_string() + " still_api=" + api_still_api.to_string() + " root='" + st_api.local_root + "' ro=" + api_writable_false.to_string() + " fail_notice=" + api_drop_failed_notice.to_string() + " no_write=" + api_no_disk_write.to_string())
+    return
+  }
+
+  // 8. Optional real `synch v0.1.20` offline daemon E2E (when COMMA_REAL_SYNCH_BIN is set):
+  //    proves fresh unregistered node, pre-existing custom filesystem path, AND pre-existing API source end-to-end.
+  let real_bin = env_get(w, "COMMA_REAL_SYNCH_BIN").unwrap_or("")
+  if real_bin != "" && fs_exists(w, real_bin) {
+    let rbase = base + "/real-v0120"
+    let d1 = rbase + "/node1"
+    let def1 = rbase + "/default1"
+    let rdrop1 = rbase + "/rdrop1.txt"
+    let _ = fs_mkdir_p(w, d1)
+    let _ = fs_mkdir_p(w, def1)
+    let _ = fs_write(w, def1 + "/seed.txt", "hello-seed\n")
+    let _ = fs_write(w, rdrop1, "dropped-real\n")
+    if !(synch_cli_exec(w, real_bin, d1, ["init"]) is Ok(_)) || !(synch_cli_exec(w, real_bin, d1, ["daemon", "start"]) is Ok(_)) {
+      failures.push("synchronicity_e2e_8_real_v0120: failed to start node1")
+      return
+    }
+    let rst1 = SynchWorkerState::new()
+    synch_worker_step(w, rst1, SynchCmd::Configure(d1, def1, real_bin), fn(_) { () })
+    let mut saw_seed = false
+    match rst1.listed_files_for(SYNCH_DEFAULT_SPACE) {
+      Some(fs) => { for f in fs { if f.name == "seed.txt" { saw_seed = true } } }
+      None => ()
+    }
+    synch_worker_step(w, rst1, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [rdrop1].to_imm()), fn(_) { () })
+    let mut saw_rdrop1 = false
+    match rst1.listed_files_for(SYNCH_DEFAULT_SPACE) {
+      Some(fs) => { for f in fs { if f.name == "rdrop1.txt" { saw_rdrop1 = true } } }
+      None => ()
+    }
+    let _ = synch_cli_exec(w, real_bin, d1, ["daemon", "stop"])
+    if rst1.node_status != "ready" || !saw_seed || !saw_rdrop1 {
+      failures.push("synchronicity_e2e_8_real_node1: status=" + rst1.node_status + " reason=" + rst1.node_reason + " seed=" + saw_seed.to_string() + " drop1=" + saw_rdrop1.to_string())
+      return
+    }
+
+    let d2 = rbase + "/node2"
+    let def2 = rbase + "/default2"
+    let custom2 = rbase + "/custom2"
+    let rdrop2 = rbase + "/rdrop2.txt"
+    let _ = fs_mkdir_p(w, d2)
+    let _ = fs_mkdir_p(w, custom2)
+    let _ = fs_write(w, custom2 + "/custom-seed.txt", "custom-hello\n")
+    let _ = fs_write(w, rdrop2, "dropped-into-custom\n")
+    if !(synch_cli_exec(w, real_bin, d2, ["init"]) is Ok(_)) ||
+       !(synch_cli_exec(w, real_bin, d2, ["daemon", "start"]) is Ok(_)) ||
+       !(synch_cli_exec(w, real_bin, d2, ["source", "add", SYNCH_DEFAULT_SPACE, custom2]) is Ok(_)) ||
+       !(synch_cli_exec(w, real_bin, d2, ["source", "scan", SYNCH_DEFAULT_SPACE]) is Ok(_)) {
+      let _ = synch_cli_exec(w, real_bin, d2, ["daemon", "stop"])
+      failures.push("synchronicity_e2e_8_real_v0120: failed to start/seed node2")
+      return
+    }
+    let rst2 = SynchWorkerState::new()
+    synch_worker_step(w, rst2, SynchCmd::Configure(d2, def2, real_bin), fn(_) { () })
+    let mut saw_custom_seed = false
+    match rst2.listed_files_for(SYNCH_DEFAULT_SPACE) {
+      Some(fs) => { for f in fs { if f.name == "custom-seed.txt" { saw_custom_seed = true } } }
+      None => ()
+    }
+    synch_worker_step(w, rst2, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [rdrop2].to_imm()), fn(_) { () })
+    let rdrop2_in_custom = fs_exists(w, custom2 + "/rdrop2.txt") && !fs_exists(w, def2 + "/rdrop2.txt")
+    let _ = synch_cli_exec(w, real_bin, d2, ["daemon", "stop"])
+    if rst2.node_status != "ready" || rst2.local_root != custom2 || !saw_custom_seed || !rdrop2_in_custom {
+      failures.push("synchronicity_e2e_8_real_node2: status=" + rst2.node_status + " root=" + rst2.local_root + " seed=" + saw_custom_seed.to_string() + " drop2=" + rdrop2_in_custom.to_string())
+      return
+    }
+
+    // Node 3 (R9): pre-existing API-only `comma-drive` source with a published file -> Configure MUST preserve `api` source & file!
+    let d3 = rbase + "/node3"
+    let def3 = rbase + "/default3"
+    let api_put_src = rbase + "/api-record.txt"
+    let _ = fs_mkdir_p(w, d3)
+    let _ = fs_write(w, api_put_src, "published-via-api\n")
+    if !(synch_cli_exec(w, real_bin, d3, ["init"]) is Ok(_)) ||
+       !(synch_cli_exec(w, real_bin, d3, ["daemon", "start"]) is Ok(_)) ||
+       !(synch_cli_exec(w, real_bin, d3, ["source", "add", "--api", SYNCH_DEFAULT_SPACE]) is Ok(_)) ||
+       !(synch_cli_exec(w, real_bin, d3, ["put", api_put_src, SYNCH_DEFAULT_SPACE + "/api-record.txt"]) is Ok(_)) {
+      let _ = synch_cli_exec(w, real_bin, d3, ["daemon", "stop"])
+      failures.push("synchronicity_e2e_8_real_v0120: failed to start/seed node3 api source")
+      return
+    }
+    let rst3 = SynchWorkerState::new()
+    synch_worker_step(w, rst3, SynchCmd::Configure(d3, def3, real_bin), fn(_) { () })
+    let src_after = synch_cli_exec(w, real_bin, d3, ["source", "ls"]).unwrap_or("")
+    let kept_api = parse_published_source(src_after, SYNCH_DEFAULT_SPACE) == PublishedSource::NonFilesystem("api")
+    let mut saw_api_record = false
+    match rst3.listed_files_for(SYNCH_DEFAULT_SPACE) {
+      Some(fs) => { for f in fs { if f.name == "api-record.txt" { saw_api_record = true } } }
+      None => ()
+    }
+    let _ = synch_cli_exec(w, real_bin, d3, ["daemon", "stop"])
+    if rst3.node_status != "ready" || rst3.local_root != "" || !kept_api || !saw_api_record {
+      failures.push("synchronicity_e2e_8_real_node3_api: status=" + rst3.node_status + " root='" + rst3.local_root + "' kept_api=" + kept_api.to_string() + " record=" + saw_api_record.to_string())
+      return
+    }
+    mark("synchronicity_real_v0120_e2e")
+  }
+  mark("synchronicity_local_drive_e2e")
 }

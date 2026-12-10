@@ -953,7 +953,7 @@ fn ws_connect_impl(
   if !verify_cert && !is_loopback_host(ep.origin.host) {
     return Err("insecure test TLS is strictly limited to loopback hosts")
   }
-  let proxy = if !verify_cert && is_loopback_host(ep.origin.host) {
+  let proxy = if is_loopback_name(ep.origin.host) {
     None
   } else {
     current_proxy_settings(w).for_origin(ep.origin)

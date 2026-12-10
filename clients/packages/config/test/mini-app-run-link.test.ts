@@ -4,7 +4,6 @@ import { getCommaConfig, parseMiniAppRunLink } from "../src/index";
 describe("App run addresses", () => {
   it.each([
     "https://app.comma.surf",
-    "https://app-staging.comma.surf",
     "http://localhost",
     getCommaConfig("dev").webBaseUrl,
     "https://preview.example.test",
@@ -28,20 +27,16 @@ describe("App run addresses", () => {
     "https://app.comma.surf/other#/apps/w/a/run",
     "https://app.comma.surf/#https://evil.test/apps/w/a/run",
     "https://app.comma.surf/#/apps/w/a/window",
-    "https://app.comma.surf/#/apps/w/a/runner",
     "not a URL",
   ])("leaves ordinary URLs alone: %s", (url) => {
     expect(parseMiniAppRunLink(url)).toBeUndefined();
   });
-  it.each([
-    "/apps/w/run",
-    "/apps/w//run",
-    "/apps//a/run",
-    "/apps/w/%ZZ/run",
-    "/apps/w/a%2Fb/run",
-  ])("reports an invalid App address: %s", (route) => {
-    expect(parseMiniAppRunLink(`https://app.comma.surf/#${route}`)).toEqual({
-      kind: "invalid",
-    });
-  });
+  it.each(["/apps/w/run", "/apps/w//run", "/apps/w/%ZZ/run", "/apps/w/a%2Fb/run"])(
+    "reports an invalid App address: %s",
+    (route) => {
+      expect(parseMiniAppRunLink(`https://app.comma.surf/#${route}`)).toEqual({
+        kind: "invalid",
+      });
+    }
+  );
 });

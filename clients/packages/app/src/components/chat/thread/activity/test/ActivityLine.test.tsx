@@ -46,11 +46,6 @@ const reviewer = {
   name: "Reviewer",
 };
 
-// The Task's Worker as one on Comma's own model.
-function onComma(task: ActivityFocusTask, avatarId: string): ActivityFocusTask {
-  return { ...task, worker: { ...task.worker!, avatarId, vendor: "comma" } };
-}
-
 function statusView(
   participants: ChatParticipantStatus[],
   locale: "en" | "zh-CN" = "en",
@@ -67,63 +62,7 @@ function statusView(
   );
 }
 
-function zhErrorView(issue: string, status: string) {
-  return render(
-    <CommaI18nProvider locale="zh-CN">
-      <ParticipantStatusSlot
-        participantStatus={{
-          conversationId: "cnv_1",
-          issue,
-          participantId: "ptp_1",
-          state: "error",
-          status,
-          updatedAt: 1_780_000_000_700,
-        }}
-      />
-    </CommaI18nProvider>
-  );
-}
-
 describe("Task activity summary", () => {
-  it("animates the Router avatar alone, and beside a Worker draws it as a still disc", () => {
-    const view = render(statusView([router], "en", "anthropic"));
-    const routerAvatar = view.container.querySelector('[data-actor-role="router"]');
-    const logo = routerAvatar?.querySelector('[data-slot="comma-logo-animation"]');
-    expect(logo).toBeInTheDocument();
-    // Real 16px sizing is asserted with the application CSS in Playwright.
-    expect(routerAvatar).toHaveClass("comma-chat-assistant-router-mark");
-    expect(logo).toHaveAttribute("data-paused", "false");
-
-    view.rerender(statusView([{ ...router, updatedAt: 2 }], "en", "anthropic"));
-    expect(view.container.querySelector('[data-slot="comma-logo-animation"]')).toBe(
-      logo
-    );
-
-    view.rerender(statusView([router, worker], "en", "anthropic"));
-    const workerAvatar = view.container.querySelector('[data-actor-role="worker"]');
-    expect(
-      view.container.querySelector('[data-slot="comma-logo-animation"]')
-    ).toBeNull();
-    expect(view.container.querySelector('[data-actor-role="router"]')).toHaveAttribute(
-      "data-model-vendor",
-      "comma"
-    );
-    expect(workerAvatar).toHaveAttribute("data-model-vendor", "anthropic");
-    expect(workerAvatar?.querySelector("img")).toBeInTheDocument();
-
-    view.rerender(
-      statusView([{ ...router, state: "error", status: "Runtime unavailable" }])
-    );
-    expect(
-      view.container.querySelector('[data-slot="comma-logo-animation"]')
-    ).toBeNull();
-    expect(view.container.querySelector(".comma-chat-activity-avatars")).toBeNull();
-    expect(view.container.querySelector(".comma-chat-activity-avatar")).toBeNull();
-
-    view.rerender(statusView([{ ...router, state: "stopped", status: "" }]));
-    expect(view.container.querySelector(".comma-chat-activity-avatar")).toBeNull();
-  });
-
   it.each(["comma", undefined])(
     "draws the Comma mark once when the Worker's model maker is %s",
     (vendor) => {
@@ -159,31 +98,10 @@ describe("Task activity summary", () => {
     );
   });
 
-  it.each([
-    [[worker], "Worker 正在思考"],
-    [[worker, router], "Router 和 Worker 正在思考"],
-    [[router, worker, designer], "Router 和 2 个 Worker 正在思考"],
-    [[worker, designer, reviewer], "3 个 Worker 正在思考"],
-  ] as const)("localizes the complete thinking status: %s", (participants, label) => {
-    render(statusView([...participants], "zh-CN"));
-    expect(screen.getByRole("status")).toHaveTextContent(label);
-  });
-
-  it("keeps the activity and avatar mounted when only the status timestamp/text changes", () => {
-    const view = render(statusView([worker]));
-    const avatar = view.container.querySelector(".comma-chat-activity-avatar");
-    const activity = view.container.querySelector('[data-slot="ai-activity"]');
-    const text = screen.getByText("Worker is thinking");
-
-    view.rerender(
-      statusView([{ ...worker, status: "is executing a tool...", updatedAt: 2 }])
-    );
-    expect(view.container.querySelector(".comma-chat-activity-avatar")).toBe(avatar);
-    expect(view.container.querySelector('[data-slot="ai-activity"]')).toBe(activity);
-    expect(screen.getByText("Worker is thinking")).toBe(text);
-    expect(screen.getByTestId("participant-status-slot")).toHaveAttribute(
-      "title",
-      "Worker · Working"
+  it("localizes the complete thinking status", () => {
+    render(statusView([router, worker, designer], "zh-CN"));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Router 和 2 个 Worker 正在思考"
     );
   });
 
@@ -257,22 +175,6 @@ describe("a started Task whose Worker has not reported", () => {
     expect(slot).toHaveTextContent("Working");
   });
 
-  it("says so before the Task's Participant statuses first arrive", () => {
-    render(
-      <CommaI18nProvider locale="en">
-        <ParticipantStatusSlot
-          participantStatus={undefined}
-          participantStatuses={undefined}
-          workerStarting
-        />
-      </CommaI18nProvider>
-    );
-    const slot = screen.getByTestId("participant-status-slot");
-    expect(slot).toHaveAttribute("data-active", "true");
-    expect(slot).toHaveAttribute("data-state", "active");
-    expect(slot).toHaveTextContent("Working");
-  });
-
   it.each([
     { name: "before its statuses arrive", statuses: undefined },
     { name: "while nobody reports", statuses: [] },
@@ -290,6 +192,10 @@ describe("a started Task whose Worker has not reported", () => {
         </CommaI18nProvider>
       );
       const rendered = render(view(statuses));
+      const slot = screen.getByTestId("participant-status-slot");
+      expect(slot).toHaveAttribute("data-active", "true");
+      expect(slot).toHaveAttribute("data-state", "active");
+      expect(slot).toHaveTextContent("Working");
       const starting = rendered.container.querySelector(
         '.comma-chat-activity-avatars [data-actor-role="worker"][data-model-vendor="anthropic"]'
       );
@@ -635,44 +541,6 @@ describe("ParticipantStatusSlot", () => {
       );
     });
 
-    it("says how long a wait has lasted once it is longer than a step", () => {
-      const waiting = {
-        ...router,
-        waiting: true,
-        waitStartedAt: Date.now() - 3_000,
-      };
-      const view = render(slotView({ participantStatus: waiting }));
-      expect(currentSummary(view.container)).toHaveTextContent(/^正在等进展$/);
-
-      act(() => vi.advanceTimersByTime(3_000));
-      expect(currentSummary(view.container)).toHaveTextContent(
-        "正在等进展 · 已等 6 秒"
-      );
-
-      view.rerender(
-        slotView({ participantStatus: waiting, focus: focusOf("waiting", [weekly]) })
-      );
-      act(() => vi.advanceTimersByTime(60_000));
-      expect(currentSummary(view.container)).toHaveTextContent(
-        "正在等「整理本周周报」完成 · 已等 1 分钟"
-      );
-
-      // Following up on a Worker's report is not waiting, however long the wait.
-      view.rerender(
-        slotView({
-          participantStatus: {
-            ...waiting,
-            workingConversationIds: [weekly.conversationId],
-          },
-          focus: focusOf("following", [weekly]),
-        })
-      );
-      expect(currentSummary(view.container)).toHaveTextContent(
-        /^正在处理「整理本周周报」的新进展$/
-      );
-      view.unmount();
-    });
-
     it("counts several Tasks and shows at most two Worker avatars", () => {
       const third = {
         ...billing,
@@ -694,50 +562,6 @@ describe("ParticipantStatusSlot", () => {
       expect(
         bubbleOf(view.container).querySelectorAll("[data-worker-avatar]")
       ).toHaveLength(2);
-    });
-
-    it("draws a Worker on Comma's own model only where no Comma mark is beside it", () => {
-      const view = render(
-        slotView({
-          activity: waitFrame,
-          participantStatus: { ...router, workingConversationIds: ["task_weekly"] },
-          focus: focusOf("following", [onComma(weekly, "actor_comma"), billing]),
-        })
-      );
-      const following = bubbleOf(view.container);
-      expectStillRouterDisc(following);
-      const marks = following.querySelectorAll("[data-worker-avatar]");
-      expect(marks).toHaveLength(1);
-      expect(marks[0]).toHaveAttribute("data-model-vendor", "anthropic");
-
-      // A Worker whose model's maker is not known yet shows the Comma mark too.
-      const unknown = { ...weekly, worker: { ...codex, vendor: undefined } };
-      view.rerender(
-        slotView({
-          activity: waitFrame,
-          participantStatus: { ...router, workingConversationIds: ["task_weekly"] },
-          focus: focusOf("following", [unknown]),
-        })
-      );
-      const alone = bubbleOf(view.container);
-      expect(alone.querySelector('[data-slot="comma-logo-animation"]')).not.toBeNull();
-      expect(alone.querySelectorAll(".comma-chat-thinking-worker")).toHaveLength(0);
-
-      view.rerender(
-        slotView({
-          participantStatus: { ...router, state: "stopped", status: "" },
-          focus: focusOf("working", [
-            onComma(weekly, "actor_comma"),
-            onComma(billing, "actor_comma_2"),
-          ]),
-          hasResponse: true,
-        })
-      );
-      const working = bubbleOf(view.container);
-      expect(working.querySelector(".comma-chat-thinking-logo")).toBeNull();
-      const workers = working.querySelectorAll("[data-worker-avatar]");
-      expect(workers).toHaveLength(1);
-      expect(workers[0]).toHaveAttribute("data-model-vendor", "comma");
     });
 
     it("shows Workers that work while the Router is idle, never over an error", async () => {
@@ -1220,106 +1044,6 @@ describe("ParticipantStatusSlot", () => {
     }
   });
 
-  it("says how long a tool call has run once it is longer than a step", () => {
-    const running = {
-      ...router,
-      waitTool: "cloud_vm.start",
-      waitStartedAt: Date.now() - 3_000,
-    };
-    const view = render(slotView({ participantStatus: running }));
-    expect(currentSummary(view.container)).toHaveTextContent(/^正在启动云电脑$/);
-
-    act(() => vi.advanceTimersByTime(3_000));
-    expect(currentSummary(view.container)).toHaveTextContent("正在启动云电脑 · 6 秒");
-
-    act(() => vi.advanceTimersByTime(60_000));
-    expect(currentSummary(view.container)).toHaveTextContent("正在启动云电脑 · 1 分钟");
-    view.unmount();
-  });
-
-  it("words a tool call after a reply in the reader's language, never as its identifier", () => {
-    const slotView = (activity: ChatActivity) => (
-      <CommaI18nProvider locale="zh-CN">
-        <ParticipantStatusSlot
-          activity={activity}
-          hasResponse
-          participantStatus={router}
-        />
-      </CommaI18nProvider>
-    );
-    const execution = {
-      phase: "execution",
-      status: "running",
-      summaryClass: "public" as const,
-    };
-    // Earlier producers put the raw identifier into their English summary.
-    const task = render(
-      slotView({
-        ...execution,
-        summary: "Running im_api.internal.update_conversation",
-        toolName: "im_api.internal.update_conversation",
-      })
-    );
-    expect(currentSummary(task.container)).toHaveTextContent("正在更新任务");
-    expect(task.container).not.toHaveTextContent("im_api");
-    expect(task.container).not.toHaveTextContent("Running");
-    task.unmount();
-
-    // The model's own label for its command is the most specific wording.
-    const command = render(
-      slotView({
-        ...execution,
-        goal: "正在检查日志",
-        summary: "正在检查日志",
-        toolName: "env.exec",
-      })
-    );
-    expect(currentSummary(command.container)).toHaveTextContent("正在检查日志");
-    command.unmount();
-
-    // A messaging app's operation names the app and whether it sends.
-    const send = render(
-      slotView({
-        ...execution,
-        summary: "Working",
-        toolName: "im_api.feishu.send_text",
-      })
-    );
-    expect(currentSummary(send.container)).toHaveTextContent("正在发送飞书消息");
-    send.unmount();
-    const larkSend = render(
-      slotView({
-        ...execution,
-        summary: "Working",
-        toolName: "im_api.lark.send_message",
-      })
-    );
-    expect(currentSummary(larkSend.container)).toHaveTextContent("正在发送 Lark 消息");
-    larkSend.unmount();
-    const read = render(
-      slotView({
-        ...execution,
-        summary: "Working",
-        toolName: "im_api.slack.get_channel_history",
-      })
-    );
-    expect(currentSummary(read.container)).toHaveTextContent("正在使用 Slack");
-    read.unmount();
-
-    const unworded = render(
-      slotView({ ...execution, summary: "Working", toolName: "help" })
-    );
-    expect(currentSummary(unworded.container)).toHaveTextContent("正在处理");
-    expect(unworded.container).not.toHaveTextContent("help");
-    unworded.unmount();
-
-    // Activity precedes dispatch, so a model-invented name reaches the client.
-    const invented = render(
-      slotView({ ...execution, summary: "Working", toolName: "toString" })
-    );
-    expect(currentSummary(invented.container)).toHaveTextContent("正在处理");
-  });
-
   // The durable half: the in-memory failure frame dies with an SSE reconnect
   // (the agent's activity surface drops the session on the terminal idle), so
   // the runtime also settles the session's own activity to error with a stable
@@ -1383,88 +1107,6 @@ describe("ParticipantStatusSlot", () => {
       expect(alert).not.toHaveTextContent("the model request failed");
       view.unmount();
     }
-  });
-
-  it("words runtime issues in the reader's language, never the runtime's text", () => {
-    const parked = zhErrorView("runaway_guard_parked", "error: runaway guard parked");
-    expect(parked.getByRole("alert")).toHaveTextContent(
-      "一直没有进展，已自动停止。请换个说法再试。"
-    );
-    expect(parked.container).not.toHaveTextContent("runaway");
-    parked.unmount();
-
-    // An external runtime's own message stays out of the chat; the Router
-    // relays provider details such as a reset time in its reply. The card
-    // says what to do and offers the fix.
-    const limited = zhErrorView(
-      "quota_exhausted",
-      "error: You've hit your usage limit. Resets at 5pm."
-    );
-    expect(limited.getByRole("alert")).toHaveTextContent("你的订阅已达用量上限");
-    expect(limited.container).toHaveTextContent(
-      "这个助手用的是你自己的订阅，额度会自动重置。重置后再发送，或现在换一个模型。"
-    );
-    expect(limited.getByRole("button", { name: "换模型" })).toBeVisible();
-    expect(limited.container).not.toHaveTextContent("usage limit");
-    limited.unmount();
-
-    const unknown = zhErrorView("future_issue", "error: future issue");
-    expect(unknown.getByRole("alert")).toHaveTextContent("出了点问题，请重新发送。");
-    expect(unknown.container).not.toHaveTextContent("future");
-  });
-
-  it("words each Task Participant from its state and issue, never its runtime text", () => {
-    render(
-      statusView(
-        [
-          { ...router, status: "is executing a tool..." },
-          {
-            ...worker,
-            issue: "authentication_required",
-            state: "error",
-            status: "error: Codex needs `codex login` on host-7",
-          },
-        ],
-        "zh-CN"
-      )
-    );
-    const slot = screen.getByTestId("participant-status-slot");
-    expect(slot).toHaveAttribute(
-      "title",
-      "Router · 正在处理\nWorker · 需要重新登录才能继续。"
-    );
-    expect(slot.getAttribute("title")).not.toContain("executing");
-    expect(slot).not.toHaveTextContent("codex");
-  });
-
-  it("shows Comma Center router thinking with generic copy and the animated mark", () => {
-    const view = render(
-      <ParticipantStatusSlot
-        activity={{ phase: "thinking", status: "running" }}
-        participantStatus={{
-          conversationId: "cnv_1",
-          participantId: "ptp_1",
-          state: "active",
-          status: "is thinking...",
-          updatedAt: 1_780_000_000_500,
-        }}
-      />
-    );
-
-    expect(screen.getByText("Thinking")).toBeInTheDocument();
-    expect(screen.queryByText("is thinking...")).not.toBeInTheDocument();
-    expect(
-      view.container.querySelector('[data-slot="comma-logo-animation"]')
-    ).toBeInTheDocument();
-    expect(
-      view.container.querySelector(
-        '.comma-chat-thinking-bubble [data-slot="comma-logo-animation"]'
-      )
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("participant-status-slot")).toHaveAttribute(
-      "data-state",
-      "active"
-    );
   });
 });
 

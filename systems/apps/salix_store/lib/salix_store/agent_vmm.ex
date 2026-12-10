@@ -41,6 +41,7 @@ defmodule SalixStore.AgentVMM do
       field(:ticket_expires_at, :utc_datetime_usec)
       field(:host_identity_digest, :binary)
       field(:recovery_challenge, :map)
+      field(:workspace_binding_version, :integer)
       field(:error_code, :string)
       field(:created_at, :utc_datetime_usec)
       field(:updated_at, :utc_datetime_usec)
@@ -107,7 +108,10 @@ defmodule SalixStore.AgentVMM do
       %Registration{status: status, credential_hash: hash} = registration
       when status != "revoked" and is_binary(hash) ->
         if not authorization_expired?(registration) and
-             secure_equal?(hash, digest(credential)), do: :ok, else: {:error, :unauthorized}
+             registration_workspace_authorized?(registration) and
+             secure_equal?(hash, digest(credential)),
+           do: :ok,
+           else: {:error, :unauthorized}
 
       _ ->
         {:error, :unauthorized}
@@ -115,6 +119,26 @@ defmodule SalixStore.AgentVMM do
   rescue
     _ -> {:error, :unavailable}
   end
+
+  @doc false
+  def registration_workspace_authorized?(%Registration{surface: "comma"} = registration) do
+    mod = SystemsRuntime.get_env(:salix_store, :compute_authority_mod, :"Elixir.Comma.Compute")
+
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :registration_live_authority, 1) do
+      try do
+        apply(mod, :registration_live_authority, [registration]) == :ok
+      rescue
+        DBConnection.OwnershipError -> is_nil(registration.workspace_binding_version)
+        _ -> false
+      catch
+        :exit, _ -> false
+      end
+    else
+      is_nil(registration.workspace_binding_version)
+    end
+  end
+
+  def registration_workspace_authorized?(_registration), do: true
 
   # The server clock owns the lease. Identity and login Session lifetime do not renew it.
   def authorization_expired?(registration, now \\ SystemsClock.utc_now()) do
@@ -182,6 +206,58 @@ defmodule SalixStore.AgentVMM do
       audit!(tenant_id, "registration", id, "revoked", "succeeded", %{})
       Repo.get!(Registration, id)
     end)
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  Revoke every non-revoked Agent VMM Registration for a Group whose
+  `workspace_binding_version` is `<= max_binding_version` (or `nil`).
+  Used when a Team Workspace is suspended so pre-suspension hosts cannot keep
+  authenticating or renewing heartbeats while preserving hosts registered after
+  reactivation at a higher `binding_version`.
+  """
+  def revoke_group_registrations(tenant_id, group_id, opts \\ [])
+      when is_binary(tenant_id) and is_binary(group_id) and is_list(opts) do
+    max_binding_version = Keyword.get(opts, :max_binding_version)
+    now = Keyword.get(opts, :now, SystemsClock.utc_now())
+
+    Repo.transaction(fn ->
+      base =
+        from(r in Registration,
+          where: r.tenant_id == ^tenant_id and r.group_id == ^group_id and r.status != "revoked",
+          order_by: [asc: r.id],
+          lock: "FOR UPDATE"
+        )
+
+      query =
+        if is_integer(max_binding_version) do
+          from(r in base,
+            where:
+              is_nil(r.workspace_binding_version) or
+                r.workspace_binding_version <= ^max_binding_version
+          )
+        else
+          base
+        end
+
+      registrations = Repo.all(query)
+
+      Enum.each(registrations, fn registration ->
+        revoke_authority!(registration, now, "revoked")
+
+        audit!(tenant_id, "registration", registration.id, "revoked", "succeeded", %{
+          "reason" => "workspace_suspended",
+          "max_binding_version" => max_binding_version
+        })
+      end)
+
+      length(registrations)
+    end)
+    |> case do
+      {:ok, _count} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
   rescue
     _ -> {:error, :unavailable}
   end
@@ -565,7 +641,8 @@ defmodule SalixStore.AgentVMM do
       expired? ->
         Repo.rollback(:authorization_expired)
 
-      registration.status != "ready" or not registration.desired_enabled ->
+      registration.status != "ready" or not registration.desired_enabled or
+          not registration_workspace_authorized?(registration) ->
         Repo.rollback(:registration_inactive)
 
       true ->
@@ -911,8 +988,9 @@ defmodule SalixStore.AgentVMM do
           )
         )
 
-      if registration.status == "revoked" or authorization_expired?(registration, now),
-        do: Repo.rollback(:unauthorized)
+      if registration.status == "revoked" or authorization_expired?(registration, now) or
+           not registration_workspace_authorized?(registration),
+         do: Repo.rollback(:unauthorized)
 
       unless connection_current?(registration, gateway_instance_id, connection_epoch),
         do: Repo.rollback(:stale_connection)

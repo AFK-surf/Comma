@@ -74,7 +74,7 @@ func TestHelmPreflightE2ERejectsInvalidValuesBeforeReleaseMutation(t *testing.T)
 	}
 
 	store := &memoryStore{}
-	engine := Engine{Store: store, Platform: platform, Now: time.Now}
+	engine := Engine{Store: store, Platform: platform, Now: e2eNow}
 	invalid := preflightBundle(t, "not-a-ratio")
 	if _, err := engine.Prepare(ctx, "local", "invalid-values", "ghcr.io/afk-surf/comma@sha256:"+strings.Repeat("a", 64), invalid); err == nil {
 		t.Fatal("invalid Helm values were accepted")

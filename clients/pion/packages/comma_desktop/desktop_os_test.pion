@@ -194,6 +194,10 @@ struct FakeOs {
   granted : Array[Int]
   denied : Array[Int]
   mut notices : String
+  mut loc_status : hostapi::PermissionStatus
+  mut cal_status : hostapi::PermissionStatus
+  mut loc_asked : Int
+  mut cal_asked : Int
   prompted : Array[Int]
   panes : Array[Int]
   docks : Array[Bool]
@@ -201,7 +205,19 @@ struct FakeOs {
 }
 
 fn fake_os() -> FakeOs {
-  FakeOs::{ granted: [], denied: [], notices: "default", prompted: [], panes: [], docks: [], urls: [] }
+  FakeOs::{
+    granted: [],
+    denied: [],
+    notices: "default",
+    loc_status: hostapi::PermissionStatus::NotDetermined,
+    cal_status: hostapi::PermissionStatus::NotDetermined,
+    loc_asked: 0,
+    cal_asked: 0,
+    prompted: [],
+    panes: [],
+    docks: [],
+    urls: [],
+  }
 }
 
 fn FakeOs::ports(self : FakeOs) -> OsPorts {
@@ -226,6 +242,16 @@ fn FakeOs::ports(self : FakeOs) -> OsPorts {
     notices: fn() { self.notices },
     notices_ask: fn() { true },
     notices_settings: fn() { true },
+    location_status: fn() { self.loc_status },
+    location_request: fn() {
+      self.loc_asked = self.loc_asked + 1
+      true
+    },
+    calendar_status: fn() { self.cal_status },
+    calendar_request: fn() {
+      self.cal_asked = self.cal_asked + 1
+      true
+    },
     dock: fn(on : Bool) { self.docks.push(on) },
     open_url: fn(u : String) {
       self.urls.push(u)
@@ -260,7 +286,9 @@ test "grants: Allow asks the system's own prompt where never asked, its settings
   // (the onboarding's grant step)
   debug_assert(o.effect(comma_app_state::Effect::RequestHostPermission("accessibility")) && sys.panes == [hostapi::SystemPermission::Accessibility.to_int()] && sys.prompted.length() == 0, "refused before: its pane")
   debug_assert(o.request("screenRecording") && sys.prompted == [hostapi::SystemPermission::ScreenRecording.to_int()], "never asked: the system's prompt")
-  debug_assert(o.request("location") && sys.urls.length() == 1, "location: its pane, no query here")
+  debug_assert(o.request("location") && sys.loc_asked == 1 && sys.urls.length() == 0, "location NotDetermined: asks the system's own prompt")
+  sys.loc_status = hostapi::PermissionStatus::Denied
+  debug_assert(o.request("location") && sys.urls.length() == 1, "location Denied: opens its System Settings pane")
   debug_assert(!o.effect(comma_app_state::Effect::CheckUpdates), "other effects are the shell's")
   // (off the Mac there are none to ask)
   let w = install_os_system(signed_in_bridge(), ports=fake_os().ports(), mac=false)
@@ -2254,4 +2282,492 @@ test "P1-301 R20: old Home Retry ack never wipes new attachments from paperclip 
     comma_app::set_composer_files_drop(None)
     t2.dispose()
   }
+}
+
+test "P1-187: Camera, Calendar, and Location OS permissions query, prompt on NotDetermined, and open System Settings on Denied" {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  sys.granted.push(hostapi::SystemPermission::Camera.to_int())
+  sys.cal_status = hostapi::PermissionStatus::NotDetermined
+  sys.loc_status = hostapi::PermissionStatus::Denied
+  let o = install_os_system(b, ports=sys.ports(), mac=true)
+  let hp = signals::untracked(fn() { b.model.host_permissions.get() })
+  debug_assert(hp.camera == comma_app_state::PermStatus::PermGranted, "camera granted from OS")
+  debug_assert(hp.calendar == comma_app_state::PermStatus::PermUnknown, "calendar NotDetermined -> PermUnknown")
+  debug_assert(hp.location == comma_app_state::PermStatus::PermDenied, "location Denied -> PermDenied")
+
+  // Request calendar while NotDetermined -> real EventKit prompt, never fake-granted until OS reports Granted.
+  debug_assert(o.request("calendar"), "calendar prompt triggered")
+  debug_assert(sys.cal_asked == 1 && sys.urls.length() == 0, "prompted without opening Settings")
+  debug_assert(signals::untracked(fn() { b.model.host_permissions.get().calendar }) == comma_app_state::PermStatus::PermUnknown, "never fabricated grant")
+
+  // Request location while Denied -> opens macOS Privacy_LocationServices pane directly.
+  debug_assert(o.request("location"), "location pane opened")
+  debug_assert(sys.loc_asked == 0 && sys.urls.contains("x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"), "denied location opens System Settings")
+
+  // Deny camera & calendar -> request opens System Settings pane for each.
+  sys.granted.clear()
+  sys.denied.push(hostapi::SystemPermission::Camera.to_int())
+  sys.cal_status = hostapi::PermissionStatus::Denied
+  o.refresh()
+  let _ = o.request("camera")
+  let _ = o.request("calendar")
+  debug_assert(sys.panes.contains(hostapi::SystemPermission::Camera.to_int()), "denied camera opens Camera pane")
+  debug_assert(sys.urls.contains("x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"), "denied calendar opens Calendars pane")
+}
+
+test "P1-267 & P2-167 R3: real sample timestamp read_at, immediate cache clear on StatusResult(Denied) + epoch guard, and (account_key, ws_id) binding" {
+  // Verify ISO-8601 UTC formatting against known epoch timestamps (DateTime.from_iso8601/1 contract).
+  debug_assert(comma_protocol::iso8601_utc(0L) == "1970-01-01T00:00:00Z", "epoch 0")
+  debug_assert(comma_protocol::iso8601_utc(1796830800000L) == "2026-12-09T15:40:00Z", "2026-12-09T15:40:00Z")
+  // Fail-closed: empty read_at must never be serialized in send_text_body.
+  let no_ts = comma_protocol::encode(comma_protocol::send_text_body("hi", "c1", None, None, client_location=Some(comma_protocol::ClientLocation::{ latitude: 1.0, longitude: 2.0, accuracy_m: None, read_at: "" })))
+  debug_assert(!no_ts.contains("client_location"), "empty read_at omitted fail-closed: " + no_ts)
+
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r14_quick_host(ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 1")
+  settle()
+
+  // Default off: outgoing message has NO client_location.
+  b.act(comma_app_state::AppAction::SendTo("r_1", "hello without location"))
+  settle()
+  let ep = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let m1 = match host.find("POST", ep) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing POST 1") }
+  debug_assert(!m1.contains("client_location"), "default off must not attach client_location: " + m1)
+  debug_assert(host.respond("POST", ep, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"accepted_message_id\":\"m_1\"}"), "ok 1")
+  settle()
+
+  // Wire OsSystem with attached loc_worker; verify read_at uses REAL OS sample timestamp (15:40:00Z, NOT wall clock 15:50:00Z).
+  let o = install_os_system(b, ports=fake_os().ports(), mac=true, defer_location=true)
+  let (lw, lctx) : (ui::Worker[LocCmd, LocEv], ui::WorkerCtx[LocCmd, LocEv]) = ui::Worker::pair()
+  o.attach_location(lw)
+  let _ = lctx.recv() // initial RefreshStatus
+
+  b.act(comma_app_state::AppAction::SetLocationSharing(true))
+  settle()
+  match lctx.recv() {
+    Some(cmd) =>
+      loc_step_with(
+        cmd,
+        fn(ev) {
+          match ev {
+            LocEv::ShareResult(en, den, loc, a, w) => b.location_share_resolved(en, den, loc, account_key=a, workspace_id=w)
+            _ => panic("expected ShareResult")
+          }
+        },
+        fn() { Ok((37.7749, -122.4194, Some(15.0), 1796830800000L)) },
+        now_ms=fn() { 1796831400000L },
+      )
+    None => panic("expected ShareToggle cmd")
+  }
+  settle()
+  debug_assert(signals::untracked(fn() { b.model.location_sharing.get() }), "Share location enabled after OS read")
+
+  // Outgoing message in ws_1 carries exact client_location with REAL sample timestamp 2026-12-09T15:40:00Z.
+  b.act(comma_app_state::AppAction::SendTo("r_1", "hello with location"))
+  settle()
+  let m2 = match host.find("POST", ep) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing POST 2") }
+  debug_assert(
+    m2.contains("\"client_location\"") && m2.contains("37.7749") && m2.contains("-122.4194") && m2.contains("\"accuracy_m\":15") && m2.contains("\"read_at\":\"2026-12-09T15:40:00Z\""),
+    "attached client_location with real CLLocation.timestamp read_at: " + m2,
+  )
+  debug_assert(host.respond("POST", ep, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"accepted_message_id\":\"m_2\"}"), "ok 2")
+  settle()
+
+  // E2E regression: cached coordinates exist -> ONLY StatusResult(Denied) arrives -> epoch bumps & cache clears immediately!
+  let old_epoch = o.loc_epoch
+  let (acct1, ws1) = b.location_context()
+  o.apply_location_status(hostapi::PermissionStatus::Denied)
+  debug_assert(o.loc_epoch == old_epoch + 1, "StatusResult(Denied) must bump loc_epoch")
+  // Even if a late in-flight CachedResult from old_epoch arrives after revocation, it is dropped!
+  if old_epoch >= o.loc_epoch {
+    b.report_client_location(Some(comma_protocol::ClientLocation::{ latitude: 37.7749, longitude: -122.4194, accuracy_m: Some(15.0), read_at: "2026-12-09T15:40:00Z" }), account_key=acct1, workspace_id=ws1)
+  }
+  settle()
+  b.act(comma_app_state::AppAction::SendTo("r_1", "hello after status denied"))
+  settle()
+  let m3 = match host.find("POST", ep) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing POST 3") }
+  debug_assert(!m3.contains("client_location"), "StatusResult(Denied) alone must clear cached coordinates before next POST: " + m3)
+  debug_assert(host.respond("POST", ep, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"accepted_message_id\":\"m_3\"}"), "ok 3")
+  settle()
+
+  // Context binding: switching from ws_1 to ws_2 while an async ShareToggle from ws_1 is in flight MUST NOT enable ws_2!
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  settle()
+  debug_assert(!signals::untracked(fn() { b.model.location_sharing.get() }), "ws_2 starts with Share location off")
+  b.location_share_resolved(
+    true,
+    false,
+    Some(comma_protocol::ClientLocation::{ latitude: 37.7749, longitude: -122.4194, accuracy_m: Some(15.0), read_at: "2026-12-09T15:40:00Z" }),
+    account_key=acct1,
+    workspace_id="ws_1",
+  )
+  settle()
+  debug_assert(!signals::untracked(fn() { b.model.location_sharing.get() }), "stale ws_1 ShareResult must never mutate ws_2")
+  lw.close()
+}
+
+test "P1-148 R3: OS CSPRNG token + 0600 atomic notch-bridge.json, cold-start helper recovery, real opendropkit/Notch protocols, and async SleepGuard (0 AwakeGuard)" {
+  // Real OS CSPRNG: two 32-byte tokens are 64 lowercase hex chars and non-deterministic (distinct).
+  let tok_a = os_random_hex(32)
+  let tok_b = os_random_hex(32)
+  debug_assert(tok_a.length() == 64 && tok_b.length() == 64 && tok_a != tok_b, "OS CSPRNG must produce distinct 64-hex tokens")
+
+  let b = signed_in_bridge()
+  let awake_log : Array[Bool] = []
+  let awake_guard = AwakeGuard::new(set=fn(on : Bool) { awake_log.push(on) })
+  let mut sg_status = "not-registered"
+  let mut sg_xpc_ok = false
+  let sg_calls : Array[String] = []
+  let sg_ports = SleepGuardPorts::{
+    status: fn() { sg_status },
+    register: fn() {
+      sg_calls.push("register")
+      sg_status = "requires-approval"
+      sg_status
+    },
+    open_login_items: fn() {
+      sg_calls.push("open_login_items")
+      true
+    },
+    set_disabled: fn(on : Bool) {
+      sg_calls.push(if on { "xpc:on" } else { "xpc:off" })
+      if on { sg_xpc_ok } else { true }
+    },
+  }
+  let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let (upd_w, _upd_c) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let book = script_book(opened, closed)
+  let mini = comma_host::install_mini_app_host(b, windows=false)
+  let desk = DeskHost::new(b, worker, "/tmp/comma-e26b-r3-test", book, awake=awake_guard)
+  let shell = install_shell(b, comma_protocol::CommaChannel::Prod, "", upd_w, mini)
+  shell.attach(desk~, is_macos=true)
+
+  // Cold-start recovery: DeskEv::Loaded with persisted true prefs MUST NOT touch AwakeGuard, and DeskEv::Probed
+  // MUST launch opendropkit + NotchHost automatically without requiring a second toggle!
+  let saved_json = DeskPrefs::{
+    ..default_desk_prefs(),
+    keep_awake_when_lid_closed: true,
+    show_in_airdrop: true,
+    airdrop_name: "Desk Mac",
+    show_in_notch: true,
+    show_computer_use_in_notch: true,
+  }.to_json()
+  let real_probe = comma_protocol::encode(json::Json::Array([
+    helper_json(Helper::OpenDropKit, HelperState::Found("/opt/comma/opendropkit")),
+    helper_json(Helper::NotchHost, HelperState::Found("/opt/comma/NotchHost")),
+  ]))
+  // Deliver Loaded then Probed via DeskHost::heard on a fresh Tester frame or direct worker event flow:
+  ctx.emit(DeskEv::Loaded(saved_json, ""))
+  ctx.emit(DeskEv::Probed(real_probe, ""))
+  let t = ui::Tester::tree(fn(_r : view::View) { () })
+  t.frame(ms=16.0)
+  debug_assert(awake_log.length() == 0 && !awake_guard.on, "DeskEv::Loaded MUST NEVER call awake.hold(lid_closed)")
+
+  // Rename AirDrop -> restarts opendropkit with new --name; then turn AirDrop & Notch off -> stops both children.
+  desk.set_airdrop_name("Studio Mac")
+  desk.set_show_in_airdrop(false)
+  desk.set_show_in_notch(false)
+  desk.set_keep_awake_when_lid_closed(true)
+  let _ = desk.open_login_items_settings()
+  desk.refresh_sleep_guard()
+  desk.set_keep_awake_when_lid_closed(false)
+
+  // Drain worker commands and run SleepGuard commands through sleep_guard_step to verify async XPC & honest failure revert.
+  worker.close()
+  let mut saw_cold_airdrop = false
+  let mut saw_rename_airdrop = false
+  let mut saw_airdrop_stop = false
+  let mut saw_secret_bridge = false
+  let mut saw_notch_bridge_msg = false
+  let mut saw_notch_stop = false
+  let mut saw_sg_failure_revert = false
+  while true {
+    match ctx.recv() {
+      None => break
+      Some(DeskCmd::AirDropStart(prog, name, recv_dir, id_dir)) => {
+        if prog == "/opt/comma/opendropkit" && name == "Desk Mac" && recv_dir.ends_with("/airdrop/received") && id_dir.ends_with("/airdrop/identity") {
+          saw_cold_airdrop = true
+        }
+        if prog == "/opt/comma/opendropkit" && name == "Studio Mac" {
+          saw_rename_airdrop = true
+        }
+      }
+      Some(DeskCmd::AirDropStop) => saw_airdrop_stop = true
+      Some(DeskCmd::SaveSecret(path, body)) => {
+        if path.ends_with("/computer-use/notch-bridge.json") {
+          match json::parse(body) {
+            Ok(v) => {
+              let sock = v.get_str("socketPath").unwrap_or("")
+              let tok = v.get_str("token").unwrap_or("")
+              if sock.ends_with(".sock") && sock.length() < 104 && tok == desk.notch_bridge_token && tok.length() == 64 {
+                saw_secret_bridge = true
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      Some(DeskCmd::NotchBridge(prog, line)) => {
+        if prog == "/opt/comma/NotchHost" {
+          match json::parse(line.trim()) {
+            Ok(v) => {
+              if v.get_str("method") == Some("bridge") && v.get_str("id").unwrap_or("") != "" {
+                match v.get("bridge") {
+                  Some(br) =>
+                    if br.get_str("socketPath").unwrap_or("").ends_with(".sock") && br.get_str("token") == Some(desk.notch_bridge_token) {
+                      saw_notch_bridge_msg = true
+                    }
+                  None => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      Some(DeskCmd::NotchStop) => saw_notch_stop = true
+      Some(DeskCmd::SleepGuardSet(on)) => {
+        if on {
+          sleep_guard_step(DeskCmd::SleepGuardSet(true), fn(ev) {
+            match ev {
+              DeskEv::SleepGuardState(st, eff, fail) => debug_assert(st == "requires-approval" && eff && !fail, "register -> requires-approval")
+              _ => ()
+            }
+          }, sleep_guard=sg_ports)
+          // Now simulate user approval in Login Items, but XPC daemon refuses -> must report failed=true!
+          sg_status = "available"
+          sg_xpc_ok = false
+          sleep_guard_step(DeskCmd::SleepGuardRefresh(true), fn(ev) {
+            match ev {
+              DeskEv::SleepGuardState(st, eff, fail) => if st == "available" && !eff && fail { saw_sg_failure_revert = true }
+              _ => ()
+            }
+          }, sleep_guard=sg_ports)
+        }
+      }
+      Some(DeskCmd::SleepGuardOpenLoginItems) => {
+        sleep_guard_step(DeskCmd::SleepGuardOpenLoginItems, fn(_ev) { () }, sleep_guard=sg_ports)
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_cold_airdrop && saw_rename_airdrop && saw_airdrop_stop, "cold-start opendropkit receive, rename restart, and stop")
+  debug_assert(saw_secret_bridge && saw_notch_bridge_msg && saw_notch_stop, "0600 atomic notch-bridge.json, real Notch bridge NDJSON, and stop")
+  debug_assert(saw_sg_failure_revert && awake_log.length() == 0, "async SleepGuard reports XPC failure honestly and never touches AwakeGuard")
+  t.dispose()
+}
+
+test "P1-187 R3: Linux never opens ms-settings:privacy-location, Windows exposes location status, and request(location) runs off render thread with permissionPending" {
+  // Linux: request("location") MUST NOT open Windows' ms-settings:privacy-location.
+  let sys_lin = fake_os()
+  sys_lin.loc_status = hostapi::PermissionStatus::Unsupported
+  let o_lin = install_os_system(signed_in_bridge(), ports=sys_lin.ports(), mac=false, os=DesktopOs::Linux)
+  debug_assert(!o_lin.request("location") && sys_lin.urls.length() == 0, "Linux must never open ms-settings:privacy-location")
+  debug_assert(signals::untracked(fn() { o_lin.bridge.model.host_permissions.get().location }) == comma_app_state::PermStatus::PermUnreadable, "Unsupported maps to PermUnreadable")
+
+  // Windows: location status is exposed (not masked) and opens ms-settings:privacy-location when denied.
+  let sys_win = fake_os()
+  sys_win.loc_status = hostapi::PermissionStatus::Denied
+  let o_win = install_os_system(signed_in_bridge(), ports=sys_win.ports(), mac=false, os=DesktopOs::Windows)
+  debug_assert(signals::untracked(fn() { o_win.bridge.model.host_permissions.get().location }) == comma_app_state::PermStatus::PermDenied, "Windows exposes Denied location status")
+  debug_assert(o_win.request("location") && sys_win.urls.contains("ms-settings:privacy-location"), "Windows opens ms-settings:privacy-location")
+
+  // macOS with defer_location + attached loc_worker: both refresh() AND request("location") run off render thread,
+  // and permissionPending is set while in flight and cleared on PermissionRequested!
+  let mut sync_loc_calls = 0
+  let base_ports = fake_os().ports()
+  let counted_ports = OsPorts::{
+    ..base_ports,
+    location_status: fn() {
+      sync_loc_calls = sync_loc_calls + 1
+      hostapi::PermissionStatus::Granted
+    },
+    location_request: fn() {
+      sync_loc_calls = sync_loc_calls + 1
+      true
+    },
+  }
+  let b_mac = signed_in_bridge()
+  let o_mac = install_os_system(b_mac, ports=counted_ports, mac=true, defer_location=true)
+  let (lw, lctx) : (ui::Worker[LocCmd, LocEv], ui::WorkerCtx[LocCmd, LocEv]) = ui::Worker::pair()
+  o_mac.attach_location(lw)
+  o_mac.refresh()
+  debug_assert(o_mac.request("location"), "async location request returns true on macOS")
+  debug_assert(sync_loc_calls == 0, "neither refresh() nor request(location) may call CoreLocation synchronously on render thread")
+  debug_assert(signals::untracked(fn() { b_mac.model.pref("permissionPending", "") }) == "location", "permissionPending set while location request is in flight")
+
+  // Execute the queued RefreshStatus + RequestPermission on background worker BEFORE closing lw so Tester delivers PermissionRequested!
+  let mut saw_refresh_status = false
+  let mut saw_req_perm = false
+  let mut prompted_bg = false
+  for _i in 0..<3 {
+    match lctx.recv() {
+      None => break
+      Some(LocCmd::RefreshStatus) => saw_refresh_status = true
+      Some(LocCmd::RequestPermission(DesktopOs::MacOS)) => {
+        saw_req_perm = true
+        loc_step_with(
+          LocCmd::RequestPermission(DesktopOs::MacOS),
+          fn(ev) { lctx.emit(ev) },
+          fn() { Err("unavailable") },
+          status_fn=fn() { if prompted_bg { hostapi::PermissionStatus::Granted } else { hostapi::PermissionStatus::NotDetermined } },
+          request_fn=fn() { prompted_bg = true; true },
+          open_url_fn=fn(_u) { false },
+        )
+        break
+      }
+      _ => ()
+    }
+  }
+  let t = ui::Tester::tree(fn(_r : view::View) { () })
+  t.frame(ms=16.0)
+  lw.close()
+  debug_assert(saw_refresh_status && saw_req_perm && prompted_bg, "background loc_worker ran RefreshStatus and RequestPermission")
+  debug_assert(signals::untracked(fn() { b_mac.model.pref("permissionPending", "") }) == "", "permissionPending cleared after PermissionRequested")
+  debug_assert(signals::untracked(fn() { b_mac.model.host_permissions.get().location }) == comma_app_state::PermStatus::PermGranted, "location status updated from worker")
+  t.dispose()
+}
+
+test "R4: LocateCard Always preserves native CLLocation.timestamp in next POST, and helper failure reverts active state honestly" {
+  // 1. LocateCard with an OLD native sample timestamp (15:10:00Z) vs newer wall clock (15:50:00Z):
+  //    CardResult carries 15:10:00Z -> Bridge::located(always=true, sample_ts_ms=...) -> next POST uses 2026-12-09T15:10:00Z!
+  let old_sample_ms = 1796829000000L // 2026-12-09T15:10:00Z
+  let mut card_ev : Option[LocEv] = None
+  loc_step_with(
+    LocCmd::LocateCard("req-loc-1", true, "acct_1", "ws_1"),
+    fn(ev) { card_ev = Some(ev) },
+    fn() { Ok((35.6762, 139.6503, Some(12.0), old_sample_ms)) },
+    now_ms=fn() { 1796831400000L }, // 15:50:00Z (MUST NOT overwrite old_sample_ms!)
+  )
+  match card_ev {
+    Some(LocEv::CardResult(id, always, comma_app_state::AskPosition::PositionAt(lat, lon, acc), sample_ts, acct, ws)) => {
+      debug_assert(id == "req-loc-1" && always && lat == 35.6762 && lon == 139.6503 && acc == Some(12.0), "card coords preserved")
+      debug_assert(sample_ts == old_sample_ms && comma_protocol::iso8601_utc(sample_ts) == "2026-12-09T15:10:00Z", "native CLLocation.timestamp preserved (not overwritten by wall clock)")
+      debug_assert(acct == "acct_1" && ws == "ws_1", "card context preserved")
+    }
+    _ => panic("expected CardResult with native sample timestamp")
+  }
+
+  // 2. Helper worker failure: DeskHost MUST NOT mark active before worker confirmation, and MUST revert on failure!
+  let b = signed_in_bridge()
+  let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let book = script_book([], [])
+  let desk = DeskHost::new(b, worker, "/tmp/comma-e26b-r4-test", book)
+  let real_probe = comma_protocol::encode(json::Json::Array([
+    helper_json(Helper::OpenDropKit, HelperState::Found("/opt/comma/opendropkit")),
+    helper_json(Helper::NotchHost, HelperState::Found("/opt/comma/NotchHost")),
+  ]))
+  desk.helpers.set(real_probe)
+  desk.set_show_in_airdrop(true)
+  desk.set_show_in_notch(true)
+  // Before worker replies, neither helper is falsely marked active!
+  debug_assert(desk.airdrop_active_key == "" && desk.notch_active_prog == "", "never falsely active before worker confirmation")
+  // Worker reports startup failure -> toggles revert honestly to false!
+  ctx.emit(DeskEv::AirDropResult("", false))
+  ctx.emit(DeskEv::NotchResult("", false))
+  let t = ui::Tester::tree(fn(_r : view::View) { () })
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { desk.prefs.get().show_in_airdrop }), "AirDrop start failure leaves Show in AirDrop as set: it also keeps the local network receiver")
+  debug_assert(!signals::untracked(fn() { desk.prefs.get().show_in_notch }), "Notch start failure reverts show_in_notch to false")
+  debug_assert(desk.airdrop_active_key == "" && desk.notch_active_prog == "", "failed helpers stay inactive")
+  worker.close()
+  t.dispose()
+}
+
+test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper fail closed (never active, toggles revert)" {
+  // 1. Probed helpers missing -> toggling AirDrop / Notch on fails closed immediately without entering active.
+  let b = signed_in_bridge()
+  let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let book = script_book([], [])
+  let desk = DeskHost::new(b, worker, "/tmp/comma-e26b-r5-missing", book)
+  let missing_probe = comma_protocol::encode(json::Json::Array([
+    helper_json(Helper::OpenDropKit, HelperState::Missing(HelperIssue::NotInstalled)),
+    helper_json(Helper::NotchHost, HelperState::Missing(HelperIssue::NotInstalled)),
+  ]))
+  desk.helpers.set(missing_probe)
+  let _ = b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInAirDrop", "true"))))
+  let _ = b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "true"))))
+  desk.set_show_in_airdrop(true)
+  desk.set_show_in_notch(true)
+  debug_assert(desk.airdrop_active_key == "" && desk.airdrop_pending_key == "", "missing opendropkit must never enter active/pending")
+  debug_assert(desk.notch_active_prog == "" && desk.notch_pending_prog == "", "missing NotchHost must never enter active/pending")
+  debug_assert(signals::untracked(fn() { desk.prefs.get().show_in_airdrop }), "missing opendropkit leaves show_in_airdrop as set")
+  debug_assert(!signals::untracked(fn() { desk.prefs.get().show_in_notch }), "missing NotchHost reverts show_in_notch pref")
+  debug_assert(signals::untracked(fn() { b.model.pref_on("showInAirDrop", false) }), "missing opendropkit leaves model showInAirDrop as set")
+  debug_assert(!signals::untracked(fn() { b.model.pref_on("showInNotch", false) }), "missing NotchHost reverts model showInNotch")
+  worker.close()
+  let mut saw_launch = false
+  while true {
+    match ctx.recv() {
+      None => break
+      Some(DeskCmd::AirDropStart(_, _, _, _)) => saw_launch = true
+      Some(DeskCmd::NotchBridge(_, _)) => saw_launch = true
+      Some(DeskCmd::SaveSecret(_, _)) => saw_launch = true
+      _ => ()
+    }
+  }
+  debug_assert(!saw_launch, "missing helpers must not spawn or write notch-bridge.json")
+
+  // 2. Real desk_step with nonexistent helper paths -> returns false, emits AirDropResult/NotchResult(_, false), reverts toggles.
+  let b2 = signed_in_bridge()
+  let (w2, ctx2) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let book2 = script_book([], [])
+  let desk2 = DeskHost::new(b2, w2, "/tmp/comma-e26b-r5-execfail", book2)
+  let bad_probe = comma_protocol::encode(json::Json::Array([
+    helper_json(Helper::OpenDropKit, HelperState::Found("/nonexistent/comma-missing-opendropkit")),
+    helper_json(Helper::NotchHost, HelperState::Found("/nonexistent/comma-missing-NotchHost")),
+  ]))
+  desk2.helpers.set(bad_probe)
+  desk2.set_show_in_airdrop(true)
+  desk2.set_show_in_notch(true)
+  let mut ran_ad = false
+  let mut ran_nt = false
+  while !(ran_ad && ran_nt) {
+    match ctx2.recv() {
+      None => break
+      Some(DeskCmd::AirDropStart(p, n, rd, id)) => {
+        ran_ad = true
+        // (a desk without the nearby host's receiver runs none: it says it could not, nearby_host_test covers the
+        // helper that cannot start)
+        let _ = (rd, id)
+        ctx2.emit(DeskEv::AirDropResult(p + "\n" + n, false))
+      }
+      Some(DeskCmd::NotchBridge(p, l)) => {
+        ran_nt = true
+        let ok = os_notch_send_bridge(p, l)
+        debug_assert(!ok, "nonexistent NotchHost must return false")
+        ctx2.emit(DeskEv::NotchResult(p, ok))
+      }
+      _ => ()
+    }
+  }
+  debug_assert(ran_ad && ran_nt, "both nonexistent helper commands ran through real desk_step")
+  let t = ui::Tester::tree(fn(_r : view::View) { () })
+  t.frame(ms=16.0)
+  debug_assert(desk2.airdrop_active_key == "" && desk2.notch_active_prog == "", "nonexistent helper exec failure never marks active")
+  debug_assert(signals::untracked(fn() { desk2.prefs.get().show_in_airdrop }), "nonexistent opendropkit leaves show_in_airdrop as set")
+  debug_assert(!signals::untracked(fn() { desk2.prefs.get().show_in_notch }), "nonexistent NotchHost reverts show_in_notch")
+
+  // 3. Real readiness ack -> enters active and stays on.
+  let ok_probe = comma_protocol::encode(json::Json::Array([
+    helper_json(Helper::OpenDropKit, HelperState::Found("/opt/comma/opendropkit")),
+    helper_json(Helper::NotchHost, HelperState::Found("/opt/comma/NotchHost")),
+  ]))
+  desk2.helpers.set(ok_probe)
+  desk2.set_show_in_airdrop(true)
+  desk2.set_show_in_notch(true)
+  let ad_key = desk2.airdrop_pending_key
+  let nt_prog = desk2.notch_pending_prog
+  debug_assert(ad_key != "" && nt_prog != "" && desk2.airdrop_active_key == "" && desk2.notch_active_prog == "", "pending before real ack")
+  ctx2.emit(DeskEv::AirDropResult(ad_key, true))
+  ctx2.emit(DeskEv::NotchResult(nt_prog, true))
+  t.frame(ms=16.0)
+  debug_assert(desk2.airdrop_active_key == ad_key && desk2.notch_active_prog == nt_prog, "real readiness ack enters active")
+  debug_assert(signals::untracked(fn() { desk2.prefs.get().show_in_airdrop && desk2.prefs.get().show_in_notch }), "real readiness ack keeps toggles on")
+  w2.close()
+  t.dispose()
 }

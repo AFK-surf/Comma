@@ -37,7 +37,7 @@ test "P1-036: selection quote bar stages 160x80 quote chip, composes via SendMes
   let (t, fx) = rich_test_page(m)
   let excerpt = "Deploy release candidate 4 after all tests pass."
   m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::AddQuote("t-q1", excerpt)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.quotes_for("t-q1").length() == 1, "quote staged for t-q1")
   let quoted_aria = msg("ui_ai_quoted_text_named", args=[("text", excerpt)])
   debug_assert(t.query(view::Role::Button, label=quoted_aria).is_some(), "quote tile has ui_ai_quoted_text_named aria")
@@ -48,7 +48,7 @@ test "P1-036: selection quote bar stages 160x80 quote chip, composes via SendMes
   t.click(view::Role::TextField)
   t.type_text("Please double-check staging.")
   t.key(ui::key_enter)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.quotes_for("t-q1").length() == 0, "staged quotes cleared after send")
   let mut sent_ok = false
   for e in fx {
@@ -94,7 +94,7 @@ test "P1-094: mini app message card auto-probes, opens pinned version, shows ove
     threads=[("t-app", [comma_app_state::Message::{ id: "m-app", from: "Worker", at_ms: now - 5000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::MiniApp(card))] }])],
   )
   let (t, fx) = rich_test_page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Standup Board"), "mini app card name visible")
   debug_assert(shows(t, msg("mini_app_cover_version", args=[("version", "3")])), "preview version subtitle visible")
 
@@ -110,7 +110,7 @@ test "P1-094: mini app message card auto-probes, opens pinned version, shows ove
 
   // Clicking card opens pinned version 3.
   t.click(view::Role::Button, label=msg("mini_app_open_beside_chat"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let mut opened_v3 = false
   for e in fx {
     match e {
@@ -122,7 +122,7 @@ test "P1-094: mini app message card auto-probes, opens pinned version, shows ove
 
   // Overflow `...` menu contains Settings, Publish (real review_version=7), and Report (P1-9).
   t.click(view::Role::Button, label=msg("mini_app_actions"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("mini_app_settings")), "overflow menu shows Settings")
   debug_assert(shows(t, msg("mini_app_publish")), "overflow menu shows Publish for NeedsReview task with review_version=7")
   debug_assert(shows(t, msg("mini_app_report")), "overflow menu always shows Report")
@@ -133,7 +133,7 @@ test "P1-094: mini app message card auto-probes, opens pinned version, shows ove
 
   // Marking card unavailable swaps to GoneMiniAppCard.
   m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::MarkMiniAppGone("a-standup", 3L, "unavailable")))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("mini_app_gone_title")), "gone card title shown")
   debug_assert(shows(t, msg("mini_app_gone_unavailable", args=[("name", "Standup Board")])), "unavailable detail shown")
 }
@@ -147,7 +147,7 @@ test "P1-095: publish app version dialog enforces publicShares visibility, close
   )
   let (t, fx) = rich_test_page(m)
   m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenPublishDialog("a-pub", "Budget Tracker", 4L, "g-9", "t-pub", 5L)))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("mini_app_publish_title", args=[("name", "Budget Tracker")])), "publish dialog title visible")
   debug_assert(shows(t, msg("mini_app_visibility_private")), "private option visible")
   debug_assert(shows(t, msg("mini_app_visibility_workspace")), "workspace option visible")
@@ -155,7 +155,7 @@ test "P1-095: publish app version dialog enforces publicShares visibility, close
 
   // Team Workspace hides link option (publicShares = false) and shows hint.
   m.workspace_team.set(true)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!shows(t, msg("mini_app_visibility_link")), "link option hidden in team workspace")
   debug_assert(shows(t, msg("team_workspace_public_link_unavailable")), "team workspace hint visible")
   m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetPublishVisibility("link")))
@@ -166,7 +166,7 @@ test "P1-095: publish app version dialog enforces publicShares visibility, close
 
   // Confirm closes dialog immediately (P2-17) and emits PublishMiniAppVersion with real review_version=5.
   t.click(view::Role::Button, label=msg("mini_app_publish"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.publish_dialog_now().is_none(), "dialog closes immediately on confirm")
   let mut count = 0
   for e in fx {
@@ -179,7 +179,7 @@ test "P1-095: publish app version dialog enforces publicShares visibility, close
 
   // Failure shows toast only (dialog stays closed, no double error).
   m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::PublishSettled("a-pub", false, "stale review")))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.publish_dialog_now().is_none(), "dialog stays closed on publish error")
   debug_assert(shows(t, msg("mini_app_publish_failed", args=[("reason", "stale review")])), "failure toast shown")
 }
@@ -207,7 +207,7 @@ test "P1-203: mac app item cards format ISO dates, render completed aria, emit O
     platform=comma_app_state::Platform::MacOS,
   )
   let (t_mac, fx_mac) = rich_test_page(m_mac)
-  t_mac.run_shown(300.0)
+  t_mac.run_for(300.0)
   debug_assert(shows(t_mac, "Design Sync"), "calendar item title visible")
   debug_assert(shows(t_mac, "Thu, Dec 10 · 10:00 – 11:00 AM"), "calendar ISO date formatted 1:1")
   debug_assert(shows(t_mac, "Work · Room 4"), "calendar meta uses middle-dot separator")
@@ -231,7 +231,7 @@ test "P1-203: mac app item cards format ISO dates, render completed aria, emit O
     platform=comma_app_state::Platform::Linux,
   )
   let (t_lin, _fx_lin) = rich_test_page(m_lin)
-  t_lin.run_shown(300.0)
+  t_lin.run_for(300.0)
   debug_assert(t_lin.query(view::Role::Button, label=open_cal).is_none(), "non-macOS hides Open button")
   debug_assert(!shows(t_lin, "macOS only"), "non-macOS does not show hardcoded macOS only label")
 
@@ -276,7 +276,7 @@ test "P1-302: personal credit warning is toast-only with dismiss CTA, team stop 
     threads=[("t-cred", [])],
   )
   let (t, fx) = rich_test_page(m)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let mut watched = false
   for e in fx {
     match e {
@@ -288,12 +288,12 @@ test "P1-302: personal credit warning is toast-only with dismiss CTA, team stop 
 
   // Personal 10% warning: toast ONLY (no above-composer status bar), CTA dismisses + opens Usage & billing (P1-10).
   m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(Some(comma_app_state::CreditWarningState::{ threshold: 10, percent: 8, exhaustion_scope: "" }))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let title = msg("billing_low_credits_title", args=[("percent", "8")])
   debug_assert(shows(t, title), "personal low-credit toast shown")
   debug_assert(!shows(t, msg("chat_view_usage")), "personal warning does NOT draw above-composer TeamCreditsNotice bar")
   t.click(view::Role::Button, label=msg("chat_add_credits"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::UsageBilling), "CTA opens Settings › Usage & billing")
   let mut dismissed = false
   for e in fx {
@@ -307,7 +307,7 @@ test "P1-302: personal credit warning is toast-only with dismiss CTA, team stop 
   // Team Workspace stop shows TeamCreditsNotice bar above composer.
   m.act(comma_app_state::AppAction::CloseSettings)
   m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(Some(comma_app_state::CreditWarningState::{ threshold: 0, percent: 0, exhaustion_scope: "team_member_cap" }))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Status, label=msg("billing_team_member_cap_title")).is_some(), "TeamCreditsNotice status bar rendered above composer")
 
   // Workspace switch clears credit warning, quotes, and publish dialog.

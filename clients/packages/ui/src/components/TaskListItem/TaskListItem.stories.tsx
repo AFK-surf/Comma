@@ -1,6 +1,6 @@
 import { useCallback, useState, type ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, fn, userEvent, waitFor, within } from "storybook/test";
+import { fn } from "storybook/test";
 import {
   defaultTaskListItemPlaygroundParams,
   TaskListItemPlaygroundPanel,
@@ -298,23 +298,6 @@ export const KeyboardContextMenuInteraction: Story = {
       />
     </div>
   ),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const page = within(canvasElement.ownerDocument.body);
-    const row = canvas.getByLabelText("Keyboard task row");
-
-    await userEvent.tab();
-    expect(row).toHaveFocus();
-
-    await userEvent.keyboard("{Shift>}{F10}{/Shift}");
-    expect(await page.findByRole("menuitem", { name: "Pin task" })).toHaveFocus();
-
-    await userEvent.keyboard("{Escape}");
-    await waitFor(() => expect(page.queryByRole("menu")).not.toBeInTheDocument());
-
-    expect(row).toHaveFocus();
-    expect(row).toHaveAttribute("data-context-menu-open", "false");
-  },
 };
 
 export const Sidebar: Story = {

@@ -72,3 +72,38 @@ test "#9: a question_answer block's summary is never a second bubble; the person
   let links = chat_replies_of_view(v)
   debug_assert(links.length() == 1 && links[0].message == "a1" && links[0].reply_to == "q1", "the answer cites its question")
 }
+
+test "#14: a reply rooted at or answering a hidden Task watch message roots and answers where that message does" {
+  // (the Router's brief roots its thread at a hidden `task_status_pending` notice that roots nowhere, so the brief roots
+  // its own; the Worker's report under it runs a line from it, never a quoted preview (conversationChannel.ts
+  // `hiddenWatchReplies`, messageRelationships.ts))
+  let rows = ctb_rows([
+    "{\"message_id\":\"h1\",\"kind\":\"message\",\"actor_type\":\"system\",\"metadata\":{\"message_type\":\"task_status_pending\"},\"content\":[{\"type\":\"text\",\"text\":\"pending\"}]}",
+    "{\"message_id\":\"r1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-r\",\"role_label\":\"delegator\",\"reply_to_message_id\":\"h1\",\"thread_root_message_id\":\"h1\",\"content\":[{\"type\":\"text\",\"text\":\"Find the original video.\"}]}",
+    "{\"message_id\":\"w1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"role_label\":\"worker\",\"reply_to_message_id\":\"r1\",\"thread_root_message_id\":\"r1\",\"content\":[{\"type\":\"text\",\"text\":\"Found it.\"}]}",
+    "{\"message_id\":\"h2\",\"kind\":\"message\",\"actor_type\":\"system\",\"metadata\":{\"message_type\":\"task_worker_nudge\"},\"reply_to_message_id\":\"w1\",\"thread_root_message_id\":\"r1\",\"content\":[{\"type\":\"text\",\"text\":\"nudge\"}]}",
+    "{\"message_id\":\"w2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"role_label\":\"worker\",\"reply_to_message_id\":\"h2\",\"thread_root_message_id\":\"h2\",\"content\":[{\"type\":\"text\",\"text\":\"Still on it.\"}]}",
+  ])
+  let ss = chat_senders_of(rows, "user-lin", true)
+  debug_assert(ss.length() == 3, "the watch notices are no one's rows: \{ss.length()}")
+  debug_assert(ss[0].message == "r1" && ss[0].root == "r1", "the brief roots its own thread: \{ss[0].root}")
+  debug_assert(ss[1].root == "r1" && ss[2].root == "r1", "the reports root at the brief: \{ss[1].root} \{ss[2].root}")
+  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, activity: None }
+  let links = chat_replies_of_view(v)
+  debug_assert(links.length() == 2, "the brief answers nothing shown: \{links.length()}")
+  debug_assert(links[0].message == "w1" && links[0].reply_to == "r1" && links[0].thread_root == "r1", "w1 answers the brief")
+  debug_assert(links[1].message == "w2" && links[1].reply_to == "w1" && links[1].thread_root == "r1", "w2 answers what the nudge answered: \{links[1].reply_to} \{links[1].thread_root}")
+}
+
+test "a station-hosted Task's message files are marked its station's, a Comma Task's are not" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"file\",\"file_name\":\"clip.mp4\",\"mime_type\":\"video/mp4\"}]}",
+  ])
+  let view_of = fn(conv : String) {
+    comma_core::ChatView::{ conversation_id: conv, group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, activity: None }
+  }
+  let station = chat_files_of_view(view_of("station:device1:task1"))
+  debug_assert(station.length() == 1 && station[0].hosted, "the station's: no download on its card")
+  let comma = chat_files_of_view(view_of("t1"))
+  debug_assert(comma.length() == 1 && !comma[0].hosted, "Comma's server's")
+}

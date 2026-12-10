@@ -40,12 +40,12 @@ defmodule CommaWeb.ProactiveReplay do
   messages to `{:ok, text}` or `{:error, reason}`. Returns one report per
   scenario.
   """
-  def run(kase, judge) do
+  def run(kase, judge, opts \\ []) do
     scenarios = kase["scenarios"] || [%{"name" => "as_is"}]
-    Enum.map(scenarios, &run_scenario(kase, &1, judge))
+    Enum.map(scenarios, &run_scenario(kase, &1, judge, opts))
   end
 
-  defp run_scenario(kase, scenario, judge) do
+  defp run_scenario(kase, scenario, judge, opts) do
     kase =
       kase
       |> Map.put("matters", scenario["matters"] || kase["matters"])
@@ -80,7 +80,7 @@ defmodule CommaWeb.ProactiveReplay do
            |> CommaWeb.ProactiveMatters.group()) ++ synthetic
 
         collected_urls = Enum.map(items, & &1["url"]) ++ Enum.map(synthetic, & &1["url"])
-        judgment = judge_items(kase, views, portrait, now, judge)
+        judgment = judge_items(kase, views, portrait, now, judge, opts)
 
         report =
           %{
@@ -415,11 +415,11 @@ defmodule CommaWeb.ProactiveReplay do
   # read before the screening. The report shows the matter handed over first
   # (earliest due), or the first screened matter when none is, and every
   # matter's decision.
-  defp judge_items(_kase, [], _portrait, _now, _judge), do: %{"outcome" => "idle"}
+  defp judge_items(_kase, [], _portrait, _now, _judge, _opts), do: %{"outcome" => "idle"}
 
-  defp judge_items(kase, views, portrait, now, judge) do
+  defp judge_items(kase, views, portrait, now, judge, opts) do
     matters = matters(kase)
-    screened = Enum.map(views, &screen(kase, &1, portrait, now, judge, matters))
+    screened = Enum.map(views, &screen(kase, &1, portrait, now, judge, matters, opts))
     bytes = Enum.reduce(screened, 0, &(&2 + &1.bytes))
 
     reports =
@@ -444,98 +444,125 @@ defmodule CommaWeb.ProactiveReplay do
     end
   end
 
-  defp screen(kase, view, portrait, now, judge, matters) do
-    linked =
-      CommaWeb.ProactiveEvidence.read(
-        CommaWeb.ProactiveEvidence.targets(view),
-        &http(kase, &1, &2)
-      )
+  defp screen(kase, view, portrait, now, judge, matters, opts) do
+    {:ok, tracker} = Agent.start_link(fn -> %{bytes: 0, last_messages: []} end)
+    now_ms = DateTime.to_unix(now, :millisecond)
 
-    view = if linked == [], do: view, else: Map.put(view, "linked", linked)
-    portrait_terms = MemberPortrait.targets(portrait)["terms"] || []
-    view = ProactiveCheck.attach_portrait_terms(view, portrait_terms)
+    pipeline_ctx = %{
+      locale: kase["locale"] || "en",
+      history: home(kase),
+      statements: portrait,
+      known: matters,
+      notebook: kase["notebook"],
+      identity: member_identity(kase)
+    }
 
-    identity = member_identity(kase)
+    ports = %{
+      clock: %{now_ms: now_ms, at: now},
+      decide: Keyword.get(opts, :decide, :skip),
+      research_deadline_ms: :infinity,
+      sources: %{
+        with_evidence: fn matter ->
+          linked =
+            CommaWeb.ProactiveEvidence.read(
+              CommaWeb.ProactiveEvidence.targets(matter),
+              &http(kase, &1, &2)
+            )
 
-    input =
-      ProactiveCheck.attention_input(
-        [view],
-        home(kase),
-        portrait,
-        now,
-        matters,
-        kase["notebook"],
-        identity
-      )
+          if linked == [], do: matter, else: Map.put(matter, "linked", linked)
+        end,
+        research_env: fn matter ->
+          CommaWeb.ProactiveResearch.from_replay(kase, matter["url"], now: now)
+        end
+      },
+      llm: fn round_input, llm_opts ->
+        messages =
+          RecommendationRenderer.attention_messages(
+            round_input,
+            kase["locale"] || "en",
+            kase["timezone"] || "UTC",
+            now,
+            allow_investigate: Keyword.get(llm_opts, :allow_investigate, false)
+          )
 
-    allow_investigate? = view["relationship"] != "in_your_junk_folder"
-    env = CommaWeb.ProactiveResearch.from_replay(kase, view["url"], now: now)
+        msg_bytes = Enum.reduce(messages, 0, &(&2 + byte_size(&1.content)))
 
-    effective_notebook =
-      if view["meeting_prep"] == true,
-        do: CommaWeb.ProactiveNotebook.strip_open_threads(kase["notebook"]),
-        else: kase["notebook"]
+        Agent.update(
+          tracker,
+          fn state ->
+            %{bytes: state.bytes + msg_bytes, last_messages: messages}
+          end,
+          :infinity
+        )
 
-    local =
-      if allow_investigate?,
-        do: CommaWeb.ProactiveResearch.local_context(view, env),
-        else: []
+        with {:ok, text} <- judge.(messages), do: decode(text)
+      end
+    }
 
-    input = if local == [], do: input, else: Map.put(input, "relatedContext", local)
+    %{fast_passes: fast_passes, screened: screened, meta: meta_list} =
+      ProactiveCheck.Pipeline.run([view], pipeline_ctx, ports)
 
-    {decided, total_bytes, research, last_messages} =
-      replay_investigate_loop(
-        kase,
-        view,
-        now,
-        judge,
-        matters,
-        env,
-        local,
-        effective_notebook,
-        identity,
-        input,
-        allow_investigate?,
-        1,
-        CommaWeb.ProactiveResearch.max_rounds(),
-        MapSet.new(),
-        [],
-        [],
-        0
-      )
+    %{bytes: total_bytes, last_messages: last_messages} = Agent.get(tracker, & &1, :infinity)
+    Agent.stop(tracker)
+
+    meta = List.first(meta_list) || %{}
+
+    research =
+      cond do
+        (meta[:queries] || []) != [] ->
+          %{
+            "rounds" => meta[:rounds] || 1,
+            "local" => meta[:local] || [],
+            "queries" => meta[:queries] || [],
+            "findings" => meta[:findings] || []
+          }
+
+        (meta[:local] || []) != [] ->
+          %{"local" => meta[:local]}
+
+        true ->
+          nil
+      end
 
     report =
-      case decided do
-        {:ok, :unclear} ->
+      case {fast_passes, screened} do
+        {[{matter, {:fast_pass, item, message}} | _], _} ->
+          %{
+            "outcome" => "routed",
+            "url" => item["url"] || matter["url"],
+            "decision" => item["decision"],
+            "urgency" => item["urgency"],
+            "role" => item["role"],
+            "pool" => "code",
+            "reserve" => false,
+            "assessment" => Map.delete(item["assessment"], "continues"),
+            "message" => message,
+            "linked" => matter["linked"]
+          }
+
+        {_, [{matter, {:ok, :unclear}} | _]} ->
           %{
             "outcome" => "deferred",
-            "url" => view["url"],
+            "url" => matter["url"],
             "decision" => "unclear",
             "research" => research
           }
 
-        {:ok, {:settle, decision, assessment}} ->
+        {_, [{matter, {:ok, {settle_tag, decision, assessment}}} | _]}
+        when settle_tag in [:settle, :settle_local] ->
           %{
             "outcome" => "quiet",
-            "url" => view["url"],
+            "url" => matter["url"],
             "decision" => decision,
             "role" => assessment["role"],
             "assessment" => Map.drop(assessment, ~w(continues reason)),
             "continues" => get_in(assessment, ["continues", "subject"]),
-            "linked" => view["linked"],
+            "linked" => matter["linked"],
             "research" => research
           }
 
-        # As the check: only the owner's move reaches the Router, and the
-        # reserve goes by the assessment.
-        {:ok, {:handoff, item, message}} ->
-          pool =
-            cond do
-              get_in(item, ["assessment", "code"]) == true -> "code"
-              get_in(item, ["assessment", "signal"]) == true -> "signal"
-              ProactiveCheck.reserve_eligible?(item, now) -> "reserve"
-              true -> "ordinary"
-            end
+        {_, [{matter, {:ok, {:handoff, item, message}}} | _]} ->
+          pool = ProactiveCheck.pool_for(item, now)
 
           %{
             "outcome" => "routed",
@@ -546,17 +573,17 @@ defmodule CommaWeb.ProactiveReplay do
             "pool" => pool,
             "reserve" => ProactiveCheck.reserve_eligible?(item, now),
             "assessment" => Map.delete(item["assessment"], "continues"),
-            "continues" => get_in(item, ["assessment", "continues", "subject"]),
+            "continues" => get_in(item["assessment"], ["continues", "subject"]),
             "message" => message,
-            "linked" => view["linked"],
+            "linked" => matter["linked"],
             "research" => research,
             "due_ms" => due_ms(item)
           }
 
-        {:error, reason} ->
+        {_, [{matter, {:error, reason}} | _]} ->
           %{
             "outcome" => "error",
-            "url" => view["url"],
+            "url" => matter["url"],
             "error" => inspect(reason),
             "research" => research,
             "messages" => last_messages
@@ -564,157 +591,6 @@ defmodule CommaWeb.ProactiveReplay do
       end
 
     %{report: Map.reject(report, fn {_key, value} -> is_nil(value) end), bytes: total_bytes}
-  end
-
-  defp replay_investigate_loop(
-         kase,
-         view,
-         now,
-         judge,
-         matters,
-         env,
-         local,
-         effective_notebook,
-         identity,
-         input,
-         allow_investigate?,
-         round,
-         max_rounds,
-         seen_queries,
-         all_queries,
-         all_findings,
-         total_bytes
-       ) do
-    can_investigate? = allow_investigate? and round < max_rounds
-
-    round_input =
-      input
-      |> then(&if(all_findings == [], do: &1, else: Map.put(&1, "research", all_findings)))
-      |> then(fn map ->
-        if round > 1,
-          do:
-            map
-            |> Map.put("investigationRound", round)
-            |> Map.put("maxInvestigationRounds", max_rounds),
-          else: map
-      end)
-
-    messages =
-      RecommendationRenderer.attention_messages(
-        round_input,
-        kase["locale"] || "en",
-        kase["timezone"] || "UTC",
-        now,
-        allow_investigate: can_investigate?
-      )
-
-    bytes = total_bytes + Enum.reduce(messages, 0, &(&2 + byte_size(&1.content)))
-
-    with {:ok, text} <- judge.(messages),
-         {:ok, answer} <- decode(text),
-         {:ok, decided} <-
-           ProactiveCheck.decide(answer, view, now, matters,
-             allow_investigate: can_investigate?,
-             related_context: local,
-             research: all_findings,
-             notebook: effective_notebook,
-             member_identity: identity
-           ) do
-      case decided do
-        {:investigate, queries} ->
-          fresh_queries =
-            Enum.reject(queries, fn q ->
-              MapSet.member?(seen_queries, {q["source"], String.downcase(q["query"])})
-            end)
-
-          if fresh_queries == [] do
-            replay_investigate_loop(
-              kase,
-              view,
-              now,
-              judge,
-              matters,
-              env,
-              local,
-              effective_notebook,
-              identity,
-              input,
-              false,
-              max_rounds,
-              max_rounds,
-              seen_queries,
-              all_queries,
-              all_findings,
-              bytes
-            )
-          else
-            findings =
-              CommaWeb.ProactiveResearch.run(fresh_queries, env,
-                allow_web_read: CommaWeb.ProactiveEvidence.unfurl_allowed_item?(view)
-              )
-
-            next_seen =
-              Enum.reduce(fresh_queries, seen_queries, fn q, acc ->
-                MapSet.put(acc, {q["source"], String.downcase(q["query"])})
-              end)
-
-            merged_findings = CommaWeb.ProactiveResearch.merge_findings(all_findings, findings)
-
-            replay_investigate_loop(
-              kase,
-              view,
-              now,
-              judge,
-              matters,
-              env,
-              local,
-              effective_notebook,
-              identity,
-              input,
-              allow_investigate?,
-              round + 1,
-              max_rounds,
-              next_seen,
-              all_queries ++ fresh_queries,
-              merged_findings,
-              bytes
-            )
-          end
-
-        other ->
-          research_log =
-            cond do
-              all_queries != [] ->
-                %{
-                  "rounds" => round,
-                  "local" => local,
-                  "queries" => all_queries,
-                  "findings" => all_findings
-                }
-
-              local != [] ->
-                %{"local" => local}
-
-              true ->
-                nil
-            end
-
-          {{:ok, other}, bytes, research_log, messages}
-      end
-    else
-      {:error, reason} ->
-        research_log =
-          if all_queries != [],
-            do: %{
-              "rounds" => round,
-              "local" => local,
-              "queries" => all_queries,
-              "findings" => all_findings
-            },
-            else: nil
-
-        {{:error, reason}, bytes, research_log, messages}
-    end
   end
 
   defp due_ms(item) do

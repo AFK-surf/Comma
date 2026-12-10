@@ -812,7 +812,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     # complete. Inspect the full provider record, not asynchronous HTTP timing.
     calls =
       for _ <- 1..3 do
-        assert_receive {:provider_call, provider, method, args}
+        assert_received {:provider_call, provider, method, args}
         {provider, method, args}
       end
 

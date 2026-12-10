@@ -151,7 +151,7 @@ defmodule Comma.MemberSourceItemsTest do
     Repo.update_all(items(profile.id), set: [fingerprint: legacy_fp])
 
     # Re-collecting with expanded context rebases silently: changed == 0,
-    # baseline and attention remain intact, and fingerprints upgrade to `v2:` <= 64 chars.
+    # baseline and attention remain intact, and fingerprints upgrade to `v3:` <= 64 chars.
     expanded_base =
       Map.put(base, "context", %{
         "scope" => "record_excerpt",
@@ -176,18 +176,18 @@ defmodule Comma.MemberSourceItemsTest do
     rebased_base = Repo.get!(MemberSourceItem, base_row.id)
     rebased_quiet = Repo.get!(MemberSourceItem, quiet_row.id)
 
-    assert String.starts_with?(rebased_base.fingerprint, "v2:")
+    assert String.starts_with?(rebased_base.fingerprint, "v3:")
     assert byte_size(rebased_base.fingerprint) <= 64
     assert rebased_base.baseline == true
     assert rebased_base.changed_at == base_row.changed_at
     assert rebased_base.context["text"] == "body: expanded base"
 
-    assert String.starts_with?(rebased_quiet.fingerprint, "v2:")
+    assert String.starts_with?(rebased_quiet.fingerprint, "v3:")
     assert rebased_quiet.attention == %{"outcome" => "quiet"}
     assert rebased_quiet.changed_at == quiet_row.changed_at
     assert rebased_quiet.context["text"] == "body: expanded quiet"
 
-    # Once on `v2:`, a genuine edit triggers `changed: 1` as usual.
+    # Once on `v3:`, a genuine edit triggers `changed: 1` as usual.
     edited_quiet =
       Map.put(expanded_quiet, "context", %{
         "scope" => "record_excerpt",
@@ -1648,5 +1648,236 @@ defmodule Comma.MemberSourceItemsTest do
       })
 
     refute MemberSourceItems.unscreened_pending?(profile.id)
+  end
+
+  test "next_wakeup_at schedules upcoming non-solo meetings at start - 35m and preserves meeting envelope keys under bounding" do
+    {profile, _workspace} = profile_fixture!()
+    now = ~U[2026-12-10 08:00:00.000000Z]
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "ca-cal", "enabled" => true}])
+    |> Repo.update!()
+
+    meeting_start = DateTime.add(now, 90 * 60, :second)
+    solo_start = DateTime.add(now, 50 * 60, :second)
+    all_day_start = DateTime.add(now, 60 * 60, :second)
+    expected_wake = DateTime.add(meeting_start, -35 * 60, :second)
+
+    cal_item = fn key, start_dt, attendees, all_day? ->
+      %{
+        "item_key" => key,
+        "toolkit" => "googlecalendar",
+        "app" => "Google Calendar",
+        "url" => "https://calendar.google.com/event/" <> key,
+        "title" => "Event " <> key,
+        "excerpt" => "Agenda " <> key,
+        "relationship" => "your_upcoming_events",
+        "facts" => %{
+          "kind" => "event",
+          "trust" => "trusted",
+          "start" => DateTime.to_iso8601(start_dt),
+          "end" => DateTime.to_iso8601(DateTime.add(start_dt, 30 * 60, :second)),
+          "occurredAt" => DateTime.to_iso8601(start_dt),
+          "attendeeCount" => attendees,
+          "allDay" => all_day?,
+          "padding" => String.duplicate("x", 1_500)
+        }
+      }
+    end
+
+    {:ok, _} =
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca-cal" => %{
+              "toolkit" => "googlecalendar",
+              "app" => "Google Calendar",
+              "items" => [
+                cal_item.("solo", solo_start, 0, false),
+                cal_item.("allday", all_day_start, 3, true),
+                cal_item.("team", meeting_start, 1, false)
+              ]
+            }
+          }
+        },
+        ["ca-cal"],
+        now
+      )
+
+    # Bounding must keep attendeeCount and allDay even when facts exceed 1000B.
+    stored =
+      MemberSourceItems.current(profile.id)
+      |> Enum.flat_map(& &1.items)
+      |> Map.new(&{&1.item_key, &1})
+
+    assert stored["team"].facts["attendeeCount"] == 1
+    assert stored["team"].facts["allDay"] == false
+    assert stored["allday"].facts["allDay"] == true
+
+    # Only the non-solo (including 1:1 attendeeCount == 1), non-all-day meeting schedules a start - 35m prep wakeup.
+    wake = MemberSourceItems.next_wakeup_at(profile.id, DateTime.to_unix(now, :millisecond))
+    assert wake == DateTime.to_unix(expected_wake, :millisecond)
+  end
+
+  test "14-day due_at obligation survives 5-day expire, Gmail off-window drop, and 30 newer quiet items, and clears on close" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+
+    {profile, _workspace} = profile_fixture!()
+    day0 = SystemsClock.utc_now()
+    day11 = DateTime.add(day0, 11 * 86_400, :second)
+    day11_ms = DateTime.to_unix(day11, :millisecond)
+
+    {:ok, _} = collect(profile, "ca-mail", "gmail", [], %{"truncated" => false}, day0)
+
+    vanta_url = "https://mail.google.com/mail/u/0/#inbox/vanta-soc2"
+
+    vanta =
+      mail("vanta-soc2", "Complete Vanta SOC 2 training by Dec 24")
+      |> Map.put("url", vanta_url)
+
+    {:ok, %{new: 1}} =
+      collect(
+        profile,
+        "ca-mail",
+        "gmail",
+        [vanta],
+        %{"truncated" => false},
+        DateTime.add(day0, 60)
+      )
+
+    [row] = MemberSourceItems.pending(profile.id, 24)
+
+    :ok =
+      MemberSourceItems.settle([row], %{
+        "outcome" => "quiet",
+        "role" => "act",
+        "due_at" => day11_ms,
+        "at" => DateTime.to_unix(day0, :millisecond),
+        "assessment" => %{"link" => "assigned", "due" => "2026-12-24T10:00:00Z"}
+      })
+
+    # Flood 30 newer quiet non-obligation items and drop Vanta from non-truncated Gmail current_keys.
+    noise = for i <- 1..30, do: mail("noise-#{i}", "Newsletter #{i}")
+
+    {:ok, _} =
+      collect(
+        profile,
+        "ca-mail",
+        "gmail",
+        noise,
+        %{"truncated" => false},
+        DateTime.add(day0, 3_600)
+      )
+
+    for n <- MemberSourceItems.pending(profile.id, 40) do
+      :ok =
+        MemberSourceItems.settle([n], %{
+          "outcome" => "quiet",
+          "role" => "reference",
+          "at" => DateTime.to_unix(day0, :millisecond) + 3_600_000,
+          "assessment" => %{"link" => "subscribed"}
+        })
+    end
+
+    # active_obligations/2 must surface Vanta ahead of the 30 newer quiet items.
+    assert [%{item_key: "vanta-soc2"}] = MemberSourceItems.active_obligations(profile.id, 12)
+
+    # Day 6 sweep (past 5-day retention) must NOT delete the active due_at obligation.
+    SystemsClock.advance(6 * 86_400_000)
+    day6 = SystemsClock.utc_now()
+    _ = MemberSourceItems.expire(day6)
+    assert Repo.get(MemberSourceItem, row.id) != nil
+
+    # Day 10 (20h before due_at): next_wakeup_at schedules the off-window Gmail due_at.
+    day10_ms = day11_ms - 20 * 3_600_000
+    assert MemberSourceItems.next_wakeup_at(profile.id, day10_ms) == day11_ms
+
+    # Day 11 wakeup: Vanta enters pending/2 even though it left Gmail's 7-day window.
+    SystemsClock.advance(5 * 86_400_000)
+    assert "vanta-soc2" in Enum.map(MemberSourceItems.pending(profile.id, 24), & &1.item_key)
+
+    # Closing by URL clears due_at and stops future wakeups.
+    assert 1 == MemberSourceItems.clear_due_by_url(profile.id, vanta_url, SystemsClock.utc_now())
+    refute "vanta-soc2" in Enum.map(MemberSourceItems.pending(profile.id, 24), & &1.item_key)
+    assert MemberSourceItems.active_obligations(profile.id, 12) == []
+  end
+
+  test "Comma.OpenThreads.upsert_assigned/3 persists multi-day assigned obligations, respects tombstones, and resolves by URL" do
+    {profile, _workspace} = profile_fixture!()
+    now = ~U[2026-12-10 02:00:00.000000Z]
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "src-gmail", "enabled" => true}])
+    |> Repo.update!()
+
+    url = "https://mail.google.com/mail/u/0/#inbox/vanta-1224"
+
+    assert {:ok, :ok} =
+             Comma.OpenThreads.upsert_assigned(
+               profile.id,
+               %{
+                 source_id: "src-gmail",
+                 toolkit: "gmail",
+                 thread_key: "gmail:vanta-1224",
+                 summary: "Complete Vanta SOC 2 compliance tasks",
+                 quote: "Due Dec 24 before audit freeze",
+                 counterpart: "Vanta <noreply@vanta.com>",
+                 url: url,
+                 due_on: ~D[2026-12-24],
+                 evidence_at: now
+               },
+               now: now
+             )
+
+    assert [thread] = Comma.OpenThreads.list(profile.id, now)
+    assert thread.kind == "assigned"
+    assert thread.status == "open"
+    assert thread.due_on == ~D[2026-12-24]
+
+    # Survives beyond 45d evidence age when due_on is still upcoming.
+    day50 = DateTime.add(now, 50 * 86_400, :second)
+
+    assert {:ok, :ok} =
+             Comma.OpenThreads.upsert_assigned(
+               profile.id,
+               %{
+                 source_id: "src-gmail",
+                 toolkit: "gmail",
+                 thread_key: "gmail:vanta-1224",
+                 summary: "Complete Vanta SOC 2 compliance tasks",
+                 url: url,
+                 due_on: Date.add(DateTime.to_date(day50), 5),
+                 evidence_at: now
+               },
+               now: now
+             )
+
+    assert 0 == Comma.OpenThreads.expire_all(day50)
+    assert [_still_open] = Comma.OpenThreads.list(profile.id, day50)
+
+    # Resolving by URL with corrected?: true prevents subsequent re-upsert resurrection.
+    assert {:ok, 1} =
+             Comma.OpenThreads.resolve_by_url(profile.id, url, now: now, corrected?: true)
+
+    assert {:ok, :ok} =
+             Comma.OpenThreads.upsert_assigned(
+               profile.id,
+               %{
+                 source_id: "src-gmail",
+                 toolkit: "gmail",
+                 thread_key: "gmail:vanta-1224",
+                 summary: "Complete Vanta SOC 2 compliance tasks",
+                 url: url,
+                 due_on: ~D[2026-12-24],
+                 evidence_at: DateTime.add(now, 3_600)
+               },
+               now: DateTime.add(now, 3_600)
+             )
+
+    assert [closed] = Comma.OpenThreads.list(profile.id, now)
+    assert closed.status == "resolved"
+    assert closed.corrected_at != nil
   end
 end

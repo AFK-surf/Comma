@@ -36,14 +36,11 @@ defmodule SalixIM.GroupTriage.LarkSuite do
   @max_chat_pages 3
   @chat_id ~r/\Aoc_[A-Za-z0-9_-]{1,125}\z/
 
-  # Verified official Feishu / Lark standard emoji_type tokens.
-  @standard_emojis ~w(
-    THUMBSUP OK DONE SMILE JIAYI HEART LAUGH PARTY CLAP APPLAUSE THANKS FIRE THINKING MUSCLE
-  )
+  @standard_emojis SalixIM.Provider.LarkSuite.Emojis.standard()
   @sample_ttl_ms :timer.minutes(10)
   @max_sample_messages 3
   @max_observed_reactions 32
-  @guidance "Use reactions for lightweight acknowledgement. Prefer a fitting org custom emoji from custom_emojis when its name or observed use makes the meaning clear; never invent emoji_type values outside allowed_emojis."
+  @guidance "Use reactions for lightweight acknowledgement. Pick the emoji that fits this message's content and tone rather than reusing one default. Prefer a fitting org custom emoji from custom_emojis when its name or observed use makes the meaning clear; never invent emoji_type values outside allowed_emojis."
 
   @impl true
   def capabilities, do: %{thread_escalation: :task_thread}

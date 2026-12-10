@@ -3,7 +3,7 @@ import { normalizeServerMessages } from "@comma/core/chat";
 import type { SalixMessage } from "@comma/core/api-schemas";
 import { initializeCommaI18n } from "@comma/i18n";
 import { CommaI18nProvider } from "@comma/i18n/react";
-import { act, render, screen, within } from "@comma/test-utils/render";
+import { act, fireEvent, render, screen, within } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { installUiClock } from "@comma/ui/clock";
 import { createVirtualUiClock } from "@comma/ui/clock/virtual";
@@ -11,7 +11,6 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TaskViewModel } from "../../tasks/useWorkspaceTasks";
 import { HomeFirstPrinciples } from "../HomeFirstPrinciples";
-import { toggleHomeDeskCollapsed } from "../homeDeskCollapse";
 import type { HomeReviewItem } from "../homeReviewModels";
 import { HomeTaskReviewPreview } from "../HomeTaskReviewPreview";
 import { clearSnoozedReviewItems } from "../reviewSnooze";
@@ -112,10 +111,11 @@ function renderDeck(
   items: HomeReviewItem[],
   opts: {
     onOpenSource?: (item: HomeReviewItem) => void;
+    open?: boolean;
     surfaceActive?: boolean;
   } = {}
 ) {
-  return render(
+  const view = render(
     core.wrap(
       <CommaI18nProvider>
         <HomeFirstPrinciples
@@ -136,6 +136,10 @@ function renderDeck(
       </CommaI18nProvider>
     )
   );
+  if (opts.open ?? true) {
+    fireEvent.click(screen.getByTestId("fp-greeting-subtitle"));
+  }
+  return view;
 }
 
 describe("Home decision cards for Tasks waiting for review", () => {
@@ -320,7 +324,7 @@ describe("Home decision cards for Tasks waiting for review", () => {
     expect(core.asked).toEqual([]);
   });
 
-  it("opens a Task beside Home from a card's Details, the deck staying put", async () => {
+  it("opens a Task beside Home from a card's Details and closes the deck window", async () => {
     const user = userEvent.setup();
     const core = previewCore();
     const task = reviewTask("pricing", "Update the yearly plan on the pricing page");
@@ -329,31 +333,27 @@ describe("Home decision cards for Tasks waiting for review", () => {
     const card = screen.getByTestId("fp-card-task:pricing");
     await user.click(within(card).getByRole("button", { name: "Details" }));
     expect(onOpenSource).toHaveBeenCalledWith(expect.objectContaining({ task }));
-
-    // Nothing replaces the deck: its cards stay where they were.
-    expect(screen.getByTestId("fp-card-task:pricing")).toBeVisible();
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
   });
 
-  it("reads nothing while the deck is folded or Home is not shown, and past the first cards until asked", async () => {
+  it("reads nothing while the deck window is closed or Home is not shown, then only the card on top", async () => {
     const user = userEvent.setup();
     const core = previewCore();
     const tasks = Array.from({ length: 9 }, (_, i) =>
       reviewTask(`t${i + 1}`, `Review task ${i + 1}`)
     );
-    act(() => toggleHomeDeskCollapsed());
     const view = renderDeck(
       core,
-      tasks.map((task) => reviewItem(task))
+      tasks.map((task) => reviewItem(task)),
+      { open: false }
     );
     expect(core.asked).toEqual([]);
 
-    act(() => toggleHomeDeskCollapsed());
-    // The first eight cards read at once; the ninth waits for the reader.
-    expect(core.asked.map((topic) => topic.conversation)).toEqual(
-      tasks.slice(0, 8).map((task) => task.conversationId)
-    );
-    await user.click(screen.getByTestId("fp-task-result-load-t9"));
-    expect(core.asked.at(-1)).toMatchObject({ conversation: "cnv_t9" });
+    await user.click(screen.getByTestId("fp-greeting-subtitle"));
+    // One card shows at a time: it reads at once, the rest when turned to.
+    expect(core.asked.map((topic) => topic.conversation)).toEqual(["cnv_t1"]);
+    await user.click(screen.getByTestId("fp-deck-next"));
+    expect(core.asked.map((topic) => topic.conversation)).toEqual(["cnv_t1", "cnv_t2"]);
     view.unmount();
 
     const hidden = previewCore();

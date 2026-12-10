@@ -110,7 +110,7 @@ function Surface() {
           ...current,
           draft: "",
           awaitingReply: true,
-          awaitingSince: Date.now(),
+          awaitingSince: 1_750_000_000_000,
           messages: [
             ...current.messages,
             {
@@ -125,7 +125,7 @@ function Surface() {
               createdBy: undefined,
               error: undefined,
               status: "active",
-              createdAt: Date.now(),
+              createdAt: 1_750_000_000_000,
               delivery: "sending",
               source: "pending",
             },

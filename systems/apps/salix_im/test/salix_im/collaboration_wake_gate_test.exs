@@ -290,7 +290,7 @@ defmodule SalixIM.CollaborationWakeGateTest do
           owner
         )
 
-      assert is_nil(gate.pending_debounce)
+      assert %{busy_retry: 0, target_seq: 2} = gate.pending_debounce
       assert gate.dirty_while_busy_seq == 2
 
       gate =
@@ -298,6 +298,116 @@ defmodule SalixIM.CollaborationWakeGateTest do
 
       assert is_nil(gate.dirty_while_busy_seq)
       assert %{target_seq: 3} = gate.pending_debounce
+      refute Map.has_key?(gate.pending_debounce, :busy_retry)
+    end
+
+    test "retries a deferred batch with backoff until the Worker settles, keeping it addressed" do
+      conv = collab_conversation()
+      owner = Proc.self()
+
+      gate =
+        CollaborationWakeGate.new()
+        |> CollaborationWakeGate.observe_message(
+          conv,
+          user_msg(2, "usr_m", "comma 来个规划"),
+          true,
+          owner
+        )
+        |> CollaborationWakeGate.observe_message(
+          conv,
+          user_msg(3, "usr_m", "顺便看下数据"),
+          true,
+          owner
+        )
+
+      assert %{token: token, busy_retry: 0, target_seq: 3, addressed: true} =
+               gate.pending_debounce
+
+      # Still busy when the retry fires: re-armed with a longer delay, nothing evaluated.
+      assert {:skip, gate} =
+               CollaborationWakeGate.on_debounce_fire(gate, token, conv, true, owner)
+
+      assert %{token: token, busy_retry: 1, target_seq: 3, addressed: true} =
+               gate.pending_debounce
+
+      # The Worker ended its turn without a reply: the batch is evaluated, still addressed.
+      assert {:dispatch, _eval_token, 3, 0, gate} =
+               CollaborationWakeGate.on_debounce_fire(gate, token, conv, false, owner)
+
+      assert gate.eval_timestamps == []
+      assert is_nil(gate.dirty_while_busy_seq)
+      refute gate.dirty_addressed
+    end
+
+    test "keeps a waiting batch, still addressed, across several Worker messages of one turn" do
+      conv = collab_conversation()
+      owner = Proc.self()
+
+      busy =
+        CollaborationWakeGate.new()
+        |> CollaborationWakeGate.observe_message(
+          conv,
+          user_msg(2, "usr_m", "comma 加个预算表"),
+          true,
+          owner
+        )
+        |> CollaborationWakeGate.observe_message(conv, worker_msg(3, "进度 1/2"), true, owner)
+        |> CollaborationWakeGate.observe_message(conv, worker_msg(4, "进度 2/2"), true, owner)
+
+      assert %{token: token, target_seq: 4, addressed: true, busy_retry: _} =
+               busy.pending_debounce
+
+      assert busy.evaluated_watermark_seq == 0
+
+      assert {:dispatch, _eval_token, 4, 0, _gate} =
+               CollaborationWakeGate.on_debounce_fire(busy, token, conv, false, owner)
+
+      # The Worker idle: its two messages inside the debounce keep the batch too.
+      idle =
+        CollaborationWakeGate.new()
+        |> CollaborationWakeGate.observe_message(
+          conv,
+          user_msg(2, "usr_m", "comma 加个预算表"),
+          false,
+          owner
+        )
+        |> CollaborationWakeGate.observe_message(conv, worker_msg(3, "好的"), false, owner)
+        |> CollaborationWakeGate.observe_message(conv, worker_msg(4, "开始做"), false, owner)
+
+      assert %{target_seq: 4, addressed: true} = idle.pending_debounce
+      assert idle.evaluated_watermark_seq == 0
+    end
+
+    test "a fired batch leaves no deferred state behind when it is dropped" do
+      conv = collab_conversation()
+      owner = Proc.self()
+      now = SystemsClock.monotonic_time(:millisecond)
+
+      deferred =
+        CollaborationWakeGate.observe_message(
+          %CollaborationWakeGate{wake_timestamps: List.duplicate(now, 6)},
+          conv,
+          user_msg(2, "usr_m", "comma 来个规划"),
+          true,
+          owner
+        )
+
+      token = deferred.pending_debounce.token
+
+      # Over the wake limit once the Worker is idle: dropped, not carried into later chatter.
+      assert {:skip, limited} =
+               CollaborationWakeGate.on_debounce_fire(deferred, token, conv, false, owner)
+
+      assert {nil, false, nil} ==
+               {limited.dirty_while_busy_seq, limited.dirty_addressed, limited.pending_debounce}
+
+      closed = collab_conversation(%{"status" => "completed"})
+
+      assert {:skip, gate} =
+               CollaborationWakeGate.on_debounce_fire(deferred, token, closed, true, owner)
+
+      assert {nil, false, nil} ==
+               {gate.dirty_while_busy_seq, gate.dirty_addressed, gate.pending_debounce}
     end
 
     test "enforces per-conversation eval rate cap" do

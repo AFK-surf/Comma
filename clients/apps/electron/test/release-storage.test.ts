@@ -1,18 +1,31 @@
 import { createHash } from "node:crypto";
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
+import {
+  spawnSync,
+  type ChildProcess,
+  type SpawnSyncReturns,
+} from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  runReleaseStorageCommand,
+  type ReleaseStorageAwsAdapter,
+} from "../scripts/release-storage.mjs";
 
 const releaseStorageScript = resolve(
   import.meta.dirname,
@@ -82,14 +95,12 @@ function getReleaseAsset(fileName: string, content: string) {
   };
 }
 
-function runReleaseStorage(
+function buildCliArguments(
   harness: ReleaseHarness,
   command: "promote-production" | "publish-production-pending" | "publish-staging",
-  extraEnvironment: NodeJS.ProcessEnv = {},
   extraArguments: string[] = []
 ) {
   const cliArguments = [
-    releaseStorageScript,
     command,
     "--endpoint",
     "https://example.r2.cloudflarestorage.com",
@@ -103,6 +114,19 @@ function runReleaseStorage(
     cliArguments.push("--release-dir", harness.releaseDir);
   }
   cliArguments.push(...extraArguments);
+  return cliArguments;
+}
+
+function runReleaseStorage(
+  harness: ReleaseHarness,
+  command: "promote-production" | "publish-production-pending" | "publish-staging",
+  extraEnvironment: NodeJS.ProcessEnv = {},
+  extraArguments: string[] = []
+) {
+  const cliArguments = [
+    releaseStorageScript,
+    ...buildCliArguments(harness, command, extraArguments),
+  ];
 
   return spawnSync(process.execPath, cliArguments, {
     encoding: "utf8",
@@ -114,6 +138,207 @@ function runReleaseStorage(
       PATH: `${harness.fakeBin}${delimiter}${process.env.PATH}`,
     },
   });
+}
+
+function copyInto(from: string, to: string) {
+  mkdirSync(dirname(to), { recursive: true });
+  copyFileSync(from, to);
+}
+
+function createInProcessAws(
+  harness: ReleaseHarness,
+  extraEnvironment: NodeJS.ProcessEnv = {}
+): ReleaseStorageAwsAdapter {
+  const skipUploadKey = extraEnvironment.FAKE_AWS_SKIP_UPLOAD_KEY;
+
+  const parseRemote = (uri: string) => {
+    if (!uri.startsWith("s3://")) return null;
+    const rest = uri.slice("s3://".length);
+    const slash = rest.indexOf("/");
+    const bucket = slash === -1 ? rest : rest.slice(0, slash);
+    if (!bucket) return null;
+    const key = slash === -1 ? "" : rest.slice(slash + 1);
+    return { bucket, key, path: resolve(harness.remoteRoot, bucket, key) };
+  };
+
+  const execute = (rawArguments: readonly string[], wantBytes: boolean) => {
+    const args =
+      rawArguments[0] === "--endpoint-url" ? rawArguments.slice(2) : [...rawArguments];
+    appendFileSync(harness.logPath, `${JSON.stringify({ arguments: args })}\n`);
+
+    if (args[0] === "s3api" && args[1] === "head-object") {
+      const bucket = args[args.indexOf("--bucket") + 1]!;
+      const key = args[args.indexOf("--key") + 1]!;
+      const target = resolve(harness.remoteRoot, bucket, key);
+      if (!existsSync(target)) {
+        return { status: 1, stdout: "", stderr: `not found: ${key}` };
+      }
+      return {
+        status: 0,
+        stdout: JSON.stringify({ ContentLength: statSync(target).size }),
+        stderr: "",
+      };
+    }
+
+    if (args[0] === "s3api" && args[1] === "list-objects-v2") {
+      const bucket = args[args.indexOf("--bucket") + 1]!;
+      const prefix = args[args.indexOf("--prefix") + 1]!;
+      const bucketRoot = resolve(harness.remoteRoot, bucket);
+      const searchDir = dirname(resolve(bucketRoot, prefix));
+      const basePrefix = prefix.slice(prefix.lastIndexOf("/") + 1);
+      const dirPrefix = prefix.slice(0, prefix.lastIndexOf("/") + 1);
+      const contents: { Key: string; Size: number }[] = [];
+      if (existsSync(searchDir)) {
+        for (const entry of readdirSync(searchDir).toSorted()) {
+          if (!entry.startsWith(basePrefix)) continue;
+          const full = resolve(searchDir, entry);
+          const stat = statSync(full);
+          if (!stat.isFile()) continue;
+          contents.push({ Key: `${dirPrefix}${entry}`, Size: stat.size });
+        }
+      }
+      return {
+        status: 0,
+        stdout: JSON.stringify({ Contents: contents }),
+        stderr: "",
+      };
+    }
+
+    if (args[0] === "s3" && args[1] === "sync") {
+      const source = args[2]!;
+      const destination = parseRemote(args[3]!);
+      if (!destination) {
+        return { status: 1, stdout: "", stderr: `unsupported fake aws arguments` };
+      }
+      if (!existsSync(source)) {
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      const excluded = new Set<string>();
+      for (let i = 4; i < args.length; i += 1) {
+        if (args[i] === "--exclude" && args[i + 1]) {
+          excluded.add(args[i + 1]!);
+          i += 1;
+        }
+      }
+      for (const name of readdirSync(source)) {
+        const full = resolve(source, name);
+        if (!statSync(full).isFile()) continue;
+        if (excluded.has(name)) continue;
+        if (skipUploadKey === `${destination.key}/${name}`) continue;
+        copyInto(full, resolve(destination.path, name));
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    }
+
+    if (args[0] === "s3" && args[1] === "cp") {
+      const source = args[2]!;
+      const destination = args[3]!;
+      const remoteSource = parseRemote(source);
+      if (remoteSource) {
+        if (!existsSync(remoteSource.path)) {
+          return { status: 1, stdout: "", stderr: `not found: ${remoteSource.key}` };
+        }
+        if (destination === "-") {
+          return {
+            status: 0,
+            stdout: wantBytes
+              ? readFileSync(remoteSource.path)
+              : readFileSync(remoteSource.path, "utf8"),
+            stderr: "",
+          };
+        }
+        const remoteDestination = parseRemote(destination);
+        copyInto(
+          remoteSource.path,
+          remoteDestination ? remoteDestination.path : destination
+        );
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      const remoteDestination = parseRemote(destination);
+      if (remoteDestination) {
+        if (skipUploadKey !== remoteDestination.key) {
+          copyInto(source, remoteDestination.path);
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      }
+    }
+
+    return {
+      status: 1,
+      stdout: "",
+      stderr: `unsupported fake aws command: ${args.join(" ")}`,
+    };
+  };
+
+  return {
+    spawnSync: ((
+      _command: string,
+      rawArguments: readonly string[] = [],
+      options?: { stdio?: unknown }
+    ) => {
+      const result = execute(rawArguments, false);
+      const capture = options?.stdio === "pipe";
+      return {
+        pid: 0,
+        output: [null, capture ? result.stdout : null, capture ? result.stderr : null],
+        stdout: capture ? result.stdout : null,
+        stderr: capture ? result.stderr : null,
+        status: result.status,
+        signal: null,
+      } as SpawnSyncReturns<string>;
+    }) as NonNullable<ReleaseStorageAwsAdapter["spawnSync"]>,
+    spawn: ((_command: string, rawArguments: readonly string[] = []) => {
+      const result = execute(rawArguments, true);
+      const child = new EventEmitter() as ChildProcess;
+      const stdoutChunks =
+        typeof result.stdout === "string"
+          ? result.stdout.length > 0
+            ? [Buffer.from(result.stdout)]
+            : []
+          : [result.stdout];
+      const stderrChunks = result.stderr.length > 0 ? [Buffer.from(result.stderr)] : [];
+      const stdout = Readable.from(stdoutChunks);
+      const stderr = Readable.from(stderrChunks);
+      (child as unknown as { stdout: Readable; stderr: Readable }).stdout = stdout;
+      (child as unknown as { stdout: Readable; stderr: Readable }).stderr = stderr;
+      let stdoutEnded = false;
+      let stderrEnded = false;
+      const maybeClose = () => {
+        if (stdoutEnded && stderrEnded) {
+          child.emit("close", result.status, null);
+        }
+      };
+      stdout.once("end", () => {
+        stdoutEnded = true;
+        maybeClose();
+      });
+      stderr.once("end", () => {
+        stderrEnded = true;
+        maybeClose();
+      });
+      return child;
+    }) as NonNullable<ReleaseStorageAwsAdapter["spawn"]>,
+  };
+}
+
+async function runReleaseStorageInProcess(
+  harness: ReleaseHarness,
+  command: "promote-production" | "publish-production-pending" | "publish-staging",
+  extraEnvironment: NodeJS.ProcessEnv = {},
+  extraArguments: string[] = []
+) {
+  try {
+    await runReleaseStorageCommand(
+      buildCliArguments(harness, command, extraArguments),
+      { aws: createInProcessAws(harness, extraEnvironment) }
+    );
+    return { status: 0, stderr: "" };
+  } catch (error) {
+    return {
+      status: 1,
+      stderr: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 function readAwsOperations(harness: ReleaseHarness) {
@@ -249,7 +474,7 @@ describe("release storage publication", () => {
     expect(operations.flat()).not.toContain("--delete");
   });
 
-  it("keeps the remote feed's newest deltas, so a client several versions behind gets each step", () => {
+  it("keeps the remote feed's newest deltas, so a client several versions behind gets each step", async () => {
     const harness = createHarness("comma/electron/staging");
     const packageId = "surf.comma.desktop.staging";
     const asset = (build: number, type: "Delta" | "Full") =>
@@ -283,7 +508,7 @@ describe("release storage publication", () => {
 
     // Each listed package must be in the bucket before the feed changes.
     rmSync(getRemotePath(harness, asset(20, "Delta").FileName));
-    const missing = runReleaseStorage(harness, "publish-staging", {}, [
+    const missing = await runReleaseStorageInProcess(harness, "publish-staging", {}, [
       "--dmg",
       "none",
     ]);
@@ -298,7 +523,7 @@ describe("release storage publication", () => {
       resolve(harness.releaseDir, "releases.staging.json"),
       JSON.stringify({ Assets: packed })
     );
-    const published = runReleaseStorage(harness, "publish-staging", {}, [
+    const published = await runReleaseStorageInProcess(harness, "publish-staging", {}, [
       "--dmg",
       "none",
     ]);
@@ -319,7 +544,7 @@ describe("release storage publication", () => {
     expect(existsSync(getRemotePath(harness, asset(5, "Delta").FileName))).toBe(true);
   });
 
-  it("merges the active production feed into the pending one, which sign-off promotes", () => {
+  it("merges the active production feed into the pending one, which sign-off promotes", async () => {
     const harness = createHarness("comma/electron/prod");
     const packageId = "surf.comma.desktop";
     const asset = (version: string, type: "Delta" | "Full") =>
@@ -366,10 +591,12 @@ describe("release storage publication", () => {
       );
     }
 
-    const published = runReleaseStorage(harness, "publish-production-pending", {}, [
-      "--dmg",
-      "none",
-    ]);
+    const published = await runReleaseStorageInProcess(
+      harness,
+      "publish-production-pending",
+      {},
+      ["--dmg", "none"]
+    );
     expect(published.status, published.stderr).toBe(0);
     expect(readFileSync(getRemotePath(harness, "releases.prod.json"), "utf8")).toBe(
       activeFeed
@@ -379,10 +606,12 @@ describe("release storage publication", () => {
     ) as { Assets: ReturnType<typeof getFeedAsset>[] };
     expect(feedDeltaVersions(pending)).toEqual(["1.0.3", "1.0.1"]);
 
-    const promoted = runReleaseStorage(harness, "promote-production", {}, [
-      "--dmg",
-      "none",
-    ]);
+    const promoted = await runReleaseStorageInProcess(
+      harness,
+      "promote-production",
+      {},
+      ["--dmg", "none"]
+    );
     expect(promoted.status, promoted.stderr).toBe(0);
     expect(
       JSON.parse(readFileSync(getRemotePath(harness, "releases.prod.json"), "utf8"))
@@ -444,7 +673,7 @@ describe("release storage publication", () => {
     expect(finalOperation?.[3]).toContain("releases.prod.json");
   });
 
-  it("promotes a Windows production feed, which has an installer and no DMG", () => {
+  it("promotes a Windows production feed, which has an installer and no DMG", async () => {
     const harness = createHarness("comma/electron/prod/win32");
     const packageName = "Comma-1.2.3-full.nupkg";
     const packageContent = "windows full package";
@@ -457,18 +686,22 @@ describe("release storage publication", () => {
     writeRemote(harness, "setup.prod.pending.txt", `${installer}\n`);
 
     // The installer the pointer names must be there before anything is promoted.
-    const missing = runReleaseStorage(harness, "promote-production", {}, [
-      "--dmg",
-      "none",
-    ]);
+    const missing = await runReleaseStorageInProcess(
+      harness,
+      "promote-production",
+      {},
+      ["--dmg", "none"]
+    );
     expect(missing.status).not.toBe(0);
     expect(existsSync(getRemotePath(harness, "releases.prod.json"))).toBe(false);
 
     writeRemote(harness, installer, "windows installer");
-    const promoted = runReleaseStorage(harness, "promote-production", {}, [
-      "--dmg",
-      "none",
-    ]);
+    const promoted = await runReleaseStorageInProcess(
+      harness,
+      "promote-production",
+      {},
+      ["--dmg", "none"]
+    );
     expect(promoted.status, promoted.stderr).toBe(0);
     expect(readFileSync(getRemotePath(harness, "releases.prod.json"), "utf8")).toBe(
       pendingFeed

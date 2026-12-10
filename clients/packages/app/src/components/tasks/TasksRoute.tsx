@@ -1,11 +1,6 @@
 import { countTaskLoopRules, taskLoopRuleKey } from "@comma/core/task-loop-filter";
 import { openTaskTarget } from "./openTaskTarget";
-import { NewStationTaskDialog } from "./station/NewStationTaskDialog";
-import {
-  useNewTaskDialog,
-  useRegisterInlineNewTask,
-} from "./station/NewTaskDialogContext";
-import { TaskInboxDetailPane } from "./TaskInboxDetailPane";
+import { useNewTaskDialog } from "./station/NewTaskDialogContext";
 import { useTaskFeed } from "./useTaskFeed";
 import { useTaskLoopRuleFilter } from "./useTaskLoopRuleFilter";
 import {
@@ -72,7 +67,6 @@ import { isStaleChatSessionError, useChatRegistry } from "../chat/ChatProvider";
 import { useActiveWorkspaceId } from "../activeWorkspace";
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
-import { useFloatingLayoutEnabled } from "../home/floatingLayoutPreference";
 import { useCommaUiThemeName } from "../commaUiTheme";
 import { LabelDot } from "./labelColor";
 import { RequestPeople, requestPersonKey, requestPersonOptions } from "./requestPeople";
@@ -153,8 +147,6 @@ function narrowingOnly(
   return options.every((option) => selected.has(option.id)) ? undefined : selected;
 }
 
-const NOOP = () => undefined;
-
 export function TasksRoute() {
   const isDark = useCommaUiThemeName() === "Dark mode";
   const auth = useCommaAuth();
@@ -192,23 +184,12 @@ export function TasksRoute() {
     request: requestParam,
     view: viewParam,
   } = useSearch({ strict: false });
-  const floatingLayoutEnabled = useFloatingLayoutEnabled();
-  const defaultView: TaskView = floatingLayoutEnabled ? "inbox" : "board";
   const [activeView, setActiveView] = useState<TaskView>(
-    () => viewParam ?? readStoredTaskView() ?? defaultView
+    () => viewParam ?? readStoredTaskView() ?? "board"
   );
-  const previousDefaultViewRef = useRef(defaultView);
   useEffect(() => {
-    if (viewParam) {
-      setActiveView(viewParam);
-    } else if (
-      previousDefaultViewRef.current !== defaultView &&
-      !readStoredTaskView()
-    ) {
-      setActiveView(defaultView);
-    }
-    previousDefaultViewRef.current = defaultView;
-  }, [defaultView, viewParam]);
+    if (viewParam) setActiveView(viewParam);
+  }, [viewParam]);
   const changeView = useCallback(
     (view: TaskView) => {
       setActiveView(view);
@@ -287,8 +268,11 @@ export function TasksRoute() {
   const now = useMemo(() => uiClock.now(), [tasks]);
   const loopRules = useMemo(() => countTaskLoopRules(tasks), [tasks]);
   const openTasksFilter = useOpenTasksFilter();
-  const { catalog, catalogById, metaById, renderTaskBadges, renderTaskPeople } =
-    useTaskBadges(activeGroupId, tasks, openTasksFilter);
+  const { catalog, catalogById, metaById, renderTaskBadges } = useTaskBadges(
+    activeGroupId,
+    tasks,
+    openTasksFilter
+  );
   const hasLabels = catalogById.size > 0;
 
   // A deleted label leaves its id on the Tasks it was applied to; only ids
@@ -636,52 +620,12 @@ export function TasksRoute() {
     tasks,
   ]);
 
-  const [inboxSelection, setInboxSelection] = useState<
-    | {
-        conversationId: string;
-        groupId: string;
-        id?: string | undefined;
-        pendingCreated?: boolean | undefined;
-        workspaceId: string;
-      }
-    | undefined
-  >(undefined);
-
   // A Task runs in Comma's cloud or a cloud sandbox from any app; only the desktop app also reaches the machines,
   // which the dialog offers when they are online.
   const newTask = useNewTaskDialog();
   const shownWorkspace = result?.activeWorkspaceId;
 
-  useEffect(() => {
-    setInboxSelection(undefined);
-  }, [shownWorkspace]);
-
-  useEffect(() => {
-    if (!inboxSelection) return;
-    const matched = tasks.find(
-      (task) =>
-        (inboxSelection.id !== undefined && task.id === inboxSelection.id) ||
-        task.conversationId === inboxSelection.conversationId
-    );
-    if (matched) {
-      if (inboxSelection.pendingCreated || inboxSelection.id !== matched.id) {
-        setInboxSelection({
-          conversationId: matched.conversationId,
-          groupId: matched.groupId,
-          id: matched.id,
-          workspaceId: matched.workspaceId,
-        });
-      }
-      return;
-    }
-    if (!inboxSelection.pendingCreated && !loading) {
-      setInboxSelection(undefined);
-    }
-  }, [inboxSelection, loading, tasks]);
-
-  useOptionalRegisterChatSidebarHost(
-    activeView === "inbox" && inboxSelection ? undefined : tasksSidebarHost
-  );
+  useOptionalRegisterChatSidebarHost(tasksSidebarHost);
   const taskFeed = useTaskFeed({
     attentionOnly: feedAttentionOnly,
     enabled: activeView === "feed",
@@ -1034,116 +978,6 @@ export function TasksRoute() {
     [activeWorkspaceId, locale, messages, navigate, registry, routerFloating]
   );
 
-  const handleInboxSelectTask = useCallback((task: TaskWorkspaceTask | undefined) => {
-    if (!task) {
-      setInboxSelection(undefined);
-      return;
-    }
-    setInboxSelection({
-      conversationId: task.conversationId,
-      groupId: task.groupId,
-      id: task.id,
-      workspaceId: task.workspaceId,
-    });
-  }, []);
-
-  const handleInlineTaskCreated = useCallback(
-    (task: { conversationId: string; groupId: string }) => {
-      if (!shownWorkspace) return;
-      setInboxSelection({
-        conversationId: task.conversationId,
-        groupId: task.groupId,
-        pendingCreated: true,
-        workspaceId: shownWorkspace,
-      });
-    },
-    [shownWorkspace]
-  );
-
-  const renderInboxDetail = useCallback(
-    (
-      task: TaskWorkspaceTask,
-      context: {
-        onSelectTask: (next: TaskWorkspaceTask | undefined) => void;
-        orderedTasks: readonly TaskWorkspaceTask[];
-      }
-    ) => (
-      <TaskInboxDetailPane
-        conversationId={task.conversationId}
-        groupId={task.groupId}
-        key={task.conversationId}
-        onSelectTask={(next) => context.onSelectTask(next)}
-        orderedTasks={context.orderedTasks}
-        workspaceId={task.workspaceId}
-      />
-    ),
-    []
-  );
-
-  const renderInboxEmpty = useMemo(
-    () =>
-      shownWorkspace
-        ? () => (
-            <div className="grid min-h-full w-full max-w-[600px] grid-rows-[1fr_auto_1fr] items-center justify-items-center gap-y-xl">
-              <header
-                className="comma-inbox-empty-header flex max-w-[600px] flex-col items-center gap-xs self-end text-center"
-                data-testid="tasks-inbox-empty-header"
-              >
-                <h2 className="m-0 text-lg font-semibold text-primary">
-                  {messages.tasks_inbox_new_task_title()}
-                </h2>
-                <p className="m-0 text-sm font-regular text-balance text-tertiary">
-                  {messages.tasks_inbox_new_task_subtitle()}
-                </p>
-              </header>
-              <NewStationTaskDialog
-                inline
-                key={shownWorkspace}
-                onClose={NOOP}
-                onCreated={handleInlineTaskCreated}
-                workspace={shownWorkspace}
-              />
-            </div>
-          )
-        : undefined,
-    [handleInlineTaskCreated, messages, shownWorkspace]
-  );
-
-  const inboxDetailOverride = useMemo(() => {
-    if (
-      activeView !== "inbox" ||
-      !inboxSelection?.pendingCreated ||
-      workspaceTasks.some(
-        (task) =>
-          task.id === inboxSelection.id ||
-          task.conversationId === inboxSelection.conversationId
-      )
-    ) {
-      return undefined;
-    }
-    return (
-      <TaskInboxDetailPane
-        conversationId={inboxSelection.conversationId}
-        groupId={inboxSelection.groupId}
-        key={inboxSelection.conversationId}
-        workspaceId={inboxSelection.workspaceId}
-      />
-    );
-  }, [activeView, inboxSelection, workspaceTasks]);
-
-  const [inlineNewTaskFocusRequest, setInlineNewTaskFocusRequest] = useState(0);
-  const closeFloatingRouterForInlineNewTask = useCallback(() => {
-    if (routerFloating?.enabled) routerFloating.close();
-  }, [routerFloating]);
-  const showInlineNewTask = useCallback(() => {
-    setInboxSelection(undefined);
-    closeFloatingRouterForInlineNewTask();
-    setInlineNewTaskFocusRequest((count) => count + 1);
-  }, [closeFloatingRouterForInlineNewTask]);
-  useRegisterInlineNewTask(
-    activeView === "inbox" && shownWorkspace ? showInlineNewTask : undefined
-  );
-
   // Running cards show their Workers' latest steps.
   return (
     <TaskSequenceSourceProvider>
@@ -1151,9 +985,6 @@ export function TasksRoute() {
         <TaskWorkspace
           key={statusParam ?? "all"}
           feed={feedProps}
-          inboxDetailOverride={inboxDetailOverride}
-          inboxNewTaskFocusRequest={inlineNewTaskFocusRequest}
-          inboxSelectedTaskId={inboxSelection?.id ?? inboxSelection?.conversationId}
           initialStatus={statusParam as TaskStatusBucket | undefined}
           initialView={activeView}
           capabilityState="ready"
@@ -1168,8 +999,6 @@ export function TasksRoute() {
           loading={loading}
           onAskComma={askComma}
           onChatWithComma={openCommaHome}
-          onInboxSelectTask={handleInboxSelectTask}
-          onShowInlineNewTask={closeFloatingRouterForInlineNewTask}
           onLoadMore={loadMore}
           onOpenTask={openTask}
           onPrepareView={prepareTaskView}
@@ -1183,19 +1012,12 @@ export function TasksRoute() {
                           void taskFeed.refresh();
                         },
                       })
-                    : activeView === "inbox"
-                      ? newTask.open(shownWorkspace, {
-                          onCreated: handleInlineTaskCreated,
-                        })
-                      : newTask.open(shownWorkspace),
+                    : newTask.open(shownWorkspace),
               }
             : {})}
           onVisibleTasksChange={prepareVisibleTasks}
           onRetry={result?.source === "error" ? retryTasks : undefined}
           onTaskOrderChange={setBucketOrder}
-          renderInboxDetail={renderInboxDetail}
-          renderInboxEmpty={renderInboxEmpty}
-          renderInboxRowBadges={renderTaskPeople}
           renderTaskBadges={renderTaskBadges}
           taskOrder={orders}
           tasks={workspaceTasks}

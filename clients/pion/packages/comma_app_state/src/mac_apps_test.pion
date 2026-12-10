@@ -40,7 +40,7 @@ fn ma_said(m : AppModel) -> Array[(String, Array[(String, String)])] {
 }
 
 fn ma_row(installed : Bool) -> Option[(Plugin, String)] {
-  Some((Plugin::{ id: mac_apps_plugin_id, name: "Mac apps", summary: "", description: "", icon: "", kind: PluginKind::Account, category: "", status: if installed { PluginStatus::Connected } else { PluginStatus::Available }, tools: [], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" }, "idle"))
+  Some((Plugin::{ id: mac_apps_plugin_id, name: "Mac apps", summary: "", description: "", icon: "", kind: PluginKind::Account, category: "", status: if installed { PluginStatus::Connected } else { PluginStatus::Available }, installed, tools: [], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" }, "idle"))
 }
 
 test "mac apps: shown only where the host says a snapshot that is not unavailable, and the catalog has the row" {

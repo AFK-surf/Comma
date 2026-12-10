@@ -4,7 +4,7 @@ version = "0.1.0"
 
 [dependencies]
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.2", subdir = "packages/url" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.3", subdir = "packages/url" }
 markdown = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "markdown-v0.3.0", subdir = "packages/markdown" }
 tar = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tar-v0.1.0", subdir = "packages/tar" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.0", subdir = "packages/base64" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.2", subdir = "packages/base64" }

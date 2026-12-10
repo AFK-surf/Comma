@@ -23,8 +23,7 @@ test "Chat Sidebar reversed 50 ms on its way: Home's headline steps once with ea
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   for w in [1024.0, 1440.0] {
-    let m = comma_app_state::AppModel::new(w=w)
-    router_in_home(m)
+    let m = comma_app_state::AppModel::new(w=w, tasks=[])
     let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=900.0, theme=comma_ui::ui_theme, platform=0)
     t.run_shown(1600.0)
     let rest = sr_headline(t)

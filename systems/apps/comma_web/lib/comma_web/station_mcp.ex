@@ -134,7 +134,10 @@ defmodule CommaWeb.StationMcp do
                         "task_request.targets",
                         "task_request.send",
                         "task_request.list",
-                        "task_request.update"
+                        "task_request.update",
+                        "collaboration.list",
+                        "collaboration.accept",
+                        "collaboration.decline"
                       ])
 
   @doc """
@@ -255,7 +258,12 @@ defmodule CommaWeb.StationMcp do
              raw_body
            ),
          {:ok, station} <- Stations.active_station(station_id),
-         {:ok, mcp_ctx} <- CmftControl.station_mcp_context(station.id),
+         station_enrolled_at_us =
+           if(match?(%DateTime{}, Map.get(station, :enrolled_at)),
+             do: DateTime.to_unix(station.enrolled_at, :microsecond),
+             else: nil
+           ),
+         {:ok, mcp_ctx} <- CmftControl.station_mcp_context(station.id, station_enrolled_at_us),
          true <-
            (station.group_id == mcp_ctx.group_id and station.tenant_id == mcp_ctx.tenant_id) ||
              {:error, :station_group_mismatch} do

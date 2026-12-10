@@ -278,7 +278,7 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
     assert outcome.result["communication"]["status"] == "recorded"
     assert outcome.result["communication"]["reason"] == "worker_pending"
     assert [%{"status" => "created"}] = outcome.result["metadata"]["delegations"]
-    refute_receive {:slack_reply_posted, _}
+    refute_received {:slack_reply_posted, _}
 
     # Freeze reads channel context once; per-thread task admission checks the
     # target thread twice around preparation without competing for channel budget.
@@ -346,7 +346,7 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
       assert run["status"] == "failed"
       assert run["decision"]["reason"] == "identity_projection_privacy_rejected"
       assert run["evaluator"] == %{}
-      refute_receive {:stub_provider_called, _tools}, 100
+      refute_received {:stub_provider_called, _tools}
     end
   end
 
@@ -741,7 +741,7 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
                    end
                  )
 
-        assert_receive {:accepted_recheck, event_id}
+        assert_received {:accepted_recheck, event_id}
         event_id
       end
 
@@ -972,7 +972,7 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
                end
              end)
 
-    refute_receive {:slack_reply_posted, _}
+    refute_received {:slack_reply_posted, _}
     context["entries"]
   end
 

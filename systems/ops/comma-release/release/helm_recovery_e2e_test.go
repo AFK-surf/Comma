@@ -41,7 +41,7 @@ func TestHelmRecoveryE2E(t *testing.T) {
 
 	t.Run("missing Helm release fails before coordinator mutation", func(t *testing.T) {
 		store := KubectlStore{Runner: kubectl, Namespace: namespace}
-		engine := Engine{Store: store, Platform: platform, Now: time.Now}
+		engine := Engine{Store: store, Platform: platform, Now: e2eNow}
 		bundle := preflightBundle(t, "1.0")
 		if _, err := engine.Prepare(ctx, "e2e", "no-helm", "example.invalid/comma@sha256:"+strings.Repeat("a", 64), bundle); err == nil || !strings.Contains(err.Error(), "no deployed releases") {
 			t.Fatalf("Prepare without Helm release did not fail closed: %v", err)
@@ -80,10 +80,10 @@ func TestHelmRecoveryE2E(t *testing.T) {
 	maintenanceRevision := upgrade(t, true)
 
 	t.Run("pre-cutover recovery rolls back the serving revision and waits for readiness", func(t *testing.T) {
-		state := NewState("e2e", "pre-cutover", "image", servingRevision, time.Now())
+		state := NewState("e2e", "pre-cutover", "image", servingRevision, e2eNow())
 		state.Phase = PhaseApplying
 		store := &memoryStore{exists: true, record: Record{State: state, Version: "1"}}
-		engine := Engine{Store: store, Platform: platform, Now: time.Now}
+		engine := Engine{Store: store, Platform: platform, Now: e2eNow}
 
 		recovered, err := engine.Recover(ctx, state.ReleaseID)
 		if err != nil {
@@ -100,12 +100,12 @@ func TestHelmRecoveryE2E(t *testing.T) {
 	_ = upgrade(t, false)
 
 	t.Run("post-cutover recovery restores maintenance and keeps writers absent", func(t *testing.T) {
-		state := NewState("e2e", "post-cutover", "image", servingRevision, time.Now())
+		state := NewState("e2e", "post-cutover", "image", servingRevision, e2eNow())
 		state.Phase = PhaseApplying
 		state.CutoverMayHaveStarted = true
 		state.Helm.MaintenanceRevision = maintenanceRevision
 		store := &memoryStore{exists: true, record: Record{State: state, Version: "1"}}
-		engine := Engine{Store: store, Platform: platform, Now: time.Now}
+		engine := Engine{Store: store, Platform: platform, Now: e2eNow}
 
 		recovered, err := engine.Recover(ctx, state.ReleaseID)
 		if err != nil {
@@ -120,7 +120,7 @@ func TestHelmRecoveryE2E(t *testing.T) {
 
 	t.Run("existing active and terminal state cannot bypass a missing Helm release", func(t *testing.T) {
 		bundle := preflightBundle(t, "1.0")
-		state := NewState("e2e", "existing-state", "example.invalid/comma@sha256:"+strings.Repeat("a", 64), servingRevision, time.Now())
+		state := NewState("e2e", "existing-state", "example.invalid/comma@sha256:"+strings.Repeat("a", 64), servingRevision, e2eNow())
 		state.BundleName = BundleName(bundle)
 		store := KubectlStore{Runner: kubectl, Namespace: namespace}
 		record, err := store.Create(ctx, state)
@@ -130,7 +130,7 @@ func TestHelmRecoveryE2E(t *testing.T) {
 		if _, err = helm.Runner.Run(ctx, nil, "uninstall", helm.Release, "--namespace", namespace); err != nil {
 			t.Fatal(err)
 		}
-		engine := Engine{Store: store, Platform: platform, Now: time.Now}
+		engine := Engine{Store: store, Platform: platform, Now: e2eNow}
 
 		for _, phase := range []Phase{PhasePrepared, PhaseSucceeded} {
 			if phase == PhaseSucceeded {
@@ -250,7 +250,7 @@ func TestHelmRepairE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := KubectlStore{Runner: kubectl, Namespace: namespace}
-	old := NewState("e2e", "broken-old", "registry.k8s.io/pause:3.10", revision.Revision, time.Now())
+	old := NewState("e2e", "broken-old", "registry.k8s.io/pause:3.10", revision.Revision, e2eNow())
 	old.Phase = PhaseApplying
 	old.RequiredMode = ModeOnline
 	old.ManifestDigest = "sha256:" + strings.Repeat("c", 64)
@@ -262,7 +262,7 @@ func TestHelmRepairE2E(t *testing.T) {
 	plan.PendingIDs = nil
 	plan.PendingSteps = nil
 	platform := &helmRepairFixture{KubectlPlatform: KubectlPlatform{Kubectl: kubectl, Helm: helm, Spec: EnvironmentSpec{Environment: "e2e", Namespace: namespace}, HelmValues: []byte(`{"maintenance":{"enabled":false},"replicas":2,"rollout":{"partition":0}}`)}, plan: plan}
-	engine := Engine{Store: store, Platform: platform, Now: time.Now}
+	engine := Engine{Store: store, Platform: platform, Now: e2eNow}
 	if _, err = engine.Recover(ctx, old.ReleaseID); err == nil {
 		t.Fatal("broken snapshot unexpectedly recovered")
 	}

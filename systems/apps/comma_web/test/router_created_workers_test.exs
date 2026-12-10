@@ -12,7 +12,7 @@ defmodule CommaWeb.RouterCreatedWorkersTest do
   alias SalixAgent.{AccountPool, AgentManagement}
 
   @admin_token "test-token"
-  @effortful "gpt-5.5"
+  @effortful "gpt-6.1-sol"
 
   defmodule UploadStation do
     def request(_run, "task.put", params, _opts) do

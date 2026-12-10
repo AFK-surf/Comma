@@ -374,7 +374,7 @@ export function useTeamSettingsPermissionsTab(
     current.allowed.map(choiceModel).filter((id): id is string => id !== undefined)
   );
   const addable: ModelPickerModel[] = (catalog ?? [])
-    .filter((model) => !listedModels.has(model.id))
+    .filter((model) => model.listed !== false && !listedModels.has(model.id))
     .map((model) => pickerModel(catalogChoice(model), byId, m));
   const pickerLabels = {
     models: m.settings_providers_picker_models(),
@@ -501,9 +501,11 @@ export function useTeamSettingsPermissionsTab(
     ],
   };
 
-  // A default may be any allowed choice; with every model allowed, any catalog model.
+  // A default may be any allowed choice; with every model allowed, any listed catalog model.
   const defaultOptions: TeamAdminModelOption[] = current.all
-    ? (catalog ?? []).map((model) => catalogChoice(model))
+    ? (catalog ?? [])
+        .filter((model) => model.listed !== false)
+        .map((model) => catalogChoice(model))
     : current.allowed;
   const defaultRow = (
     id: "router" | "task",

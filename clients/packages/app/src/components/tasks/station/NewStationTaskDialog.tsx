@@ -122,6 +122,8 @@ type Run = { profile: StationProfile; model: string | null };
 const SALIX = "salix";
 /** Menu row prefix for a connected computer without a ready Station: opens Devices settings to install/update it. */
 const INSTALL_STATION_PREFIX = "install-station:";
+/** A Team Workspace's cloud Task on a connected computer that has no station: its Connector device id follows. */
+const WORK_DEVICE_PREFIX = "work-device:";
 
 /**
  * A cloud sandbox of the Task's own, among the machines: a coding session, with a GitHub repository checked out
@@ -941,7 +943,6 @@ export function dismissTaskToasts() {
 }
 
 export function NewStationTaskDialog({
-  inline = false,
   initialText,
   onAccepted,
   onClose,
@@ -953,8 +954,6 @@ export function NewStationTaskDialog({
 }: {
   /** With a request: where its Task goes once made, instead of opening it among the Tasks. */
   onAccepted?: ((task: { id: string; group_id: string }) => void) | undefined;
-  /** Renders as an inline compose card (e.g. centered in the Tasks Inbox view) instead of a modal dialog. */
-  inline?: boolean | undefined;
   /** The words the window opens with: those of a Task that failed, for the person to change. */
   initialText?: string | undefined;
   onClose: () => void;
@@ -979,10 +978,12 @@ export function NewStationTaskDialog({
   const messages = useCommaMessages();
   const call = useCall();
   const navigate = useNavigate();
-  // A Team Workspace runs only in its cloud: no computer or station of the person's is a place for its Tasks, and
-  // they are not read for it. Undefined while the workspace's kind is not known: nothing is chosen until it is.
+  // Undefined while the workspace's kind is not known: nothing is chosen until workspace capabilities resolve.
   const { openSettings } = useCommaSettingsOverlay();
   const localComputers = useWorkspaceCapabilityInScope("localComputers", {
+    workspaceId: workspace,
+  });
+  const personalLlmAccounts = useWorkspaceCapabilityInScope("personalLlmAccounts", {
     workspaceId: workspace,
   });
   const localMachines = localComputers === true;
@@ -1032,6 +1033,15 @@ export function NewStationTaskDialog({
     devicesTopic.value?.devices,
   ]);
   const stationIds = useMemo(() => new Set(stations.map((s) => s.id)), [stations]);
+  // The Connector device of each station of the person's computers, as its own computers and the devices name it.
+  const deviceOfStation = useMemo(() => {
+    const devices = new Map<string, string>();
+    for (const d of devicesTopic.value?.devices ?? [])
+      if (d.station_id) devices.set(d.station_id, d.device_id);
+    for (const c of stationsTopic.value?.ownComputers ?? [])
+      if (c.deviceId) devices.set(c.id, c.deviceId);
+    return devices;
+  }, [devicesTopic.value?.devices, stationsTopic.value?.ownComputers]);
   const connectorOnlyDevices = useMemo(
     () =>
       (devicesTopic.value?.devices ?? []).filter(
@@ -1055,13 +1065,11 @@ export function NewStationTaskDialog({
   const [profilesFailed, setProfilesFailed] = useState<string>();
   const [run, setRun] = useState<string>();
   const [text, setText] = useState(request?.content ?? initialText ?? "");
-  // The message is where the person starts in the modal dialog. When mounted
-  // inline on the Tasks Split view, do not steal focus away from navigation
-  // and shell shortcuts (such as ⌘B).
+  // The message is where the person starts.
   const messageRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
-    if (!inline) messageRef.current?.focus();
-  }, [inline]);
+    messageRef.current?.focus();
+  }, []);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const [key, setKey] = useState(newKey);
@@ -1168,8 +1176,27 @@ export function NewStationTaskDialog({
     localComputers === false ||
     (stationsTopic.value !== undefined && !stationsTopic.value.loading) ||
     !!stationsTopic.error;
-  const firstReached = reached[0]?.id ?? SALIX;
-  const inCloud = chosen === SALIX;
+  // Team Workspaces (no personal LLM CLI accounts) default to the org-managed
+  // Cloud computer (`SALIX`) so a fresh task is immediately submittable even
+  // when a member's online computer has no local CLI profiles configured.
+  const firstReached =
+    personalLlmAccounts === false ? SALIX : (reached[0]?.id ?? SALIX);
+  // A Team Workspace has no personal CLI accounts: a Task on a member's computer runs in its cloud, on the org's
+  // model and credits, and its Worker works on that computer (`chat.startTask` `computer`).
+  // A Task request carries no computer when it is accepted, so its window offers none.
+  const teamComputers = personalLlmAccounts === false && !request;
+  const onComputer =
+    teamComputers &&
+    chosen !== undefined &&
+    chosen !== SALIX &&
+    chosen !== SANDBOX &&
+    stillfailMachineOf(chosen) === undefined;
+  const computerDevice = !onComputer
+    ? undefined
+    : chosen!.startsWith(WORK_DEVICE_PREFIX)
+      ? chosen!.slice(WORK_DEVICE_PREFIX.length)
+      : deviceOfStation.get(chosen!);
+  const inCloud = chosen === SALIX || onComputer;
   const inSandbox = chosen === SANDBOX;
   const stillfailTopic = useTopic(
     asking || together || request || !localMachines
@@ -1453,12 +1480,12 @@ export function NewStationTaskDialog({
       setCloudEffort(effort);
       if (!request)
         updateNewTaskChoice(workspace, {
-          machine: SALIX,
+          machine: chosen ?? SALIX,
           cloudModel: baseId,
           cloudEffort: effort ?? null,
         });
     },
-    [request, workspace]
+    [chosen, request, workspace]
   );
 
   const selectSandboxRun = useCallback(
@@ -1581,7 +1608,7 @@ export function NewStationTaskDialog({
       description: messages.station_task_code_hint(),
       leading: <CodeIcon className="size-4" />,
     },
-    ...stations.map((s) => {
+    ...(personalLlmAccounts === false && request ? [] : stations).map((s) => {
       // Two computers of one name: each adds a short form of its id, so the person can tell them apart.
       // The person's own computers stand under one heading, after Comma's own places.
       const twin =
@@ -1602,32 +1629,45 @@ export function NewStationTaskDialog({
         ...(subtitle ? { subtitle } : {}),
       };
     }),
-    ...connectorOnlyDevices.map((d): PropertyChipItem => {
-      const twin =
-        connectorOnlyDevices.filter(
-          (other) => (other.name || other.device_id) === (d.name || d.device_id)
-        ).length > 1 ||
-        stations.some((s) => (s.name || s.id) === (d.name || d.device_id));
-      const subtitle = [
-        twin ? deviceShortId(d.device_id) : undefined,
-        // A station below Full access reports no Tasks capability, so its user raises Access. Only a station
-        // says its access: an old connector (no station_id) gets "read" from allows_operations, yet needs a station.
-        d.station_id && (d.access === "off" || d.access === "read")
-          ? messages.station_task_device_needs_access()
-          : d.tasks_readiness === "station_outdated"
-            ? messages.station_task_device_outdated()
-            : messages.station_task_device_needs_station(),
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      return {
-        id: `${INSTALL_STATION_PREFIX}${d.device_id}`,
-        label: d.name || d.device_id,
-        leading: <MacbookIcon className="size-4" />,
-        group: messages.devices_section(),
-        subtitle,
-      };
-    }),
+    ...(personalLlmAccounts === false && request ? [] : connectorOnlyDevices).map(
+      (d): PropertyChipItem => {
+        const twin =
+          connectorOnlyDevices.filter(
+            (other) => (other.name || other.device_id) === (d.name || d.device_id)
+          ).length > 1 ||
+          stations.some((s) => (s.name || s.id) === (d.name || d.device_id));
+        const needsAccess =
+          !!d.station_id && (d.access === "off" || d.access === "read");
+        // A Team Workspace's Task runs in its cloud and only works on the computer, so it needs no station there.
+        if (teamComputers && !needsAccess)
+          return {
+            id: `${WORK_DEVICE_PREFIX}${d.device_id}`,
+            label: d.name || d.device_id,
+            leading: <MacbookIcon className="size-4" />,
+            group: messages.devices_section(),
+            ...(twin ? { subtitle: deviceShortId(d.device_id) } : {}),
+          };
+        const subtitle = [
+          twin ? deviceShortId(d.device_id) : undefined,
+          // A station below Full access reports no Tasks capability, so its user raises Access. Only a station
+          // says its access: an old connector (no station_id) gets "read" from allows_operations, yet needs a station.
+          needsAccess
+            ? messages.station_task_device_needs_access()
+            : d.tasks_readiness === "station_outdated"
+              ? messages.station_task_device_outdated()
+              : messages.station_task_device_needs_station(),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return {
+          id: `${INSTALL_STATION_PREFIX}${d.device_id}`,
+          label: d.name || d.device_id,
+          leading: <MacbookIcon className="size-4" />,
+          group: messages.devices_section(),
+          subtitle,
+        };
+      }
+    ),
     ...(!asking && !together && !request
       ? stillfailStations.map((s): PropertyChipItem => {
           const waiting = !s.connectedAt;
@@ -1879,7 +1919,7 @@ export function NewStationTaskDialog({
     (inSandbox
       ? !!chosenRepo && !!chosenSandboxRun
       : inCloud
-        ? !!chosenCloudModel
+        ? !!chosenCloudModel && (!onComputer || computerDevice !== undefined)
         : inStillfail
           ? !!chosenStillfail && chosenStillfail.connected
           : !!chosenRun);
@@ -1889,14 +1929,7 @@ export function NewStationTaskDialog({
     task: { conversationId: string; groupId: string },
     closed = false
   ) => {
-    if (inline) {
-      if (!closed) {
-        setText("");
-        setKey(newKey());
-      }
-    } else if (!closed) {
-      onClose();
-    }
+    if (!closed) onClose();
     onCreated?.(task);
     const toastId = `station-task-created:${task.conversationId}`;
     const previewText = truncatePreview(body, CREATED_TOAST_WORDS);
@@ -1945,12 +1978,7 @@ export function NewStationTaskDialog({
           workspace,
         });
       }
-      if (inline) {
-        setText("");
-        setKey(newKey());
-      } else {
-        onClose();
-      }
+      onClose();
       toast.success(
         messages.task_requests_sent_to({
           name: chosenSwarm?.name ?? (chosenTarget ? targetLabel(chosenTarget) : ""),
@@ -2164,14 +2192,8 @@ export function NewStationTaskDialog({
             });
           }
         };
-        const submittedKey = key;
-        if (inline) {
-          setText("");
-          setKey(newKey());
-        } else {
-          onClose();
-        }
-        void attempt(submittedKey);
+        onClose();
+        void attempt(key);
         return;
       }
       if (inCloud) {
@@ -2190,6 +2212,7 @@ export function NewStationTaskDialog({
                   ...(chosenEffort ? { effort: chosenEffort } : {}),
                 },
               }),
+          ...(computerDevice ? { computer: { deviceId: computerDevice } } : {}),
           text: body,
           ...(uploads.length > 0
             ? { uploads: uploads.map(({ name, path }) => ({ name, path })) }
@@ -2611,22 +2634,6 @@ export function NewStationTaskDialog({
           titleTrailing={request.sender}
           variant="compose"
         >
-          {form}
-        </DialogPanel>
-      </section>
-    );
-
-  if (inline)
-    return (
-      <section
-        aria-label={messages.station_task_new()}
-        className={cx(
-          dialogComposeShell,
-          "comma-inbox-empty-composer w-full max-w-[600px]"
-        )}
-        data-testid="tasks-inbox-empty-new-task-composer"
-      >
-        <DialogPanel title={title} titleLeading={titleLeading} variant="compose">
           {form}
         </DialogPanel>
       </section>

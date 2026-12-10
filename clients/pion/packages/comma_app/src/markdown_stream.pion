@@ -52,12 +52,33 @@ pub struct MarkdownStream {
   mut has_defs : Bool
   mut pieces_rev : Int
   mut next : Int
+  // Fast-path state armed only when verified against the parsed AST at the end of `take`:
+  // - `open_fence_char` (`0x60` or `0x7E`) + `open_fence_body_start` for an unclosed col-0 fenced code block
+  // - `open_plain_para` for an active single-line plain-text paragraph with zero markdown triggers
+  mut open_fence_char : Int
+  mut open_fence_body_start : Int
+  mut open_plain_para : Bool
   // How many bytes were read into blocks in all (what the tests bound).
   pub mut read : Int
 }
 
 pub fn MarkdownStream::new() -> MarkdownStream {
-  MarkdownStream::{ src: "", cut: 0, number: None, tried: 0, pieces: [], open: [], defs: "", has_defs: false, pieces_rev: 0, next: 0, read: 0 }
+  MarkdownStream::{
+    src: "",
+    cut: 0,
+    number: None,
+    tried: 0,
+    pieces: [],
+    open: [],
+    defs: "",
+    has_defs: false,
+    pieces_rev: 0,
+    next: 0,
+    open_fence_char: 0,
+    open_fence_body_start: -1,
+    open_plain_para: false,
+    read: 0,
+  }
 }
 
 fn same_inlines(a : Array[markdown::Inline], b : Array[markdown::Inline]) -> Bool {
@@ -157,27 +178,29 @@ fn inlines_plain_live(xs : Array[markdown::Inline]) -> Bool {
   true
 }
 
-fn code_line_count_exceeds_preview(code : String) -> Bool {
-  let mut lines = 1
-  let n = code.length()
-  let lim = if n > 0 && code.code_unit_at(n - 1) == 0x0A { n - 1 } else { n }
-  for i in 0..<lim {
-    if code.code_unit_at(i) == 0x0A {
-      lines += 1
-      if lines > 24 {
-        return true
-      }
-    }
-  }
-  false
-}
-
 fn live_block_sig(b : markdown::Block) -> Int {
   match b {
     markdown::Block::Paragraph(inl) => if inlines_plain_live(inl) { 1 } else { 0 }
     markdown::Block::Heading(level, inl) => if inlines_plain_live(inl) { 10 + level } else { 0 }
-    markdown::Block::CodeBlock(_, info, code) =>
-      if !comma_ui::is_mermaid_info(info) && !code_line_count_exceeds_preview(code) { 2 } else { 0 }
+    markdown::Block::CodeBlock(_, info, _) =>
+      if !comma_ui::is_mermaid_info(info) { 2 } else { 0 }
+    markdown::Block::List(start, _tight, items) =>
+      if items.length() == 1 && items[0].blocks.length() == 1 {
+        match items[0].blocks[0] {
+          markdown::Block::Paragraph(inl) if inlines_plain_live(inl) => {
+            let chk = match items[0].checked {
+              Some(true) => 2
+              Some(false) => 1
+              None => 0
+            }
+            let ord = if start is Some(_) { 4 } else { 0 }
+            30 + ord + chk
+          }
+          _ => 0
+        }
+      } else {
+        0
+      }
     _ => 0
   }
 }
@@ -185,6 +208,7 @@ fn live_block_sig(b : markdown::Block) -> Int {
 fn live_block_info(b : markdown::Block) -> String {
   match b {
     markdown::Block::CodeBlock(_, info, _) => info
+    markdown::Block::List(Some(s), _, _) => s.to_string()
     _ => ""
   }
 }
@@ -308,6 +332,9 @@ fn closes(piece : String, list : Bool) -> Option[(Int, Array[(String, markdown::
 }
 
 fn defs_of(doc : markdown::BlockDoc) -> Array[(String, markdown::LinkDef)] {
+  if doc.ref_defs.length() == 0 {
+    return []
+  }
   let out : Array[(String, markdown::LinkDef)] = []
   for k in doc.ref_defs.keys() {
     match doc.ref_defs.get(k) {
@@ -386,6 +413,206 @@ fn MarkdownStream::block(self : MarkdownStream, b : (Bool, markdown::Block)) -> 
   StreamBlock::{ id: self.next, kind: kind_of(b.1), joins: b.0, block: b.1 }
 }
 
+fn is_utf8_cont(c : Int) -> Bool {
+  c >= 0x80 && c <= 0xBF
+}
+
+// Returns the byte length (2..4) of a valid RFC 3629 multi-byte UTF-8 sequence at `i` within `[0, n)`, or 0 if invalid/truncated.
+fn valid_utf8_multi_len(s : String, i : Int, n : Int) -> Int {
+  let b0 = s.code_unit_at(i)
+  if b0 >= 0xC2 && b0 <= 0xDF {
+    if i + 1 < n && is_utf8_cont(s.code_unit_at(i + 1)) { 2 } else { 0 }
+  } else if b0 == 0xE0 {
+    if i + 2 < n && s.code_unit_at(i + 1) >= 0xA0 && s.code_unit_at(i + 1) <= 0xBF && is_utf8_cont(s.code_unit_at(i + 2)) { 3 } else { 0 }
+  } else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+    if i + 2 < n && is_utf8_cont(s.code_unit_at(i + 1)) && is_utf8_cont(s.code_unit_at(i + 2)) { 3 } else { 0 }
+  } else if b0 == 0xED {
+    if i + 2 < n && s.code_unit_at(i + 1) >= 0x80 && s.code_unit_at(i + 1) <= 0x9F && is_utf8_cont(s.code_unit_at(i + 2)) { 3 } else { 0 }
+  } else if b0 == 0xF0 {
+    if i + 3 < n && s.code_unit_at(i + 1) >= 0x90 && s.code_unit_at(i + 1) <= 0xBF && is_utf8_cont(s.code_unit_at(i + 2)) && is_utf8_cont(s.code_unit_at(i + 3)) { 4 } else { 0 }
+  } else if b0 >= 0xF1 && b0 <= 0xF3 {
+    if i + 3 < n && is_utf8_cont(s.code_unit_at(i + 1)) && is_utf8_cont(s.code_unit_at(i + 2)) && is_utf8_cont(s.code_unit_at(i + 3)) { 4 } else { 0 }
+  } else if b0 == 0xF4 {
+    if i + 3 < n && s.code_unit_at(i + 1) >= 0x80 && s.code_unit_at(i + 1) <= 0x8F && is_utf8_cont(s.code_unit_at(i + 2)) && is_utf8_cont(s.code_unit_at(i + 3)) { 4 } else { 0 }
+  } else {
+    0
+  }
+}
+
+fn is_safe_prose_ascii(c : Int) -> Bool {
+  c == 0x20 ||
+  (c >= 0x30 && c <= 0x39) ||
+  (c >= 0x41 && c <= 0x5A) ||
+  (c >= 0x61 && c <= 0x7A) ||
+  c == 0x2C ||
+  c == 0x3F
+}
+
+fn delta_safe_for_fence(src : String, start : Int, fence_char : Int) -> Bool {
+  let n = src.length()
+  if start >= n {
+    return false
+  }
+  let mut i = start
+  while i < n {
+    let c = src.code_unit_at(i)
+    if c == fence_char || c == 0x0D || c == 0x00 {
+      return false
+    }
+    if c >= 0x80 {
+      let ml = valid_utf8_multi_len(src, i, n)
+      if ml == 0 {
+        return false
+      }
+      i += ml
+    } else {
+      i += 1
+    }
+  }
+  true
+}
+
+fn delta_safe_for_prose(src : String, start : Int) -> Bool {
+  let n = src.length()
+  if start >= n {
+    return false
+  }
+  // Trailing space/tab would be stripped by CommonMark paragraph parsing.
+  if src.code_unit_at(n - 1) == 0x20 {
+    return false
+  }
+  let mut i = start
+  while i < n {
+    let c = src.code_unit_at(i)
+    if c >= 0x80 {
+      let ml = valid_utf8_multi_len(src, i, n)
+      if ml == 0 {
+        return false
+      }
+      i += ml
+    } else if is_safe_prose_ascii(c) {
+      i += 1
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+// Arm O(delta) fast paths only when self-verified byte-for-byte against the parsed last open block.
+fn MarkdownStream::arm_fast_paths(self : MarkdownStream) -> Unit {
+  self.open_fence_char = 0
+  self.open_fence_body_start = -1
+  self.open_plain_para = false
+  if self.has_defs || self.defs != "" || self.open.length() == 0 {
+    return
+  }
+  let n = self.src.length()
+  if n <= self.cut {
+    return
+  }
+  let last_block = self.open[self.open.length() - 1].block
+  match last_block {
+    markdown::Block::CodeBlock(markdown::CodeBlockKind::Fenced(_), _, parsed_code) => {
+      let mut fence = 0
+      let mut fence_len = 0
+      let mut fence_indent = 0
+      let mut body_start = -1
+      let mut at = self.cut
+      while at < n {
+        let mut end = at
+        while end < n && self.src.code_unit_at(end) != 0x0A {
+          end += 1
+        }
+        let has_nl = end < n
+        let mut i = at
+        while i < end && self.src.code_unit_at(i) == 0x20 {
+          i += 1
+        }
+        let indent = i - at
+        if i < end && indent <= 3 {
+          let c = self.src.code_unit_at(i)
+          if c == 0x60 || c == 0x7E {
+            let mut run = 0
+            while i + run < end && self.src.code_unit_at(i + run) == c {
+              run += 1
+            }
+            if fence != 0 {
+              if c == fence && run >= fence_len {
+                let mut rest = i + run
+                while rest < end && is_blank_byte(self.src.code_unit_at(rest)) {
+                  rest += 1
+                }
+                if rest >= end {
+                  fence = 0
+                  body_start = -1
+                }
+              }
+            } else if run >= 3 {
+              let mut valid_info = true
+              if c == 0x60 {
+                for j in (i + run)..<end {
+                  if self.src.code_unit_at(j) == 0x60 {
+                    valid_info = false
+                    break
+                  }
+                }
+              }
+              if valid_info {
+                fence = c
+                fence_len = run
+                fence_indent = indent
+                body_start = if has_nl { end + 1 } else { -1 }
+              }
+            }
+          }
+        }
+        if !has_nl {
+          break
+        }
+        at = end + 1
+      }
+      if fence != 0 && fence_indent == 0 && body_start >= 0 && body_start <= n {
+        let mut clean = true
+        for j in body_start..<n {
+          let c = self.src.code_unit_at(j)
+          if c == 0x0D || c == 0x00 {
+            clean = false
+            break
+          }
+        }
+        if clean {
+          let expected = if body_start == n {
+            ""
+          } else if self.src.code_unit_at(n - 1) == 0x0A {
+            self.src.slice(body_start, n)
+          } else {
+            self.src.slice(body_start, n) + "\n"
+          }
+          if expected == parsed_code {
+            self.open_fence_char = fence
+            self.open_fence_body_start = body_start
+          }
+        }
+      }
+    }
+    markdown::Block::Paragraph(inlines) if inlines.length() >= 1 => {
+      match inlines[inlines.length() - 1] {
+        markdown::Inline::Text(prev_txt) if prev_txt.length() > 0 => {
+          let start = n - prev_txt.length()
+          if start >= self.cut && self.src.code_unit_at(n - 1) != 0x20 {
+            if delta_safe_for_prose(self.src, start) && self.src.slice(start, n) == prev_txt {
+              self.open_plain_para = true
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
 fn MarkdownStream::feed(self : MarkdownStream, src : String) -> Unit {
   let grew = src.starts_with(self.src)
   if !grew {
@@ -397,12 +624,78 @@ fn MarkdownStream::feed(self : MarkdownStream, src : String) -> Unit {
     self.defs = ""
     self.has_defs = false
     self.pieces_rev = self.pieces_rev + 1
+    self.open_fence_char = 0
+    self.open_fence_body_start = -1
+    self.open_plain_para = false
   }
-  if !grew || src.length() > self.src.length() {
+  let prev_len = self.src.length()
+  if !grew || src.length() > prev_len {
+    let first = prev_len == 0 || !grew
+    if !first && !self.has_defs && self.defs == "" && self.open.length() > 0 {
+      if self.open_fence_char != 0 && self.open_fence_body_start >= 0 && delta_safe_for_fence(src, prev_len, self.open_fence_char) {
+        let last_i = self.open.length() - 1
+        match self.open[last_i].block {
+          markdown::Block::CodeBlock(kind, info, _) => {
+            let n = src.length()
+            let body_start = self.open_fence_body_start
+            let next_code = if n <= body_start {
+              ""
+            } else if src.code_unit_at(n - 1) == 0x0A {
+              src.slice(body_start, n)
+            } else {
+              src.slice(body_start, n) + "\n"
+            }
+            self.next = self.next + 1
+            self.read = self.read + (n - prev_len)
+            self.open[last_i] = StreamBlock::{
+              id: self.next,
+              kind: self.open[last_i].kind,
+              joins: self.open[last_i].joins,
+              block: markdown::Block::CodeBlock(kind, info, next_code),
+            }
+            self.src = src
+            return
+          }
+          _ => ()
+        }
+      } else if self.open_plain_para && delta_safe_for_prose(src, prev_len) {
+        let last_i = self.open.length() - 1
+        match self.open[last_i].block {
+          markdown::Block::Paragraph(inlines) if inlines.length() >= 1 => {
+            let last_inl = inlines.length() - 1
+            match inlines[last_inl] {
+              markdown::Inline::Text(prev_txt) => {
+                let n = src.length()
+                let next_txt = prev_txt + src.slice(prev_len, n)
+                let next_inlines = if inlines.length() == 1 {
+                  [markdown::Inline::Text(next_txt)]
+                } else {
+                  let copy = inlines.copy()
+                  copy[last_inl] = markdown::Inline::Text(next_txt)
+                  copy
+                }
+                self.next = self.next + 1
+                self.read = self.read + (n - prev_len)
+                self.open[last_i] = StreamBlock::{
+                  id: self.next,
+                  kind: self.open[last_i].kind,
+                  joins: self.open[last_i].joins,
+                  block: markdown::Block::Paragraph(next_inlines),
+                }
+                self.src = src
+                return
+              }
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+      }
+    }
     // (read for the first time, nothing is closed: a reply that stays as it is costs one reading)
-    let first = self.src == "" || !grew
     self.src = src
     self.take(src.slice(self.cut, src.length()), first)
+    self.arm_fast_paths()
   }
 }
 
@@ -539,14 +832,42 @@ struct MdBatch[T] {
 // that grows at its foot lays out its last few and the boxes, not its hundreds. They come only at the end, so each stays in
 // its box.
 fn each_batched[T : Eq](parent : view::View, items : () -> Array[T], key : (T) -> Int, row : (view::View, signals::Signal[T]) -> Unit) -> Unit {
+  let prev_batches : signals::Ref[Array[MdBatch[T]]] = signals::ref_new([])
   parent.each(fn() {
-    let out : Array[MdBatch[T]] = []
-    for i, x in items() {
-      if i % md_batch_max == 0 {
-        out.push(MdBatch::{ at: out.length(), items: [] })
-      }
-      out[out.length() - 1].items.push(x)
+    let src = items()
+    let n = src.length()
+    if n == 0 {
+      prev_batches.v = []
+      return []
     }
+    let count = (n + md_batch_max - 1) / md_batch_max
+    let out : Array[MdBatch[T]] = Array::with_capacity(count)
+    let prev = prev_batches.v
+    for b in 0..<count {
+      let start = b * md_batch_max
+      let end = if start + md_batch_max < n { start + md_batch_max } else { n }
+      let len = end - start
+      if b < prev.length() && prev[b].items.length() == len {
+        let pb = prev[b]
+        let mut same = true
+        for k in 0..<len {
+          if pb.items[k] != src[start + k] {
+            same = false
+            break
+          }
+        }
+        if same {
+          out.push(pb)
+          continue
+        }
+      }
+      let slice : Array[T] = Array::with_capacity(len)
+      for i in start..<end {
+        slice.push(src[i])
+      }
+      out.push(MdBatch::{ at: b, items: slice })
+    }
+    prev_batches.v = out
     out
   }, fn(b : MdBatch[T]) { b.at }, fn(some : view::View, batch : signals::Signal[MdBatch[T]]) -> Unit {
     let _ = some.min_width(view::Live::Is(Some(0.0)))
@@ -577,11 +898,45 @@ fn LiveBlock::set(self : LiveBlock, b : markdown::Block) -> Unit {
   self.ver.set(signals::untracked(fn() { self.ver.get() }) + 1)
 }
 
+// Dense 1-based Int-keyed storage helpers replacing OrderedMap for monotonic `slot_next` / `stream.next` IDs.
+fn md_arr_get_block(arr : Array[Option[markdown::Block]], id : Int) -> Option[markdown::Block] {
+  if id >= 0 && id < arr.length() { arr[id] } else { None }
+}
+
+fn md_arr_set_block(arr : Array[Option[markdown::Block]], id : Int, v : markdown::Block) -> Unit {
+  while arr.length() <= id {
+    arr.push(None)
+  }
+  arr[id] = Some(v)
+}
+
+fn md_arr_get_live(arr : Array[Option[LiveBlock]], id : Int) -> Option[LiveBlock] {
+  if id >= 0 && id < arr.length() { arr[id] } else { None }
+}
+
+fn md_arr_set_live(arr : Array[Option[LiveBlock]], id : Int, v : LiveBlock) -> Unit {
+  while arr.length() <= id {
+    arr.push(None)
+  }
+  arr[id] = Some(v)
+}
+
+fn md_arr_get_int(arr : Array[Int], id : Int) -> Int {
+  if id >= 0 && id < arr.length() { arr[id] } else { 0 }
+}
+
+fn md_arr_set_int(arr : Array[Int], id : Int, v : Int) -> Unit {
+  while arr.length() <= id {
+    arr.push(0)
+  }
+  arr[id] = v
+}
+
 // A Markdown part as it is drawn: what stands on its own and their blocks, the blocks themselves by their ids.
 struct MdPart {
   groups : () -> Array[MdGroup]
-  blocks : Map[Int, markdown::Block]
-  live_blocks : Map[Int, LiveBlock]
+  blocks : Array[Option[markdown::Block]]
+  live_blocks : Array[Option[LiveBlock]]
   // (its last code block's lexing: the one that grows goes on from it)
   code : Highlighter
 }
@@ -613,9 +968,9 @@ fn append_md_slot(groups : Array[MdGroup], last_kind : signals::Ref[Int], run_op
 // The Markdown `words` says, read in `owner` as it changes.
 fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
   let stream = MarkdownStream::new()
-  let blocks : Map[Int, markdown::Block] = Map::new()
-  let live_blocks : Map[Int, LiveBlock] = Map::new()
-  let stream_to_slot : Map[Int, Int] = Map::new()
+  let blocks : Array[Option[markdown::Block]] = []
+  let live_blocks : Array[Option[LiveBlock]] = []
+  let stream_to_slot : Array[Int] = []
   let slot_next : signals::Ref[Int] = signals::ref_new(0)
   let built_rev : signals::Ref[Int] = signals::ref_new(-1)
   let closed_pieces_built : signals::Ref[Int] = signals::ref_new(0)
@@ -647,17 +1002,17 @@ fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
       closed_pieces_built.v = closed_pieces_built.v + 1
       for b in p.blocks {
         newly_closed_blocks += 1
-        let sid = match stream_to_slot.get(b.id) {
-          Some(x) => x
-          None => {
-            slot_next.v = slot_next.v + 1
-            let x = slot_next.v
-            stream_to_slot.set(b.id, x)
-            x
-          }
+        let existing_sid = md_arr_get_int(stream_to_slot, b.id)
+        let sid = if existing_sid > 0 {
+          existing_sid
+        } else {
+          slot_next.v = slot_next.v + 1
+          let x = slot_next.v
+          md_arr_set_int(stream_to_slot, b.id, x)
+          x
         }
-        blocks.set(sid, b.block)
-        match live_blocks.get(sid) {
+        md_arr_set_block(blocks, sid, b.block)
+        match md_arr_get_live(live_blocks, sid) {
           Some(lb) =>
             if !same_block(lb.block, b.block) {
               lb.set(b.block)
@@ -697,8 +1052,8 @@ fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
         if prev.live_sig != 0 && prev.live_sig == lsig && prev.joins == b.joins && prev.kind == b.kind && prev.info == linfo {
           // In-place update on stable slot_id!
           prev.stream_id = b.id
-          stream_to_slot.set(b.id, prev.slot_id)
-          blocks.set(prev.slot_id, b.block)
+          md_arr_set_int(stream_to_slot, b.id, prev.slot_id)
+          md_arr_set_block(blocks, prev.slot_id, b.block)
           match prev.sig {
             Some(sig) => sig.set(b.block)
             None => ()
@@ -710,11 +1065,11 @@ fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
       structure_changed = true
       slot_next.v = slot_next.v + 1
       let sid = slot_next.v
-      stream_to_slot.set(b.id, sid)
-      blocks.set(sid, b.block)
+      md_arr_set_int(stream_to_slot, b.id, sid)
+      md_arr_set_block(blocks, sid, b.block)
       let sig_opt = if lsig != 0 {
         let s = LiveBlock::new(b.block)
-        live_blocks.set(sid, s)
+        md_arr_set_live(live_blocks, sid, s)
         Some(s)
       } else {
         None
@@ -754,14 +1109,18 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
   let anchor = fn(v : view::View) {
     match anchor_out {
       Some(xs) => {
-        let here : Array[view::View] = []
-        for x in xs {
-          if x.alive() {
-            here.push(x)
+        let mut w = 0
+        for i in 0..<xs.length() {
+          if xs[i].alive() {
+            if w != i {
+              xs[w] = xs[i]
+            }
+            w += 1
           }
         }
-        xs.clear()
-        xs.extend(here)
+        while xs.length() > w {
+          let _ = xs.pop()
+        }
         xs.push(v)
       }
       None => ()
@@ -774,12 +1133,12 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
       // (a code block fills the reply's width (`[data-kind="code_block"] { width: 100% }`); a table keeps its own)
       let _ = slot.row(view::Live::Is(first.slots[0].kind == 4))
       md_blocks_made.v = md_blocks_made.v + 1
-      match part.live_blocks.get(first.id) {
+      match md_arr_get_live(part.live_blocks, first.id) {
         Some(bsig) => {
           let _ = code_block_live_node(slot, bsig, part.code, corner=20.0)
         }
         None =>
-          match part.blocks.get(first.id) {
+          match md_arr_get_block(part.blocks, first.id) {
             Some(markdown::Block::CodeBlock(_, info, code)) =>
               if comma_ui::is_mermaid_info(info) {
                 let _ = comma_ui::mermaid_node(slot, code, loc=locale())
@@ -798,11 +1157,11 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
         let at = signals::untracked(fn() { s.get() })
         let _ = v.margin(view::Live::Is((0.0, at.top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
         md_blocks_made.v = md_blocks_made.v + 1
-        match part.live_blocks.get(at.id) {
+        match md_arr_get_live(part.live_blocks, at.id) {
           Some(bsig) => live_prose_block_node(v, bsig, code_ground=bubble_code_ground)
           None =>
-            match part.blocks.get(at.id) {
-              Some(x) => highlighting_by(part.code, fn() { md_blocks(v, [x], code_ground=bubble_code_ground, model?=model) })
+            match md_arr_get_block(part.blocks, at.id) {
+              Some(x) => highlighting_by(part.code, fn() { md_block_one(v, x, 0.0, code_ground=bubble_code_ground, model?=model) })
               None => ()
             }
         }
@@ -815,7 +1174,7 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
 // ---- static (immutable) Markdown fast path with bounded parsed-AST cache
 
 let md_static_ast_cache : Map[String, Array[(Bool, markdown::Block)]] = Map::new()
-let md_static_ast_cache_cap : Int = 512
+let md_static_ast_cache_cap : Int = 4096
 
 fn static_md_blocks(src : String) -> Array[(Bool, markdown::Block)] {
   if src.length() <= 4096 {
@@ -909,22 +1268,17 @@ fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Bloc
         }
         end += 1
       }
-      let slot = parent.box(fn(s : view::View) -> Unit {
-        let _ = s.margin(view::Live::Is((0.0, g_top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
-      })
-      let bubble = agent_bubble(slot, fn(b : view::View) {
+      let bubble = agent_bubble(parent, fn(b : view::View) {
         let mut prev_k = -1
         for j in start..<end {
           let (joins, blk) = items[j]
           let kj = kind_of(blk)
           let top = if prev_k < 0 { 0.0 } else if joins { comma_tokens::space_md } else { gap_before(prev_k, kj) }
           prev_k = kj
-          let _ = b.box(fn(v : view::View) -> Unit {
-            let _ = v.margin(view::Live::Is((0.0, top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
-            md_blocks(v, [blk], code_ground=bubble_code_ground, model?=model)
-          })
+          md_block_one(b, blk, top, code_ground=bubble_code_ground, model?=model)
         }
       })
+      let _ = bubble.margin(view::Live::Is((0.0, g_top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
       push_anchor(bubble)
       i = end
     }

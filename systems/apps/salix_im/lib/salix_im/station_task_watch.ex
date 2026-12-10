@@ -1365,7 +1365,8 @@ defmodule SalixIM.StationTaskWatch do
 
   defp notify(%{report_to_parent?: true, pending: pending} = state, reason, session, vm_status) do
     with {:ok, conversation} <- ConversationActor.get_conversation(state.owner),
-         :ok <- SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, pending.epoch) do
+         result when result in [:ok, :unchanged] <-
+           SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, pending.epoch) do
       notify(%{state | report_to_parent?: false}, reason, session, vm_status)
     else
       _error -> :error

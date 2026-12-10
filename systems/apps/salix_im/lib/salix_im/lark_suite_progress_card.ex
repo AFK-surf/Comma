@@ -1,6 +1,6 @@
 defmodule SalixIM.LarkSuiteProgressCard do
   @moduledoc """
-  Best-effort progress card and `OnIt` reaction for a Feishu or Lark request
+  Best-effort progress card and receipt reaction for a Feishu or Lark request
   the Router works on.
 
   A request is a person's message of a private chat, one that mentions the
@@ -8,11 +8,11 @@ defmodule SalixIM.LarkSuiteProgressCard do
   in a group thread where one person alone talks with the bot
   (`SalixIM.LarkMessageAck.assigned?/4`). Other group talk the Router reads
   gets neither. As soon as the Router accepts a request, from a cloud Router
-  or a CMFT machine alike, the request gets `OnIt` and one interactive card
+  or a CMFT machine alike, the request gets a receipt reaction and one interactive card
   answers it. The card shows how long the Router has worked, the step it
   runs now, and the steps it finished. When the Router's activation no
   longer holds the message, the card collapses in place to one line with
-  the total time, and `OnIt` is removed. The card is never taken back.
+  the total time, and the receipt reaction is removed. The card is never taken back.
   `SalixIM.LarkSuiteProgressCardActor` owns the card and the reaction;
   `SalixIM.LarkSuiteProgressCardView` owns its words. With the card turned
   off (`:lark_suite_progress_card`), the reaction still comes and goes.
@@ -42,7 +42,7 @@ defmodule SalixIM.LarkSuiteProgressCard do
   @doc """
   Records one accepted Router input. A Feishu or Lark request
   (`assigned`, `SalixIM.LarkMessageAck.assigned?/4`) starts a card and gets
-  `OnIt`. An ingress that does not tell (`nil`) counts a person's message.
+  a receipt reaction. An ingress that does not tell (`nil`) counts a person's message.
   """
   def record_inbound(group_id, metadata, source_id, agent_id, session_id, source_text, assigned) do
     if addressed?(metadata, assigned) and str(source_id) != "" and str(agent_id) != "" and
@@ -68,7 +68,7 @@ defmodule SalixIM.LarkSuiteProgressCard do
 
   @doc """
   Records one request in a Task thread that the Router handed to a Worker
-  (`conversation_id`): it gets `OnIt`, removed when the Worker's turn ends,
+  (`conversation_id`): it gets a receipt reaction, removed when the Worker's turn ends,
   and no card.
   """
   def record_conversation_inbound(group_id, metadata, source_id, conversation_id) do

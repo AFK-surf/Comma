@@ -133,9 +133,49 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
          next_message_id: 4,
          llm_failure_streak: %{"count" => 1, "hwm" => 3, "terminal" => true}
        })},
+      {"format 3 failures at cap",
+       base(%{
+         storage_format: 3,
+         next_message_id: 4,
+         llm_failure_streak: %{"count" => 3, "hwm" => 3}
+       })},
+      {"model stop notice settled",
+       base(%{
+         storage_format: 3,
+         next_message_id: 4,
+         runtime_failure_reply: %{
+           "failure_reason" => "model",
+           "notification_outcome" => "sent",
+           "notification_hwm" => 3
+         }
+       })},
+      {"billing stop notice settled",
+       base(%{
+         storage_format: 3,
+         next_message_id: 4,
+         runtime_failure_reply: %{
+           "failure_reason" => "model",
+           "billing_reason" => "quota_exhausted",
+           "notification_outcome" => "sent",
+           "notification_hwm" => 3
+         }
+       })},
       {"repair required",
        base(%{visible_reply_repair: %{"status" => "required", "attempts" => 1}})},
       {"repair exhausted", base(%{visible_reply_repair: %{"status" => "exhausted"}})},
+      {"repair required after failures at cap",
+       base(%{
+         storage_format: 3,
+         next_message_id: 4,
+         last_ack_message_id: 3,
+         llm_failure_streak: %{"count" => 3, "hwm" => 3},
+         runtime_failure_reply: %{
+           "failure_reason" => "model",
+           "notification_outcome" => "sent",
+           "notification_hwm" => 3
+         },
+         visible_reply_repair: %{"status" => "required", "attempts" => 1}
+       })},
       {"runaway at cap", base(%{next_message_id: 4, runaway_unsettled_streak: %{"count" => 2}})},
       {"runaway acked",
        base(%{
@@ -377,6 +417,16 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
     assert answer.("idle waiting", :activity_status) == :waiting
     assert answer.("repair exhausted", :activity_status) == :failed
     assert answer.("legacy terminal failure", :activity_issue) == "model_connection_failed"
+    assert answer.("legacy failures at cap", :activity_issue) == "model_connection_failed"
+    assert answer.("format 3 failures at cap", :activity_status) == :failed
+    assert answer.("format 3 failures at cap", :llm_failure_terminal?) == false
+    assert answer.("format 3 failures at cap", :activity_issue) == "model_connection_failed"
+
+    assert answer.("format 3 failures at cap", :monitored_activity_signature) ==
+             {:error, "model_connection_failed"}
+
+    assert answer.("model stop notice settled", :activity_issue) == "model_connection_failed"
+    assert answer.("billing stop notice settled", :activity_issue) == "quota_exhausted"
     assert answer.("runaway at cap", :activity_issue) == "runaway_guard_parked"
     assert answer.("repeated at cap", :activity_issue) == "repeated_tool_result_parked"
     assert answer.("repair exhausted", :activity_issue) == "visible_reply_repair_exhausted"
@@ -438,6 +488,11 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
            ]
 
     assert answer.("plain obligation", :work_reasons) == ["provider_reply_obligation"]
+    assert answer.("repair required", :work_reasons) == ["visible_reply_repair"]
+
+    # A repair is a model round. Once the model failures park the input, no
+    # round runs until new input, so the repair is no work for recovery to wake.
+    assert answer.("repair required after failures at cap", :work_reasons) == []
 
     {events, wake?, hwm} = answer.("queue mixed ordering", :materialize_pending_input_events)
     assert wake? == true

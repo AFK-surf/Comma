@@ -120,19 +120,21 @@ describe("createNativeBridgeMock", () => {
     );
     const state = createNativeStateBridgeMock(getSnapshot);
     const input = { expectedSessionId: "session-1", generation: 7 };
-    const listener = vi.fn();
+    const notified = Promise.withResolvers<unknown>();
+    const listener = vi.fn((snapshot: unknown) => {
+      notified.resolve(snapshot);
+    });
 
     await expect(state.get(input)).resolves.toEqual({
       generation: 7,
       sessionId: "session-1",
     });
     const unsubscribe = state.subscribe(listener, input);
-    await vi.waitFor(() =>
-      expect(listener).toHaveBeenCalledWith({
-        generation: 7,
-        sessionId: "session-1",
-      })
-    );
+    await notified.promise;
+    expect(listener).toHaveBeenCalledWith({
+      generation: 7,
+      sessionId: "session-1",
+    });
     unsubscribe();
 
     expect(getSnapshot).toHaveBeenNthCalledWith(1, input);

@@ -21,28 +21,11 @@ import "signals"
 import "ui"
 import "view"
 
-fn data_dir(w : World, opts : Opts) -> String {
+fn data_dir(w : World, opts : Opts, info : BuildInfo) -> String {
   if opts.data_dir != "" {
     return opts.data_dir
   }
-  let name = opts.channel.name()
-  if desktop_os() == DesktopOs::Windows {
-    // %LOCALAPPDATA%\Comma Pion\<channel> (per user, per machine: the sealed secrets never roam).
-    let base = match env_get(w, "LOCALAPPDATA") {
-      Some(x) => if x != "" { x } else { env_get(w, "USERPROFILE").unwrap_or(".") + "\\AppData\\Local" }
-      None => env_get(w, "USERPROFILE").unwrap_or(".") + "\\AppData\\Local"
-    }
-    return base + "\\Comma Pion\\" + name
-  }
-  let home = env_get(w, "HOME").unwrap_or(".")
-  if desktop_os() == DesktopOs::MacOS {
-    home + "/Library/Application Support/Comma Pion/" + name
-  } else {
-    match env_get(w, "XDG_DATA_HOME") {
-      Some(x) => if x != "" { x + "/comma-pion/" + name } else { home + "/.local/share/comma-pion/" + name }
-      None => home + "/.local/share/comma-pion/" + name
-    }
-  }
+  data_dir_for(desktop_os(), fn(k : String) { env_get(w, k) }, opts.channel, info)
 }
 
 // The directory the executable is in: what the platform says (Windows: GetModuleFileNameW), Linux's /proc/self/exe,
@@ -163,8 +146,8 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   let queue : ui::EventQueue[comma_net::NetEvent] = ui::EventQueue::new()
   let place = comma_host::Place::{
     memory: false,
-    dir: data_dir(w, opts),
-    keychain_service: comma_net::KEYCHAIN_SERVICE + "." + opts.channel.name(),
+    dir: data_dir(w, opts, info),
+    keychain_service: secret_service(opts.channel, info),
   }
   let app = comma_host::NetApp::new(
     host_info(opts.channel, comma_net::os_random_i64(), version=info.version),
@@ -173,6 +156,8 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     fn(u : String) { let _ = hostapi::open_url(u) },
     comma_bridge::apply_settings,
   )
+  // (stations are reached where the app carries the clients' iroh: `stationMesh`)
+  app.core.set_station_mesh(mesh_library_path(w, resources_dir(w)) != "")
   let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
   // Hold the brand boot state until the net worker finishes reading the vault and confirming the session (P1-178).
   let _ = bridge.model.dispatch(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateBooting, false))
@@ -189,7 +174,7 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { hostapi::log(s) })
   // (this device's desktop preferences read before the window: an icon turned off never shows; the desk worker reads and
   // keeps them from then on)
-  let dir = data_dir(w, opts)
+  let dir = data_dir(w, opts, info)
   let prefs = desk_prefs_of(fs_read(w, dir + "/desktop-prefs.json").unwrap_or(""))
   let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }))
   // The desktop's own parts (desk.pion, audio_host.pion, quick_chat.pion; comma_host's windows, clipboard and drops),
@@ -208,12 +193,32 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   let audio = AudioHost::new(bridge, audio_worker, dir, scripted~, util_worker=audio_util_worker, probe_worker=audio_probe_worker)
   let connector_dirs = electron_user_data_dirs(w, opts.channel, dir)
   let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~, prefs~, connector_dirs~)
+  let (station_worker, station_ctx) : (ui::Worker[StationCmd, StationEv], ui::WorkerCtx[StationCmd, StationEv]) = ui::Worker::pair()
+  let (station_aux_worker, station_aux_ctx) : (ui::Worker[StationAuxCmd, StationEv], ui::WorkerCtx[StationAuxCmd, StationEv]) = ui::Worker::pair()
+  let station_host = LocalStationHost::new(bridge, station_worker, station_aux_worker)
+  let last_station_tick : Array[Int64] = [0L]
+  let _ = ui::on_before_frame(fn() {
+    station_host.sync_session()
+    let now_ms = clock_now_ms(w)
+    if now_ms - last_station_tick[0] >= CREDENTIAL_WATCH_MS {
+      last_station_tick[0] = now_ms
+      let _ = station_worker.send(StationCmd::Tick)
+    }
+  })
   // (the Mac apps: a thread of their own, a permission's prompt never holding the desk's work)
   let (mac_worker, mac_ctx) : (ui::Worker[MacCmd, MacEv], ui::WorkerCtx[MacCmd, MacEv]) = ui::Worker::pair()
   let mac_reset_gen = AtomicInt::new(0)
   let mac_apps = MacAppsHost::new(bridge, mac_worker, dir, desktop_os() == DesktopOs::MacOS, reset_gen=mac_reset_gen)
   desk.on_probed(fn(helpers : String) { mac_apps.probed(helpers) })
   let mac = desktop_os() == DesktopOs::MacOS
+  // (a Mini App's screen kept on through the desk's awake guard, as every desktop host keeps it on: macOS's and
+  // Windows' own, Linux's through the session bus's org.freedesktop.ScreenSaver Inhibit); its calendar.read on this
+  // Mac, a thread of its own)
+  mini.set_screen_wake(fn(reason : String, on : Bool) { desk.awake.hold(reason, on) })
+  let (cal_worker, cal_ctx) : (ui::Worker[CalCmd, CalEv], ui::WorkerCtx[CalCmd, CalEv]) = ui::Worker::pair()
+  if mac {
+    let _ = install_mini_calendar(mini, mac_apps, cal_worker)
+  }
   let quick = install_quick_chat(bridge, book, parse_quick_chat_shortcut(env_get(w, "COMMA_QUICK_CHAT").unwrap_or(""), mac))
   let qc_dict = QuickChatDictation::new(bridge, qc_dict_worker, ws_worker=Some(qc_ws_worker), api_base=opts.api(), scripted~)
   quick.attach_dictation(qc_dict)
@@ -224,25 +229,43 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     quick.close_now()
   })
   desk.on_reset_done(fn() { mac_apps.reset_done() })
+  // (nearby and AirDrop: nearby_host.pion, a thread for each of its lanes)
+  let (nearby_lanes, nearby_ctxs) = nearby_workers()
+  let nearby = install_nearby(bridge, desk, nearby_lanes, dir)
+  shell.nearby = Some(nearby)
   follow_site_permissions(desk.sites)
   let clip = comma_host::install_clipboard(bridge)
   let res = resources_dir(w)
   shell.attach(desk~, quick~, audio~, mac=mac_apps, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
+  let voice_audio_core = shell.voice_call.core
+  let voice_audio_ch = shell.voice_call.audio_ch
   shell.set_on_quit(fn() {
+    station_host.shutdown()
     let _ = audio.shutdown_and_wait(w, timeout_ms=2000)
+    comma_net::register_voice_audio(None)
+    shell.voice_call.stop_session()
+    voice_audio_ch.close()
     desk.awake.release()
     app.quit()
   })
   audio.repair_recordings(notify=false)
   // The OS presence and grants (os_system.pion: the Dock, the privacy grants, before the shell's own effects), the
   // onboarding's sheet over the desktop and its sound (onboarding_window.pion), the sound read on a thread of its own.
-  let os_sys = install_os_system(bridge)
+  let os_sys = install_os_system(bridge, defer_location=true)
+  let (loc_worker, loc_ctx) : (ui::Worker[LocCmd, LocEv], ui::WorkerCtx[LocCmd, LocEv]) = ui::Worker::pair()
+  os_sys.attach_location(loc_worker)
   bridge.on_shell(fn(e : comma_app_state::Effect) { if !os_sys.effect(e) { shell.effect(e) } })
   let (sound_worker, sound_ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
   let player = SoundPlayer::new(sound_worker, if res == "" { "" } else { res + "/sounds" })
   comma_app::set_onboarding_sound(Some(player.port()))
   let (browser_import_worker, browser_import_ctx) : (ui::Worker[BrowserImportCmd, BrowserImportEv], ui::WorkerCtx[BrowserImportCmd, BrowserImportEv]) = ui::Worker::pair()
   let _browser_import = install_browser_import(bridge, browser_import_worker)
+  let (synch_worker, synch_ctx) : (ui::Worker[SynchCmd, SynchEv], ui::WorkerCtx[SynchCmd, SynchEv]) = ui::Worker::pair()
+  let synch_bin = match probe_helper(Helper::Synch, desktop_os(), helper_candidates(Helper::Synch, desktop_os(), env_get(w, Helper::Synch.env_name()).unwrap_or(""), res, "", env_get(w, "PATH").unwrap_or("")), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) }) {
+    HelperState::Found(p) => p
+    HelperState::Missing(_) => ""
+  }
+  let _synch_host = install_synch_host(bridge, synch_worker, dir + "/synchronicity", "", synch_bin)
   let sheet = if sheet_here(desktop_os()) { Some(install_onboarding_sheet(bridge)) } else { None }
   // (the meeting lane from the start: a recording a crash interrupted is queued again at the sign-in)
   shell.follow_meetings()
@@ -259,22 +282,38 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       if window_up.recv() == Some(true) {
-        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w))
+        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w), mesh_lib=mesh_library_path(w, resources_dir(w)))
       }
     })
+    spawn(s, fn() -> Unit { voice_audio_core.run_loop(w, s, voice_audio_ch) })
     spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit {
+      let st_state = StationWorkerState::new(if res != "" { res } else { exe_dir(w) }, dir, desktop_os())
+      station_ctx.run_loop(fn(cmd : StationCmd, emit : (StationEv) -> Unit) { station_step(w, st_state, cmd, emit) })
+    })
+    spawn(s, fn() -> Unit {
+      let aux_state = StationAuxState::new(dir)
+      station_aux_ctx.run_loop(fn(cmd : StationAuxCmd, emit : (StationEv) -> Unit) { station_aux_step(aux_state, cmd, emit) })
+    })
     spawn(s, fn() -> Unit { files_ctx.run_loop(fn(cmd : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) { comma_host::files_step_io(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { mac_ctx.run_loop(fn(cmd : MacCmd, emit : (MacEv) -> Unit) { mac_step(w, cmd, mac_reset_gen, emit) }) })
+    nearby_run(w, s, nearby_ctxs)
+    spawn(s, fn() -> Unit { cal_ctx.run_loop(fn(cmd : CalCmd, emit : (CalEv) -> Unit) { mini_calendar_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_ctx.run_loop(fn(cmd : AudioCmd, emit : (AudioEv) -> Unit) { audio_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_util_ctx.run_loop(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) { audio_util_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_probe_ctx.run_loop(fn(cmd : AudioProbeCmd, emit : (AudioEv) -> Unit) { audio_probe_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { qc_dict_ctx.run_loop(fn(cmd : QcDictCmd, emit : (QcDictEv) -> Unit) { qc_dict_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { qc_ws_ctx.run_loop(fn(cmd : QcWsCmd, emit : (QcDictEv) -> Unit) { qc_ws_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { sound_ctx.run_loop(fn(cmd : SoundCmd, emit : (SoundEv) -> Unit) { sound_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { loc_ctx.run_loop(fn(cmd : LocCmd, emit : (LocEv) -> Unit) { loc_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit {
       let env = real_browser_import_env(w, desktop_os())
       browser_import_ctx.run_loop(fn(cmd : BrowserImportCmd, emit : (BrowserImportEv) -> Unit) { browser_import_step(env, cmd, emit) })
+    })
+    spawn(s, fn() -> Unit {
+      let synch_state = SynchWorkerState::new()
+      synch_ctx.run_loop(fn(cmd : SynchCmd, emit : (SynchEv) -> Unit) { synch_worker_step(w, synch_state, cmd, emit) })
     })
     ui::run(
       "Comma",
@@ -289,7 +328,9 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
         comma_bridge::render_app(root, bridge)
         comma_bridge::install_keys(root, bridge)
         shell.follow(root)
+        nearby.mount(root)
         os_sys.follow(root)
+        os_sys.follow_location(root, loc_worker)
         player.follow()
         match sheet {
           Some(sh) => sh.follow(root)
@@ -304,17 +345,26 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     )
     // The window closed: cancel any active dictation, finalize any active meeting recording cleanly to disk.
     quick.shutdown()
+    station_host.shutdown()
     let _ = audio.shutdown_and_wait(w, timeout_ms=2000)
+    comma_net::register_voice_audio(None)
+    shell.voice_call.stop_session()
+    voice_audio_ch.close()
     desk.awake.release()
+    station_worker.close()
+    station_aux_worker.close()
     desk_worker.close()
     mac_worker.close()
+    cal_worker.close()
     files.close()
     audio_worker.close()
     audio_util_worker.close()
     audio_probe_worker.close()
     player.stop()
     sound_worker.close()
+    loc_worker.close()
     browser_import_worker.close()
+    synch_worker.close()
     updates.close()
     if said_up {
       app.quit()
@@ -411,9 +461,20 @@ pub fn main(world : World) -> Int {
       rest.push(a)
     }
   }
+  // (what the program was packed as, for the packaging scripts; and a Velopack lifecycle hook: both answered before
+  // build.json is read, a window made or a station started)
+  if rest.length() == 1 && rest[0] == "--build-identity" {
+    io_println(packed_identity().trim("\n").to_string())
+    return 0
+  }
+  match velopack_hook(rest) {
+    Some(_) => return 0
+    None => ()
+  }
   let info = build_info(world)
   let opts = parse_opts(rest, default_channel=info.channel)
   match opts.mode {
+    Mode::VelopackHook(_) => 0
     Mode::Version => {
       io_println(info.version + " (" + info.version_code.to_string() + ", " + info.channel.name() + ")")
       0
@@ -446,6 +507,7 @@ pub fn main(world : World) -> Int {
       2
     }
     Mode::Probe(u) => probe(world, if u == "" { opts.api() } else { u })
+    Mode::MeshProbe(station) => mesh_probe(world, station, resources_dir(world))
     Mode::Smoke(u) => smoke(world, u)
     Mode::Shots(dir) => {
       host::install()

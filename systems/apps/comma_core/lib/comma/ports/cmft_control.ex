@@ -80,11 +80,274 @@ defmodule Comma.Ports.CmftControl do
   def consume_enroll_token(tenant_id, group_id, token_id, secret),
     do: rpc(:consume_enroll_token, [tenant_id, group_id, token_id, secret])
 
+  def validate_enroll_token_v2(tenant_id, group_id, token_id, secret, station_id),
+    do: rpc(:validate_enroll_token_v2, [tenant_id, group_id, token_id, secret, station_id])
+
   def register_managed_station(sandbox_id, station_id),
     do: rpc(:register_managed_station, [sandbox_id, station_id])
 
+  def register_managed_station_with_rollback(sandbox_id, station_id),
+    do: rpc(:register_managed_station_with_rollback, [sandbox_id, station_id])
+
+  @doc """
+  Read-only capability check: verifies the target BFT node supports atomic
+  generation-stamped snapshot registration (`/4`) and read-only pre-admit token
+  validation (`validate_enroll_token_v2/5`) before entering CMFT enrollment.
+  """
+  def snapshot_registration_supported? do
+    mod = target_mod()
+
+    cond do
+      local_ready?() ->
+        Code.ensure_loaded?(mod) and
+          function_exported?(mod, :register_managed_station_with_rollback, 4) and
+          function_exported?(mod, :validate_enroll_token_v2, 5)
+
+      peer = cached_bft_node() ->
+        remote_exported?(peer, mod, :register_managed_station_with_rollback, 4) and
+          remote_exported?(peer, mod, :validate_enroll_token_v2, 5)
+
+      true ->
+        false
+    end
+  end
+
+  @doc false
+  def remote_exported?(peer, mod, fun, arity)
+      when is_atom(peer) and is_atom(mod) and is_atom(fun) and is_integer(arity) do
+    :erpc.call(peer, Code, :ensure_loaded?, [mod], @probe_timeout) == true and
+      :erpc.call(peer, Kernel, :function_exported?, [mod, fun, arity], @probe_timeout) == true
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
+  end
+
+  @doc """
+  Pre-consume readiness check for CMFT enrollment: verifies atomic generation-
+  stamped registration support AND ensures no `"deleting"` sandbox currently
+  holds `station_id` (preventing single-use invite burn on unique key conflict).
+  """
+  def cmft_registration_ready?(station_id) when is_binary(station_id) do
+    if not snapshot_registration_supported?() do
+      {:error, :bft_subsystem_unavailable}
+    else
+      mod = target_mod()
+
+      deleting_check =
+        cond do
+          local_ready?(:station_deletion_in_progress?, 1) ->
+            rpc(:station_deletion_in_progress?, [station_id])
+
+          local_ready?() ->
+            false
+
+          peer = cached_bft_node() ->
+            if remote_exported?(peer, mod, :station_deletion_in_progress?, 1),
+              do: rpc(:station_deletion_in_progress?, [station_id]),
+              else: false
+
+          true ->
+            {:error, :bft_subsystem_unavailable}
+        end
+
+      case deleting_check do
+        true -> {:error, :station_deletion_in_progress}
+        false -> :ok
+        {:error, reason} -> {:error, reason}
+        _ -> {:error, :bft_subsystem_unavailable}
+      end
+    end
+  end
+
+  def register_managed_station_with_rollback(sandbox_id, station_id, enrolled_at_us, opts \\ []),
+    do:
+      rpc(:register_managed_station_with_rollback, [
+        sandbox_id,
+        station_id,
+        enrolled_at_us,
+        opts
+      ])
+
+  def restore_managed_station(snapshot),
+    do: rpc(:restore_managed_station, [snapshot])
+
+  def rollback_managed_station_enrollment(sandbox_id, station_id, enrolled_at_us),
+    do: rpc(:rollback_managed_station_enrollment, [sandbox_id, station_id, enrolled_at_us])
+
+  def confirm_managed_station_enrollment(sandbox_id, station_id, enrolled_at_us),
+    do: rpc(:confirm_managed_station_enrollment, [sandbox_id, station_id, enrolled_at_us])
+
   def unregister_managed_station(station_id),
     do: rpc(:unregister_managed_station, [station_id])
+
+  @doc """
+  Read-only pre-consume readiness check for ordinary station enrollment:
+  verifies that BFT is reachable and either exports rollback-safe
+  `unregister_managed_station_with_rollback/1` OR confirms `station_id` is not
+  currently managed (so no BFT binding can be irreversibly lost on a rolling-
+  upgrade older BFT node if downstream S3 connector minting fails).
+  """
+  def standard_unregister_supported?(station_id) when is_binary(station_id) do
+    mod = target_mod()
+
+    cond do
+      local_ready?(:unregister_managed_station_with_rollback, 1) ->
+        :ok
+
+      local_ready?() ->
+        if function_exported?(mod, :is_managed_station?, 1) do
+          case rpc(:is_managed_station?, [station_id]) do
+            false -> :ok
+            _ -> {:error, :bft_subsystem_unavailable}
+          end
+        else
+          # Narrow unit-test stub exporting only unregister_managed_station/1.
+          if mod != @target_mod and function_exported?(mod, :unregister_managed_station, 1),
+            do: :ok,
+            else: {:error, :bft_subsystem_unavailable}
+        end
+
+      peer = cached_bft_node() ->
+        cond do
+          remote_exported?(peer, mod, :unregister_managed_station_with_rollback, 1) ->
+            :ok
+
+          remote_exported?(peer, mod, :is_managed_station?, 1) ->
+            case rpc(:is_managed_station?, [station_id]) do
+              false -> :ok
+              _ -> {:error, :bft_subsystem_unavailable}
+            end
+
+          true ->
+            {:error, :bft_subsystem_unavailable}
+        end
+
+      true ->
+        {:error, :bft_subsystem_unavailable}
+    end
+  end
+
+  def unregister_managed_station_with_rollback(
+        station_id,
+        target_enrolled_at_us \\ nil,
+        opts \\ []
+      ) do
+    mod = target_mod()
+
+    cond do
+      opts != [] and local_ready?(:unregister_managed_station_with_rollback, 3) ->
+        rpc(:unregister_managed_station_with_rollback, [station_id, target_enrolled_at_us, opts])
+
+      not is_nil(target_enrolled_at_us) and
+          local_ready?(:unregister_managed_station_with_rollback, 2) ->
+        rpc(:unregister_managed_station_with_rollback, [station_id, target_enrolled_at_us])
+
+      local_ready?(:unregister_managed_station_with_rollback, 1) ->
+        rpc(:unregister_managed_station_with_rollback, [station_id])
+
+      local_ready?() ->
+        cond do
+          function_exported?(mod, :is_managed_station?, 1) ->
+            case rpc(:is_managed_station?, [station_id]) do
+              false -> {:ok, nil}
+              _ -> {:error, :bft_subsystem_unavailable}
+            end
+
+          mod != @target_mod and function_exported?(mod, :unregister_managed_station, 1) ->
+            case rpc(:unregister_managed_station, [station_id]) do
+              :ok -> {:ok, nil}
+              other -> other
+            end
+
+          true ->
+            {:error, :bft_subsystem_unavailable}
+        end
+
+      peer = cached_bft_node() ->
+        cond do
+          opts != [] and
+              remote_exported?(peer, mod, :unregister_managed_station_with_rollback, 3) ->
+            rpc(:unregister_managed_station_with_rollback, [
+              station_id,
+              target_enrolled_at_us,
+              opts
+            ])
+
+          not is_nil(target_enrolled_at_us) and
+              remote_exported?(peer, mod, :unregister_managed_station_with_rollback, 2) ->
+            rpc(:unregister_managed_station_with_rollback, [station_id, target_enrolled_at_us])
+
+          remote_exported?(peer, mod, :unregister_managed_station_with_rollback, 1) ->
+            rpc(:unregister_managed_station_with_rollback, [station_id])
+
+          remote_exported?(peer, mod, :is_managed_station?, 1) ->
+            case rpc(:is_managed_station?, [station_id]) do
+              false -> {:ok, nil}
+              _ -> {:error, :bft_subsystem_unavailable}
+            end
+
+          true ->
+            {:error, :bft_subsystem_unavailable}
+        end
+
+      true ->
+        {:error, :bft_subsystem_unavailable}
+    end
+  end
+
+  def rollback_standard_unregister(station_id, target_enrolled_at_us \\ nil, opts \\ []) do
+    mod = target_mod()
+
+    cond do
+      opts != [] and local_ready?(:rollback_standard_unregister, 3) ->
+        rpc(:rollback_standard_unregister, [station_id, target_enrolled_at_us, opts])
+
+      local_ready?() ->
+        rpc(:rollback_standard_unregister, [station_id, target_enrolled_at_us])
+
+      peer = cached_bft_node() ->
+        if opts != [] and remote_exported?(peer, mod, :rollback_standard_unregister, 3) do
+          rpc(:rollback_standard_unregister, [station_id, target_enrolled_at_us, opts])
+        else
+          rpc(:rollback_standard_unregister, [station_id, target_enrolled_at_us])
+        end
+
+      true ->
+        {:error, :bft_subsystem_unavailable}
+    end
+  end
+
+  def confirm_standard_unregister(station_id, target_enrolled_at_us \\ nil),
+    do: rpc(:confirm_standard_unregister, [station_id, target_enrolled_at_us])
+
+  def verify_managed_station(station_id, expected_enrolled_at_us \\ nil, opts \\ []),
+    do: rpc(:verify_managed_station, [station_id, expected_enrolled_at_us, opts])
+
+  def claim_legacy_station_binding(sandbox_id, expected_station_id, expected_enrolled_at_us),
+    do:
+      rpc(:claim_legacy_station_binding, [
+        sandbox_id,
+        expected_station_id,
+        expected_enrolled_at_us
+      ])
+
+  def release_legacy_station_binding(sandbox_id, expected_station_id),
+    do: rpc(:release_legacy_station_binding, [sandbox_id, expected_station_id])
+
+  @backfill_rpc_timeout 30_000
+
+  def backfill_bft_release_page(position \\ nil, opts \\ []),
+    do: rpc(:backfill_bft_release_page, [position, opts], @backfill_rpc_timeout)
+
+  def backfill_non_team_group_markers_page(after_id \\ nil, opts \\ []),
+    do: rpc(:backfill_non_team_group_markers_page, [after_id, opts], @backfill_rpc_timeout)
+
+  def backfill_bound_station_generations_page(after_id \\ nil, opts \\ []),
+    do: rpc(:backfill_bound_station_generations_page, [after_id, opts], @backfill_rpc_timeout)
+
+  def unregister_managed_station(station_id, expected_enrolled_at_us),
+    do: rpc(:unregister_managed_station, [station_id, expected_enrolled_at_us])
 
   def unregister_managed_station_outside_group(station_id, group_id),
     do: rpc(:unregister_managed_station_outside_group, [station_id, group_id])
@@ -98,25 +361,89 @@ defmodule Comma.Ports.CmftControl do
 
   # ── Monoid v3 Primitives ───────────────────────────────────────────────
 
-  def managed_profiles_frame(station_id) do
-    case rpc(:managed_profiles_frame, [station_id]) do
+  def managed_profiles_frame(station_id, expected_enrolled_at_us \\ nil) do
+    result =
+      if is_integer(expected_enrolled_at_us) do
+        rpc_with_generation_arity(
+          :managed_profiles_frame,
+          [station_id, expected_enrolled_at_us],
+          [station_id]
+        )
+      else
+        rpc(:managed_profiles_frame, [station_id])
+      end
+
+    case result do
       {:ok, frame} -> {:ok, frame}
       _ -> :not_managed
     end
   end
 
-  def record_managed_profiles_status(station_id, payload),
-    do: rpc(:record_managed_profiles_status, [station_id, payload])
+  def record_managed_profiles_status(station_id, payload, expected_enrolled_at_us \\ nil) do
+    if is_integer(expected_enrolled_at_us) do
+      rpc_with_generation_arity(
+        :record_managed_profiles_status,
+        [station_id, payload, expected_enrolled_at_us],
+        [station_id, payload]
+      )
+    else
+      rpc(:record_managed_profiles_status, [station_id, payload])
+    end
+  end
 
-  def managed_mcp_servers_frame(station_id, origin \\ nil) do
-    case rpc(:managed_mcp_servers_frame, [station_id, origin]) do
+  def managed_mcp_servers_frame(station_id, origin \\ nil, expected_enrolled_at_us \\ nil) do
+    result =
+      if is_integer(expected_enrolled_at_us) do
+        rpc_with_generation_arity(
+          :managed_mcp_servers_frame,
+          [station_id, origin, expected_enrolled_at_us],
+          [station_id, origin]
+        )
+      else
+        rpc(:managed_mcp_servers_frame, [station_id, origin])
+      end
+
+    case result do
       {:ok, frame} -> {:ok, frame}
       _ -> :not_managed
     end
   end
 
-  def station_mcp_context(station_id),
-    do: rpc(:station_mcp_context, [station_id])
+  defp rpc_with_generation_arity(fun, gen_args, legacy_args) do
+    mod = target_mod()
+    gen_arity = length(gen_args)
+    legacy_arity = length(legacy_args)
+
+    cond do
+      local_ready?(fun, gen_arity) ->
+        rpc(fun, gen_args)
+
+      local_ready?(fun, legacy_arity) and mod != @target_mod ->
+        rpc(fun, legacy_args)
+
+      peer = cached_bft_node() ->
+        if remote_exported?(peer, mod, fun, gen_arity) do
+          rpc(fun, gen_args)
+        else
+          {:error, :bft_subsystem_unavailable}
+        end
+
+      true ->
+        {:error, :bft_subsystem_unavailable}
+    end
+  end
+
+  def station_mcp_context(station_id, expected_enrolled_at_us \\ nil) do
+    if is_integer(expected_enrolled_at_us) do
+      rpc_with_generation_arity(
+        :station_mcp_context,
+        [station_id, expected_enrolled_at_us],
+        [station_id]
+      )
+    else
+      rpc(:station_mcp_context, [station_id])
+    end
+  end
 
   @doc """
   Resolves whether `salix_group_id` belongs to an active CFT Project in `"cmft"`
@@ -183,8 +510,17 @@ defmodule Comma.Ports.CmftControl do
   def record_channel_thread(thread_key, project_id, salix_group_id, attrs),
     do: rpc(:record_channel_thread, [thread_key, project_id, salix_group_id, attrs])
 
-  def authorize_channel_outbound(station_id, thread_key),
-    do: rpc(:authorize_channel_outbound, [station_id, thread_key])
+  def authorize_channel_outbound(station_id, thread_key, expected_enrolled_at_us \\ nil) do
+    if is_integer(expected_enrolled_at_us) do
+      rpc_with_generation_arity(
+        :authorize_channel_outbound,
+        [station_id, thread_key, expected_enrolled_at_us],
+        [station_id, thread_key]
+      )
+    else
+      rpc(:authorize_channel_outbound, [station_id, thread_key])
+    end
+  end
 
   # ── CMFT v2: workspace binding, affinity, usage ────────────────────────
 
@@ -291,7 +627,8 @@ defmodule Comma.Ports.CmftControl do
     min(max(hot, 0), max(rpc_timeout, 0))
   end
 
-  defp bft_present? do
+  @doc false
+  def bft_present? do
     local_ready?() or cached_bft_node() != nil
   end
 
@@ -320,11 +657,11 @@ defmodule Comma.Ports.CmftControl do
   end
 
   defp local_ready? do
-    Code.ensure_loaded?(@target_mod) and SystemsRuntime.Proc.whereis(@bft_repo) != nil
+    Code.ensure_loaded?(target_mod()) and SystemsRuntime.Proc.whereis(bft_repo()) != nil
   end
 
   defp local_ready?(fun, arity) do
-    local_ready?() and function_exported?(@target_mod, fun, arity)
+    local_ready?() and function_exported?(target_mod(), fun, arity)
   end
 
   defp call_local(fun, args, deadline_ms) do
@@ -337,7 +674,7 @@ defmodule Comma.Ports.CmftControl do
         pid when is_pid(pid) ->
           task =
             SystemsRuntime.TaskSupervisor.async_nolink(Comma.TaskSupervisor, fn ->
-              apply(@target_mod, fun, args)
+              apply(target_mod(), fun, args)
             end)
 
           case SystemsClock.yield(task, remaining) || Task.shutdown(task, :brutal_kill) do
@@ -380,7 +717,7 @@ defmodule Comma.Ports.CmftControl do
 
         present? =
           try do
-            :erpc.call(node, Process, :whereis, [@bft_repo], probe_ms) != nil
+            :erpc.call(node, Process, :whereis, [bft_repo()], probe_ms) != nil
           rescue
             _ -> false
           catch
@@ -399,7 +736,7 @@ defmodule Comma.Ports.CmftControl do
       {:error, :bft_subsystem_unavailable}
     else
       try do
-        :erpc.call(node, @target_mod, fun, args, remaining)
+        :erpc.call(node, target_mod(), fun, args, remaining)
       rescue
         _ ->
           Cache.invalidate_peer()
@@ -410,5 +747,13 @@ defmodule Comma.Ports.CmftControl do
           {:error, :bft_subsystem_unavailable}
       end
     end
+  end
+
+  defp target_mod do
+    SystemsRuntime.get_env(:comma_core, :cmft_control_target_mod, @target_mod)
+  end
+
+  defp bft_repo do
+    SystemsRuntime.get_env(:comma_core, :cmft_control_bft_repo, @bft_repo)
   end
 end

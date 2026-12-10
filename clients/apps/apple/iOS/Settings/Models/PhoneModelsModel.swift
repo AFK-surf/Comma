@@ -6,6 +6,7 @@ struct PhoneModelOption: Identifiable, Sendable {
     let id: String
     let name: String
     let vendor: String
+    let listed: Bool
     let efforts: [String]
     let serving: [String]
 
@@ -13,11 +14,12 @@ struct PhoneModelOption: Identifiable, Sendable {
         guard let id = json.string("id"), let name = json.string("name") else { return nil }
         self.id = id; self.name = name
         vendor = json.string("vendor") ?? ""
+        listed = (json["listed"] as? NSNumber)?.boolValue ?? true
         efforts = json.strings("efforts"); serving = json.strings("serving")
     }
 
-    init(id: String, name: String, vendor: String) {
-        self.id = id; self.name = name; self.vendor = vendor; efforts = []; serving = []
+    init(id: String, name: String, vendor: String, listed: Bool = true) {
+        self.id = id; self.name = name; self.vendor = vendor; self.listed = listed; efforts = []; serving = []
     }
 }
 

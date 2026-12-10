@@ -4,8 +4,11 @@
 
 import "comma_protocol"
 
-fn wx_host() -> FakeHost {
+fn wx_host(kept~ : Array[(String, String)] = []) -> FakeHost {
   let h = FakeHost::new(test_host_info())
+  for e in kept {
+    h.store.set(e.0, e.1)
+  }
   h.start()
   h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
   debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")

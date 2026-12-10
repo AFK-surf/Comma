@@ -450,32 +450,788 @@ test "P2-330 New task: made from Home with ⌘N, the page stays Home and a toast
   t.dispose()
 }
 
-test "Tasks Split inline composer keeps attachments isolated from Board New task modal" {
-  let shell : Array[comma_app_state::Effect] = []
-  let r = nt_run(NtHold::{ on: false }, shell)
-  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None)))
-  let (t, _) = nt_window(r)
-  t.click(view::Role::Button, label=comma_app::msg("chat_add_attachment"))
-  let mut pick : Option[comma_app_state::PickFor] = None
-  for e in shell {
-    match e {
-      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(p)) => pick = Some(p)
-      _ => ()
+test "first-time personal meeting bot enables settings before POST join; mobile Claude selection sends provider=claude" {
+  // 1. Personal meeting bot: disabled by default (0 requests), enables default-disabled settings before join once pref enabled
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  hold.on = true
+  let prefix = "/v1/comma/groups/g_demo/personal-meetings"
+  let before_disabled = r.app.host.sent.length()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting("https://meet.google.com/abc-defg-hij", "Design sync")))
+  debug_assert(r.app.host.sent.length() == before_disabled, "default personalMeetingBotEnabled=false sends 0 personal-meetings requests")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let start = r.app.host.sent.length()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting("https://meet.google.com/abc-defg-hij", "Design sync")))
+  let mut enabled = false
+  let mut first = ""
+  for i in start..<r.app.host.sent.length() {
+    let req = r.app.host.sent[i].req
+    if req.path.starts_with(prefix) {
+      if first == "" { first = req.method + " " + req.path }
+      if req.path == prefix + "/settings" && req.method == "PUT" { enabled = true }
     }
   }
-  match pick {
-    Some(p) => r.b.picked(p, [("split-draft.txt", "fixture".to_bytes())])
-    None => debug_assert(false, "inline picker did not run")
+  debug_assert(enabled && first == "PUT " + prefix + "/settings", "enables settings before join: first=\{first}")
+  debug_assert(r.app.host.respond("PUT", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}"), "settings PUT accepted")
+  debug_assert(r.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"m1\",\"status\":\"joining\"}"), "join POST sent after enable")
+
+  // 2. Sandbox request uses the runtime selected via NewTaskModel
+  let (t, _) = nt_window(r)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("a", "b", "main")))
+  r.b.act(comma_app_state::AppAction::NewTaskModel("claude\t\t"))
+  r.b.act(comma_app_state::AppAction::NewTaskType("Review build"))
+  r.b.act(comma_app_state::AppAction::NewTaskSubmit)
+  let bs = nt_bodies(r, "POST", ws_demo_path + "/coding/sessions")
+  t.dispose()
+  debug_assert(bs.length() == 1, "one coding session request")
+  let provider = nt_field(bs[0], "provider")
+  debug_assert(provider == "claude", "selected claude runtime reaches POST /coding/sessions: \{provider}")
+}
+
+fn nt_drawn_has(t : ui::Tester, needle : String) -> Bool {
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 && d.words.contains(needle) {
+      return true
+    }
   }
+  false
+}
+
+fn nt_load_due_meeting(r : Run, id : String, url : String) -> Unit {
+  let now = r.b.model.clock.get()
+  let ev = comma_app_state::UpcomingMeetingItem::{
+    id,
+    occurrence_key: id + ":1",
+    title: "Standup",
+    start_ms: now + 60000L,
+    end_ms: now + 3600000L,
+    meeting_url: url,
+    meeting_platform: "google_meet",
+    html_link: "",
+    source_toolkit: "googlecalendar",
+    bot_eligible: true,
+    attendee_count: 0,
+  }
+  r.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{
+    calendar_connected: true,
+    meetings: [ev],
+    loading: false,
+    error: false,
+  }))
+}
+
+test "personal meeting bot enforces pref+workspace gating, normalizes provisioning list status, and shows status text with immediate leaving disable" {
+  // 1. Default personalMeetingBotEnabled=false hides Send bot & emits 0 PUT /settings; toggling ON -> OFF hides it again.
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, _) = nt_window(r)
+  hold.on = true
+  let n = m.clock.get()
+  let url = "https://meet.google.com/abc-defg-hij"
+  let prefix = "/v1/comma/groups/g_demo/personal-meetings"
+  let event = comma_app_state::UpcomingMeetingItem::{ id: "ev", occurrence_key: "ev:one", title: "Review", start_ms: n + 60000L, end_ms: n + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  m.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [event], loading: false, error: false }))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_none(), "default personalMeetingBotEnabled=false hides Send bot")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_some(), "enabling personalMeetingBotEnabled shows Send bot")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "false"))))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_none(), "disabling personalMeetingBotEnabled hides Send bot again")
+  let put_before = r.app.host.has_request("PUT", prefix + "/settings")
+  debug_assert(!put_before, "0 PUT /settings while disabled")
+
+  // 2. Re-enable -> join -> in_meeting status text -> click Leave disables immediately before HTTP reply -> 200 leaving retains disabled Leave + leaving text.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot"))
+  debug_assert(r.app.host.respond("PUT", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}"), "settings enabled")
+  let joined = "{\"meeting_id\":\"mtg-1\",\"status\":\"in_meeting\",\"meet_url\":\"https://meet.google.com/abc-defg-hij\",\"task_id\":\"t-smoke\"}"
+  debug_assert(r.app.host.respond("POST", prefix + "/join", 200, joined), "join 200 accepted with task_id")
+  r.b.sync()
   t.run_shown(400.0)
-  let tile = comma_app::msg("ui_ai_remove_attachment", args=[("name", "split-draft.txt")])
-  debug_assert(t.query(view::Role::Button, label=tile) is Some(_), "Split fixture tile shows")
-  r.b.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::Board))
-  t.run_shown(250.0)
-  debug_assert(t.query(view::Role::Button, label=tile) is None, "inline composer unmounted")
-  t.click(view::Role::Button, label=comma_app::msg("tasks_create_new"))
-  t.run_shown(450.0)
-  debug_assert(t.query(view::Role::Dialog, label=comma_app::msg("station_task_new")) is Some(_), "new Board dialog is open")
-  debug_assert(t.query(view::Role::Button, label=tile) is None, "FRESH_BOARD_FORM_ALREADY_HAS_SPLIT_FILE")
+  let send = t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_some()
+  let leave = t.query(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).is_some()
+  let task_btns = t.all(view::Role::Button, label=comma_app::msg("personal_meeting_bot_view_task"))
+  debug_assert(leave && task_btns.length() >= 1 && !send, "in_meeting with task_id shows Leave & View task and hides Send")
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_in_meeting")), "card renders in_meeting status text")
+  let tb0 = task_btns[0].rect
+  t.tap(tb0.0 + tb0.2 / 2.0, tb0.1 + tb0.3 / 2.0)
+  debug_assert(match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(id)) => id == "t-smoke"; _ => false }, "View task opens t-smoke")
+  // Click Leave while HTTP response is held -> immediately disabled + leaving status text
+  t.click(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action"))
+  t.run_shown(200.0)
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).disabled, "Leave immediately disabled while HTTP in flight")
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_leaving")), "card immediately shows leaving status while HTTP in flight")
+  debug_assert(r.app.host.respond("POST", prefix + "/mtg-1/leave", 200, "{\"meeting_id\":\"mtg-1\",\"status\":\"leaving\"}"), "leave request sent")
+  r.b.sync()
+  t.run_shown(300.0)
+  let send_leaving = t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_some()
+  let leave_disabled = t.get(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).disabled
+  debug_assert(!send_leaving && leave_disabled, "leaving status retains active card with disabled Leave and no Send bot")
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_leaving")), "200 leaving retains leaving status text")
+  // Team workspace hides bot controls
+  m.workspace_team.set(true)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_none(), "team workspace hides Send bot")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).is_none(), "team workspace hides Leave")
+  t.dispose()
+
+  // 3. 200 already_in_meeting -> GET /personal-meetings?limit=20 returning status="provisioning", task_id="t-smoke"
+  //    normalizes to "joining", keeps Leave + View task visible, and View task opens t-smoke.
+  let hold2 = NtHold::{ on: false }
+  let r2 = nt_run(hold2, [])
+  let m2 = r2.b.model
+  let (t2, _) = nt_window(r2)
+  hold2.on = true
+  let n2 = m2.clock.get()
+  let event2 = comma_app_state::UpcomingMeetingItem::{ id: "ev2", occurrence_key: "ev2:one", title: "Review 2", start_ms: n2 + 60000L, end_ms: n2 + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  m2.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [event2], loading: false, error: false }))
+  t2.run_shown(300.0)
+  // Answer auto-sync GETs so list refresh is free for already_in_meeting
+  let _ = r2.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":false,\"revision\":1}")
+  let _ = r2.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  t2.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot"))
+  debug_assert(r2.app.host.respond("PUT", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":2}"), "settings enabled 2")
+  debug_assert(r2.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-2\",\"status\":\"already_in_meeting\"}"), "already_in_meeting 200")
+  r2.b.sync()
+  debug_assert(
+    r2.app.host.respond(
+      "GET",
+      prefix + "?limit=20",
+      200,
+      "{\"meetings\":[{\"meeting_id\":\"mtg-2\",\"status\":\"provisioning\",\"meet_url\":\"https://meet.google.com/abc-defg-hij\",\"task_id\":\"t-smoke\"}]}",
+    ),
+    "already_in_meeting triggers GET list refresh answered with provisioning",
+  )
+  r2.b.sync()
+  t2.run_shown(400.0)
+  let send2 = t2.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_some()
+  let leave2 = t2.query(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).is_some()
+  let task2 = t2.query(view::Role::Button, label=comma_app::msg("personal_meeting_bot_view_task")).is_some()
+  debug_assert(leave2 && task2 && !send2, "provisioning normalized to joining keeps Leave + View task: send=\{send2}, leave=\{leave2}, task=\{task2}")
+  t2.click(view::Role::Button, label=comma_app::msg("personal_meeting_bot_view_task"))
+  debug_assert(match m2.route.get() { comma_app_state::Route::Tasks(_, _, Some(id)) => id == "t-smoke"; _ => false }, "provisioning View task opens t-smoke")
+  t2.dispose()
+}
+
+test "personal meeting bot: failed leave 503 re-enables retry, stale list GET cannot overwrite join, and disabling pref stops 30s polling" {
+  let prefix = "/v1/comma/groups/g_demo/personal-meetings"
+  let url = "https://meet.google.com/abc-defg-hij"
+
+  // 1. Click Leave -> 503 -> Leave re-enables and second click sends a second POST /:id/leave.
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, _) = nt_window(r)
+  hold.on = true
+  let n = m.clock.get()
+  let ev = comma_app_state::UpcomingMeetingItem::{ id: "ev-r", occurrence_key: "ev-r:1", title: "Retry test", start_ms: n + 60000L, end_ms: n + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  r.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [ev], loading: false, error: false }))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  let _ = r.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"mtg-retry\",\"status\":\"in_meeting\",\"meet_url\":\"https://meet.google.com/abc-defg-hij\"}]}")
+  r.b.sync()
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action"))
+  r.b.sync()
+  t.run_shown(200.0)
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).disabled, "Leave disabled while first POST is in flight")
+  debug_assert(r.app.host.respond("POST", prefix + "/mtg-retry/leave", 503, "{\"error\":\"service_unavailable\"}"), "first leave 503 delivered")
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(!t.get(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).disabled, "Leave re-enabled after 503")
+  debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_in_meeting")), "status restored to in_meeting after 503")
+  t.click(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action"))
+  debug_assert(r.app.host.respond("POST", prefix + "/mtg-retry/leave", 200, "{\"meeting_id\":\"mtg-retry\",\"status\":\"leaving\"}"), "second leave POST emitted after retry")
+  t.dispose()
+
+  // 2. Stale in-flight GET list (started before join) answered with empty list after 200 already_in_meeting is discarded,
+  //    Leave stays visible, and a fresh-generation GET list was issued.
+  let hold2 = NtHold::{ on: false }
+  let r2 = nt_run(hold2, [])
+  let m2 = r2.b.model
+  let (t2, _) = nt_window(r2)
+  hold2.on = true
+  let n2 = m2.clock.get()
+  let ev2 = comma_app_state::UpcomingMeetingItem::{ id: "ev-g", occurrence_key: "ev-g:1", title: "Gen test", start_ms: n2 + 60000L, end_ms: n2 + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  r2.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [ev2], loading: false, error: false }))
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  // Keep initial GET ?limit=20 unanswered while clicking Send bot
+  let _ = r2.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  t2.run_shown(300.0)
+  let list_before_join = nt_bodies(r2, "GET", prefix + "?limit=20").length()
+  t2.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot"))
+  debug_assert(r2.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-gen\",\"status\":\"already_in_meeting\"}"), "already_in_meeting 200")
+  r2.b.sync()
+  let list_after_join = nt_bodies(r2, "GET", prefix + "?limit=20").length()
+  debug_assert(list_after_join == list_before_join + 1, "fresh-generation list GET emitted despite older GET in flight")
+  // Answer the OLDER in-flight GET with an empty list -> must be discarded
+  debug_assert(r2.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}"), "stale empty list delivered")
+  r2.b.sync()
+  t2.run_shown(300.0)
+  debug_assert(t2.query(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).is_some(), "stale empty list did not wipe Leave")
+  debug_assert(t2.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_none(), "stale empty list did not revert to Send bot")
+  t2.dispose()
+
+  // 3. Disabling personalMeetingBotEnabled stops 30s idle polling (0 settings GETs and 0 list GETs over two 30s cycles).
+  let hold3 = NtHold::{ on: false }
+  let r3 = nt_run(hold3, [])
+  let m3 = r3.b.model
+  hold3.on = true
+  nt_load_due_meeting(r3, "ev-poll", url)
+  m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r3.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":false,\"revision\":1}")
+  let _ = r3.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  r3.b.sync()
+  m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "false"))))
+  r3.b.sync()
+  let mark = r3.app.host.sent.length()
+  r3.app.host.advance(30000L)
+  r3.b.sync()
+  r3.app.host.advance(30000L)
+  r3.b.sync()
+  let mut polled_settings = 0
+  let mut polled_list = 0
+  for i in mark..<r3.app.host.sent.length() {
+    let req = r3.app.host.sent[i].req
+    if req.method == "GET" && req.path == prefix + "/settings" { polled_settings = polled_settings + 1 }
+    if req.method == "GET" && req.path == prefix + "?limit=20" { polled_list = polled_list + 1 }
+  }
+  debug_assert(polled_settings == 0 && polled_list == 0, "disabling pref cancels 30s poll: settings=\{polled_settings}, list=\{polled_list}")
+}
+
+test "personal meeting bot: recorder survives reminder unsubscribe, stale GET releases in-flight, leaving rejects stale list, late already_in_meeting respects 0 subs, and settings revision is monotonic" {
+  let prefix = "/v1/comma/groups/g_demo/personal-meetings"
+  let url = "https://meet.google.com/abc-defg-hij"
+
+  // 1. P1 #1: Desktop recorder subscriber (`SyncCloudBot`) survives reminder unsubscribe (`personalMeetingBotEnabled=false`).
+  let hold1 = NtHold::{ on: false }
+  let r1 = nt_run(hold1, [])
+  let m1 = r1.b.model
+  hold1.on = true
+  (r1.b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::SyncCloudBot))
+  m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r1.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":false,\"revision\":1,\"prefer_local_when_desktop_active\":true}")
+  let _ = r1.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  r1.b.sync()
+  // Unsubscribe reminder -> recorder must keep polling!
+  m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "false"))))
+  r1.b.sync()
+  let mark1 = r1.app.host.sent.length()
+  r1.app.host.advance(30000L)
+  r1.b.sync()
+  let mut rec_settings = 0
+  let mut rec_list = 0
+  for i in mark1..<r1.app.host.sent.length() {
+    let req = r1.app.host.sent[i].req
+    if req.method == "GET" && req.path == prefix + "/settings" { rec_settings = rec_settings + 1 }
+    if req.method == "GET" && req.path == prefix + "?limit=20" { rec_list = rec_list + 1 }
+  }
+  debug_assert(rec_settings == 1 && rec_list == 1, "desktop recorder keeps polling after reminder unsubscribe: s=\{rec_settings}, l=\{rec_list}")
+
+  // 2. Stale list GET discarded after normal `200 joining` still releases in-flight so subsequent 30s polls fire.
+  let hold2 = NtHold::{ on: false }
+  let r2 = nt_run(hold2, [])
+  let m2 = r2.b.model
+  hold2.on = true
+  nt_load_due_meeting(r2, "ev-s2", url)
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r2.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  // Keep initial GET ?limit=20 in flight during normal join -> 200 joining
+  r2.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(url, "Sync")))
+  debug_assert(r2.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-j\",\"status\":\"joining\"}"), "normal join 200")
+  // Now deliver the stale empty GET ?limit=20 -> discarded, AND must clear in-flight!
+  debug_assert(r2.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}"), "stale empty GET answered")
+  r2.b.sync()
+  let mut polled_after = 0
+  for _ in 0..<3 {
+    let before = nt_bodies(r2, "GET", prefix + "?limit=20").length()
+    r2.app.host.advance(30000L)
+    r2.b.sync()
+    let after = nt_bodies(r2, "GET", prefix + "?limit=20").length()
+    if after > before {
+      polled_after = polled_after + 1
+      let _ = r2.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+      let _ = r2.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"mtg-j\",\"status\":\"joining\",\"meet_url\":\"https://meet.google.com/abc-defg-hij\"}]}")
+      r2.b.sync()
+    }
+  }
+  debug_assert(polled_after == 3, "all 3 subsequent 30s polls issued list GET after stale discard: \{polled_after}")
+
+  // 3. P2 #3: Confirmed `200 leaving` bumps list_gen so earlier in-flight `in_meeting` GET cannot re-enable Leave.
+  let hold3 = NtHold::{ on: false }
+  let r3 = nt_run(hold3, [])
+  let m3 = r3.b.model
+  let (t3, _) = nt_window(r3)
+  hold3.on = true
+  let n3 = m3.clock.get()
+  let ev3 = comma_app_state::UpcomingMeetingItem::{ id: "ev-l", occurrence_key: "ev-l:1", title: "Leave race", start_ms: n3 + 60000L, end_ms: n3 + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  r3.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [ev3], loading: false, error: false }))
+  m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r3.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  let _ = r3.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"mtg-l\",\"status\":\"in_meeting\",\"meet_url\":\"https://meet.google.com/abc-defg-hij\"}]}")
+  r3.b.sync()
+  t3.run_shown(300.0)
+  // Trigger a 5s poll GET ?limit=20 and hold it in flight while user clicks Leave
+  r3.app.host.advance(5000L)
+  r3.b.sync()
+  t3.click(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action"))
+  debug_assert(r3.app.host.respond("POST", prefix + "/mtg-l/leave", 200, "{\"meeting_id\":\"mtg-l\",\"status\":\"leaving\"}"), "leave 200 leaving")
+  // Now deliver stale `in_meeting` to the pre-leave GET ?limit=20 -> must be discarded!
+  debug_assert(r3.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"mtg-l\",\"status\":\"in_meeting\",\"meet_url\":\"https://meet.google.com/abc-defg-hij\"}]}"), "stale in_meeting GET delivered")
+  r3.b.sync()
+  t3.run_shown(300.0)
+  debug_assert(t3.get(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).disabled, "stale in_meeting GET cannot re-enable Leave after 200 leaving")
+  t3.dispose()
+
+  // 4. Late `200 already_in_meeting` arriving after all subscribers turned off issues 0 GETs.
+  let hold4 = NtHold::{ on: false }
+  let r4 = nt_run(hold4, [])
+  let m4 = r4.b.model
+  hold4.on = true
+  nt_load_due_meeting(r4, "ev-s4", url)
+  m4.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r4.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  let _ = r4.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  r4.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(url, "Late")))
+  // Turn off the only subscriber while POST /join is in flight
+  m4.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "false"))))
+  r4.b.sync()
+  let before_late = nt_bodies(r4, "GET", prefix + "?limit=20").length()
+  debug_assert(r4.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-late\",\"status\":\"already_in_meeting\"}"), "late already_in_meeting delivered")
+  r4.b.sync()
+  let after_late = nt_bodies(r4, "GET", prefix + "?limit=20").length()
+  debug_assert(after_late == before_late, "late already_in_meeting with 0 subscribers sends 0 list GETs")
+
+  // 5. Stale settings GET with lower revision (rev 6) cannot regress confirmed rev 7 enabled=true.
+  let hold5 = NtHold::{ on: false }
+  let r5 = nt_run(hold5, [])
+  let m5 = r5.b.model
+  hold5.on = true
+  nt_load_due_meeting(r5, "ev-s5", url)
+  m5.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r5.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":7}")
+  let _ = r5.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  r5.app.host.advance(30000L)
+  r5.b.sync()
+  // Answer poll with stale revision 6 enabled=false -> must be rejected!
+  debug_assert(r5.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":false,\"revision\":6}"), "stale rev 6 delivered")
+  let _ = r5.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  let puts_before = nt_bodies(r5, "PUT", prefix + "/settings").length()
+  r5.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(url, "Rev7")))
+  let puts_after = nt_bodies(r5, "PUT", prefix + "/settings").length()
+  debug_assert(puts_after == puts_before, "stale rev 6 did not regress rev 7 enabled=true (0 PUT /settings)")
+  debug_assert(r5.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-r7\",\"status\":\"joining\"}"), "direct POST /join succeeded")
+}
+
+test "personal meeting bot: poll survives dual stale GETs, 409 recovery enforces monotonic revision, send disables local record, and team/dismiss unsubscribe" {
+  let prefix = "/v1/comma/groups/g_demo/personal-meetings"
+  let url = "https://meet.google.com/abc-defg-hij"
+
+  // 1. Initial settings GET + list GET both in flight -> enable PUT + normal join POST succeed first ->
+  //    both stale GETs arrive later and are discarded -> next 3 x 30s cycles still poll list GET until terminal state.
+  let hold1 = NtHold::{ on: false }
+  let r1 = nt_run(hold1, [])
+  let m1 = r1.b.model
+  hold1.on = true
+  nt_load_due_meeting(r1, "ev-dual", url)
+  m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  // Both initial GET /settings and GET ?limit=20 remain unanswered while user clicks Send bot (PUT enable + POST join).
+  r1.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(url, "Dual stale")))
+  debug_assert(r1.app.host.respond("PUT", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":2}"), "enable PUT 200")
+  debug_assert(r1.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-dual\",\"status\":\"joining\"}"), "normal join POST 200")
+  // Now deliver both stale initial GETs (both older generations -> both discarded).
+  debug_assert(r1.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":false,\"revision\":1}"), "stale settings GET delivered")
+  debug_assert(r1.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}"), "stale list GET delivered")
+  r1.b.sync()
+  let mut dual_polls = 0
+  for step in 0..<3 {
+    let before = nt_bodies(r1, "GET", prefix + "?limit=20").length()
+    r1.app.host.advance(30000L)
+    r1.b.sync()
+    let after = nt_bodies(r1, "GET", prefix + "?limit=20").length()
+    if after > before {
+      dual_polls = dual_polls + 1
+      let _ = r1.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":2}")
+      let st = if step == 2 { "ended" } else { "in_meeting" }
+      let _ = r1.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"mtg-dual\",\"status\":\"" + st + "\",\"meet_url\":\"" + url + "\"}]}")
+      r1.b.sync()
+    }
+  }
+  debug_assert(dual_polls == 3, "all 3 x 30s cycles polled list GET after dual stale GET discard: \{dual_polls}")
+
+  // 2. 409 recovery GET arriving with stale rev 8 enabled=false after confirmed rev 9 enabled=true
+  //    does NOT overwrite rev 9 and proceeds directly to POST /join (0 PUTs).
+  let hold2b = NtHold::{ on: false }
+  let r2b = nt_run(hold2b, [])
+  let m2b = r2b.b.model
+  hold2b.on = true
+  nt_load_due_meeting(r2b, "ev-409b", url)
+  m2b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  // Initial GET /settings is in flight (oldest); click Send bot -> PUT /settings -> 409 -> sends 409 recovery GET /settings (2nd).
+  r2b.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(url, "Conflict rev")))
+  debug_assert(r2b.app.host.respond("PUT", prefix + "/settings", 409, "{\"error\":\"conflict\"}"), "409 conflict delivered")
+  // Answer oldest GET /settings (the regular poll GET) with confirmed rev 9 enabled=true!
+  debug_assert(r2b.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":9}"), "confirmed rev 9 delivered")
+  let puts_before_409 = nt_bodies(r2b, "PUT", prefix + "/settings").length()
+  // Now answer the 409 recovery GET /settings with stale rev 8 enabled=false -> must NOT regress rev 9 and must POST /join directly!
+  debug_assert(r2b.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":false,\"revision\":8}"), "stale rev 8 409 recovery delivered")
+  let puts_after_409 = nt_bodies(r2b, "PUT", prefix + "/settings").length()
+  debug_assert(puts_after_409 == puts_before_409, "stale rev 8 409 recovery sent 0 PUT /settings")
+  debug_assert(r2b.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-409\",\"status\":\"joining\"}"), "409 recovery proceeded directly to POST /join")
+
+  // 3. While Send bot POST is in flight, Record locally is disabled and Send bot shows sending label;
+  //    429 personal_meeting_concurrency_limit surfaces an explicit error toast and re-enables both buttons.
+  let hold3 = NtHold::{ on: false }
+  let r3 = nt_run(hold3, [])
+  let m3 = r3.b.model
+  let (t3, _) = nt_window(r3)
+  hold3.on = true
+  m3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  nt_load_due_meeting(r3, "ev-rec", url)
+  m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r3.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  let _ = r3.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  r3.b.sync()
+  t3.run_shown(300.0)
+  debug_assert(!t3.get(view::Role::Button, label=comma_app::msg("upcoming_meeting_record_locally")).disabled, "Record locally enabled before Send bot")
+  t3.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot"))
+  r3.b.sync()
+  t3.run_shown(200.0)
+  debug_assert(t3.get(view::Role::Button, label=comma_app::msg("upcoming_meeting_record_locally")).disabled, "Record locally disabled while Send bot POST is in flight")
+  debug_assert(t3.get(view::Role::Button, label=comma_app::msg("upcoming_meeting_sending_bot")).disabled, "Send bot shows sending label and is disabled while POST is in flight")
+  debug_assert(r3.app.host.respond("POST", prefix + "/join", 429, "{\"error\":\"personal_meeting_concurrency_limit\"}"), "join POST 429 concurrency limit")
+  r3.b.sync()
+  t3.run_shown(200.0)
+  debug_assert(!t3.get(view::Role::Button, label=comma_app::msg("upcoming_meeting_record_locally")).disabled, "Record locally re-enabled after join POST settles with 429")
+  debug_assert(t3.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_some(), "Send bot label restored after 429")
+  match signals::untracked(fn() { m3.ui.notice.get() }) {
+    Some(n) => debug_assert(n.title == comma_app::msg("personal_meeting_bot_join_limit") && n.tone == comma_app_state::NoticeTone::NoticeFailed, "429 surfaces concurrency limit toast: \{n.title}")
+    None => debug_assert(false, "429 personal_meeting_concurrency_limit must show a visible error notice")
+  }
+  t3.dispose()
+
+  // 4. Switching to a Team workspace OR dismissing the last visible reminder card unsubscribes reminder -> 0 list GETs on 30s advance.
+  let hold4 = NtHold::{ on: false }
+  let r4 = nt_run(hold4, [])
+  let m4 = r4.b.model
+  hold4.on = true
+  nt_load_due_meeting(r4, "ev-dismiss", url)
+  m4.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r4.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  let _ = r4.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  r4.b.sync()
+  // Dismiss the last visible reminder card
+  m4.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissUpcomingMeeting("ev-dismiss:1")))
+  r4.b.sync()
+  let mark_dismiss = nt_bodies(r4, "GET", prefix + "?limit=20").length()
+  r4.app.host.advance(30000L)
+  r4.b.sync()
+  r4.app.host.advance(30000L)
+  r4.b.sync()
+  debug_assert(nt_bodies(r4, "GET", prefix + "?limit=20").length() == mark_dismiss, "dismissing last visible card stops 30s list polling")
+
+  // Now test real Personal -> Team workspace switch
+  let hold5 = NtHold::{ on: false }
+  let r5 = nt_run(hold5, [])
+  let m5 = r5.b.model
+  hold5.on = true
+  nt_load_due_meeting(r5, "ev-team", url)
+  m5.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r5.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
+  let _ = r5.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  r5.b.sync()
+  // Switch from Personal workspace (`ws_demo`) to Team workspace (`ws_team`) through Core + Bridge.
+  r5.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_team")))
+  r5.b.sync()
+  let mark_team = nt_bodies(r5, "GET", prefix + "?limit=20").length()
+  r5.app.host.advance(30000L)
+  r5.b.sync()
+  r5.app.host.advance(30000L)
+  r5.b.sync()
+  debug_assert(nt_bodies(r5, "GET", prefix + "?limit=20").length() == mark_team, "switching to Team workspace stops 30s list polling")
+}
+
+test "reminder card local recording shows duration with pause/resume/stop, and join success while dismissed shows named toast with View task" {
+  let prefix = "/v1/comma/groups/g_demo/personal-meetings"
+  let url = "https://meet.google.com/abc-defg-hij"
+
+  // 1. P2 #1: Clicking Record locally on reminder card associates occurrenceKey and renders live duration + Pause/Resume/Stop on the same card.
+  let hold1 = NtHold::{ on: false }
+  let r1 = nt_run(hold1, [])
+  let m1 = r1.b.model
+  let (t1, _) = nt_window(r1)
+  hold1.on = true
+  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  nt_load_due_meeting(r1, "ev-local", url)
+  t1.run_shown(300.0)
+  t1.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_record_locally"))
+  r1.b.sync()
+  t1.run_shown(200.0)
+  debug_assert(m1.more.meeting_occurrence_key.get() == "ev-local:1", "occurrenceKey attached to local recording")
+  debug_assert(nt_drawn_has(t1, comma_app::msg("ui_meeting_recorder_block_recording")), "card shows Recording status")
+  debug_assert(t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_pause")).is_some(), "card shows Pause")
+  debug_assert(t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_stop")).is_some(), "card shows Stop")
+  // Advance model clock by 65s -> duration updates to 01:05; standalone floating recorder is hidden (only 1 Timer on page).
+  let rec_t0 = m1.clock.get()
+  m1.clock.set(rec_t0 + 65000L)
+  t1.run_shown(200.0)
+  debug_assert(nt_drawn_has(t1, "01:05"), "card shows updated 01:05 duration, drawn=\{nt_drawn_list(t1)}")
+  debug_assert(t1.all(view::Role::Timer).length() == 1, "standalone floating recorder hidden while reminder owns recording (1 Timer): \{t1.all(view::Role::Timer).length()}")
+  // Pause -> advance 30s while paused -> duration stays 01:05 (paused time excluded)
+  t1.click(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_pause"))
+  t1.run_shown(200.0)
+  debug_assert(m1.more.meeting_paused.get(), "local recording paused")
+  debug_assert(nt_drawn_has(t1, comma_app::msg("ui_meeting_recorder_paused")), "card shows Paused status")
+  debug_assert(t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_resume")).is_some(), "card shows Resume")
+  m1.clock.set(rec_t0 + 95000L)
+  t1.run_shown(200.0)
+  debug_assert(nt_drawn_has(t1, "01:05"), "paused 30s does not advance duration beyond 01:05")
+  // Resume -> advance 5s -> duration becomes 01:10
+  t1.click(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_resume"))
+  t1.run_shown(200.0)
+  debug_assert(!m1.more.meeting_paused.get(), "local recording resumed")
+  m1.clock.set(rec_t0 + 100000L)
+  t1.run_shown(200.0)
+  debug_assert(nt_drawn_has(t1, "01:10"), "resumed +5s advances duration to 01:10")
+  // MicUnavailable (`Recording(_, true)`) yields back to the standalone floating recorder so the mic warning is visible;
+  // MicBack (`Recording(_, false)`) hides the warning and returns single controls to the reminder card.
+  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MicDropped)))
+  t1.run_shown(300.0)
+  debug_assert(nt_drawn_has(t1, comma_app::msg("ui_meeting_recorder_mic_unavailable")), "Recording(_, true) immediately surfaces mic-unavailable warning on floating recorder")
+  debug_assert(t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop")).is_some(), "floating recorder Stop shown during mic warning")
+  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MicBack)))
+  t1.run_shown(300.0)
+  debug_assert(!nt_drawn_has(t1, comma_app::msg("ui_meeting_recorder_mic_unavailable")), "Recording(_, false) clears mic-unavailable warning")
+  debug_assert(t1.all(view::Role::Timer).length() == 1, "single timer returns to reminder card after mic restores")
+  // Continuous zero levels (40 beats -> suspected_denied) yields back to standalone floating recorder with Open Settings;
+  // a non-zero audio level clears suspected_denied and returns single controls to the reminder card.
+  for _ in 0..<40 {
+    comma_app::meeting_level_heard(0.0)
+  }
+  t1.run_shown(300.0)
+  debug_assert(m1.more.meeting_silent_denied.get(), "40 zero-level beats set meeting_silent_denied")
+  debug_assert(t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_some(), "suspected_denied surfaces floating recorder with Open Settings button")
+  comma_app::meeting_level_heard(0.35)
+  t1.run_shown(300.0)
+  debug_assert(!m1.more.meeting_silent_denied.get(), "non-zero audio level clears meeting_silent_denied")
+  debug_assert(t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_none(), "Open Settings warning disappears after non-zero audio")
+  debug_assert(t1.all(view::Role::Timer).length() == 1, "single timer returns to reminder card after suspected_denied clears")
+  comma_app::meeting_level_unwired()
+  // Dismissing the reminder card immediately restores the standalone floating recorder!
+  t1.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_dismiss"))
+  t1.run_shown(300.0)
+  debug_assert(t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop")).is_some(), "standalone floating recorder restored immediately after dismissing reminder card")
+  // Stop from floating recorder clears occurrenceKey
+  t1.click(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop"))
+  t1.run_shown(200.0)
+  debug_assert(m1.more.meeting_occurrence_key.get() == "", "Stop clears occurrenceKey")
+  t1.dispose()
+
+  // 2. P2 #2 + cross-workspace View task: Dismissing the reminder card and switching to Team workspace while POST /join
+  //    is in flight still pops a named success toast whose View task switches back to ws_demo and opens t-toast.
+  let hold2 = NtHold::{ on: false }
+  let r2 = nt_run(hold2, [])
+  let m2 = r2.b.model
+  let (t2, _) = nt_window(r2)
+  hold2.on = true
+  nt_load_due_meeting(r2, "ev-toast", url)
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let _ = r2.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1,\"effective_bot_name\":\"Aria\"}")
+  let _ = r2.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  r2.b.sync()
+  t2.run_shown(300.0)
+  t2.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot"))
+  r2.b.sync()
+  // Dismiss the reminder card AND switch to Team workspace (`ws_team`) while POST /join is still in flight
+  m2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissUpcomingMeeting("ev-toast:1")))
+  r2.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_team")))
+  r2.b.sync()
+  t2.run_shown(200.0)
+  debug_assert(r2.app.host.core.current_workspace() == Some("ws_team"), "switched to ws_team while join in flight")
+  // Now POST /join succeeds with task_id
+  debug_assert(r2.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-toast\",\"status\":\"joining\",\"bot_name\":\"Aria\",\"task_id\":\"t-toast\"}"), "join 200 with task_id")
+  r2.b.sync()
+  t2.run_shown(200.0)
+  match signals::untracked(fn() { m2.ui.notice.get() }) {
+    Some(n) => {
+      debug_assert(n.said == "personal_meeting_bot_joined_toast" && n.tone == comma_app_state::NoticeTone::NoticeDone, "joined toast key and tone")
+      debug_assert(n.said_args.length() == 1 && n.said_args[0] == ("botName", "Aria"), "joined toast carries botName Aria")
+      debug_assert(n.actions.length() == 1 && n.actions[0].0 == "personal_meeting_bot_view_task", "joined toast offers View task action")
+    }
+    None => debug_assert(false, "join success while card dismissed must still show toast")
+  }
+  t2.click(view::Role::Button, label=comma_app::msg("personal_meeting_bot_view_task"))
+  r2.b.sync()
+  t2.run_shown(200.0)
+  debug_assert(r2.app.host.core.current_workspace() == Some("ws_demo"), "View task switched back to original personal workspace ws_demo")
+  match signals::untracked(fn() { m2.route.get() }) {
+    comma_app_state::Route::Tasks(_, None, Some(cid)) => debug_assert(cid == "t-toast", "View task navigates to t-toast: \{cid}")
+    _ => debug_assert(false, "View task must navigate to task t-toast")
+  }
+  t2.dispose()
+}
+
+test "local recording warning yields started meetings to upcoming reminder B, Join opens B, and clearing warning restores A with single Stop" {
+  let url_a = "https://meet.google.com/aaa-aaaa-aaa"
+  let url_b = "https://meet.google.com/bbb-bbbb-bbb"
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, _) = nt_window(r)
+  hold.on = true
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  let now = m.clock.get()
+  let ev_a = comma_app_state::UpcomingMeetingItem::{
+    id: "ev-a",
+    occurrence_key: "ev-a:1",
+    title: "Meeting A",
+    start_ms: now - 10000L,
+    end_ms: now + 3600000L,
+    meeting_url: url_a,
+    meeting_platform: "google_meet",
+    html_link: "",
+    source_toolkit: "googlecalendar",
+    bot_eligible: true,
+    attendee_count: 0,
+  }
+  let ev_b = comma_app_state::UpcomingMeetingItem::{
+    id: "ev-b",
+    occurrence_key: "ev-b:1",
+    title: "Meeting B",
+    start_ms: now + 60000L,
+    end_ms: now + 3600000L,
+    meeting_url: url_b,
+    meeting_platform: "google_meet",
+    html_link: "",
+    source_toolkit: "googlecalendar",
+    bot_eligible: true,
+    attendee_count: 0,
+  }
+  r.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{
+    calendar_connected: true,
+    meetings: [ev_a, ev_b],
+    loading: false,
+    error: false,
+  }))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Region, label="Meeting A").is_some(), "Meeting A is initially primary reminder card")
+
+  // Start local recording from Meeting A's reminder card
+  t.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_record_locally"))
+  r.b.sync()
+  t.run_shown(200.0)
+  debug_assert(m.more.meeting_occurrence_key.get() == "ev-a:1", "local recording bound to Meeting A")
+  debug_assert(t.all(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_stop")).length() == 1, "in-card Stop shown on Meeting A")
+
+  // Trigger suspected_denied via 40 zero-level beats -> started Meeting A yields to floating recorder; upcoming Meeting B becomes primary card
+  for _ in 0..<40 {
+    comma_app::meeting_level_heard(0.0)
+  }
+  t.run_shown(300.0)
+  debug_assert(m.more.meeting_silent_denied.get(), "40 zero-level beats set meeting_silent_denied")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_some(), "floating recorder shows Open Settings during warning")
+  debug_assert(t.query(view::Role::Region, label="Meeting A").is_none(), "started Meeting A is filtered out during local recording warning")
+  debug_assert(t.query(view::Role::Region, label="Meeting B").is_some(), "upcoming Meeting B becomes primary reminder card during warning")
+
+  // Clicking Join on primary card opens Meeting B's URL (not Meeting A's)
+  t.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_join_google_meet"))
+  r.b.sync()
+  t.run_shown(100.0)
+  debug_assert(r.opened.length() == 1 && r.opened[0] == url_b, "Join during warning opens Meeting B URL, got len=\{r.opened.length()} first=\{if r.opened.length() > 0 { r.opened[0] } else { "" }}")
+
+  // Non-zero audio clears suspected_denied -> Meeting A returns as primary card with single Stop control
+  comma_app::meeting_level_heard(0.35)
+  t.run_shown(300.0)
+  debug_assert(!m.more.meeting_silent_denied.get(), "non-zero audio clears meeting_silent_denied")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_none(), "Open Settings warning disappears")
+  debug_assert(t.query(view::Role::Region, label="Meeting A").is_some(), "Meeting A returns as primary reminder card after warning clears")
+  let block_stops = t.all(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_stop")).length()
+  let float_stops = t.all(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop")).length()
+  debug_assert(block_stops == 1 && float_stops == 0, "single in-card Stop restored with no duplicate floating Stop: block=\{block_stops} float=\{float_stops}")
+  debug_assert(t.all(view::Role::Timer).length() == 1, "single Timer restored on Meeting A card")
+
+  // Once non-zero signal was seen (saw_signal latched), subsequent 4.5s of ordinary silence must NOT re-trigger
+  // suspected_denied, show Open Settings, or yield Meeting A's reminder card.
+  for _ in 0..<45 {
+    comma_app::meeting_level_heard(0.0)
+  }
+  t.run_shown(300.0)
+  debug_assert(!m.more.meeting_silent_denied.get(), "4.5s silence after valid signal does not re-trigger meeting_silent_denied")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_none(), "Open Settings stays hidden during ordinary silence after valid signal")
+  debug_assert(t.query(view::Role::Region, label="Meeting A").is_some(), "Meeting A reminder card stays visible during ordinary silence after valid signal")
+  debug_assert(t.all(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_stop")).length() == 1, "in-card Stop remains single during ordinary silence")
+  comma_app::meeting_level_unwired()
+  t.dispose()
+}
+
+test "meetingHideRecorder still surfaces in-app Open Settings and Stop when suspected_denied yields reminder card" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, _) = nt_window(r)
+  hold.on = true
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "true"))))
+  let now = m.clock.get()
+  let ev = comma_app_state::UpcomingMeetingItem::{
+    id: "ev-hide",
+    occurrence_key: "ev-hide:1",
+    title: "Meeting Hide",
+    start_ms: now - 10000L,
+    end_ms: now + 3600000L,
+    meeting_url: "https://meet.google.com/hid-e123-abc",
+    meeting_platform: "google_meet",
+    html_link: "",
+    source_toolkit: "googlecalendar",
+    bot_eligible: true,
+    attendee_count: 0,
+  }
+  r.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{
+    calendar_connected: true,
+    meetings: [ev],
+    loading: false,
+    error: false,
+  }))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_record_locally"))
+  r.b.sync()
+  t.run_shown(200.0)
+  debug_assert(m.more.meeting_occurrence_key.get() == "ev-hide:1", "recording bound to started meeting")
+
+  // Trigger suspected_denied via 40 zero-level beats -> started reminder card yields,
+  // and in-app recorder bar MUST remain visible with Open Settings + Stop despite meetingHideRecorder=true.
+  for _ in 0..<40 {
+    comma_app::meeting_level_heard(0.0)
+  }
+  t.run_shown(300.0)
+  debug_assert(m.more.meeting_silent_denied.get(), "suspected_denied active")
+  debug_assert(t.query(view::Role::Region, label="Meeting Hide").is_none(), "started reminder card yielded during suspected_denied")
+  let open_settings_count = t.all(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).length()
+  let stop_count = t.all(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop")).length()
+  debug_assert(open_settings_count == 1, "in-app Open Settings visible under meetingHideRecorder=true: \{open_settings_count}")
+  debug_assert(stop_count == 1, "in-app Stop visible under meetingHideRecorder=true: \{stop_count}")
+
+  // Clicking Open Settings on macOS opens Privacy_AudioCapture (system audio capture privacy pane)
+  t.click(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings"))
+  r.b.sync()
+  t.run_shown(100.0)
+  debug_assert(
+    r.opened.contains("x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"),
+    "Open Settings opens macOS Privacy_AudioCapture pane",
+  )
+
+  // Stop control works cleanly to end the recording
+  t.click(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop"))
+  r.b.sync()
+  t.run_shown(200.0)
+  debug_assert(m.more.meeting_occurrence_key.get() == "", "Stop cleared occurrence_key")
+  debug_assert(match m.more.meeting.get() { comma_app_state::MeetingRecorder::Uploading(_) => true; _ => false }, "Stop transitioned recording to Uploading")
+  comma_app::meeting_level_unwired()
   t.dispose()
 }

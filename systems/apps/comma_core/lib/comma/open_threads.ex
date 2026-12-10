@@ -26,23 +26,31 @@ defmodule Comma.OpenThreads do
   alias Comma.Repo
   alias Comma.Data.{OpenThread, OpenThreadCursor, RecommendationProfile}
 
-  @kinds ~w(promised asked blocked)
+  @kinds ~w(promised asked blocked assigned)
+  @extraction_kinds ~w(promised asked blocked)
   @statuses ~w(open resolved dismissed)
   @retention_days 45
+  @due_retention_grace_days 7
+  @due_retention_max_days 90
   # A summary for the owner, not an archive.
   @per_profile_limit 40
   # Open threads whose own thread one refresh reads for news.
   @tracked_limit 10
 
   def kinds, do: @kinds
+  def extraction_kinds, do: @extraction_kinds
   def statuses, do: @statuses
 
-  @doc "The profile's threads within retention, newest evidence first."
+  @doc "The profile's threads within retention (or open with an active due date), newest evidence first."
   def list(profile_id, now \\ SystemsClock.utc_now()) when is_binary(profile_id) do
     cutoff = cutoff(now)
+    due_floor = Date.add(DateTime.to_date(now), -@due_retention_grace_days)
 
     from(t in OpenThread,
-      where: t.profile_id == ^profile_id and t.evidence_at >= ^cutoff,
+      where:
+        t.profile_id == ^profile_id and
+          (t.evidence_at >= ^cutoff or
+             (t.status == "open" and not is_nil(t.due_on) and t.due_on >= ^due_floor)),
       order_by: [desc: t.evidence_at, asc: t.id]
     )
     |> Repo.all()
@@ -426,8 +434,16 @@ defmodule Comma.OpenThreads do
   # let the next extraction bring the thread back.
   defp expire(profile_id, now) do
     cutoff = cutoff(now)
+    hard_cutoff = DateTime.add(now, -@due_retention_max_days * 86_400, :second)
+    due_floor = Date.add(DateTime.to_date(now), -@due_retention_grace_days)
 
-    from(t in OpenThread, where: t.profile_id == ^profile_id and t.evidence_at < ^cutoff)
+    from(t in OpenThread,
+      where:
+        t.profile_id == ^profile_id and
+          t.evidence_at < ^cutoff and
+          (t.first_seen_at < ^hard_cutoff or t.status != "open" or is_nil(t.due_on) or
+             t.due_on < ^due_floor)
+    )
     |> Repo.delete_all()
 
     uncorrected =
@@ -435,7 +451,18 @@ defmodule Comma.OpenThreads do
 
     keep =
       from(t in uncorrected,
-        order_by: [desc: t.evidence_at, asc: t.id],
+        order_by: [
+          desc:
+            fragment(
+              "CASE WHEN ? = 'open' AND ? IS NOT NULL AND ? >= ? THEN 1 ELSE 0 END",
+              t.status,
+              t.due_on,
+              t.due_on,
+              ^due_floor
+            ),
+          desc: t.evidence_at,
+          asc: t.id
+        ],
         limit: @per_profile_limit,
         select: t.id
       )
@@ -445,13 +472,115 @@ defmodule Comma.OpenThreads do
 
   @doc """
   Deletes at most `batch` threads of any profile past retention, for the
-  hourly sweep. Returns how many it deleted.
+  hourly sweep. Preserves open threads carrying an active or recently-overdue
+  `due_on` date up to #{@due_retention_max_days} days.
   """
   def expire_all(now \\ SystemsClock.utc_now(), batch \\ 1_000) do
-    ids = from(t in OpenThread, where: t.evidence_at < ^cutoff(now), limit: ^batch, select: t.id)
+    cutoff = cutoff(now)
+    hard_cutoff = DateTime.add(now, -@due_retention_max_days * 86_400, :second)
+    due_floor = Date.add(DateTime.to_date(now), -@due_retention_grace_days)
+
+    ids =
+      from(t in OpenThread,
+        where:
+          t.evidence_at < ^cutoff and
+            (t.first_seen_at < ^hard_cutoff or t.status != "open" or is_nil(t.due_on) or
+               t.due_on < ^due_floor),
+        limit: ^batch,
+        select: t.id
+      )
+
     {count, _} = from(t in OpenThread, where: t.id in subquery(ids)) |> Repo.delete_all()
     count
   end
+
+  @doc """
+  Records or updates a durable incoming obligation (`kind: "assigned"`) discovered
+  by proactive screening across any connected toolkit. Respects source enablement
+  and member tombstones (`corrected_at`), so resolved or dismissed obligations
+  never resurrect.
+  """
+  def upsert_assigned(profile_id, attrs, opts \\ [])
+      when is_binary(profile_id) and is_map(attrs) do
+    now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
+    source_id = attrs["source_id"] || attrs[:source_id]
+    toolkit = attrs["toolkit"] || attrs[:toolkit] || "mail"
+
+    entry = %{
+      "thread_key" => attrs["thread_key"] || attrs[:thread_key],
+      "kind" => "assigned",
+      "status" => "open",
+      "summary" => attrs["summary"] || attrs[:summary],
+      "quote" => attrs["quote"] || attrs[:quote] || "",
+      "counterpart" => attrs["counterpart"] || attrs[:counterpart],
+      "url" => attrs["url"] || attrs[:url],
+      "due_on" => attrs["due_on"] || attrs[:due_on],
+      "evidence_at" => attrs["evidence_at"] || attrs[:evidence_at] || now
+    }
+
+    if is_binary(source_id) and source_id != "" and valid?(entry) do
+      Repo.transaction(fn ->
+        case Repo.one(
+               from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
+             ) do
+          %RecommendationProfile{} = profile ->
+            if source_id in Comma.MemberSourceItems.enabled_source_ids(profile) do
+              existing =
+                Repo.get_by(OpenThread,
+                  profile_id: profile_id,
+                  source_id: source_id,
+                  thread_key: entry["thread_key"],
+                  kind: "assigned"
+                )
+
+              put(existing, profile_id, source_id, toolkit, entry, now)
+              expire(profile_id, now)
+              :ok
+            else
+              :skipped
+            end
+
+          nil ->
+            :skipped
+        end
+      end)
+    else
+      {:error, :invalid_open_thread}
+    end
+  end
+
+  @doc """
+  Resolves any open threads for `profile_id` matching `url` when the underlying
+  obligation is handled in Home or observed resolved externally.
+  """
+  def resolve_by_url(profile_id, url, opts \\ [])
+
+  def resolve_by_url(profile_id, url, opts)
+      when is_binary(profile_id) and is_binary(url) and url != "" do
+    now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
+    corrected? = Keyword.get(opts, :corrected?, false) == true
+
+    Repo.transaction(fn ->
+      from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
+      |> Repo.one()
+
+      threads =
+        from(t in OpenThread,
+          where: t.profile_id == ^profile_id and t.url == ^url and t.status == "open"
+        )
+        |> Repo.all()
+
+      Enum.each(threads, fn thread ->
+        changes = %{status: "resolved", changed_at: now}
+        changes = if corrected?, do: Map.put(changes, :corrected_at, now), else: changes
+        thread |> Ecto.Changeset.change(changes) |> Repo.update!()
+      end)
+
+      length(threads)
+    end)
+  end
+
+  def resolve_by_url(_profile_id, _url, _opts), do: {:ok, 0}
 
   defp open_query(profile_id),
     do: from(t in OpenThread, where: t.profile_id == ^profile_id and t.status == "open")

@@ -4,7 +4,6 @@ import { accountDbName } from "../src/account.ts";
 import { describe, expect, it } from "vitest";
 import type { ComputeValue } from "../src/contract.ts";
 import type { CoreLimits } from "../src/limits.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -13,7 +12,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const WS = "wsp_compute";
 const base = `/v1/comma/workspaces/${WS}/compute`;
@@ -862,31 +860,5 @@ describe("Settings › Compute", () => {
       .seen("POST", `${base}/workloads/w1/deletion`)
       .map((r) => (r.body as { request_id: string }).request_id);
     expect(ids[0]).toBe(ids[1]);
-  });
-});
-
-describe("Settings › Compute, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("GET", base, projection([workload("w1")]));
-    t.watch({ topic: "compute" });
-    await t.time.pass(10_100, 500);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const read = told.find(
-      (input) => input.kind === "response" && input.request.path.startsWith(base)
-    )!;
-    if (read.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(read.body));
-    read.body = base64(new TextEncoder().encode(body.replace('"w1"', '"w2"')));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

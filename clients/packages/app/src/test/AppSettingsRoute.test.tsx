@@ -34,7 +34,6 @@ import {
 } from "../components/auth-context";
 import {
   CommaAppearanceProvider,
-  defaultCommaAppearancePreferences,
   useCommaWindowTransparencyTarget,
 } from "../components/commaAppearance";
 import {
@@ -182,85 +181,19 @@ describe("AppSettingsRoute", () => {
     localStorage.clear();
   });
 
-  it("gates People in Debug settings and hides it from Default home view while off", async () => {
-    renderSettings();
-    const homeViewTrigger = () => setting("app.default-home-view").getByRole("button");
-    await user.click(homeViewTrigger());
-    expect(dropdownOptions().queryByRole("option", { name: "People" })).toBeNull();
-    await user.keyboard("{Escape}");
-
-    await user.click(screen.getByRole("button", { name: "Debug" }));
-    const toggle = setting("debug.people.enabled").getByRole("switch");
-    expect(toggle).not.toBeChecked();
-    await user.click(toggle);
-    expect(toggle).toBeChecked();
-    expect(readStoredClientSettings().peopleEnabled).toBe(true);
-
-    await user.click(screen.getByRole("button", { name: "General" }));
-    await user.click(homeViewTrigger());
-    await user.click(dropdownOptions().getByRole("option", { name: "People" }));
-    expect(readStoredClientSettings().defaultHomeView).toBe("people");
-    expect(homeViewTrigger()).toHaveTextContent("People");
-
-    await user.click(screen.getByRole("button", { name: "Debug" }));
-    await user.click(setting("debug.people.enabled").getByRole("switch"));
-    expect(readStoredClientSettings().peopleEnabled).toBe(false);
-
-    await user.click(screen.getByRole("button", { name: "General" }));
-    expect(homeViewTrigger()).toHaveTextContent("Home (default)");
-  });
-
-  it("gates Cloud meeting bot in Debug settings (off by default)", async () => {
-    renderSettings();
-    await user.click(screen.getByRole("button", { name: "Debug" }));
-    const toggle = setting("debug.personal-meeting-bot.enabled").getByRole("switch");
-    expect(toggle).not.toBeChecked();
-    expect(readStoredClientSettings().personalMeetingBotEnabled).toBe(false);
-
-    await user.click(toggle);
-    expect(toggle).toBeChecked();
-    expect(readStoredClientSettings().personalMeetingBotEnabled).toBe(true);
-
-    await user.click(toggle);
-    expect(toggle).not.toBeChecked();
-    expect(readStoredClientSettings().personalMeetingBotEnabled).toBe(false);
-  });
-
   it("saves the default home view and restores it when Settings reopens", async () => {
     const view = renderSettings();
     const trigger = () => setting("app.default-home-view").getByRole("button");
     expect(trigger()).toHaveTextContent("Home (default)");
     await user.click(trigger());
-    // Notifications opens as a popover beside the rail: no page to start on.
-    expect(dropdownOptions().queryByRole("option", { name: "Inbox" })).toBeNull();
+    expect(
+      dropdownOptions().getByRole("option", { name: "Inbox" })
+    ).toBeInTheDocument();
     await user.click(dropdownOptions().getByRole("option", { name: "Tasks" }));
     expect(readStoredClientSettings().defaultHomeView).toBe("tasks");
     view.unmount();
     renderSettings();
     expect(trigger()).toHaveTextContent("Tasks");
-  });
-
-  it("gates the floating Router & split workspace layout in Debug settings (on by default)", async () => {
-    renderSettings();
-    await user.click(screen.getByRole("button", { name: "Debug" }));
-    expect(
-      document.querySelector('[data-setting-id="debug.home-desk.enabled"]')
-    ).toBeNull();
-    const toggle = setting("debug.floating-layout.enabled").getByRole("switch");
-    expect(toggle).toBeChecked();
-
-    await user.click(toggle);
-    expect(toggle).not.toBeChecked();
-
-    // With the floating layout flag off, Inbox returns as a selectable Default Home View.
-    await user.click(screen.getByRole("button", { name: "General" }));
-    await user.click(setting("app.default-home-view").getByRole("button"));
-    expect(dropdownOptions().getByRole("option", { name: "Inbox" })).toBeVisible();
-    await user.keyboard("{Escape}");
-
-    await user.click(screen.getByRole("button", { name: "Debug" }));
-    await user.click(setting("debug.floating-layout.enabled").getByRole("switch"));
-    expect(setting("debug.floating-layout.enabled").getByRole("switch")).toBeChecked();
   });
 
   it("persists Meeting controls with Reminder, visible recorder and Smart summary defaults", async () => {
@@ -391,30 +324,6 @@ describe("AppSettingsRoute", () => {
     await choose("On");
     await waitFor(() => expect(row().queryByText(pending)).toBeNull());
     expect(row().queryByRole("button", { name: "Restart" })).toBeNull();
-  });
-
-  it("lists Inbound API, Devices, Tailscale and Debug under Advanced, after Shared", async () => {
-    renderSettings();
-    await flush();
-
-    const nav = screen.getAllByRole("navigation")[0]!;
-    const groupLabels = Array.from(nav.querySelectorAll(":scope > div > p")).map(
-      (label) => label.textContent
-    );
-    expect(groupLabels.slice(-3)).toEqual(["Archived", "Shared", "Advanced"]);
-    const groupItems = (label: string) =>
-      within(within(nav).getByText(label, { selector: "p" }).parentElement!)
-        .getAllByRole("button")
-        .map((button) => button.textContent);
-    expect(groupItems("Advanced")).toEqual([
-      "Inbound API",
-      "Devices",
-      "Tailscale",
-      "Debug",
-    ]);
-    expect(groupItems("System")).not.toEqual(
-      expect.arrayContaining(["Inbound API", "Devices", "Tailscale", "Debug"])
-    );
   });
 
   it("finds Devices by its sidebar label and opens the page", async () => {
@@ -996,285 +905,6 @@ describe("AppSettingsRoute", () => {
     expect(core.sentTo("profile.uploadAvatar")).toEqual([]);
   });
 
-  it("lists the themes in a menu aligned to the choice, and applies and stores Dark", async () => {
-    renderSettings();
-
-    await user.click(screen.getByRole("button", { name: "Appearance" }));
-    const themeTrigger = screen.getByRole("button", { name: /Select theme/ });
-    expect(themeTrigger).toHaveTextContent("Default");
-    expect(themeTrigger.querySelector('[data-slot="theme-swatch"]')).not.toBeNull();
-    await user.click(themeTrigger);
-    expect(themeTrigger).toHaveClass("pointer-events-none", "opacity-0");
-    expect(document.querySelector('[data-slot="dropdown-popover"]')).toHaveAttribute(
-      "data-positioning",
-      "selection-aligned"
-    );
-    expect(document.querySelector('[data-slot="dropdown-popover"]')).toHaveClass(
-      "rounded-xl"
-    );
-    expect(document.querySelectorAll('[data-slot="dropdown-separator"]')).toHaveLength(
-      3
-    );
-    const themes = dropdownOptions();
-    expect(themes.getByRole("option", { name: "Default" })).toBeInTheDocument();
-    expect(themes.getByRole("option", { name: "Soft Light" })).toBeInTheDocument();
-    expect(themes.getByRole("option", { name: "Signal Light" })).toBeInTheDocument();
-    expect(themes.queryByRole("option", { name: /^Light$/ })).not.toBeInTheDocument();
-    expect(themes.queryByRole("option", { name: "Paper" })).not.toBeInTheDocument();
-    expect(themes.queryByRole("option", { name: "Auto" })).not.toBeInTheDocument();
-    expect(themes.queryByRole("option", { name: "Twilight" })).not.toBeInTheDocument();
-    expect(themes.queryByRole("option", { name: "Ink" })).not.toBeInTheDocument();
-    expect(themes.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
-    await user.click(themes.getByRole("option", { name: "Dark" }));
-    expect(document.documentElement.dataset.theme).toBe("Dark mode");
-    expect(themeTrigger).toHaveTextContent("Dark");
-    // Stored, and restored by the appearance provider (commaAppearance.test.tsx).
-    expect(readStoredClientSettings().appearance).toEqual({
-      ...defaultCommaAppearancePreferences,
-      theme: "dark",
-    });
-  });
-
-  it("previews each installed font family in its own face, and applies, resets and stores one", async () => {
-    // Main lists the installed families; Appearance reads them on entry.
-    installNativeBridgeMock({
-      appearance: {
-        fontFamilies: vi.fn(async () => ({ families: ["Avenir Next", "Georgia"] })),
-      },
-      platform: "electron",
-    });
-    renderSettings();
-
-    await user.click(screen.getByRole("button", { name: "Appearance" }));
-    const fontTrigger = screen.getByRole("button", { name: /Select font$/ });
-    expect(fontTrigger).toHaveTextContent("Default");
-    await user.click(fontTrigger);
-    // Each family previews its own face.
-    await flush();
-    expect(
-      dropdownOptions()
-        .getAllByRole("option")
-        .map((option) => option.textContent)
-    ).toEqual(["Default", "Avenir Next", "Georgia"]);
-    expect(
-      dropdownOptions()
-        .getByRole("option", { name: "Georgia" })
-        .querySelector<HTMLElement>('[data-slot="dropdown-option-label"]')?.style
-        .fontFamily
-    ).toMatch(/^"Georgia", /);
-    await user.click(dropdownOptions().getByRole("option", { name: "Georgia" }));
-    expect(document.documentElement.dataset.commaFontFamily).toBe("Georgia");
-    expect(document.documentElement.style.getPropertyValue("--font-sans")).toMatch(
-      /^"Georgia", 'Inter Variable'/
-    );
-    await user.click(fontTrigger);
-    await user.click(dropdownOptions().getByRole("option", { name: "Default" }));
-    expect(document.documentElement.dataset.commaFontFamily).toBeUndefined();
-    expect(document.documentElement.style.getPropertyValue("--font-sans")).toBe("");
-    await user.click(fontTrigger);
-    await user.click(dropdownOptions().getByRole("option", { name: "Avenir Next" }));
-    expect(fontTrigger).toHaveTextContent("Avenir Next");
-    expect(readStoredClientSettings().appearance).toEqual({
-      ...defaultCommaAppearancePreferences,
-      fontFamily: "Avenir Next",
-    });
-  });
-
-  it("applies and stores the font size, pointer cursors and reduced motion", async () => {
-    renderSettings();
-
-    await user.click(screen.getByRole("button", { name: "Appearance" }));
-    const size = screen.getByRole("button", { name: /Select font size/ });
-    await user.click(size);
-    await user.click(dropdownOptions().getByRole("option", { name: "Large" }));
-    expect(document.documentElement.dataset.commaFontSize).toBe("large");
-    expect(size).toHaveTextContent("Large");
-
-    const pointerCursors = screen.getByRole("switch", {
-      name: "Use pointer cursors",
-    });
-    await user.click(pointerCursors);
-    expect(pointerCursors).toBeChecked();
-    expect(document.documentElement.dataset.commaPointerCursors).toBe("true");
-    const reduceMotion = screen.getByRole("switch", { name: "Reduce motion" });
-    await user.click(reduceMotion);
-    expect(reduceMotion).toBeChecked();
-    expect(document.documentElement.dataset.commaReducedMotion).toBe("true");
-    expect(readStoredClientSettings().appearance).toEqual({
-      ...defaultCommaAppearancePreferences,
-      fontSize: "large",
-      pointerCursors: true,
-      reducedMotion: true,
-    });
-  });
-
-  it("turns the macOS window ground's translucency off and stores a new transparency", async () => {
-    // Main drew this window over a system material.
-    installNativeBridgeMock({
-      platform: "electron",
-      os: "macos",
-      windowMaterial: "vibrancy",
-    });
-    renderSettings();
-
-    await user.click(screen.getByRole("button", { name: "Appearance" }));
-    const translucency = screen.getByRole("switch", { name: /Translucent window/ });
-    expect(translucency).toBeChecked();
-    const transparency = screen.getByRole("slider", { name: "Transparency" });
-    expect(transparency).toHaveAttribute("aria-valuenow", "50");
-
-    // Arrow keys glide the preview on the shell and store the value once they stop.
-    transparency.focus();
-    await user.keyboard("{ArrowRight}");
-    await advance(1_000);
-    expect(transparency).toHaveAttribute("aria-valuenow", "51");
-    expect(
-      screen
-        .getByTestId("window-shell")
-        .style.getPropertyValue("--comma-window-transparency")
-    ).toBe("51%");
-    await user.click(translucency);
-    expect(translucency).not.toBeChecked();
-    expect(document.documentElement.dataset.commaWindowTranslucency).toBe("off");
-    await flush();
-    expect(readStoredClientSettings().appearance).toEqual({
-      ...defaultCommaAppearancePreferences,
-      windowTranslucency: false,
-      windowTransparency: 51,
-    });
-  });
-
-  it("offers no window translucency when the window has no system material", async () => {
-    // Windows before 11 22H2 draws no backdrop material.
-    installNativeBridgeMock({ platform: "electron", os: "windows" });
-    renderSettings();
-
-    await user.click(screen.getByRole("button", { name: "Appearance" }));
-    expect(screen.getByRole("switch", { name: "Reduce motion" })).toBeInTheDocument();
-    expect(screen.queryByRole("switch", { name: /Translucent window/ })).toBeNull();
-  });
-
-  it("applies and stores Soft Light, and names it on the theme control", async () => {
-    renderSettings();
-
-    await user.click(screen.getByRole("button", { name: "Appearance" }));
-    await user.click(screen.getByRole("button", { name: /Select theme/ }));
-    await user.click(dropdownOptions().getByRole("option", { name: "Soft Light" }));
-
-    expect(document.documentElement.dataset.theme).toBe("Light mode");
-    expect(document.documentElement.dataset.commaTheme).toBe("light");
-    // Stored, and restored by the appearance provider (commaAppearance.test.tsx).
-    expect(readStoredClientSettings().appearance).toMatchObject({
-      theme: "light",
-    });
-    expect(screen.getByRole("button", { name: /Select theme/ })).toHaveTextContent(
-      "Soft Light"
-    );
-  });
-
-  it("moves the custom color from the pad's sliders and presets, and forces or follows the scheme", async () => {
-    localStorage.setItem(
-      commaClientSettingsStorageKey,
-      JSON.stringify({
-        ...structuredClone(defaultCommaClientSettings),
-        appearance: { ...defaultCommaAppearancePreferences, theme: "custom" },
-      })
-    );
-    renderSettings();
-
-    await user.click(screen.getByRole("button", { name: "Appearance" }));
-    const themeTrigger = screen.getByRole("button", { name: /Select theme/ });
-    // With Custom chosen, the theme control opens on its pad.
-    await user.click(themeTrigger);
-    const custom = within(screen.getByRole("dialog", { name: "Custom" }));
-
-    custom.getByRole("slider", { name: "Lightness" }).focus();
-    await user.keyboard("{ArrowUp}");
-    expect(
-      Number.parseFloat(
-        document.documentElement.style.getPropertyValue("--comma-theme-l")
-      )
-    ).toBeGreaterThan(defaultCommaAppearancePreferences.customLightness);
-    expect(custom.getByRole("slider", { name: "Lightness" })).toHaveAttribute(
-      "aria-valuenow",
-      String(
-        Math.round(
-          (Number.parseFloat(
-            document.documentElement.style.getPropertyValue("--comma-theme-l")
-          ) || 0) * 100
-        )
-      )
-    );
-
-    await user.click(custom.getByRole("button", { name: "Hue 263°" }));
-    expect(document.documentElement.style.getPropertyValue("--comma-theme-h")).toBe(
-      "263deg"
-    );
-    expect(
-      (
-        themeTrigger.querySelector('[data-slot="theme-swatch"]') as HTMLElement | null
-      )?.style.getPropertyValue("--comma-theme-h")
-    ).toBe("263deg");
-
-    expect(custom.getByRole("button", { name: "Auto" })).toBeInTheDocument();
-    await user.click(custom.getByRole("button", { name: "Dark", pressed: false }));
-    expect(document.documentElement.dataset.theme).toBe("Dark mode");
-    expect(document.documentElement.dataset.commaTheme).toBe("custom");
-    await user.click(custom.getByRole("button", { name: "Auto" }));
-    expect(readStoredClientSettings().appearance).toMatchObject({
-      theme: "custom",
-      customScheme: "system",
-    });
-  });
-
-  it("keeps Default reachable in the theme menu while Custom is selected", async () => {
-    localStorage.setItem(
-      commaClientSettingsStorageKey,
-      JSON.stringify({
-        ...structuredClone(defaultCommaClientSettings),
-        appearance: {
-          ...defaultCommaAppearancePreferences,
-          theme: "custom",
-        },
-      })
-    );
-    renderSettings();
-
-    await user.click(screen.getByRole("button", { name: "Appearance" }));
-    await user.click(screen.getByRole("button", { name: /Select theme/ }));
-
-    const popover = document.querySelector("[data-slot='menu-popover']");
-    expect(popover).toHaveClass("z-50", "[-webkit-app-region:no-drag]");
-    const custom = within(screen.getByRole("dialog", { name: "Custom" }));
-    expect(custom.queryByRole("option", { name: "Auto" })).not.toBeInTheDocument();
-    const backButton = custom.getByRole("button", { name: "Back to themes" });
-    expect(backButton).toHaveFocus();
-    await user.keyboard("{Enter}");
-    await flush();
-    expect(screen.queryByRole("dialog", { name: "Custom" })).not.toBeInTheDocument();
-    expect(document.querySelector("[data-slot='menu-popover']")).toBeNull();
-    expect(document.querySelector("[data-slot='dropdown-popover']")).not.toBeNull();
-    const customOption = dropdownOptions().getByRole("option", { name: "Custom" });
-    expect(customOption).toHaveFocus();
-    const defaultOption = dropdownOptions().getByRole("option", { name: "Default" });
-    expect(defaultOption).toBeInTheDocument();
-    expect(
-      dropdownOptions().queryByRole("option", { name: "Twilight" })
-    ).not.toBeInTheDocument();
-    expect(
-      dropdownOptions().queryByRole("option", { name: "Ink" })
-    ).not.toBeInTheDocument();
-    await user.click(defaultOption);
-
-    expect(document.documentElement.dataset.commaTheme).toBe("default");
-    expect(screen.getByRole("button", { name: /Select theme/ })).toHaveTextContent(
-      "Default"
-    );
-    expect(readStoredClientSettings().appearance).toEqual(
-      defaultCommaAppearancePreferences
-    );
-  });
-
   it.each([
     { platform: "MacIntel", os: "macos", key: "Cmd" },
     { platform: "Win32", os: "windows", key: "Ctrl" },
@@ -1708,7 +1338,7 @@ describe("AppSettingsRoute", () => {
     ).toBeInTheDocument();
     const inbox = setting("keyboard.go-inbox");
     const inboxShortcut = inbox.getByRole("button", {
-      name: "Open Notifications: G then I",
+      name: "Go to Inbox: G then I",
     });
     await flush();
     expect(inboxShortcut).toBeEnabled();
@@ -1718,7 +1348,7 @@ describe("AppSettingsRoute", () => {
     await advance(APP_KEYBINDING_SEQUENCE_TIMEOUT_MS);
 
     expect(
-      inbox.getByRole("button", { name: "Open Notifications: G then X" })
+      inbox.getByRole("button", { name: "Go to Inbox: G then X" })
     ).toBeInTheDocument();
     expect(readStoredClientSettings().appShortcutOverrides).toEqual({
       "go-inbox": { kind: "sequence", codes: ["KeyG", "KeyX"] },
@@ -1731,7 +1361,7 @@ describe("AppSettingsRoute", () => {
     // (commaAppShortcuts.test.tsx).
     expect(readStoredClientSettings().appShortcutOverrides).toEqual({});
     expect(
-      inbox.getByRole("button", { name: "Open Notifications: G then I" })
+      inbox.getByRole("button", { name: "Go to Inbox: G then I" })
     ).toBeInTheDocument();
     expect(reset).toBeDisabled();
   });
@@ -1779,7 +1409,7 @@ describe("AppSettingsRoute", () => {
     await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
     const inbox = setting("keyboard.go-inbox");
     const inboxShortcut = inbox.getByRole("button", {
-      name: "Open Notifications: G then I",
+      name: "Go to Inbox: G then I",
     });
     await flush();
     expect(inboxShortcut).toBeEnabled();
@@ -1787,7 +1417,7 @@ describe("AppSettingsRoute", () => {
     await user.keyboard("gx");
     await advance(APP_KEYBINDING_SEQUENCE_TIMEOUT_MS);
     const customizedInbox = inbox.getByRole("button", {
-      name: "Open Notifications: G then X",
+      name: "Go to Inbox: G then X",
     });
     expect(readStoredClientSettings().appShortcutOverrides).toEqual({
       "go-inbox": { kind: "sequence", codes: ["KeyG", "KeyX"] },

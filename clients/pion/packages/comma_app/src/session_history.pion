@@ -823,7 +823,7 @@ pub fn session_history_view(parent : view::View, m : comma_app_state::AppModel, 
   let range : signals::Signal[Option[(Double, Double)]] = signals::signal(None)
   let following_latest : signals::Signal[Bool] = signals::signal(true)
 
-  let feed_memo = signals::computed(fn(_was : Option[comma_app_state::SessionHistoryRichFeed]) {
+  let feed_memo = signals::computed_ref(fn(_was : Option[comma_app_state::SessionHistoryRichFeed]) {
     match m.more.session_history_rich.get() {
       Some(h) if h.conversation == conv && h.participant == part => h
       _ =>
@@ -846,7 +846,7 @@ pub fn session_history_view(parent : view::View, m : comma_app_state::AppModel, 
     }
   })
 
-  let entries_memo = signals::computed(fn(_was : Option[Array[comma_app_state::SessionHistoryEntry]]) {
+  let entries_memo = signals::computed_ref(fn(_was : Option[Array[comma_app_state::SessionHistoryEntry]]) {
     let h = feed_memo.get()
     let eff = comma_app_state::session_effective_records(h.records, h.live_records, h.stream_status == "live")
     comma_app_state::project_session_history_entries(eff)
@@ -1115,7 +1115,7 @@ pub fn session_history_view(parent : view::View, m : comma_app_state::AppModel, 
         follows=fn() { following_latest.get() },
         near_top=(0.5, can_load_older, trigger_load_older),
         slop=ui::touch_slop(),
-        bar=ui::tree_scroll_bar(),
+        bar=comma_ui::scroll_bar(), bar_by_hand=true,
         head=fn(h_view : view::View) {
           h_view.switch_by(fn() {
             let h = feed_memo.get()

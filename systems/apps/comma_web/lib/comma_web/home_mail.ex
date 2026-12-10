@@ -22,53 +22,10 @@ defmodule CommaWeb.HomeMail do
 
       {:ok,
        %{
+         "home_conversation_id" => home,
          "automatic_enabled" => MailInteraction.enabled?(conversation, user["id"]),
          "stillfail_notification_level" =>
            MailInteraction.stillfail_notification_level(conversation, user["id"]),
-         "automatic_budget" =>
-           budget(MailInteraction.automatic_budget(conversation, user["id"], now)),
-         "notification_budget" =>
-           budget(MailInteraction.notification_budget(conversation, user["id"], now)),
-         # What only a reserve-eligible matter (`pool` "reserve") may still
-         # spend once the ordinary pools are closed.
-         "reserve_budget" => %{
-           "handoff" =>
-             budget(MailInteraction.reserve_budget(conversation, user["id"], :handoff, now)),
-           "notification" =>
-             budget(MailInteraction.reserve_budget(conversation, user["id"], :notification, now))
-         },
-         # Dedicated unspaced budget for pre-meeting prep (`pool` "prep"),
-         # isolated from `signal` insights, obligation reminders, and reserve.
-         "prep_budget" => %{
-           "handoff" =>
-             budget(MailInteraction.prep_budget(conversation, user["id"], :handoff, now)),
-           "notification" =>
-             budget(MailInteraction.prep_budget(conversation, user["id"], :notification, now))
-         },
-         # Dedicated strict budget for non-obligation high-signal insights
-         # (`pool` "signal"), isolated from obligation reminders and reserve.
-         "signal_budget" => %{
-           "handoff" =>
-             budget(MailInteraction.signal_budget(conversation, user["id"], :handoff, now)),
-           "notification" =>
-             budget(MailInteraction.signal_budget(conversation, user["id"], :notification, now))
-         },
-         # Independent pools for owner-initiated agent stops (`station_task` and
-         # owned `task` matters), isolated from passive inbox limits.
-         "agent_budget" => %{
-           "handoff" =>
-             budget(MailInteraction.agent_budget(conversation, user["id"], :handoff, now)),
-           "notification" =>
-             budget(MailInteraction.agent_budget(conversation, user["id"], :notification, now))
-         },
-         "agent_code_budget" => %{
-           "handoff" =>
-             budget(MailInteraction.agent_code_budget(conversation, user["id"], :handoff, now)),
-           "notification" =>
-             budget(
-               MailInteraction.agent_code_budget(conversation, user["id"], :notification, now)
-             )
-         },
          "monitors" => Enum.map(monitors, &monitor/1),
          "sources" => entries,
          # Whether the owner used the desktop App in the last three minutes.
@@ -78,7 +35,8 @@ defmodule CommaWeb.HomeMail do
          # The owner's virtual notebook in Drive's System Files, when sole member.
          "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, user["id"])
        }
-       |> Map.merge(CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"], decide_ctx: ctx))}
+       |> Map.merge(MailInteraction.budget_status(conversation, user["id"], now, &budget/1))
+       |> Map.merge(CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"]))}
     end
   end
 
@@ -116,6 +74,7 @@ defmodule CommaWeb.HomeMail do
         action when action in ~w(snooze handled resume link_task notify quiet) ->
           mutate(ctx, home, args)
           |> maybe_enqueue_unread_fallback(workspace, user, home, args)
+          |> maybe_close_obligations(workspace, user, args)
 
         _ ->
           {:error, :invalid_mail_action}
@@ -144,6 +103,36 @@ defmodule CommaWeb.HomeMail do
   end
 
   defp maybe_enqueue_unread_fallback(result, _workspace, _user, _home, _args), do: result
+
+  defp maybe_close_obligations(
+         {:ok, %{"source_url" => url}} = result,
+         workspace,
+         %{"id" => user_id},
+         %{"action" => "handled"}
+       )
+       when is_binary(url) and url != "" do
+    reconcile_handled_obligation(workspace, user_id, url)
+    result
+  end
+
+  defp maybe_close_obligations(result, _workspace, _user, _args), do: result
+
+  defp reconcile_handled_obligation(%{"id" => workspace_id}, user_id, url)
+       when is_binary(workspace_id) and is_binary(user_id) and is_binary(url) and url != "" do
+    case Comma.Recommendations.get_runtime_profile(workspace_id, user_id) do
+      {:ok, profile} ->
+        _ = Comma.OpenThreads.resolve_by_url(profile.id, url, corrected?: true)
+        _ = Comma.MemberSourceItems.clear_due_by_url(profile.id, url)
+        :ok
+
+      _ ->
+        :ok
+    end
+  rescue
+    _ -> :ok
+  end
+
+  defp reconcile_handled_obligation(_workspace, _user_id, _url), do: :ok
 
   @doc false
   def retire_completed_task(command, ctx, home) do
@@ -265,6 +254,7 @@ defmodule CommaWeb.HomeMail do
         "generation" => value["generation"],
         "request_id" => args["request_id"]
       })
+      |> maybe_close_obligations(workspace, %{"id" => user}, %{"action" => "handled"})
     else
       false -> {:error, :comma_home_router_required}
       error -> error
@@ -614,7 +604,7 @@ defmodule CommaWeb.HomeMail do
             {"handled", %{}}
 
           {:ok, "notify"} ->
-            {"present", %{"text" => due_text(value, locale, true)}}
+            {"present", followup_present_extra(value, due_text(value, locale, true))}
 
           {:ok, "resolved"} ->
             {"handled",
@@ -624,7 +614,7 @@ defmodule CommaWeb.HomeMail do
              }}
 
           _ ->
-            {"present", %{"text" => due_text(value, locale, false)}}
+            {"present", followup_present_extra(value, due_text(value, locale, false))}
         end
 
       command =
@@ -646,13 +636,31 @@ defmodule CommaWeb.HomeMail do
         {:ok, _} ->
           {:ok, :fired}
 
-        {:error, reason} when reason in [:mail_source_changed, :mail_source_handled] ->
+        {:error, reason}
+        when reason in [:mail_source_changed, :mail_source_handled, :proactive_disabled] ->
           {:ok, :fired}
 
         error ->
           error
       end
     end
+  end
+
+  defp followup_present_extra(value, text) do
+    unnotified_automatic? = value["automatic"] == true and is_nil(value["decision"])
+
+    %{"text" => text}
+    |> then(&if(unnotified_automatic?, do: Map.put(&1, "automatic", true), else: &1))
+    |> then(&if(is_binary(value["pool"]), do: Map.put(&1, "pool", value["pool"]), else: &1))
+    |> then(
+      &if(is_binary(value["urgency"]), do: Map.put(&1, "urgency", value["urgency"]), else: &1)
+    )
+    |> then(
+      &if(is_map(value["assessment"]),
+        do: Map.put(&1, "assessment", value["assessment"]),
+        else: &1
+      )
+    )
   end
 
   defp due_text(value, locale, checked) do

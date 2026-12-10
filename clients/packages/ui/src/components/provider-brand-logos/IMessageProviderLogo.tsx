@@ -288,3 +288,22 @@ export function IMessageProviderLogo(props: ProviderBrandLogoProps) {
 export function IMessageProviderMark(props: ProviderBrandLogoProps) {
   return <IMessageArtwork round {...props} />;
 }
+
+/** The Messages bubble alone, with its tail, in the current colour: for a mark drawn on a field of its own. */
+export function IMessageBubbleMark(props: ProviderBrandLogoProps) {
+  return (
+    <svg
+      width="24"
+      height="24"
+      {...props}
+      aria-hidden="true"
+      focusable="false"
+      data-provider-logo="imessage"
+      viewBox="2 2 20 20"
+      fill="currentColor"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <path d={bubble} />
+    </svg>
+  );
+}

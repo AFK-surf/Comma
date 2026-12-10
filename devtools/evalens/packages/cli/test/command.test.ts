@@ -312,11 +312,15 @@ describe("commands", () => {
             {
               id: "lane-one",
               steps: [
-                { type: "user", content: "question", timestamp: new Date() },
+                {
+                  type: "user",
+                  content: "question",
+                  timestamp: new Date("2026-01-01T00:00:00.000Z"),
+                },
                 {
                   type: "assistant",
                   content: "yes",
-                  timestamp: new Date(),
+                  timestamp: new Date("2026-01-01T00:00:01.000Z"),
                 },
               ],
             },

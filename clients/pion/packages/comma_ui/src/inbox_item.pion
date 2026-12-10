@@ -1,0 +1,270 @@
+// Comma's InboxItem (components/inbox-item/InboxItem.tsx): one notification of the Inbox, laid out the same for every
+// kind: who it is from (a 32 avatar, what happened as a badge on its corner), the title over one line of what was said,
+// and the time at the end of that line. Unread rows carry the dot before the title at full ink; read rows go quiet.
+
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui_svg"
+import "view"
+
+///|
+/// A badge's colour (InboxItemBadgeTone): its fill and its glyph's, from the utility scales.
+#derive(Eq, Debug)
+pub enum InboxBadgeTone {
+  InboxGray
+  InboxBrand
+  InboxSuccess
+  InboxWarning
+  InboxError
+  InboxOrange
+}
+
+///|
+/// A tone's fill and glyph colour (`badgeToneClasses`: `bg-utility-<tone>-50`, `text-utility-<tone>-700`).
+pub fn inbox_badge_colors(tone : InboxBadgeTone) -> (Int64, Int64) {
+  let c = colors()
+  match tone {
+    InboxBadgeTone::InboxGray => (c.utility_gray_50, c.utility_gray_700)
+    InboxBadgeTone::InboxBrand => (c.utility_brand_50, c.utility_brand_700)
+    InboxBadgeTone::InboxSuccess => (c.utility_success_50, c.utility_success_700)
+    InboxBadgeTone::InboxWarning => (c.utility_warning_50, c.utility_warning_700)
+    InboxBadgeTone::InboxError => (c.utility_error_50, c.utility_error_700)
+    InboxBadgeTone::InboxOrange => (c.utility_orange_50, c.utility_orange_700)
+  }
+}
+
+///|
+/// What a badge on an Inbox avatar shows: its glyph, its tone, and whether it turns (a running Task's loader,
+/// `.comma-task-status-spin`).
+pub struct InboxBadge {
+  icon : comma_icons::Icon
+  tone : InboxBadgeTone
+  spins : Bool
+}
+
+///|
+/// The look an InboxItem gives the avatars in it (`[--color-avatar-bg:var(--color-utility-gray-300)]`,
+/// `[--color-avatar-profile-photo-border:transparent]`, `[--color-text-tertiary:var(--color-text-secondary)]`):
+/// initials on a deeper gray in secondary ink, and no hairline ring: rows are not white.
+pub fn inbox_person_avatar(parent : view::View, name : () -> String, src? : () -> Option[String]) -> view::View {
+  match src {
+    Some(s) => avatar_node(parent, name, size=AvatarSize::AvatarSm, src=s, ground=fn() { colors().utility_gray_300 }, ink=fn() { colors().text_secondary }, ring=fn() { 0L })
+    None => avatar_node(parent, name, size=AvatarSize::AvatarSm, ground=fn() { colors().utility_gray_300 }, ink=fn() { colors().text_secondary }, ring=fn() { 0L })
+  }
+}
+
+// (`top` laid over `bottom`, as the page composites a see-through fill over what is under it)
+fn over_ground(top : Int64, bottom : Int64) -> Int64 {
+  let a = (top & 0xFFL).to_double() / 255.0
+  mix(top | 0xFFL, a, bottom)
+}
+
+///|
+/// An InboxItem in `parent` (`flex w-full items-center gap-lg overflow-hidden rounded-xl px-lg py-md text-sm leading-5
+/// tracking-[-0.14px]`), on `ground` (the row's own fill: selected or under the pointer, `bg-sidebar-bg-item`) over
+/// `behind` (what is under the row). `avatar` draws who it is from in its `size-8` slot; `badge` sits on its corner
+/// (`absolute -right-xs -bottom-xs size-[16px] rounded-full`, its glyph `size-[12px]`) in a hole cut out of the avatar
+/// (`circle_at_calc(100%_-_5px)…transparent_9.5px,#000_10px`), so what is behind the row shows round it. The title
+/// (`truncate`, unread `font-medium text-primary`, read `font-normal text-secondary`) follows the unread dot (`size-2
+/// rounded-full bg-brand-solid` in its track); the second line (`gap-xxs` under it, `flex items-center gap-lg`) is
+/// `subtitle` (`truncate font-normal text-tertiary`) and `time` at its end (`shrink-0 font-normal text-quaternary
+/// tabular-nums`), seen as `time_shown` says. `badge_by`: a badge read as it changes, in place of `badge`. The title is a
+/// TitleSwap (`title_swap_node`) of `title_identity` (InboxItem's `titleIdentity`). The node.
+pub fn inbox_item_node(
+  parent : view::View,
+  avatar : (view::View) -> Unit,
+  title : () -> String,
+  subtitle : () -> String,
+  time : () -> String,
+  unread : () -> Bool,
+  ground~ : () -> Int64 = fn() { 0L },
+  behind~ : () -> Int64 = fn() { colors().main_panel_bg },
+  badge? : InboxBadge,
+  badge_by? : () -> Option[InboxBadge],
+  time_shown~ : () -> Double = fn() { 1.0 },
+  title_identity~ : () -> String = fn() { "" },
+) -> view::View {
+  let role = with_tracking(with_line(comma_tokens::type_small, tw(5.0)), -0.14 / comma_tokens::type_small.size)
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_lg))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+    .radius(view::Live::Is(comma_tokens::radius_xl))
+    .clips(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .ground(view::Live::By(ground))
+    // (`data-slot="inbox-item-avatar"`: `relative inline-flex size-8 shrink-0 items-center justify-center`)
+    let _ = row.box(fn(slot : view::View) -> Unit {
+      let _ = slot
+      .width(view::Live::Is(Some(tw(8.0))))
+      .height(view::Live::Is(Some(tw(8.0))))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      avatar(slot)
+      match badge {
+        Some(b) => {
+          let (fill, glyph) = (fn() { inbox_badge_colors(b.tone).0 }, fn() { inbox_badge_colors(b.tone).1 })
+          let _ = slot.box(fn(d : view::View) -> Unit {
+            // (the hole round it: 2 wider than the badge, in whatever is behind the row)
+            let _ = d
+            .over(view::Live::Is(true), edges=(None, None, Some(-comma_tokens::space_xs), Some(-comma_tokens::space_xs)))
+            .width(view::Live::Is(Some(tw(4.0))))
+            .height(view::Live::Is(Some(tw(4.0))))
+            .radius(view::Live::Is(comma_tokens::radius_full))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .ground(view::Live::By(fill))
+            .ring(view::Live::By(fn() { (comma_tokens::space_xxs, 0.0, over_ground(ground(), behind())) }))
+            .points(view::Live::Is(false))
+            let g = icon_node(d, b.icon, tw(3.0), glyph)
+            if b.spins {
+              task_status_spin(g)
+            }
+          })
+        }
+        None => ()
+      }
+      // (a badge that changes as what it says does (a Task's status), on the row that stays)
+      match badge_by {
+        Some(bf) => {
+          let fill = fn() { match bf() { Some(b) => inbox_badge_colors(b.tone).0; None => 0L } }
+          let glyph = fn() { match bf() { Some(b) => inbox_badge_colors(b.tone).1; None => 0L } }
+          let _ = slot.box(fn(d : view::View) -> Unit {
+            let _ = d
+            .over(view::Live::Is(true), edges=(None, None, Some(-comma_tokens::space_xs), Some(-comma_tokens::space_xs)))
+            .width(view::Live::Is(Some(tw(4.0))))
+            .height(view::Live::Is(Some(tw(4.0))))
+            .radius(view::Live::Is(comma_tokens::radius_full))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .hides(view::Live::By(fn() { bf() is None }))
+            .ground(view::Live::By(fill))
+            .ring(view::Live::By(fn() { (comma_tokens::space_xxs, 0.0, over_ground(ground(), behind())) }))
+            .points(view::Live::Is(false))
+            d.switch_by(fn() { match bf() { Some(b) => Some((b.icon.svg, b.spins)); None => None } }, fn(g : view::View, k : Option[(String, Bool)]) -> Unit {
+              match (k, signals::untracked(bf)) {
+                (Some(_), Some(b)) => {
+                  let i = icon_node(g, b.icon, tw(3.0), glyph)
+                  if b.spins {
+                    task_status_spin(i)
+                  }
+                }
+                _ => ()
+              }
+            })
+          })
+        }
+        None => ()
+      }
+    })
+    // (`flex min-w-0 flex-1 flex-col gap-xxs`)
+    let _ = row.box(fn(lines : view::View) -> Unit {
+      let _ = lines.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = lines.box(fn(top : view::View) -> Unit {
+        // (`flex min-w-0 flex-1 items-center overflow-clip` round the dot and the title)
+        let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+        // (the dot's track: 0 wide in the flow, the dot over its start; the title moved by the track's width)
+        let _ = top.box(fn(track : view::View) -> Unit {
+          let _ = track.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(if unread() { comma_tokens::css_task_list_item_dot_width } else { 0.0 }) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          track.show(fn() { unread() }, fn(d : view::View) -> Unit {
+            let _ = d.width(view::Live::Is(Some(tw(2.0)))).height(view::Live::Is(Some(tw(2.0)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { colors().bg_brand_solid }))
+          })
+        })
+        // (the title as a TitleSwap (`identity={titleIdentity}`): renamed for the same row, the new title swaps in)
+        let w = title_swap_node(top, title, fn() { words_in(role, weight=if unread() { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1) }, fn() { if unread() { colors().text_primary } else { colors().text_secondary } }, identity=title_identity)
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+      })
+      let _ = lines.box(fn(bottom : view::View) -> Unit {
+        let _ = bottom.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_width(view::Live::Is(Some(0.0)))
+        let _ = bottom.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          .words(view::Live::By(subtitle), look=words_in(role, max_lines=1))
+          .ink(view::Live::By(fn() { colors().text_tertiary }))
+        })
+        let _ = bottom.box(fn(w : view::View) -> Unit {
+          let _ = w.shrink(view::Live::Is(0.0))
+          .words(view::Live::By(time), look=words_in(role))
+          .ink(view::Live::By(fn() { colors().text_quaternary }))
+          .alpha(view::Live::By(time_shown))
+        })
+      })
+    })
+  })
+}
+
+///|
+/// The apps a Task's `origin` names that have a mark on an Inbox avatar (InboxAvatars.tsx `inboxOrigin`): the Tasks
+/// filter's platforms, and iMessage and WeCom; "" none (Comma's own mark).
+pub fn inbox_origin(origin : String) -> String {
+  if ["slack", "telegram", "feishu", "lark", "wechat", "signal", "linear", "monoid", "imessage", "wecom"].contains(origin) { origin } else { "" }
+}
+
+// (`originBrandColor`: the apps' own brand colours, from their brand guidelines and the provider logos' artwork; brand
+// assets, not theme tokens, the same in light and dark)
+fn origin_brand_color(origin : String) -> Option[Int64] {
+  match origin {
+    "slack" => Some(0x4A154BFFL)
+    "linear" => Some(0x5E6AD2FFL)
+    "telegram" => Some(0x26A5E4FFL)
+    "wechat" => Some(0x07C160FFL)
+    "signal" => Some(0x3B45FDFFL)
+    "feishu" | "lark" => Some(0x3370FFFFL)
+    "imessage" => Some(0x34C759FFL)
+    "wecom" => Some(0x0082EFFFL)
+    "monoid" => Some(0x1C1D20FFL)
+    _ => None
+  }
+}
+
+///|
+/// Where a Task's notification comes from when no person sent it, 32 across (InboxOriginAvatar: `inline-flex size-8
+/// rounded-full text-fg-white`): the app it was asked from, its white mark on its brand colour; or Comma, a white mark
+/// on `bg-fg-primary` (`dark:bg-utility-gray-300`).
+pub fn inbox_origin_avatar(parent : view::View, origin : String) -> view::View {
+  let key = inbox_origin(origin)
+  let brand = origin_brand_color(key)
+  parent.box(fn(d : view::View) -> Unit {
+    let _ = d
+    .width(view::Live::Is(Some(tw(8.0))))
+    .height(view::Live::Is(Some(tw(8.0))))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() {
+      match brand {
+        Some(c) => c
+        None => if is_dark() { colors().utility_gray_300 } else { colors().fg_primary }
+      }
+    }))
+    let white = fn() { colors().fg_white }
+    // (`size-[18px]`)
+    let mark = 18.0
+    match key {
+      "slack" => { let _ = icon_node(d, comma_icons::outlined_slack, mark, white) }
+      "linear" => { let _ = icon_node(d, comma_icons::outlined_linear, mark, white) }
+      "telegram" => { let _ = icon_node(d, comma_icons::outlined_telegram, mark, white) }
+      "wechat" => { let _ = icon_node(d, comma_icons::outlined_wechat, mark, white) }
+      // (no one-colour glyph of these: their own logo as a white silhouette, `brightness-0 invert`)
+      "signal" | "feishu" | "lark" | "wecom" => {
+        let name = match key { "signal" => "SignalProviderLogo"; "feishu" => "FeishuProviderLogo"; "lark" => "LarkProviderLogo"; _ => "WeComProviderLogo" }
+        match comma_icons::brand_logo(name) {
+          Some(svg) => {
+            let b = ui_svg::svg_node(d, view::Live::Is(svg), size=mark, tint=view::Live::By(white))
+            let _ = b.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+          }
+          None => ()
+        }
+      }
+      "imessage" => { let _ = brand_logo_node(d, "IMessageBubbleMark", mark, ink=white) }
+      // (still.fail's mark is already white on dark: `size-5`)
+      "monoid" => { let _ = brand_logo_node(d, "StillfailProviderLogo", tw(5.0)) }
+      // (Comma's mark, `size-4` over its `viewBox="2 2 16 16"`: the 20 mark drawn 20 across, centred)
+      _ => { let _ = product_mark_node(d, side=tw(5.0), ink=white, label="") }
+    }
+  })
+}

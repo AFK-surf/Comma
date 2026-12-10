@@ -21,6 +21,7 @@ defmodule SalixAgent.Models do
   @sources @catalog["sources"]
   @list @catalog["models"]
   @by_id Map.new(@list, &{&1["id"], &1})
+  @recent_months 3
 
   @doc "The price and model data the catalog was generated from."
   def generated_from, do: @generated_from
@@ -33,6 +34,55 @@ defmodule SalixAgent.Models do
 
   @doc "Catalog models in maker order, each with its `id`."
   def list, do: @list
+
+  @doc "How many months a model stays listed in model pickers."
+  def recent_months, do: @recent_months
+
+  @doc "Whether `model` was released within the last #{@recent_months} months of `as_of`."
+  def recent?(model, as_of \\ SystemsClock.utc_now()) do
+    cutoff = Date.shift(as_date(as_of), month: -@recent_months)
+    released_on_or_after?(model, cutoff)
+  end
+
+  @doc """
+  Catalog models offered in model pickers: those released within the last
+  #{@recent_months} months of `as_of`. Older models stay in `list/0` and
+  `get/1` so stored choices, routes and pricing keep working.
+  """
+  def listed(as_of \\ SystemsClock.utc_now()) do
+    cutoff = Date.shift(as_date(as_of), month: -@recent_months)
+    Enum.filter(@list, &released_on_or_after?(&1, cutoff))
+  end
+
+  @doc "Filter `models` to those within the active #{@recent_months}-month window of `as_of`."
+  def filter_recent(models, as_of \\ SystemsClock.utc_now()) when is_list(models) do
+    cutoff = Date.shift(as_date(as_of), month: -@recent_months)
+    Enum.filter(models, &released_on_or_after?(&1, cutoff))
+  end
+
+  @doc """
+  Annotate `models` (defaulting to the full catalog) with `"listed"` (`true`
+  within the active #{@recent_months}-month window, `false` otherwise) so
+  clients keep the full catalog for names, routes and existing selections while
+  hiding older models from pickers.
+  """
+  def with_listed(models \\ @list, as_of \\ SystemsClock.utc_now()) when is_list(models) do
+    cutoff = Date.shift(as_date(as_of), month: -@recent_months)
+    Enum.map(models, &Map.put(&1, "listed", released_on_or_after?(&1, cutoff)))
+  end
+
+  defp released_on_or_after?(%{"release_date" => date}, cutoff) when is_binary(date) do
+    case Date.from_iso8601(date) do
+      {:ok, released} -> Date.compare(released, cutoff) != :lt
+      _ -> false
+    end
+  end
+
+  defp released_on_or_after?(_model, _cutoff), do: false
+
+  defp as_date(%Date{} = date), do: date
+  defp as_date(%DateTime{} = dt), do: DateTime.to_date(dt)
+  defp as_date(%NaiveDateTime{} = dt), do: NaiveDateTime.to_date(dt)
 
   def get(id) when is_binary(id), do: Map.fetch(@by_id, id)
 

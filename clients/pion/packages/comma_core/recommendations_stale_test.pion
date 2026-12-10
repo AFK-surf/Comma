@@ -1,0 +1,125 @@
+// End-to-end core tests for stale-read guard & dismiss failure rollback (#6938) and upcoming calendar meetings (#6856 / #6908).
+
+import "comma_protocol"
+
+test "recommendations: stale in-flight GET does not overwrite envelope adopted by dismiss, and failed dismiss restores card" {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenRecommendations("", "UTC"))
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  let dismiss_path = "/v1/comma/workspaces/ws_1/recommendations/dismissals"
+  // Hold the initial GET while a dismiss completes first.
+  debug_assert(h.has_request("GET", get_path), "initial GET in flight")
+  h.cmd(CoreCmd::DismissRecommendation("slack:1", "https://example.com/t/1"))
+  debug_assert(h.respond("POST", dismiss_path, 200, fu_envelope("stale", 1)), "dismiss answered")
+  match h.core.recommendations().envelope {
+    Some(e) => debug_assert(e.state == "stale", "dismiss adopted stale envelope")
+    None => debug_assert(false, "expected envelope after dismiss")
+  }
+  // Now the older in-flight GET returns "fresh" at the same generation: mutation_seq guard must drop it.
+  debug_assert(h.respond("GET", get_path, 200, fu_envelope("fresh", 1)), "stale GET returned")
+  match h.core.recommendations().envelope {
+    Some(e) => debug_assert(e.state == "stale", "stale GET did not overwrite dismissed envelope: \{e.state}")
+    None => debug_assert(false, "expected envelope to remain")
+  }
+
+  // A rejected dismiss restores the mark and bumps dismiss_failed_seq.
+  let before_fail = h.core.recommendations().dismiss_failed_seq
+  h.cmd(CoreCmd::DismissRecommendation("slack:2", "https://example.com/t/2"))
+  debug_assert(h.respond("POST", dismiss_path, 500, "{\"error\":\"boom\"}"), "dismiss rejected")
+  debug_assert(h.core.recommendations().dismiss_failed_seq == before_fail + 1, "dismiss failure signaled")
+  debug_assert(rec_rows(h) == "i2;", "rejected dismiss restores i2 in view: \{rec_rows(h)}")
+}
+
+test "upcoming meetings: opens, decodes calendar_connected and meetings, dismisses locally, and stops polling on close" {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let path = "/v1/comma/groups/g_1/upcoming-meetings"
+  debug_assert(h.core.upcoming_meetings().loading, "loading while in flight")
+  debug_assert(
+    h.respond(
+      "GET",
+      path,
+      200,
+      "{\"calendar_connected\":true,\"meetings\":[{\"id\":\"ev_1\",\"title\":\"Design Sync\",\"start_at\":\"2026-12-09T10:00:00Z\",\"end_at\":\"2026-12-09T10:30:00Z\",\"attendee_count\":3,\"meeting_url\":\"https://meet.google.com/abc\",\"meeting_platform\":\"google_meet\",\"source_toolkit\":\"googlecalendar\"}]}",
+    ),
+    "upcoming meetings answered",
+  )
+  let v = h.core.upcoming_meetings()
+  debug_assert(!v.loading && !v.error && v.calendar_connected && v.meetings.length() == 1, "loaded upcoming meetings")
+  h.cmd(CoreCmd::DismissUpcomingMeeting("ev_1:2026-12-09T10:00:00Z"))
+  debug_assert(h.core.upcoming_meetings().dismissed_keys.contains("ev_1:2026-12-09T10:00:00Z"), "dismissed key tracked")
+  h.cmd(CoreCmd::CloseUpcomingMeetings)
+  h.advance(UPCOMING_MEETINGS_REFRESH_MS + 1000L)
+  debug_assert(!h.has_request("GET", path), "no polling after close")
+}
+
+
+test "station task archive: active refuses not_finished, finished refuses unavailable with 0 fake Salix requests; personal meeting bot join posts real Salix route" {
+  let h = signed_in_host()
+  let path = "/v1/comma/groups/g_1/station-tasks"
+  let payload = "{\"tasks\": [{\"station_id\": \"mac-mini-1\", \"device_id\": \"dev_mac_1\", \"thread\": \"43\", \"title\": \"Done task\", \"status\": \"done\", \"created_at\": 100, \"last_activity_at\": 700, \"labels\": [], \"rev\": 4}, {\"station_id\": \"mac-mini-1\", \"device_id\": \"dev_mac_1\", \"thread\": \"44\", \"title\": \"Active task\", \"status\": \"working\", \"created_at\": 100, \"last_activity_at\": 710, \"labels\": [], \"rev\": 5}]}"
+  debug_assert(h.respond("GET", path, 200, payload), "station list populated")
+  let done_id = "station:mac-mini-1:43"
+  let active_id = "station:mac-mini-1:44"
+  let mut done_status = ""
+  for t in h.core.tasks_in(None) {
+    if t.id == done_id { done_status = t.status }
+  }
+  debug_assert(done_status == "completed", "done station task maps to completed")
+
+  // Active station task refuses locally with not_finished and 0 HTTP requests
+  let before_active = h.sent.length()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(active_id)))
+  debug_assert(h.sent.length() == before_active, "active station task emits 0 archive requests")
+  let active_reason = match h.core.extra().failed { Some((_, r)) => r; None => "" }
+  debug_assert(active_reason == "not_finished", "active station task reports not_finished: \{active_reason}")
+
+  // Finished station task refuses honestly with unavailable and 0 fake Salix requests until device mesh lands
+  let before_done = h.sent.length()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(done_id)))
+  debug_assert(h.sent.length() == before_done, "finished station task must not forge Salix archive request")
+  let done_reason = match h.core.extra().failed { Some((_, r)) => r; None => "" }
+  debug_assert(done_reason == "unavailable", "finished station task reports unavailable: \{done_reason}")
+
+  // Personal meeting bot join enables default-disabled settings first (PUT /settings), then posts /join
+  let before_join = h.sent.length()
+  h.cmd(CoreCmd::Extra(ExtraCmd::JoinPersonalMeeting("https://meet.google.com/abc-defg-hij", "Design sync")))
+  debug_assert(h.sent.length() == before_join + 1, "first-time personal meeting bot sends PUT /settings first")
+  let put_req = h.sent[h.sent.length() - 1].req
+  debug_assert(put_req.method == "PUT" && put_req.path == "/v1/comma/groups/g_1/personal-meetings/settings", "enables settings before join: \{put_req.method} \{put_req.path}")
+  debug_assert(put_req.body.unwrap_or("").contains("\"enabled\":true"), "PUT body enables bot")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/personal-meetings/settings", 200, "{\"enabled\":true,\"revision\":1}"), "settings enabled")
+  debug_assert(h.sent.length() == before_join + 2, "join sent right after settings enabled")
+  let req = h.sent[h.sent.length() - 1].req
+  debug_assert(req.method == "POST" && req.path == "/v1/comma/groups/g_1/personal-meetings/join", "posts to personal-meetings/join: \{req.path}")
+  debug_assert(req.body.unwrap_or("").contains("https://meet.google.com/abc-defg-hij"), "body includes meet_url")
+}
+
+test "personal meeting bot shares server settings revision across read, direct join, and 409 conflict retry" {
+  // 1. Already enabled (enabled=true, revision=7) joins immediately without redundant PUT
+  let h1 = signed_in_host()
+  let prefix = "/v1/comma/groups/g_1/personal-meetings"
+  h1.cmd(CoreCmd::Meeting(MeetingCmd::SyncCloudBot))
+  debug_assert(h1.respond("GET", prefix + "/settings", 200, "{\"revision\":7,\"enabled\":true,\"prefer_local_when_desktop_active\":true}"), "settings loaded enabled=true")
+  let _ = h1.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  h1.cmd(CoreCmd::Extra(ExtraCmd::JoinPersonalMeeting("https://meet.google.com/abc-defg-hij", "Review")))
+  let req1 = h1.sent[h1.sent.length() - 1].req
+  debug_assert(req1.method == "POST" && req1.path == prefix + "/join", "enabled=true joins directly: \{req1.method} \{req1.path}")
+
+  // 2. Disabled with revision=7 uses revision=7 on first PUT, and on 409 refreshes GET then retries PUT + POST join
+  let h2 = signed_in_host()
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::SyncCloudBot))
+  debug_assert(h2.respond("GET", prefix + "/settings", 200, "{\"revision\":7,\"enabled\":false,\"prefer_local_when_desktop_active\":true}"), "settings loaded disabled rev=7")
+  let _ = h2.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::JoinPersonalMeeting("https://meet.google.com/abc-defg-hij", "Review")))
+  let first_put = h2.sent[h2.sent.length() - 1].req
+  debug_assert(first_put.method == "PUT" && first_put.path == prefix + "/settings", "first PUT enables settings")
+  debug_assert(first_put.body.unwrap_or("").contains("\"revision\":7"), "first PUT uses server revision 7: \{first_put.body.unwrap_or("")}")
+  debug_assert(h2.respond("PUT", prefix + "/settings", 409, "{\"error\":\"conflict\"}"), "409 conflict delivered")
+  debug_assert(h2.respond("GET", prefix + "/settings", 200, "{\"revision\":8,\"enabled\":false,\"prefer_local_when_desktop_active\":true}"), "409 triggers settings refresh")
+  let retry_put = h2.sent[h2.sent.length() - 1].req
+  debug_assert(retry_put.method == "PUT" && retry_put.body.unwrap_or("").contains("\"revision\":8"), "retry PUT uses refreshed revision 8: \{retry_put.body.unwrap_or("")}")
+  debug_assert(h2.respond("PUT", prefix + "/settings", 200, "{\"revision\":9,\"enabled\":true}"), "retry PUT succeeds")
+  let join_req = h2.sent[h2.sent.length() - 1].req
+  debug_assert(join_req.method == "POST" && join_req.path == prefix + "/join", "POST join follows retry PUT")
+}

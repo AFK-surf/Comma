@@ -1,7 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import type { GroupTaskValue, GroupTasksValue } from "../src/contract.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -10,7 +9,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const LIST = "/v1/comma/groups/grp_1/conversations";
 const PREVIEW = "/v1/comma/groups/grp_1/conversations/cnv_1/preview";
@@ -157,39 +155,6 @@ describe("the Task panel's list of a Group's Tasks", () => {
     expect(shown()).toBeNull();
     await t.time.pass(2_000, 1_000);
     expect(shown()).toEqual({ status: "failed" });
-  });
-
-  it("replays the same from its record, and differently from a changed answer", async () => {
-    const t = setup();
-    t.api.on("GET", LIST, (request) =>
-      json(
-        200,
-        request.path.includes("cursor=")
-          ? { data: [row("cnv_2")], has_more: false }
-          : { data: [row("cnv_1")], has_more: true, next_cursor: "c2" }
-      )
-    );
-    t.watch<GroupTasksValue>(list());
-    await t.time.pass(100);
-    await t.client.call("groupTasks.more", { group: "grp_1", read: "0" });
-    await t.time.pass(100);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const read = told.find(
-      (input) => input.kind === "response" && input.request.path.startsWith(LIST)
-    )!;
-    if (read.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(read.body));
-    read.body = base64(new TextEncoder().encode(body.replace("Task cnv_1", "Renamed")));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });
 

@@ -4406,10 +4406,12 @@ describe("ConversationChannel", () => {
   );
 
   it("expires local feedback after acknowledgement even when the stream remains silent", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
     try {
       const api = createConversationApi();
-      const channel = createChannel(api, { now: () => Date.now() });
+      const channel = createChannel(api, {
+        now: () => vi.getMockedSystemTime()?.getTime() ?? 1_700_000_000_000,
+      });
       const send = start(channel.send("new question"));
       api.resolveSend(
         0,
@@ -4438,10 +4440,12 @@ describe("ConversationChannel", () => {
   });
 
   it("gives a retried send a fresh deadline and ignores the retired timer", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
     try {
       const api = createConversationApi();
-      const channel = createChannel(api, { now: () => Date.now() });
+      const channel = createChannel(api, {
+        now: () => vi.getMockedSystemTime()?.getTime() ?? 1_700_000_000_000,
+      });
       const first = start(channel.send("try again"));
       const firstFailure = expect(first).rejects.toThrow("offline");
       await vi.advanceTimersByTimeAsync(100_000);
@@ -6475,6 +6479,353 @@ describe("ConversationChannel", () => {
     channel.stop();
     deferredRunner.shutdown();
   });
+
+  it("flushes buffered activity pages and resets reading state when stopped mid-read", async () => {
+    const api = createConversationApi();
+    const listCalls: Array<{
+      query: { limit: number; before?: number; after?: number; view?: "activity" };
+      resolve: (page: {
+        messages: SalixMessage[];
+        covered: { first: number; last: number } | null;
+        bounds: { first: number; last: number } | null;
+        hasOlder: boolean;
+      }) => void;
+      reject: (error: Error) => void;
+    }> = [];
+    Object.assign(api.client, {
+      listMessages: (
+        _groupId: string,
+        _conversationId: string,
+        query: { limit: number; before?: number; after?: number; view?: "activity" }
+      ) =>
+        new Promise((resolve, reject) => {
+          listCalls.push({ query, resolve, reject });
+        }),
+    });
+    const channel = createChannel(api, { initialKind: "agent_task" });
+
+    channel.start();
+    api.resolvePoll(0, {
+      notModified: false,
+      conversation: conversation(
+        {
+          kind: "agent_task",
+          title: "Invites",
+          status: "active",
+        },
+        [
+          {
+            message_id: "m401",
+            seq: 401,
+            kind: "message",
+            actor_type: "agent",
+            agent_id: "agt_worker",
+            role_label: "worker",
+            content: [{ type: "text", text: "tail" }],
+            created_at: 1_720_000_401,
+          },
+        ]
+      ),
+    });
+    await flushMicrotasks();
+
+    let emissions = 0;
+    const unsubscribe = channel.subscribe(() => {
+      emissions += 1;
+    });
+
+    channel.readActivityHistory();
+    await flushMicrotasks();
+    expect(emissions).toBe(1);
+    expect(listCalls).toHaveLength(1);
+    expect(listCalls[0]!.query).toMatchObject({ before: 401, view: "activity" });
+
+    // Page 1 has only plain text (including m201, the reveal target for a milestone at seq 200),
+    // so it is buffered without emitting yet.
+    listCalls[0]!.resolve({
+      messages: [
+        {
+          message_id: "m201",
+          seq: 201,
+          kind: "message",
+          actor_type: "agent",
+          agent_id: "agt_worker",
+          role_label: "worker",
+          content: [{ type: "text", text: "agenda output" }],
+          created_at: 1_720_000_201,
+        },
+      ],
+      covered: { first: 201, last: 400 },
+      bounds: { first: 1, last: 500 },
+      hasOlder: true,
+    });
+    await flushMicrotasks();
+    expect(emissions).toBe(1);
+    expect(listCalls).toHaveLength(2);
+    expect(listCalls[1]!.query).toMatchObject({ before: 201, view: "activity" });
+
+    // Stop the channel while page 2 is still in flight, then settle page 2.
+    channel.stop();
+    const emissionsAfterStop = emissions;
+    listCalls[1]!.resolve({
+      messages: [],
+      covered: { first: 1, last: 200 },
+      bounds: { first: 1, last: 500 },
+      hasOlder: false,
+    });
+    await flushMicrotasks();
+    expect(emissions).toBe(emissionsAfterStop);
+
+    // Buffered page 1 must be flushed and activityEarlier reset to "unread" so restart can resume.
+    expect(channel.getSnapshot().activityEarlier).toBe("unread");
+    expect(channel.getSnapshot().activityHistory?.map((m) => m.messageId)).toEqual([
+      "m201",
+    ]);
+
+    // Restart and resume: continues from before=201 and keeps m201 as the milestone's reveal target.
+    channel.start();
+    channel.readActivityHistory();
+    await flushMicrotasks();
+    expect(listCalls).toHaveLength(3);
+    expect(listCalls[2]!.query).toMatchObject({ before: 201, view: "activity" });
+    listCalls[2]!.resolve({
+      messages: [
+        {
+          message_id: "m1",
+          seq: 1,
+          kind: "message",
+          actor_type: "agent",
+          agent_id: "agt_router",
+          role_label: "delegator",
+          metadata: { message_type: "task_command" },
+          content: [{ type: "text", text: "Write the invites." }],
+          created_at: 1_720_000_001,
+        },
+        {
+          message_id: "m200",
+          seq: 200,
+          kind: "message",
+          actor_type: "agent",
+          agent_id: "agt_worker",
+          role_label: "worker",
+          content: [{ type: "milestone", title: "Wrote the agenda" }],
+          created_at: 1_720_000_200,
+        },
+      ],
+      covered: { first: 1, last: 200 },
+      bounds: { first: 1, last: 500 },
+      hasOlder: false,
+    });
+    await flushMicrotasks();
+
+    const projection = toConversationProjection(channel.getSnapshot(), {
+      groupId: "grp_1",
+      workspaceId: "wsp_1",
+    });
+    expect(projection.taskActivity?.earlier).toBeUndefined();
+    expect(projection.taskActivity?.groups).toEqual([
+      {
+        request: { messageId: "m1", kind: "brief", text: "", at: 1_720_000_001 },
+        entries: [{ title: "Wrote the agenda", at: 1_720_000_200, messageId: "m201" }],
+      },
+    ]);
+    unsubscribe();
+    channel.stop();
+  });
+
+  it("buffers plain-text activity pages until an activity signal or failure flushes them", async () => {
+    const api = createConversationApi();
+    const listCalls: Array<{
+      query: { limit: number; before?: number; after?: number; view?: "activity" };
+      resolve: (page: {
+        messages: SalixMessage[];
+        covered: { first: number; last: number } | null;
+        bounds: { first: number; last: number } | null;
+        hasOlder: boolean;
+      }) => void;
+      reject: (error: Error) => void;
+    }> = [];
+    Object.assign(api.client, {
+      listMessages: (
+        _groupId: string,
+        _conversationId: string,
+        query: { limit: number; before?: number; after?: number; view?: "activity" }
+      ) =>
+        new Promise((resolve, reject) => {
+          listCalls.push({ query, resolve, reject });
+        }),
+    });
+    const channel = createChannel(api, { initialKind: "agent_task" });
+
+    channel.start();
+    api.resolvePoll(0, {
+      notModified: false,
+      conversation: conversation(
+        {
+          kind: "agent_task",
+          title: "Invites",
+          status: "active",
+        },
+        [
+          {
+            message_id: "m401",
+            seq: 401,
+            kind: "message",
+            actor_type: "agent",
+            agent_id: "agt_worker",
+            role_label: "worker",
+            content: [{ type: "text", text: "tail" }],
+            created_at: 1_720_000_401,
+          },
+        ]
+      ),
+    });
+    await flushMicrotasks();
+
+    let emissions = 0;
+    const unsubscribe = channel.subscribe(() => {
+      emissions += 1;
+    });
+
+    channel.readActivityHistory();
+    await flushMicrotasks();
+    expect(emissions).toBe(1);
+    expect(listCalls).toHaveLength(1);
+
+    // Page 1: plain text only -> buffered without emitting.
+    listCalls[0]!.resolve({
+      messages: [
+        {
+          message_id: "m201",
+          seq: 201,
+          kind: "message",
+          actor_type: "agent",
+          agent_id: "agt_worker",
+          role_label: "worker",
+          content: [{ type: "text", text: "agenda output" }],
+          created_at: 1_720_000_201,
+        },
+      ],
+      covered: { first: 201, last: 400 },
+      bounds: { first: 1, last: 500 },
+      hasOlder: true,
+    });
+    await flushMicrotasks();
+    expect(emissions).toBe(1);
+    expect(listCalls).toHaveLength(2);
+
+    // Page 2: milestone -> flushes buffered page 1 together with page 2 in oldest-first order.
+    listCalls[1]!.resolve({
+      messages: [
+        {
+          message_id: "m150",
+          seq: 150,
+          kind: "message",
+          actor_type: "agent",
+          agent_id: "agt_worker",
+          role_label: "worker",
+          content: [{ type: "milestone", title: "Wrote the agenda" }],
+          created_at: 1_720_000_150,
+        },
+      ],
+      covered: { first: 101, last: 200 },
+      bounds: { first: 1, last: 500 },
+      hasOlder: true,
+    });
+    await flushMicrotasks();
+    expect(emissions).toBe(2);
+    expect(channel.getSnapshot().activityEarlier).toBe("reading");
+    expect(channel.getSnapshot().activityHistory?.map((m) => m.messageId)).toEqual([
+      "m150",
+      "m201",
+    ]);
+    expect(listCalls).toHaveLength(3);
+
+    // Page 3: plain text only -> buffered without emitting.
+    listCalls[2]!.resolve({
+      messages: [
+        {
+          message_id: "m51",
+          seq: 51,
+          kind: "message",
+          actor_type: "agent",
+          agent_id: "agt_worker",
+          role_label: "worker",
+          content: [{ type: "text", text: "outline output" }],
+          created_at: 1_720_000_051,
+        },
+      ],
+      covered: { first: 51, last: 100 },
+      bounds: { first: 1, last: 500 },
+      hasOlder: true,
+    });
+    await flushMicrotasks();
+    expect(emissions).toBe(2);
+    expect(listCalls).toHaveLength(4);
+
+    // Page 4: fails -> ensuring flushes buffered page 3 and resets activityEarlier to "unread".
+    listCalls[3]!.reject(new Error("boom"));
+    await flushMicrotasks();
+    expect(emissions).toBe(3);
+    expect(channel.getSnapshot().activityEarlier).toBe("unread");
+    expect(channel.getSnapshot().activityHistory?.map((m) => m.messageId)).toEqual([
+      "m51",
+      "m150",
+      "m201",
+    ]);
+
+    // Resuming reads from before=51 and completes the projection with both reveal targets intact.
+    channel.readActivityHistory();
+    await flushMicrotasks();
+    expect(listCalls).toHaveLength(5);
+    expect(listCalls[4]!.query).toMatchObject({ before: 51, view: "activity" });
+    listCalls[4]!.resolve({
+      messages: [
+        {
+          message_id: "m1",
+          seq: 1,
+          kind: "message",
+          actor_type: "agent",
+          agent_id: "agt_router",
+          role_label: "delegator",
+          metadata: { message_type: "task_command" },
+          content: [{ type: "text", text: "Write the invites." }],
+          created_at: 1_720_000_001,
+        },
+        {
+          message_id: "m50",
+          seq: 50,
+          kind: "message",
+          actor_type: "agent",
+          agent_id: "agt_worker",
+          role_label: "worker",
+          content: [{ type: "milestone", title: "Drafted the outline" }],
+          created_at: 1_720_000_050,
+        },
+      ],
+      covered: { first: 1, last: 50 },
+      bounds: { first: 1, last: 500 },
+      hasOlder: false,
+    });
+    await flushMicrotasks();
+
+    const projection = toConversationProjection(channel.getSnapshot(), {
+      groupId: "grp_1",
+      workspaceId: "wsp_1",
+    });
+    expect(projection.taskActivity?.earlier).toBeUndefined();
+    expect(projection.taskActivity?.groups).toEqual([
+      {
+        request: { messageId: "m1", kind: "brief", text: "", at: 1_720_000_001 },
+        entries: [
+          { title: "Drafted the outline", at: 1_720_000_050, messageId: "m51" },
+          { title: "Wrote the agenda", at: 1_720_000_150, messageId: "m201" },
+        ],
+      },
+    ]);
+    unsubscribe();
+    channel.stop();
+  });
 });
 
 /** Bugs in the channel's fibers (a defect, not a failure it reports): any fails the test that made them. */
@@ -6518,7 +6869,8 @@ function createChannel(
       ? { onCanonicalMessagesAppended: opts.onCanonicalMessagesAppended }
       : {}),
     env: {
-      now: opts.now ?? (() => Date.now()),
+      // Reads Vitest's fake clock set in beforeEach; falls back to a fixed epoch if real timers are active.
+      now: opts.now ?? (() => vi.getMockedSystemTime()?.getTime() ?? 1_700_000_000_000),
       // Effect's clock runs on the test's (fake) timers; the channel's fibers run as soon as they are woken.
       runner: defectRecordingRunner(),
       visibility: opts.visibility,

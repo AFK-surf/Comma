@@ -2,8 +2,14 @@
 // requests go to the API at `?api=`, a sign-in's bearer is kept in the page and never reaches the core, a product
 // request carries it, an event stream's chunks reach the core as they come. No network.
 
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
 import "comma_core"
+import "comma_ui"
 import "hostapi"
+import "ui"
+import "view"
 
 struct Fetch {
   urls : Array[String]
@@ -254,4 +260,62 @@ test "the browser host: a large answer reaches the core whole; one past the boun
   debug_assert(whole.core.auth().awaiting_code, "2 MB answered whole: the code sent")
   let over = sign_in_answered(pad.to_string(), Bytes::new(RESPONSE_MAX))
   debug_assert(!over.core.auth().awaiting_code && over.core.auth().error.is_some(), "past the bound: a failure, not part of an answer")
+}
+
+test "WebApp + real Bridge auto-fetches personal-meetings list when signed into personal workspace with pref enabled" {
+  let _ = fake_fetch()
+  let app = WebApp::new("https://api.example.test", 1700000000000L, comma_bridge::apply_settings, page_origin="https://api.example.test")
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  debug_assert(
+    answer(
+      app,
+      "/v1/comma/auth/session",
+      200,
+      "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}",
+    ),
+    "session signed in",
+  )
+  debug_assert(answer(app, "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(answer(app, "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(
+    answer(
+      app,
+      "/v1/comma/me/bootstrap",
+      200,
+      "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal\"}}",
+    ),
+    "bootstrap ready",
+  )
+  let t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  let now = b.model.clock.get()
+  let url = "https://meet.google.com/abc-defg-hij"
+  let ev = comma_app_state::UpcomingMeetingItem::{ id: "ev-web", occurrence_key: "ev-web:1", title: "Web Standup", start_ms: now + 60000L, end_ms: now + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [ev], loading: false, error: false }))
+  t.run_shown(300.0)
+  // Bridge auto-dispatched SyncCloudBot without any manual CoreCmd
+  debug_assert(answer(app, "/v1/comma/groups/g_1/personal-meetings/settings", 200, "{\"enabled\":true,\"revision\":3}"), "auto-fetched settings")
+  debug_assert(
+    answer(
+      app,
+      "/v1/comma/groups/g_1/personal-meetings?limit=20",
+      200,
+      "{\"meetings\":[{\"meeting_id\":\"mtg-web\",\"status\":\"in_meeting\",\"meet_url\":\"https://meet.google.com/abc-defg-hij\",\"task_id\":\"t-web\"}]}",
+    ),
+    "auto-fetched personal-meetings list",
+  )
+  b.sync()
+  t.run_shown(400.0)
+  let leave_shown = t.query(view::Role::Button, label=comma_app::msg("personal_meeting_bot_leave_action")).is_some()
+  let send_shown = t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_some()
+  let mut status_shown = false
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 && d.words.contains(comma_app::msg("personal_meeting_bot_status_in_meeting")) {
+      status_shown = true
+    }
+  }
+  t.dispose()
+  debug_assert(leave_shown && !send_shown && status_shown, "WebApp reminder immediately renders Leave and status text from auto-fetched list")
 }

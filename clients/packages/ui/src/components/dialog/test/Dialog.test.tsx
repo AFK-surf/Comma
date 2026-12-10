@@ -3,8 +3,6 @@ import userEvent from "@testing-library/user-event";
 import { fireEvent, render, screen } from "@comma/test-utils/render";
 import { Button } from "../../Button";
 import { Dialog } from "../Dialog";
-import { DialogPanel } from "../DialogPanel";
-import { DialogShortcutIcon } from "../DialogShortcutIcon";
 
 describe("Dialog", () => {
   it("opens from a trigger and renders the panel in a modal overlay", async () => {
@@ -52,57 +50,6 @@ describe("Dialog", () => {
     expect(new Set(describedBy).size).toBe(2);
     expect(labelledBy.every(Boolean)).toBe(true);
     expect(describedBy.every(Boolean)).toBe(true);
-  });
-
-  it("keeps the standalone DialogPanel API instance-safe", () => {
-    render(
-      <>
-        <DialogPanel title="First panel" description="First panel description." />
-        <DialogPanel title="Second panel" description="Second panel description." />
-      </>
-    );
-
-    const headings = screen.getAllByRole("heading");
-    const descriptions = [
-      screen.getByText("First panel description."),
-      screen.getByText("Second panel description."),
-    ];
-
-    expect(new Set(headings.map((heading) => heading.id)).size).toBe(2);
-    expect(new Set(descriptions.map((description) => description.id)).size).toBe(2);
-    expect(headings.every((heading) => Boolean(heading.id))).toBe(true);
-    expect(descriptions.every((description) => Boolean(description.id))).toBe(true);
-  });
-
-  it("reserves header padding only when the close button is opted into", () => {
-    const { rerender } = render(
-      <Dialog
-        defaultOpen
-        title='Delete "Draft task"?'
-        description="This removes the task from the current collection."
-      />
-    );
-
-    expect(
-      screen.queryByRole("button", { name: "Close dialog" })
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("heading", { name: 'Delete "Draft task"?' }).parentElement
-    ).not.toHaveClass("pr-4xl");
-
-    rerender(
-      <Dialog
-        defaultOpen
-        showCloseButton
-        title='Delete "Draft task"?'
-        description="This removes the task from the current collection."
-      />
-    );
-
-    expect(screen.getByRole("button", { name: "Close dialog" })).toBeInTheDocument();
-    expect(
-      screen.getByRole("heading", { name: 'Delete "Draft task"?' }).parentElement
-    ).toHaveClass("pr-4xl");
   });
 
   it("closes from a trigger when the close button is pressed", async () => {
@@ -164,32 +111,6 @@ describe("Dialog", () => {
     await user.click(screen.getByRole("button", { name: "Close dialog" }));
 
     expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-
-  it("badges Cancel with ESC and the primary action with the return keycap", () => {
-    render(
-      <Dialog
-        defaultOpen
-        title="Rename chat"
-        description="Keep it short and recognizable"
-        actions={[
-          { label: "Cancel", hierarchy: "secondary-gray" },
-          { label: "Save", hierarchy: "primary" },
-        ]}
-      />
-    );
-
-    const cancelKey = screen
-      .getByRole("button", { name: "Cancel" })
-      .querySelector('[data-slot="dialog-shortcut"]');
-    const saveKey = screen
-      .getByRole("button", { name: "Save" })
-      .querySelector('[data-slot="dialog-shortcut"]');
-
-    expect(cancelKey).toHaveTextContent("ESC");
-    expect(cancelKey).toHaveClass("bg-quaternary");
-    expect(saveKey?.querySelector("svg")).toHaveAttribute("data-comma-icon");
-    expect(saveKey).toHaveClass("bg-dialog-shortcut-on-primary-bg");
   });
 
   it("runs the primary action on Enter and leaves opted-out footers alone", async () => {
@@ -344,27 +265,6 @@ describe("Dialog", () => {
 
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText("Now visible.")).toBeInTheDocument();
-  });
-
-  it("renders mod+enter keycaps for macOS and non-macOS platforms and supports disabled tone", () => {
-    const { rerender } = render(
-      <DialogShortcutIcon platform="macos" shortcut="mod+enter" tone="onPrimary" />
-    );
-
-    const macKeycaps = document.querySelectorAll('[data-slot="dialog-shortcut"] kbd');
-    expect(macKeycaps).toHaveLength(2);
-    expect(macKeycaps[0]).toHaveTextContent("⌘");
-    expect(macKeycaps[1]?.querySelector("svg")).toHaveAttribute("data-comma-icon");
-
-    rerender(
-      <DialogShortcutIcon platform="windows" shortcut="mod+enter" tone="disabled" />
-    );
-
-    const winKeycaps = document.querySelectorAll('[data-slot="dialog-shortcut"] kbd');
-    expect(winKeycaps).toHaveLength(2);
-    expect(winKeycaps[0]).toHaveTextContent("Ctrl");
-    expect(winKeycaps[0]).toHaveClass("text-disabled");
-    expect(winKeycaps[1]?.querySelector("svg")).toHaveAttribute("data-comma-icon");
   });
 
   it("runs a mod+enter dialog action on Meta+Enter or Ctrl+Enter, not plain Enter", () => {

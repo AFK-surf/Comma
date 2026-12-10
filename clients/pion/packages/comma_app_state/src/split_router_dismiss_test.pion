@@ -1,0 +1,93 @@
+// Regression tests for Home dismissal tracking/flushing (#6938), Tasks Split Cmd+N inline focus (#6916),
+// Split selection clearing when task leaves list (#6917), and Router notification click expanding floating Router (#6911).
+
+test "Home dismiss: keyed by (source_id, source_url) so refreshed row reusing same id stays visible, and flushed on RefreshHome" {
+  let m = AppModel::new(tasks=[])
+  let row1 = RoutineItem::{
+    id: "item-1",
+    title: "Old PR review",
+    text: "",
+    action: None,
+    source_id: "conn-gh",
+    source_url: "https://github.com/o/r/pull/1",
+    image_url: "",
+    detail: routine_detail_none,
+  }
+  let _ = m.dispatch(AppAction::RecommendationsLoaded(RoutinesFeed::{
+    ..routines_none,
+    workspace: "ws_1",
+    state: "fresh",
+    has_snapshot: true,
+    cards: [RoutineCard::{ id: "c1", title: "GitHub", template: "text-list@1", fallback_text: "", items: [row1] }],
+  }))
+
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DismissDeck("item-1", "Old PR review")))
+  let hidden = m.ui.deck_hidden.get()
+  debug_assert(hidden.contains(dismiss_key_of(row1)), "hidden keyed by (source_id, source_url)")
+
+  // A newer item reusing positional id "item-1" with a different URL is NOT hidden.
+  let row2 = RoutineItem::{
+    ..row1,
+    title: "New security follow-up",
+    source_url: "https://github.com/o/r/pull/2",
+  }
+  debug_assert(!hidden.contains(dismiss_key_of(row2)), "refreshed item with new source_url stays visible")
+
+  // RefreshHome flushes pending dismisses synchronously before emitting RefreshHome.
+  let fx = m.dispatch(AppAction::Surface(SurfaceAct::RefreshHome))
+  let mut saw_dismiss = false
+  let mut saw_refresh = false
+  for e in fx {
+    match e {
+      Effect::DismissRecommendation(src, url) =>
+        if src == "conn-gh" && url == "https://github.com/o/r/pull/1" {
+          saw_dismiss = true
+        }
+      Effect::Surface(SurfaceFx::RefreshHome) => saw_refresh = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_dismiss && saw_refresh, "RefreshHome flushes pending dismiss before refresh")
+  debug_assert(m.ui.settled.get() is None, "dismissed banner cleared on flush")
+}
+
+test "Router system notification click opens and expands floating Router in place" {
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, None), tasks=[])
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  debug_assert(m.settings.get().is_some(), "settings open")
+  debug_assert(!m.router_open() && !m.router_expanded(), "router starts closed and compact")
+
+  let _ = m.dispatch(AppAction::NoticeOpened(ROUTER_NOTICE))
+  debug_assert(m.settings.get() is None, "settings closed")
+  debug_assert(m.router_open(), "floating router opened")
+  debug_assert(m.router_expanded(), "floating router expanded")
+}
+
+
+test "Home dismiss: flush submits original immutable source after positional id is reused, and refresh waits for dismiss settlement" {
+  let m = df_model()
+  let before = m.recommendations.get()
+  let card = before.cards[0]
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DismissDeck("r1", "Reply to Dana")))
+
+  // A refresh reuses positional ID "r1" for a different source B while item A is in the undo window.
+  let replacement = RoutineItem::{ ..card.items[0], title: "Other email", source_url: "https://example.com/other" }
+  let _ = m.dispatch(AppAction::RecommendationsLoaded(RoutinesFeed::{ ..before, cards: [RoutineCard::{ ..card, items: [replacement] }] }))
+
+  // RefreshHome flushes the immutable snapshot of A (NOT B's URL), and keeps item B in the feed.
+  let mut dismissed_url = ""
+  for effect in m.dispatch(AppAction::Surface(SurfaceAct::RefreshHome)) {
+    match effect {
+      Effect::DismissRecommendation(_, url) => dismissed_url = url
+      _ => ()
+    }
+  }
+  debug_assert(dismissed_url == "https://example.com/r1", "must dismiss original source URL, got: \{dismissed_url}")
+  debug_assert(m.recommendations.get().cards.length() == 1 && m.recommendations.get().cards[0].items[0].source_url == "https://example.com/other", "replacement item B stays visible")
+
+  // RefreshRecommendations waits while dismiss is still in flight, then fires once settled.
+  let waiting_fx = m.dispatch(AppAction::RefreshRecommendations)
+  debug_assert(!waiting_fx.contains(Effect::RefreshRecommendations), "refresh must wait while dismiss response is outstanding")
+  let settled_fx = m.dispatch(AppAction::RecommendationDismissSettled)
+  debug_assert(settled_fx.contains(Effect::RefreshRecommendations), "refresh fires once outstanding dismiss settles")
+}

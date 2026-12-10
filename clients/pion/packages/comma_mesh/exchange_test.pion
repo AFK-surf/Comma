@@ -1,0 +1,107 @@
+// A request's exchange with the mesh's answers given by hand: what it asks next, and what it ends with.
+
+import "json"
+
+fn ok_id(id : Int64) -> MeshAnswer {
+  MeshAnswer::{ id: 0L, json: json::Json::obj([("id", json::Json::Int(id))]), error: "", bytes: None }
+}
+
+fn ok() -> MeshAnswer {
+  MeshAnswer::{ id: 0L, json: json::Json::obj([]), error: "", bytes: None }
+}
+
+fn read(b : Bytes) -> MeshAnswer {
+  MeshAnswer::{ id: 0L, json: json::Json::obj([]), error: "", bytes: Some(b) }
+}
+
+fn end() -> MeshAnswer {
+  MeshAnswer::{ id: 0L, json: json::Json::obj([("end", json::Json::Bool(true))]), error: "", bytes: None }
+}
+
+fn failed(why : String) -> MeshAnswer {
+  MeshAnswer::{ id: 0L, json: json::Json::Null, error: why, bytes: None }
+}
+
+fn slots(asks : Array[ExAsk]) -> Array[ExSlot] {
+  let out : Array[ExSlot] = []
+  for q in asks {
+    out.push(q.slot)
+  }
+  out
+}
+
+fn reply(status : Int, rest : String) -> Bytes {
+  match mesh_encode_frame(mesh_reply_json(MeshReply::Response(status, []))) {
+    Ok(f) => f.concat(rest.to_bytes())
+    Err(_) => abort("frame")
+  }
+}
+
+fn opened(x : Exchange) -> Unit {
+  debug_assert(slots(x.begin()) == [ExSlot::Open], "the stream first")
+  debug_assert(slots(x.on(ExSlot::Open, ok_id(7L))) == [ExSlot::Write, ExSlot::Read], "the body goes while the answer is read")
+}
+
+test "mesh exchange: the answer is read while the body is still going, and a write the station stopped reading is no failure" {
+  let x = Exchange::new(1L, MeshRequest::{ method: "POST", path: "/early", headers: [] }, Bytes::new(100))
+  opened(x)
+  debug_assert(slots(x.on(ExSlot::Read, read(reply(413, "too")))) == [ExSlot::Read], "the response came before the write was answered")
+  debug_assert(slots(x.on(ExSlot::Write, failed("stopped by peer"))) == [], "the refused body asks nothing more")
+  let last = x.on(ExSlot::Read, end())
+  match x.result {
+    Some(Ok(r)) => debug_assert(r.status == 413 && r.body.to_string() == "too", "the early answer is the result")
+    _ => abort("an answer")
+  }
+  debug_assert(slots(last) == [ExSlot::Reset], "a stream not finished is reset, so the mesh lets it go")
+}
+
+test "mesh exchange: a body that came with the frame and then the end is held to max_bytes" {
+  let x = Exchange::new(1L, MeshRequest::{ method: "GET", path: "/big", headers: [] }, Bytes::new(0), max_bytes=4)
+  opened(x)
+  let _ = x.on(ExSlot::Write, ok())
+  let _ = x.on(ExSlot::Finish, ok())
+  let _ = x.on(ExSlot::Read, read(reply(200, "abcdefgh")))
+  match x.result {
+    Some(Err(e)) => debug_assert(e.code == "frame_too_large", "over at the frame's own bytes")
+    _ => abort("refused")
+  }
+  let y = Exchange::new(1L, MeshRequest::{ method: "GET", path: "/small", headers: [] }, Bytes::new(0), max_bytes=4)
+  opened(y)
+  let _ = y.on(ExSlot::Write, ok())
+  let _ = y.on(ExSlot::Finish, ok())
+  debug_assert(slots(y.on(ExSlot::Read, read(reply(200, "abcd")))) == [ExSlot::Read], "at the limit, read on")
+  debug_assert(slots(y.on(ExSlot::Read, end())) == [], "read to its end and finished: nothing to reset")
+  match y.result {
+    Some(Ok(r)) => debug_assert(r.body.to_string() == "abcd", "the whole body")
+    _ => abort("an answer")
+  }
+}
+
+test "mesh exchange: an error frame, a stream that ends unanswered and a stream that fails each end it" {
+  let x = Exchange::new(1L, MeshRequest::{ method: "GET", path: "/a", headers: [] }, Bytes::new(0))
+  opened(x)
+  let f = match mesh_encode_frame(mesh_reply_json(MeshReply::Failed(MeshError::new("credential_expired", "Renew it.")))) {
+    Ok(b) => b
+    Err(_) => abort("frame")
+  }
+  debug_assert(slots(x.on(ExSlot::Read, read(f))) == [ExSlot::Reset], "given up")
+  match x.result {
+    Some(Err(e)) => debug_assert(e.code == "credential_expired", "the station's code")
+    _ => abort("an error")
+  }
+  let y = Exchange::new(1L, MeshRequest::{ method: "GET", path: "/a", headers: [] }, Bytes::new(0))
+  opened(y)
+  let _ = y.on(ExSlot::Read, end())
+  match y.result {
+    Some(Err(e)) => debug_assert(e.code == "protocol", "nothing answered")
+    _ => abort("an error")
+  }
+  let z = Exchange::new(1L, MeshRequest::{ method: "GET", path: "/a", headers: [] }, Bytes::new(0))
+  debug_assert(slots(z.begin()) == [ExSlot::Open], "the stream first")
+  debug_assert(slots(z.on(ExSlot::Open, failed("connection closed"))) == [], "no stream: nothing to reset")
+  match z.result {
+    Some(Err(e)) => debug_assert(e.code == "disconnected", "the connection went")
+    _ => abort("an error")
+  }
+  debug_assert(slots(z.fail(MeshError::new("unreachable", "late"))) == [], "done stays done")
+}

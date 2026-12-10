@@ -1,0 +1,195 @@
+// Upcoming and in-progress calendar meetings (`GET /v1/comma/groups/:group_id/upcoming-meetings`,
+// `clients/packages/core/src/meeting/upcoming-meetings.ts`, #6856 / #6908).
+
+import "json"
+
+///|
+/// One calendar meeting returned by `GET /v1/comma/groups/:group_id/upcoming-meetings`.
+#derive(Eq, Debug)
+pub struct UpcomingMeeting {
+  pub id : String
+  pub occurrence_key : String
+  pub title : String
+  pub start_at : String
+  pub end_at : String
+  pub start_ms : Int64
+  pub end_ms : Int64
+  pub attendee_count : Int
+  pub meeting_url : String
+  // google_meet | zoom | teams | lark | ""
+  pub meeting_platform : String
+  pub meet_code : String
+  pub html_link : String
+  pub source_toolkit : String
+  pub organizer_self : Bool
+  pub bot_eligible : Bool
+}
+
+///|
+/// Wire payload of `GET /v1/comma/groups/:group_id/upcoming-meetings`.
+#derive(Eq, Debug)
+pub struct UpcomingMeetingsPayload {
+  pub calendar_connected : Bool
+  pub meetings : Array[UpcomingMeeting]
+}
+
+///|
+/// Endpoint path for a group's upcoming calendar meetings projection.
+pub fn upcoming_meetings_path(group_id : String) -> String {
+  "/v1/comma/groups/" + enc(group_id) + "/upcoming-meetings"
+}
+
+fn normalize_meeting_platform(raw : String) -> String {
+  match raw {
+    "google_meet" | "zoom" | "teams" | "lark" => raw
+    _ => ""
+  }
+}
+
+fn um_parse_digits(s : String, start : Int, len : Int) -> Option[Int] {
+  if start < 0 || start + len > s.length() {
+    return None
+  }
+  let mut v = 0
+  for i in 0..<len {
+    let c = s.code_unit_at(start + i)
+    if c < 0x30 || c > 0x39 {
+      return None
+    }
+    v = v * 10 + (c - 0x30)
+  }
+  Some(v)
+}
+
+fn um_days_from_civil(year : Int, month : Int, day : Int) -> Int64 {
+  let y = (if month <= 2 { year - 1 } else { year }).to_int64()
+  let era = (if y >= 0L { y } else { y - 399L }) / 400L
+  let yoe = y - era * 400L
+  let m = month.to_int64()
+  let doy = (153L * (m + (if m > 2L { -3L } else { 9L })) + 2L) / 5L + day.to_int64() - 1L
+  let doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+  era * 146097L + doe - 719468L
+}
+
+///|
+/// Parses an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)?(Z|±HH:MM)`) into Unix epoch milliseconds.
+pub fn parse_iso_timestamp_ms(raw : String) -> Option[Int64] {
+  let s = raw.trim(" ").to_string()
+  if s.length() < 19 {
+    return None
+  }
+  if s.code_unit_at(4) != 0x2D || s.code_unit_at(7) != 0x2D || (s.code_unit_at(10) != 0x54 && s.code_unit_at(10) != 0x20) || s.code_unit_at(13) != 0x3A || s.code_unit_at(16) != 0x3A {
+    return None
+  }
+  let year = match um_parse_digits(s, 0, 4) { Some(v) => v; None => return None }
+  let month = match um_parse_digits(s, 5, 2) { Some(v) => v; None => return None }
+  let day = match um_parse_digits(s, 8, 2) { Some(v) => v; None => return None }
+  let hour = match um_parse_digits(s, 11, 2) { Some(v) => v; None => return None }
+  let min = match um_parse_digits(s, 14, 2) { Some(v) => v; None => return None }
+  let sec = match um_parse_digits(s, 17, 2) { Some(v) => v; None => return None }
+  if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 60 {
+    return None
+  }
+  let mut idx = 19
+  let mut frac_ms = 0L
+  if idx < s.length() && s.code_unit_at(idx) == 0x2E {
+    idx += 1
+    let mut weight = 100L
+    while idx < s.length() {
+      let c = s.code_unit_at(idx)
+      if c < 0x30 || c > 0x39 {
+        break
+      }
+      if weight > 0L {
+        frac_ms = frac_ms + (c - 0x30).to_int64() * weight
+        weight = weight / 10L
+      }
+      idx += 1
+    }
+  }
+  let mut tz_offset_ms = 0L
+  if idx < s.length() {
+    let tz = s.code_unit_at(idx)
+    if tz == 0x5A || tz == 0x7A {
+      tz_offset_ms = 0L
+    } else if tz == 0x2B || tz == 0x2D {
+      let sign = if tz == 0x2B { 1L } else { -1L }
+      let th = match um_parse_digits(s, idx + 1, 2) { Some(v) => v; None => return None }
+      let tm = if idx + 3 < s.length() && s.code_unit_at(idx + 3) == 0x3A {
+        match um_parse_digits(s, idx + 4, 2) { Some(v) => v; None => return None }
+      } else if idx + 5 <= s.length() {
+        match um_parse_digits(s, idx + 3, 2) { Some(v) => v; None => return None }
+      } else {
+        0
+      }
+      tz_offset_ms = sign * (th.to_int64() * 3600L + tm.to_int64() * 60L) * 1000L
+    }
+  }
+  let days = um_days_from_civil(year, month, day)
+  let secs = days * 86400L + hour.to_int64() * 3600L + min.to_int64() * 60L + sec.to_int64()
+  Some(secs * 1000L + frac_ms - tz_offset_ms)
+}
+
+///|
+/// Decodes `GET /v1/comma/groups/:group_id/upcoming-meetings` response JSON.
+pub fn decode_upcoming_meetings(v : json::Json, path : String) -> Result[UpcomingMeetingsPayload, DecodeError] {
+  let _ = obj_of(v, path)?
+  let calendar_connected = match v.get("calendar_connected") {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+  let meetings : Array[UpcomingMeeting] = []
+  match v.get("meetings") {
+    Some(json::Json::Array(arr)) => {
+      let cap = if arr.length() < 100 { arr.length() } else { 100 }
+      for i in 0..<cap {
+        let item = arr[i]
+        let p = path + ".meetings[" + i.to_string() + "]"
+        match item {
+          json::Json::Object(_) => {
+            let id = match nullish_str(item, "id", p) { Ok(Some(s)) => s; _ => "" }
+            let start_at = match nullish_str(item, "start_at", p) { Ok(Some(s)) => s; _ => "" }
+            let end_at = match nullish_str(item, "end_at", p) { Ok(Some(s)) => s; _ => "" }
+            if id == "" || start_at == "" || end_at == "" {
+              continue
+            }
+            let title = match nullish_str(item, "title", p) { Ok(Some(s)) if s != "" => s; _ => "Meeting" }
+            let attendee_count = match nullish_int(item, "attendee_count", p) {
+              Ok(Some(n)) if n >= 0L => n.to_int()
+              _ => 0
+            }
+            let meeting_url = match nullish_str(item, "meeting_url", p) { Ok(Some(s)) => s; _ => "" }
+            let meeting_platform = normalize_meeting_platform(match nullish_str(item, "meeting_platform", p) { Ok(Some(s)) => s; _ => "" })
+            let meet_code = match nullish_str(item, "meet_code", p) { Ok(Some(s)) => s; _ => "" }
+            let html_link = match nullish_str(item, "html_link", p) { Ok(Some(s)) => s; _ => "" }
+            let source_toolkit = match nullish_str(item, "source_toolkit", p) { Ok(Some(s)) if s != "" => s; _ => "googlecalendar" }
+            let organizer_self = match item.get("organizer_self") { Some(json::Json::Bool(b)) => b; _ => false }
+            let bot_eligible = match item.get("bot_eligible") { Some(json::Json::Bool(b)) => b; _ => false }
+            let start_ms = parse_iso_timestamp_ms(start_at).unwrap_or(-1L)
+            let end_ms = parse_iso_timestamp_ms(end_at).unwrap_or(-1L)
+            meetings.push(UpcomingMeeting::{
+              id,
+              occurrence_key: id + ":" + start_at,
+              title,
+              start_at,
+              end_at,
+              start_ms,
+              end_ms,
+              attendee_count,
+              meeting_url,
+              meeting_platform,
+              meet_code,
+              html_link,
+              source_toolkit,
+              organizer_self,
+              bot_eligible,
+            })
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok(UpcomingMeetingsPayload::{ calendar_connected, meetings })
+}

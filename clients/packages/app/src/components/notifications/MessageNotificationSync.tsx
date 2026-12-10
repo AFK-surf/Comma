@@ -59,8 +59,9 @@ export function MessageNotificationSync() {
         return;
       }
       selectWorkspace(event.target.workspaceId);
-      if (routerFloating?.enabled) {
-        if (onSettingsRoute) void navigate({ to: "/" });
+      if (onSettingsRoute) {
+        void navigate({ search: { router: "open" }, to: "/" });
+      } else if (routerFloating?.enabled) {
         routerFloating.open({ expanded: true, focus: true });
       } else {
         void navigate({ to: "/" });

@@ -1,0 +1,41 @@
+// The text Home's review card decides a Task on (its Worker's latest reply with words), read by the client core from
+// the server's messages as `td_msg` writes them. Expected values: Cue 6070c29aa0 ·
+// clients/packages/core/src/chat/model/conversationChannel.ts `normalizeServerMessages(rows, [], "agent_task", "t1")`,
+// then clients/packages/app/src/components/home/HomeTaskReviewPreview.tsx `taskReviewResultText` (labels `Task`,
+// `Unavailable Task`), run by Node 24.22.1 on the same rows.
+
+fn tr_check(name : String, rows : Array[String], want : String) -> Unit {
+  let h = td_host()
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page(rows)), name + ": the preview read")
+  debug_assert(tp_status(h, "t1") == Some(TaskPreviewStatus::Ready(want)), name + ": Electron " + want)
+}
+
+test "task review preview parity: the Router's word after the Worker's reply" {
+  tr_check("router_last", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Please write the summary\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"Here is the summary\"}]"),
+    td_msg("m3", 3, "agent", "delegator", ",\"agent_id\":\"agt_r\"", "[{\"type\":\"text\",\"text\":\"I asked the Worker to finish\"}]"),
+  ], "Here is the summary")
+}
+
+test "task review preview parity: a request the Router handed in after the Worker's reply" {
+  tr_check("router_request_last", [
+    td_msg("m1", 1, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"Result A\"}]"),
+    td_msg("m2", 2, "agent", "delegator", ",\"agent_id\":\"agt_r\",\"metadata\":{\"task_request\":true}", "[{\"type\":\"text\",\"text\":\"New ask from Home\"}]"),
+  ], "Result A")
+}
+
+test "task review preview parity: only the Router has spoken" {
+  tr_check("router_only", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "delegator", ",\"agent_id\":\"agt_r\"", "[{\"type\":\"text\",\"text\":\"On it\"}]"),
+  ], "")
+}
+
+test "task review preview parity: a system report after the Worker's reply" {
+  tr_check("system_last", [
+    td_msg("m1", 1, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"Done\"}]"),
+    td_msg("m2", 2, "system", "", "", "[{\"type\":\"text\",\"text\":\"Child Task report\"}]"),
+  ], "Done")
+}

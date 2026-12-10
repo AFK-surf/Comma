@@ -37,7 +37,7 @@ test("Cloudflare AI Gateway keeps the makers' own ids and relays Workers AI and 
   snapshot.providers["cloudflare-workers-ai"].models["@cf/zai-org/glm-5.3"] = { id: "@cf/zai-org/glm-5.3", name: "GLM-5.3", tool_call: true };
   snapshot.providers.google.models["gemma-5-it"] = { id: "gemma-5-it", name: "Gemma 5", tool_call: true };
   snapshot.providers["cloudflare-workers-ai"].models["@cf/google/gemma-5-it"] = { id: "@cf/google/gemma-5-it", name: "Gemma 5", tool_call: true };
-  const added = { id: "gemini-9", name: "Gemini 9", family: "Gemini", vendor: "google", efforts: [], images: true, context_tokens: 1000, max_tokens: 100, routes: { google: { model: "gemini-9", protocol: "chat_completions" } } };
+  const added = { id: "gemini-9", name: "Gemini 9", family: "Gemini", vendor: "google", release_date: "2026-11-01", efforts: [], images: true, context_tokens: 1000, max_tokens: 100, routes: { google: { model: "gemini-9", protocol: "chat_completions" } } };
   const { catalog } = buildCatalog(snapshot, { models: [added] });
   const routes = (id) => catalog.models.find((m) => m.id === id)?.routes;
   assert.deepEqual(routes("gpt-6.1-terra")["cloudflare-ai-gateway"], { model: "gpt-6.1-terra", protocol: "responses" });
@@ -78,7 +78,7 @@ test("a model or route the previous catalog offered is lost unless restored or r
   assert.deepEqual(lostSince(before, after), ["gpt-4.1", "gpt-6.1-terra@openrouter"]);
   assert.deepEqual(lostSince(before, after, { "gpt-4.1": "retired", "gpt-6.1-terra@openrouter": "retired" }), []);
 
-  const gpt41 = before.models.find((m) => m.id === "gpt-4.1");
+  const gpt41 = { ...before.models.find((m) => m.id === "gpt-4.1"), release_date: null };
   const restored = buildCatalog(snapshot, {
     models: [gpt41],
     routes: { "gpt-6.1-terra": { openrouter: { model: "openai/gpt-6.1-terra", protocol: "chat_completions" } } },
@@ -103,4 +103,38 @@ test("context tiers retain the price source and leave flat rates usable on their
   const terra = buildCatalog(snapshot, {}).catalog.models.find((m) => m.id === "gpt-6.1-terra");
   assert.deepEqual(terra.price, { input: 1, output: 5, cache_read: 0.05, cache_write: 1.25 });
   assert.deepEqual(terra.price_tiers, tiers);
+});
+
+test("release_date keeps the maker's date over a gateway's, propagates to -latest aliases, and validates additions", () => {
+  const snapshot = input();
+  snapshot.providers.openai.models["gpt-6.1-terra"].release_date = "2026-10-26";
+  snapshot.providers.openai.models["gpt-6.1-terra"].name = "GPT-6.1 Terra";
+  snapshot.providers.openrouter.models["openai/gpt-6.1-terra"].release_date = "2026-11-05";
+  snapshot.providers.openai.models["gpt-terra-latest"] = {
+    ...snapshot.providers.openai.models["gpt-6.1-terra"],
+    id: "gpt-terra-latest",
+    name: "GPT Terra Latest",
+    release_date: "2026-09-11",
+  };
+  const added = {
+    id: "gemini-9",
+    name: "Gemini 9",
+    family: "Gemini",
+    vendor: "google",
+    release_date: "2026-11-18",
+    efforts: [],
+    images: true,
+    context_tokens: 1000,
+    max_tokens: 100,
+    routes: { google: { model: "gemini-9", protocol: "chat_completions" } },
+  };
+  const { catalog } = buildCatalog(snapshot, { models: [added] });
+  assert.equal(catalog.models.find((m) => m.id === "gpt-6.1-terra").release_date, "2026-10-26");
+  assert.equal(catalog.models.find((m) => m.id === "gpt-terra-latest").release_date, "2026-10-26");
+  assert.equal(catalog.models.find((m) => m.id === "gemini-9").release_date, "2026-11-18");
+
+  assert.throws(
+    () => buildCatalog(snapshot, { models: [{ ...added, release_date: undefined }] }),
+    /must declare release_date/
+  );
 });

@@ -1,0 +1,313 @@
+// The person's own computer reached end to end (README in pion.toml): the real core and native driver, a scripted Comma
+// API on 127.0.0.1, and the driver's mesh thread through the clients' iroh to a loopback station. The script signs in,
+// reads the computer's profiles over the mesh (`stations/me`, the endpoint, a credential the station takes as expired,
+// then a fresh one the connection is renewed with: the station refuses the expired one again), makes a Task there (its chat, then its first message), opens the Task's chat (the station's
+// messages and its agent's answer), sends to it and sees the answer come, and finds a station that cannot be reached
+// offline. Prints each step and exits 0 only if every check held.
+
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "comma_store"
+
+let BEARER : String = "bearer-mesh-e2e"
+
+struct Server {
+  fd : Int
+  port : Int
+  log : Mutex[Array[String]]
+  creds : AtomicInt
+  stop : AtomicInt
+}
+
+fn header_of(head : String, name : String) -> String {
+  for line in head.split("\r\n") {
+    let c = line.index_of(":")
+    if c > 0 && comma_protocol::ascii_lower(line.slice(0, c)) == name {
+      return line.slice(c + 1, line.length()).trim()
+    }
+  }
+  ""
+}
+
+fn respond(w : World, fd : Int, status : String, body : String) -> Unit {
+  let _ = tcp_write(w, fd, "HTTP/1.1 " + status + "\r\ncontent-type: application/json\r\ncontent-length: " + body.length().to_string() + "\r\nconnection: close\r\n\r\n" + body)
+}
+
+fn serve(w : World, srv : Server, fd : Int) -> Unit {
+  let sb = StringBuilder::new()
+  let mut head = ""
+  let mut body = ""
+  while true {
+    let got = tcp_read(w, fd, 65536)
+    if got.length() == 0 {
+      break
+    }
+    sb.write_string(got)
+    let all = sb.to_string()
+    let end = all.index_of("\r\n\r\n")
+    if end >= 0 {
+      head = all.slice(0, end)
+      let want = header_of(head, "content-length").to_int().unwrap_or(0)
+      if all.length() - end - 4 >= want {
+        body = all.slice(end + 4, end + 4 + want)
+        break
+      }
+    }
+  }
+  let parts = head.split("\r\n")[0].split(" ")
+  if parts.length() < 2 {
+    tcp_close(w, fd)
+    return
+  }
+  let method = parts[0]
+  let target = parts[1]
+  let auth = header_of(head, "authorization")
+  srv.log.with_lock(fn(l : Array[String]) -> Unit { l.push(method + " " + target) })
+  let product = target.starts_with("/v1/comma/") && !target.starts_with("/v1/comma/auth/")
+  if product && auth != "Bearer " + BEARER {
+    respond(w, fd, "401 Unauthorized", "{\"error\":\"unauthorized\"}")
+  } else if target == "/v1/comma/auth/email/login" {
+    respond(w, fd, "200 OK", "{\"challenge_id\":\"ch_e2e\",\"expires_in\":600}")
+  } else if target == "/v1/comma/auth/email/verify" {
+    respond(w, fd, "200 OK", "{\"expires_at\":2000000000,\"session_id\":\"s_e2e\",\"token\":\"" + BEARER + "\",\"user\":{\"id\":\"u_e2e\",\"email\":\"lin@example.com\"}}")
+  } else if target == "/v1/comma/me/profile" {
+    respond(w, fd, "200 OK", "{\"id\":\"u_e2e\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  } else if target == "/v1/comma/workspaces" {
+    respond(w, fd, "200 OK", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\"}]}")
+  } else if target == "/v1/comma/me/bootstrap" {
+    respond(w, fd, "200 OK", "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\"}}")
+  } else if target.starts_with("/v1/comma/groups/g_1/conversations?archive=include") {
+    respond(w, fd, "200 OK", "{\"data\":[]}")
+  } else if target.starts_with("/v1/comma/groups/g_1/station-tasks") {
+    respond(w, fd, "200 OK", "{\"tasks\":[]}")
+  } else if target == comma_protocol::STATIONS_ME_PATH {
+    // (no relay: the loopback station is dialed where it is)
+    respond(w, fd, "200 OK", "{\"user\":{\"id\":\"u_e2e\"},\"workspaces\":[],\"relay_urls\":[]}")
+  } else if method == "POST" && target == "/v1/comma/workspaces/ws_1/station-credential" {
+    // The first credential the station takes as expired; it renews only with the next, fresh one.
+    let n = srv.creds.load()
+    srv.creds.store(n + 1)
+    let cred = if n == 0 { "stale" } else { "good" }
+    if body.contains("\"device\":\"") {
+      respond(w, fd, "200 OK", "{\"credential\":\"" + cred + "\",\"expires_at\":2000000000}")
+    } else {
+      respond(w, fd, "400 Bad Request", "{\"error\":\"device\"}")
+    }
+  } else if target.contains("/events") {
+    let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+    sleep_ms(w, 200)
+    let _ = tcp_write(w, fd, "0\r\n\r\n")
+  } else {
+    respond(w, fd, "404 Not Found", "{\"error\":\"not_found\"}")
+  }
+  tcp_close(w, fd)
+}
+
+fn check(world : World, ok : Bool, what : String, failures : Array[String]) -> Unit {
+  if ok {
+    io_println("  ok   " + what)
+  } else {
+    io_println("  FAIL " + what)
+    failures.push(what)
+  }
+}
+
+fn env(world : World, key : String) -> String {
+  match env_get(world, key) {
+    Some(v) => v
+    None => ""
+  }
+}
+
+fn texts(v : comma_core::ChatView) -> Array[String] {
+  let out : Array[String] = []
+  for r in v.rows {
+    match r {
+      comma_core::ChatRow::Message(m) => out.push(m.text())
+      _ => ()
+    }
+  }
+  out
+}
+
+fn joined(xs : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  for i, x in xs {
+    if i > 0 {
+      sb.write_string(" | ")
+    }
+    sb.write_string(x)
+  }
+  sb.to_string()
+}
+
+fn outgoing(v : comma_core::ChatView) -> Int {
+  let mut n = 0
+  for r in v.rows {
+    match r {
+      comma_core::ChatRow::Outgoing(_) => n = n + 1
+      _ => ()
+    }
+  }
+  n
+}
+
+pub fn main(world : World) -> Int {
+  let lib = env(world, "COMMA_MESH_LIB")
+  let station = env(world, "COMMA_MESH_STATION_ID")
+  let at = env(world, "COMMA_MESH_STATION_ADDR")
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  let empty : Array[String] = []
+  let srv = Server::{ fd: lfd, port: tcp_local_port(world, lfd), log: Mutex::new(empty), creds: AtomicInt::new(0), stop: AtomicInt::new(0) }
+  let api = "http://127.0.0.1:" + srv.port.to_string()
+  io_println("mock Comma API on " + api + "; station " + station + " at " + at)
+  let info = comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Dev,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("mesh-e2e") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: comma_net::os_random_i64(),
+    google: false,
+    timezone: Some("UTC"),
+  }
+  let store = comma_store::MemoryStore::new()
+  let _ = store.put("comma.client-settings", "{\"devApi\":\"" + api + "\"}")
+  let driver = comma_net::NetDriver::new(comma_core::Core::new(info), comma_net::MemorySecretStore::new(), store)
+  driver.set_mesh(lib, [(station, [at])])
+  let tx = driver.sender()
+  let failures : Array[String] = []
+  let started = clock_now_ms(world)
+  let mut stage = 0
+  let mut conv = ""
+  let mut stage_at = started
+  let offline = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while srv.stop.load() == 0 {
+        let c = tcp_accept(world, srv.fd)
+        if c < 0 || srv.stop.load() != 0 {
+          if c >= 0 {
+            tcp_close(world, c)
+          }
+          break
+        }
+        spawn(s, fn() -> Unit { serve(world, srv, c) })
+      }
+    })
+    driver.run(world, fn(_u : String) -> Unit { () }, fn(core : comma_core::Core) -> Bool {
+      if clock_now_ms(world) - started > 60000L {
+        io_println("timed out at stage " + stage.to_string())
+        failures.push("timeout at stage " + stage.to_string())
+        return false
+      }
+      let phase = core.session().phase_name()
+      if stage == 0 && phase == "signed_out" {
+        stage = 1
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::RequestEmailCode("lin@example.com")))
+      } else if stage == 1 && core.auth().awaiting_code {
+        stage = 2
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::VerifyEmailCode("424242")))
+      } else if stage == 2 && phase == "signed_in" && core.current_workspace() == Some("ws_1") {
+        io_println("1. signed in; reading the computer's profiles over the mesh")
+        stage = 3
+        stage_at = clock_now_ms(world)
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::ReadStationProfiles("", station)))
+      } else if stage == 3 {
+        match core.station_profiles_here(station) {
+          Some(v) =>
+            if !v.loading {
+              let ms = clock_now_ms(world) - stage_at
+              check(world, v.failed == "", "the station's profiles came (" + ms.to_string() + " ms, failed=\"" + v.failed + "\")", failures)
+              check(world, v.profiles.length() == 1 && v.profiles[0].models == ["sonnet", "opus"], "one profile with its two models", failures)
+              let mut creds = 0
+              srv.log.with_lock(fn(l : Array[String]) -> Unit {
+                for x in l {
+                  if x.contains("station-credential") {
+                    creds = creds + 1
+                  }
+                }
+              })
+              check(world, creds == 2, "the station took the first credential as expired: a fresh one was issued, renewed on the connection, and the request sent again (" + creds.to_string() + " issued)", failures)
+              stage = 4
+              stage_at = clock_now_ms(world)
+              io_println("2. making a Task on the computer")
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::StartStationTask("key_mesh_e2e_1", "", "Build the app", station, "claude", "default", "opus", "", "")))
+            }
+          None => ()
+        }
+      } else if stage == 4 {
+        match core.started_task("key_mesh_e2e_1") {
+          Some(comma_core::StartState::Started(group, c)) => {
+            check(world, group == "g_1" && c.starts_with("station:" + station + ":"), "the Task is the station's chat: " + c, failures)
+            conv = c
+            stage = 5
+            io_println("3. opening the Task's chat")
+            let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::OpenChat("g_1", conv)))
+          }
+          Some(comma_core::StartState::StartFailed(code, why)) => {
+            check(world, false, "the Task made: " + code + " " + why, failures)
+            return false
+          }
+          _ => ()
+        }
+      } else if stage == 5 {
+        match core.chat_view(conv) {
+          Some(v) =>
+            if !v.loading && texts(v).length() >= 2 {
+              check(world, texts(v) == ["Build the app", "Echo: Build the app"], "the first message and the agent's answer: " + joined(texts(v)), failures)
+              stage = 6
+              io_println("4. sending to the Task")
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SetComposer(conv, "Ship it")))
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::Send(conv)))
+            }
+          None => ()
+        }
+      } else if stage == 6 {
+        match core.chat_view(conv) {
+          Some(v) =>
+            if texts(v).length() >= 4 && outgoing(v) == 0 {
+              check(world, texts(v)[2] == "Ship it" && texts(v)[3] == "Echo: Ship it", "the message sent and its answer came: " + joined(texts(v)), failures)
+              stage = 7
+              stage_at = clock_now_ms(world)
+              io_println("5. a station that cannot be reached")
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::ReadStationProfiles("", offline)))
+            }
+          None => ()
+        }
+      } else if stage == 7 {
+        match core.station_profiles_here(offline) {
+          Some(v) =>
+            if !v.loading {
+              check(world, v.failed == "machine_offline", "offline: \"" + v.failed + "\" after " + (clock_now_ms(world) - stage_at).to_string() + " ms", failures)
+              stage = 8
+              return false
+            }
+          None => ()
+        }
+      }
+      true
+    })
+    srv.stop.store(1)
+    let c = tcp_connect(world, "127.0.0.1", srv.port)
+    if c >= 0 {
+      tcp_close(world, c)
+    }
+  })
+  check(world, stage == 8, "every step ran (stage " + stage.to_string() + ")", failures)
+  let mut asked = ""
+  srv.log.with_lock(fn(l : Array[String]) -> Unit {
+    for x in l {
+      if x.contains("station") {
+        asked = asked + x + "; "
+      }
+    }
+  })
+  io_println("control plane asked: " + asked)
+  if failures.length() == 0 {
+    io_println("comma mesh core e2e: all held")
+    0
+  } else {
+    io_println("comma mesh core e2e: " + failures.length().to_string() + " failed")
+    1
+  }
+}

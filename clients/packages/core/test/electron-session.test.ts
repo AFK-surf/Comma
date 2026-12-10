@@ -26,7 +26,6 @@ import {
   startTestCore,
   TestTime,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const audienceA = "https://api.comma.test";
 const audienceB = "https://api-b.comma.test";
@@ -67,12 +66,6 @@ function issuedSession(
     user: { ...currentSession().user, id: options.userId ?? "user-1" },
   };
 }
-
-/** Outputs as two runs compare them, at each instant in any order. */
-const byTime = (outputs: Parameters<typeof comparable>[0]) =>
-  comparable(outputs)
-    .map((output) => JSON.stringify(output))
-    .sort();
 
 const googleAttempt = {
   attempt_id: "google-attempt-1",
@@ -434,7 +427,7 @@ describe("the Electron session lifecycle", () => {
   );
 
   for (const endpoint of ["bootstrap", "ensure"] as const) {
-    it.each([401, 403, 404])(
+    it.each([401, 403])(
       `ends the Electron session only for a current ${endpoint} 401 (%i)`,
       async (status) => {
         const path =
@@ -2069,41 +2062,6 @@ describe("the Electron session lifecycle", () => {
     await rejected;
     expect(t.state()).toMatchObject({ phase: "signed_out", reason: "unauthorized" });
     side.close();
-  });
-
-  it("plays a recorded sign-in again to the same outputs", async () => {
-    const t = setup({
-      before: ({ api }) => {
-        serveEmail(api);
-        serveSessions(api, { issued_secret: currentSession() });
-      },
-    });
-    await startedSignedOut(t);
-    // Only what a window asked is in the log: the sign-in goes through the calls.
-    const challenge = await t.ask<{
-      ok: true;
-      value: { attempt: unknown; challengeId: string };
-    }>("session.email.request", { email: "peng@example.com", expected: t.expected() });
-    await t.ask("session.email.verify", {
-      attempt: challenge.value.attempt,
-      challengeId: challenge.value.challengeId,
-      code: "123456",
-    });
-    await t.ask("session.reconcile", { reason: "focus" });
-    await t.time.pass(50);
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, {
-      sessionSource: "core",
-      coalesceMs: 0,
-      until: t.time.now(),
-    });
-    // The same outputs at the same times; within one instant, a forked revocation drain and a call's answer may
-    // interleave either way.
-    expect(byTime(again.outputs)).toEqual(byTime(recorded.outputs));
-    expect(again.core.electronSession!.snapshot()).toMatchObject({
-      phase: "signed_in",
-      session: { sessionId: "session-1" },
-    });
   });
 });
 

@@ -168,6 +168,71 @@ defmodule Comma.Stations.Members do
     DBConnection.OwnershipError -> false
   end
 
+  @impl true
+  def device_accounts_allowed?(tenant_id, group_id, user_id)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(user_id) do
+    Repo.one(
+      from(w in Workspace,
+        join: m in WorkspaceMembership,
+        on: m.workspace_id == w.id,
+        join: u in Comma.Accounts.User,
+        on: u.id == m.user_id,
+        where:
+          w.salix_tenant_id == ^tenant_id and w.salix_group_id == ^group_id and
+            w.status == "active" and m.user_id == ^user_id and m.status == "active" and
+            u.status == "active" and is_nil(u.deletion_scheduled_at),
+        select: {w.kind, m.role}
+      )
+    )
+    |> case do
+      {kind, role} when is_binary(kind) and is_binary(role) ->
+        Comma.Workspaces.Capabilities.allowed?(kind, :personal_llm_accounts) and
+          not read_only_role?(role)
+
+      _ ->
+        false
+    end
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  def device_accounts_allowed?(_tenant_id, _group_id, _user_id), do: false
+
+  @impl true
+  def workspace_accounts_allowed?(tenant_id, group_id)
+      when is_binary(tenant_id) and is_binary(group_id) do
+    if is_nil(SystemsRuntime.Proc.whereis(Repo)) and not Comma.TeamWorkspaces.repo_expected?() do
+      :none
+    else
+      Repo.one(
+        from(w in Workspace,
+          where: w.salix_tenant_id == ^tenant_id and w.salix_group_id == ^group_id,
+          select: {w.kind, w.status},
+          limit: 1
+        )
+      )
+      |> case do
+        nil ->
+          :none
+
+        {kind, "active"} when is_binary(kind) ->
+          Comma.Workspaces.Capabilities.allowed?(kind, :personal_llm_accounts)
+
+        {_kind, _inactive} ->
+          false
+      end
+    end
+  rescue
+    DBConnection.OwnershipError -> :none
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  def workspace_accounts_allowed?(_tenant_id, _group_id), do: :none
+
   # A Team Workspace's quotas are its organization's, also for one made
   # before Team Workspaces lived in the organization's tenant (its own
   # tenant then, `org_salix_tenant_id` still names the organization's). A

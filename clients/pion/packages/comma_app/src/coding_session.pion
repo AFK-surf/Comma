@@ -278,7 +278,7 @@ fn changed_files_node(
       place~,
       at_once=true,
       slop=ui::touch_slop(),
-      bar=ui::tree_scroll_bar(),
+      bar=comma_ui::scroll_bar(), bar_by_hand=true,
       head=fn(h : view::View) {
         let _ = h.padding(view::Live::Is((inset.0, inset.1, inset.2, comma_tokens::space_md)))
         head(h)

@@ -1697,7 +1697,7 @@ defmodule CommaWeb.RouterTest do
       |> call()
       |> expect_json(200)
 
-    assert_receive {:probe_request, %{"method" => "runtime_probe", "params" => %{}}}
+    assert_received {:probe_request, %{"method" => "runtime_probe", "params" => %{}}}
     codex = Enum.find(checked["device_runtimes"], &(&1["provider"] == "codex"))
     assert codex["status"] == "ready"
     assert codex["readiness_checked_at"] == div(now, 1000)
@@ -1749,7 +1749,7 @@ defmodule CommaWeb.RouterTest do
     |> call()
     |> expect_json(503)
 
-    refute_receive {:probe_request, _}
+    refute_received {:probe_request, _}
   end
 
   test "a computer's one access value is set by its owner, the old boolean mapped and Off refused to a connector from before" do
@@ -2015,10 +2015,9 @@ defmodule CommaWeb.RouterTest do
     assert {:ok, []} = SalixEnv.StillfailDevices.list(group_id)
   end
 
-  # Owner decisions, 2026-12-01: a Team Workspace runs only in the cloud, never
-  # on a member's own computer, and has no Voice Call. Its settings reads still
-  # answer (empty) so apps from before render them; removing a device stays open.
-  test "a Team Workspace lists, reads and probes no computer and answers no voice route" do
+  # Owner decisions: a Team Workspace connects a member's own computers
+  # (2026-12-09) while keeping Voice Call routes closed (2026-12-01).
+  test "a Team Workspace lists, reads and probes a member's computer while refusing voice routes" do
     session = email_login!("team-cloud-only@example.com")
     workspace = create_ready_workspace!(session["user"]["id"], "Cloud only")
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
@@ -2028,12 +2027,28 @@ defmodule CommaWeb.RouterTest do
       method |> conn(base <> path) |> user_auth(session["token"]) |> call()
     end
 
-    {:ok, %{"device_id" => computer}} =
+    {:ok, %{"device_id" => computer} = token} =
       SalixEnv.ConnectorTokens.create_group_connector_token(
         workspace["default_group_id"],
         workspace["salix_tenant_id"],
         %{"meta" => %{"owner_user_id" => session["user"]["id"], "surface" => "comma"}}
       )
+
+    assert {:ok, _, _} =
+             SalixEnv.Registry.connect(
+               to_string(node()),
+               %{
+                 "tenant_id" => workspace["salix_tenant_id"],
+                 "group_id" => workspace["default_group_id"],
+                 "device_id" => computer,
+                 "connector_id" => token["connector_id"],
+                 "name" => "Team Mac",
+                 "system_info" => %{"hostname" => "team-mac"}
+               },
+               connection_generation: 0,
+               credential_generation: token["credential_generation"],
+               transport_id: "team-device-test"
+             )
 
     # Personal: the computer is read and the voice routes answer.
     assert %{"device_id" => ^computer} =
@@ -2056,18 +2071,28 @@ defmodule CommaWeb.RouterTest do
         ]
       )
 
-    assert %{"devices" => [], "next_cursor" => nil} =
+    assert %{"devices" => [%{"device_id" => ^computer}], "next_cursor" => nil} =
              request.(:get, "/devices") |> expect_json(200)
 
-    for path <- ["/devices/#{computer}", "/voice-api-keys", "/integrations/voice"] do
+    assert %{"device_id" => ^computer} =
+             request.(:get, "/devices/#{computer}") |> expect_json(200)
+
+    assert %{"device_id" => ^computer, "name" => "Team Mac Renamed"} =
+             :put
+             |> json_conn(base <> "/devices/#{computer}", %{"name" => "Team Mac Renamed"})
+             |> user_auth(session["token"])
+             |> call()
+             |> expect_json(200)
+
+    refute (:post
+            |> json_conn(base <> "/devices/#{computer}/probe", %{})
+            |> user_auth(session["token"])
+            |> call()).status == 403
+
+    # Voice routes stay closed in Team Workspaces.
+    for path <- ["/voice-api-keys", "/integrations/voice"] do
       assert request.(:get, path) |> expect_json(403) == %{"error" => "forbidden"}
     end
-
-    assert :post
-           |> json_conn(base <> "/devices/#{computer}/probe", %{})
-           |> user_auth(session["token"])
-           |> call()
-           |> expect_json(403) == %{"error" => "forbidden"}
 
     assert :post
            |> json_conn(base <> "/voice-api-keys", %{"name" => "phone"})
@@ -3342,7 +3367,7 @@ defmodule CommaWeb.RouterTest do
 
     workspace = create_ready_workspace!(user["id"], "VM Workspace")
 
-    assert_receive {:provision_workspace_scope, %{"id" => workspace_id}}
+    assert_received {:provision_workspace_scope, %{"id" => workspace_id}}
     assert workspace_id == workspace["id"]
 
     session =
@@ -3405,7 +3430,7 @@ defmodule CommaWeb.RouterTest do
       |> expect_json(200)
 
     assert updated["vm"] == %{"provider" => "cloudflare"}
-    refute_receive {:update_workspace_vm, _, _}
+    refute_received {:update_workspace_vm, _, _}
 
     operation =
       Repo.get_by!(Comma.Data.ExternalOperation,
@@ -3417,8 +3442,8 @@ defmodule CommaWeb.RouterTest do
     assert operation.status == "pending"
     :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
 
-    assert_receive {:update_workspace_vm, %{"id" => ^workspace_id},
-                    %{"provider" => "cloudflare", "recreate" => true}}
+    assert_received {:update_workspace_vm, %{"id" => ^workspace_id},
+                     %{"provider" => "cloudflare", "recreate" => true}}
 
     renamed =
       :patch
@@ -3696,8 +3721,8 @@ defmodule CommaWeb.RouterTest do
              |> call()
              |> expect_json(200)
 
-    assert_receive {:twilio_verify, "/v2/Services/VA_test/Verifications",
-                    %{"To" => ^caller, "Channel" => "sms"}}
+    assert_received {:twilio_verify, "/v2/Services/VA_test/Verifications",
+                     %{"To" => ^caller, "Channel" => "sms"}}
 
     # A wrong code binds nothing.
     assert %{"error" => "invalid_code"} =
@@ -4593,7 +4618,7 @@ defmodule CommaWeb.RouterTest do
     assert Repo.get!(Comma.Data.ExternalOperation, operation.operation_id).attempt ==
              job.max_attempts + 1
 
-    assert_receive {:provision_workspace_scope, %{"id" => ^workspace_id}}
+    assert_received {:provision_workspace_scope, %{"id" => ^workspace_id}}
     SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
 
     ready =
@@ -8382,14 +8407,14 @@ defmodule CommaWeb.RouterTest do
 
     assert "comma_sess_" <> _ = session["token"]
 
-    assert_receive {:google_authorization_code_exchange, ^authorization_code, exchange_opts}
+    assert_received {:google_authorization_code_exchange, ^authorization_code, exchange_opts}
     assert exchange_opts[:client_id] == attempt["client_id"]
     assert exchange_opts[:client_secret] == "comma-electron-test-client-secret"
     assert exchange_opts[:nonce] == attempt["nonce"]
     assert exchange_opts[:pkce_verifier] == code_verifier
     assert exchange_opts[:redirect_uri] == redirect_uri
 
-    assert_receive {:google_exchange_telemetry, measurements, metadata}
+    assert_received {:google_exchange_telemetry, measurements, metadata}
     assert is_integer(measurements.duration)
 
     assert metadata == %{
@@ -8433,7 +8458,7 @@ defmodule CommaWeb.RouterTest do
       |> expect_json(401)
 
     assert rejected == %{"error" => "invalid_google_credential"}
-    refute_receive {:google_authorization_code_exchange, _, _}
+    refute_received {:google_authorization_code_exchange, _, _}
 
     assert {:ok, consumed_attempt} =
              Comma.Auth.GoogleLoginAttempts.consume(
@@ -8564,7 +8589,7 @@ defmodule CommaWeb.RouterTest do
 
     refute Map.has_key?(pending, "code")
 
-    assert_receive {:login_code_delivery, ^email, code, challenge_id}
+    assert_received {:login_code_delivery, ^email, code, challenge_id}
     assert challenge_id == pending["challenge_id"]
     assert is_binary(code)
     assert is_nil(Comma.Repo.get_by(Comma.Accounts.Identity, user_id: existing.id))

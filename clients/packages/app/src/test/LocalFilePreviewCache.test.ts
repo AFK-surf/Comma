@@ -271,7 +271,9 @@ describe("LocalFilePreviewCache", () => {
     expect(gates.has(refs[4]!)).toBe(false);
 
     gates.get(refs[0]!)?.resolve(pngBytes());
-    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(5));
+    await leases[0];
+    await flushMicrotasks();
+    expect(load).toHaveBeenCalledTimes(5);
     expect(maximumActiveLoads).toBe(4);
 
     for (const ref of refs.slice(1)) {
@@ -310,7 +312,8 @@ describe("LocalFilePreviewCache", () => {
 
     const replacementRef = localFileRef(25);
     const replacement = cache.acquire(replacementRef);
-    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(5));
+    await flushMicrotasks();
+    expect(load).toHaveBeenCalledTimes(5);
     expect(gates.has(replacementRef)).toBe(true);
 
     for (const ref of [...refs.slice(1, 4), replacementRef]) {
@@ -471,7 +474,8 @@ describe("LocalFilePreviewCache", () => {
 
     gates.get(refs[0]!)?.resolve(pngBytes());
     const readyLease = await acquisitions[0];
-    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(5));
+    await flushMicrotasks();
+    expect(load).toHaveBeenCalledTimes(5);
     expect(readyLease).toBeDefined();
     expect(createObjectURL).toHaveBeenCalledOnce();
     expect(gates.has(refs[5]!)).toBe(false);

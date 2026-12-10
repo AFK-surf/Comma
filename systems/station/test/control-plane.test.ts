@@ -248,8 +248,9 @@ test("a cloud.json without a provider is still.fail cloud's; one naming another 
 test("each provider's credentials are taken only where it is the control plane", async () => {
   const fake = new FakeControlPlane({ provider: "comma" });
   const device = "d".repeat(64);
-  const now = Math.floor(Date.now() / 1000);
-  const claims = { sub: "usr_1", email: "a@x", name: "A", ws: "ws1", role: "viewer", device, sid: "s1", iat: now, exp: now + 3600 };
+  const issuedAt = 1_700_000_000;
+  const expiresAt = 4_102_444_800;
+  const claims = { sub: "usr_1", email: "a@x", name: "A", ws: "ws1", role: "viewer", device, sid: "s1", iat: issuedAt, exp: expiresAt };
   const keys = { keys: [fake.grant.jwk] };
   const comma = fake.grant.credential({ typ: "comma-member+jwt" }, { ...claims, iss: "comma" });
   const stillfail = fake.grant.credential({ typ: "stillfail-member+jwt" }, { ...claims, iss: "stillfail-cloud" });
@@ -261,7 +262,7 @@ test("each provider's credentials are taken only where it is the control plane",
   const forged = fake.grant.credential({ typ: "comma-member+jwt" }, { ...claims, iss: "stillfail-cloud" });
   assert.throws(() => verifyMember(forged, keys, ["ws1"], device, [], COMMA.credential), /not issued/);
   // Revoked by its Comma session.
-  assert.throws(() => verifyMember(comma, keys, ["ws1"], device, [{ kind: "sid", id: "s1", at: now }], COMMA.credential), /revoked/);
+  assert.throws(() => verifyMember(comma, keys, ["ws1"], device, [{ kind: "sid", id: "s1", at: issuedAt }], COMMA.credential), /revoked/);
 });
 
 test("a viewer reads and keeps their own marks, and changes nothing else", () => {

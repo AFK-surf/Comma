@@ -35,24 +35,24 @@ test "agent browser floats over chat, docks into Chat Sidebar, and pops out agai
   let t = page(m)
   // Popping the agent browser out of the Chat Sidebar closes the right sidebar, widening the task header by its width.
   ui::sizes_across_known([("", 2)])
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // Trigger in task header opens floating panel.
   t.click(view::Role::Button, label=msg("chat_browser_open"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "trigger opens floating panel")
   let pr = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
   debug_assert(pr.2 > 300.0 && pr.3 > 200.0, "floating panel has visible rect: \{pr.0},\{pr.1},\{pr.2},\{pr.3}")
 
   // Dock to sidebar moves it into a Chat Sidebar tab.
   t.click(view::Role::Button, label=msg("chat_browser_dock"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "docked in sidebar")
   debug_assert(m.right_sidebar_open.get(), "sidebar open")
   debug_assert(t.query(view::Role::Button, label=msg("chat_browser_pop_out")) is Some(_), "pop out button shown when docked")
 
   // Pop out floats it again.
   t.click(view::Role::Button, label=msg("chat_browser_pop_out"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "popped out to floating")
   t.dispose()
 }
@@ -68,28 +68,28 @@ test "agent browser busy screen offers Close browser with confirmation dialog" {
     has_frame: false,
   })))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("chat_browser_error_busy")), "busy copy shown")
   debug_assert(t.query(view::Role::Button, label=msg("chat_browser_reconnect")) is Some(_), "Reconnect button shown")
   debug_assert(t.query(view::Role::Button, label=msg("chat_browser_close")) is Some(_), "Close browser button shown on busy screen")
 
   // Clicking Close browser opens confirmation dialog; Cancel sends nothing.
   t.click(view::Role::Button, label=msg("chat_browser_close"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("chat_browser_close_busy_label")) && shows(t, msg("chat_browser_close_busy_confirm")), "busy close confirmation dialog shown")
   fx.clear()
   t.click(view::Role::Button, label=msg("chat_browser_clear_cancel"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.length() == 0, "Cancel sends no close command")
 
   // Confirming sends Command("close").
   t.click(view::Role::Button, label=msg("chat_browser_close"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // Click the destructive Close browser button inside the confirmation dialog.
   let close_btns = t.all(view::Role::Button, label=msg("chat_browser_close"))
   let confirm_btn = close_btns[close_btns.length() - 1]
   t.tap(confirm_btn.rect.0 + confirm_btn.rect.2 / 2.0, confirm_btn.rect.1 + confirm_btn.rect.3 / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Command("close"))), "confirming sends close command")
   t.dispose()
 }
@@ -107,7 +107,7 @@ test "agent browser live busy notice shows alert only with neither Reconnect nor
     has_frame: true,
   })))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Alert, label=msg("chat_browser_error_busy")) is Some(_), "busy alert shown on live screen")
   debug_assert(t.query(view::Role::Button, label=msg("chat_browser_reconnect")) is None, "no Reconnect button on live screen")
   debug_assert(t.query(view::Role::Button, label=msg("chat_browser_close")) is None, "no Close browser button on live screen")
@@ -127,7 +127,7 @@ test "agent browser blank tab shows empty state copy for agent and controlling v
     has_frame: true,
   })))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("chat_browser_blank_title")) && shows(t, msg("chat_browser_blank_agent")), "blank state shown for agent")
 
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
@@ -135,7 +135,7 @@ test "agent browser blank tab shows empty state copy for agent and controlling v
     status: comma_app_state::AgentBrowserStatus::Human,
     controlling: true,
   })))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("chat_browser_blank_controlling")), "blank state updates when controlling")
   t.dispose()
 }
@@ -175,14 +175,23 @@ test "agent browser screen renders JPEG frames and forwards mouse, wheel, and ke
   t.type_text("Α")
   t.type_text("Я")
   t.key(ui::key_enter)
+  t.key_release(ui::key_enter)
   t.key(ui::key_code_insert)
+  t.key_release(ui::key_code_insert)
   t.key(ui::key_code_f1)
+  t.key_release(ui::key_code_f1)
   t.key(ui::key_code_f2)
+  t.key_release(ui::key_code_f2)
   t.key(ui::key_code_page_down)
+  t.key_release(ui::key_code_page_down)
   t.key(ui::key_of_char('c'), mods=ui::mod_ctrl)
+  t.key_release(ui::key_of_char('c'), mods=ui::mod_ctrl)
   t.key(ui::key_of_char('a'), mods=ui::mod_ctrl)
+  t.key_release(ui::key_of_char('a'), mods=ui::mod_ctrl)
   t.key(ui::key_of_char('x'), mods=ui::mod_ctrl)
+  t.key_release(ui::key_of_char('x'), mods=ui::mod_ctrl)
   t.key(ui::key_code_left, mods=ui::mod_ctrl | ui::mod_shift_key)
+  t.key_release(ui::key_code_left, mods=ui::mod_ctrl | ui::mod_shift_key)
   t.run_shown(100.0)
   let mut saw_down = false
   let mut saw_move = false
@@ -289,4 +298,20 @@ test "agent browser releases superseded and closed JPEG frame keys from global i
   }
   t.dispose()
   debug_assert(kept == 0, "all JPEG frame keys released after panel closes; kept=" + kept.to_string())
+}
+
+test "agent browser floats inside the route's card with the Chat Sidebar open, the gap before the sidebar's card counted" {
+  let m = ab_model_on_task()
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(m.right_sidebar_open.get() && m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "floating beside the open sidebar")
+  let cards = split_cards(t)
+  debug_assert(cards.length() == 2, "the route's card and the sidebar's: \{cards.length()}")
+  let (rx, _, rw, _) = cards[0]
+  let panel = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  // (`FloatingAgentBrowser.tsx` EDGE: 16 from the route card's right edge, not 8 into the gap)
+  debug_assert(rx + rw - (panel.0 + panel.2) == comma_app_state::agent_browser_edge, "16 from the card's right edge: card \{rx + rw}, panel \{panel.0 + panel.2}")
+  t.dispose()
 }

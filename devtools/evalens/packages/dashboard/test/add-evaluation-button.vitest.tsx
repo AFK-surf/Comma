@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AddEvaluationButton,
@@ -11,7 +11,7 @@ import {
   CompareSelectionProvider,
   useCompareSelection,
 } from "../src/selection/CompareSelection";
-import { render } from "./render";
+import { render, settle } from "./render";
 
 const entries = {
   selected: entry("eval-a"),
@@ -41,11 +41,12 @@ describe("evaluation comparison controls", () => {
         <ButtonTable />
       </CompareSelectionProvider>
     );
+    await settle();
 
-    const incompatible = await screen.findByRole("button", {
+    const incompatible = screen.getByRole("button", {
       name: `Add evaluation ${entries.incompatible.id} for comparison`,
     });
-    await waitFor(() => expect(incompatible).toBeDisabled());
+    expect(incompatible).toBeDisabled();
     const trigger = incompatible.closest(".compare-action");
     expect(trigger).toHaveAttribute("tabindex", "0");
     if (!trigger) throw new Error("compare action wrapper not found");
@@ -65,20 +66,16 @@ describe("evaluation comparison controls", () => {
         <AddLatestRunEvaluationButton run={runSummary(entries.incompatible)} />
       </CompareSelectionProvider>
     );
-    const button = await screen.findByRole("button", {
+    await settle();
+    const button = screen.getByRole("button", {
       name: `Add latest finished evaluation for run ${entries.incompatible.run.id}`,
     });
-    await waitFor(() => expect(button).toBeDisabled());
+    expect(button).toBeDisabled();
     expect(dashboardDataSource.compareEvaluations).toHaveBeenCalledTimes(1);
-    await waitFor(() => {
-      const current = screen.getByRole("button", {
-        name: `Add latest finished evaluation for run ${entries.incompatible.run.id}`,
-      });
-      fireEvent.mouseEnter(current.closest(".compare-action")!);
-      expect(screen.getByRole("tooltip")).toHaveTextContent(
-        "Aggregate dataset name or digest differs"
-      );
-    });
+    fireEvent.mouseEnter(button.closest(".compare-action")!);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(
+      "Aggregate dataset name or digest differs"
+    );
   });
 
   it("keeps compatible candidates selectable and selected candidates removable", async () => {
@@ -88,29 +85,37 @@ describe("evaluation comparison controls", () => {
         <ButtonTable />
       </CompareSelectionProvider>
     );
+    await settle();
 
-    const selected = await screen.findByRole("button", {
+    const selected = screen.getByRole("button", {
       name: `Remove ${entries.selected.id} from comparison`,
     });
     expect(selected).toBeEnabled();
 
-    const compatible = await screen.findByRole("button", {
+    const compatible = screen.getByRole("button", {
       name: `Add evaluation ${entries.compatible.id} for comparison`,
     });
-    await waitFor(() => expect(compatible).toBeEnabled());
+    expect(compatible).toBeEnabled();
     fireEvent.click(compatible);
-    const removeCompatible = await screen.findByRole("button", {
+    await settle();
+    const removeCompatible = screen.getByRole("button", {
       name: `Remove ${entries.compatible.id} from comparison`,
     });
     fireEvent.click(removeCompatible);
-    await screen.findByRole("button", {
-      name: `Add evaluation ${entries.compatible.id} for comparison`,
-    });
+    await settle();
+    expect(
+      screen.getByRole("button", {
+        name: `Add evaluation ${entries.compatible.id} for comparison`,
+      })
+    ).toBeInTheDocument();
 
     fireEvent.click(selected);
-    await screen.findByRole("button", {
-      name: `Add evaluation ${entries.selected.id} for comparison`,
-    });
+    await settle();
+    expect(
+      screen.getByRole("button", {
+        name: `Add evaluation ${entries.selected.id} for comparison`,
+      })
+    ).toBeInTheDocument();
   });
 
   it("allows every finished candidate when the selection is empty", async () => {
@@ -119,10 +124,11 @@ describe("evaluation comparison controls", () => {
         <AddEvaluationButton entry={entries.compatible} />
       </CompareSelectionProvider>
     );
+    await settle();
     const button = screen.getByRole("button", {
       name: `Add evaluation ${entries.compatible.id} for comparison`,
     });
-    await waitFor(() => expect(button).toBeEnabled());
+    expect(button).toBeEnabled();
     expect(dashboardDataSource.compareEvaluations).not.toHaveBeenCalled();
   });
 
@@ -134,10 +140,11 @@ describe("evaluation comparison controls", () => {
         <AddEvaluationButton entry={entries.incompatible} />
       </CompareSelectionProvider>
     );
-    const button = await screen.findByRole("button", {
+    await settle();
+    const button = screen.getByRole("button", {
       name: `Add evaluation ${entries.incompatible.id} for comparison`,
     });
-    await waitFor(() => expect(button).toBeDisabled());
+    expect(button).toBeDisabled();
     const action = button.closest(".compare-action");
     if (!action) throw new Error("compare action wrapper not found");
     fireEvent.mouseEnter(action);
@@ -147,10 +154,9 @@ describe("evaluation comparison controls", () => {
 
     fireEvent.click(screen.getByLabelText("Change language"));
     fireEvent.click(screen.getByRole("menuitemradio", { name: "简体中文" }));
-    await waitFor(() => {
-      fireEvent.mouseEnter(action);
-      expect(screen.getByRole("tooltip")).toHaveTextContent("聚合数据集名称或摘要不同");
-    });
+    await settle();
+    fireEvent.mouseEnter(action);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("聚合数据集名称或摘要不同");
   });
 });
 

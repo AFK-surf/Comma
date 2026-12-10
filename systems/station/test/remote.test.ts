@@ -225,7 +225,7 @@ describe("remote", { concurrency: true }, () => {
     const old = join(r.remote.root, "incoming", "from-before");
     mkdirSync(join(old, "work"), { recursive: true });
     writeJson(join(old, "task.json"), { spec: { command: "true" }, workspace: "ws", station: "peer-a", session: "x", key: "k" });
-    const later = Date.now() + IDLE_MS + 1000;
+    const later = 4_102_444_800_000;
     const record = join(r.remote.room("ws", "peer-a", "recent"), "session.json");
     const seen = readJson(record);
     seen.seen = later;
@@ -306,7 +306,7 @@ describe("remote", { concurrency: true }, () => {
     writeFileSync(join(a.dir, "mesh", "cloud.json"), JSON.stringify({ workspace: "ws", station: "A" }));
     const home = join(a.dir, "work");
     mkdirSync(home);
-    a.store.insertSession({ key: "s1", connect: "ds", runtime: "claude", profile: "cc", workspace: home, token: "t1", createdBy: "ann", createdAt: Date.now(), lastActiveAt: Date.now() });
+    a.store.insertSession({ key: "s1", connect: "ds", runtime: "claude", profile: "cc", workspace: home, token: "t1", createdBy: "ann", createdAt: 1_700_000_000_000, lastActiveAt: 1_700_000_000_000 });
     const asked: Json[] = [];
     const transport: PeerCall = async (target, workspace, request) => {
       asked.push(request);

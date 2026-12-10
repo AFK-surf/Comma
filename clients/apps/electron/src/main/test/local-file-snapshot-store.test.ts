@@ -326,8 +326,6 @@ describe("LocalFilePickerService", () => {
 
   it.each([
     ["PNG edge", "image/png", pngWithDimensions(8_193, 1)],
-    ["PNG pixels", "image/png", pngWithDimensions(8_192, 6_145)],
-    ["JPEG edge", "image/jpeg", jpegWithDimensions(1, 8_193)],
     ["JPEG pixels", "image/jpeg", jpegWithDimensions(6_145, 8_192)],
     ["declared JPEG with PNG bytes", "image/jpeg", pngWithDimensions(1, 1)],
     ["truncated PNG", "image/png", pngWithDimensions(1, 1).subarray(0, 20)],

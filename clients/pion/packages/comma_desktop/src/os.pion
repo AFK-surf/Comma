@@ -6,9 +6,23 @@ import "comma_app_state"
 import "comma_core"
 import "comma_net"
 import "comma_protocol"
+import "hostapi"
 
 extern "C" fn comma_os_languages(len : Ptr) -> Ptr
 extern "C" fn comma_os_free(p : Ptr) -> Unit
+extern "C" fn comma_os_random_bytes(buf : Ptr, len : Int) -> Int
+extern "C" fn comma_os_location_status() -> Int
+extern "C" fn comma_os_location_request() -> Int
+extern "C" fn comma_os_location_read(lat : Ptr, lon : Ptr, acc : Ptr, ts_ms : Ptr, timeout_ms : Int) -> Int
+extern "C" fn comma_os_calendar_status() -> Int
+extern "C" fn comma_os_calendar_request() -> Int
+extern "C" fn comma_os_sleep_guard_status() -> Int
+extern "C" fn comma_os_sleep_guard_register() -> Int
+extern "C" fn comma_os_sleep_guard_open_login_items() -> Int
+extern "C" fn comma_os_sleep_guard_set(disable : Int) -> Int
+extern "C" fn comma_os_notch_send_bridge(prog : Ptr, json_line : Ptr) -> Int
+extern "C" fn comma_os_notch_stop() -> Int
+extern "C" fn comma_os_listen_any(port : Ptr) -> Int
 
 pub enum DesktopOs {
   MacOS
@@ -95,4 +109,154 @@ pub fn system_languages(w : World) -> Array[String] {
     }
   }
   out
+}
+
+fn os_perm_status_of(code : Int) -> hostapi::PermissionStatus {
+  match code {
+    1 => hostapi::PermissionStatus::NotDetermined
+    2 => hostapi::PermissionStatus::Denied
+    3 => hostapi::PermissionStatus::Restricted
+    4 => hostapi::PermissionStatus::Granted
+    _ => hostapi::PermissionStatus::Unsupported
+  }
+}
+
+///|
+/// OS Location Services authorization status (macOS CoreLocation, Windows ConsentStore, Linux Unsupported).
+pub fn os_location_status() -> hostapi::PermissionStatus {
+  os_perm_status_of(comma_os_location_status())
+}
+
+///|
+/// Requests OS Location authorization (triggers macOS CoreLocation prompt when NotDetermined).
+pub fn os_location_request() -> Bool {
+  comma_os_location_request() != 0
+}
+
+///|
+/// Cryptographically secure random bytes from the OS CSPRNG (`arc4random_buf` / `/dev/urandom` / `BCryptGenRandom`),
+/// formatted as lowercase hexadecimal (`2 * n_bytes` characters).
+pub fn os_random_hex(n_bytes : Int) -> String {
+  if n_bytes <= 0 {
+    return ""
+  }
+  let buf = ptr_alloc(n_bytes.to_int64())
+  let ok = comma_os_random_bytes(buf, n_bytes)
+  if ok == 0 {
+    ptr_free(buf)
+    return ""
+  }
+  let raw = bytes_from_ptr(buf, n_bytes)
+  ptr_free(buf)
+  let hex = fn(v : Int) -> String {
+    match v & 15 {
+      0 => "0"; 1 => "1"; 2 => "2"; 3 => "3"; 4 => "4"; 5 => "5"; 6 => "6"; 7 => "7"
+      8 => "8"; 9 => "9"; 10 => "a"; 11 => "b"; 12 => "c"; 13 => "d"; 14 => "e"; _ => "f"
+    }
+  }
+  let mut out = ""
+  for i in 0..<raw.length() {
+    let b = raw[i].to_int()
+    out = out + hex(b >> 4) + hex(b & 15)
+  }
+  out
+}
+
+///|
+/// Reads the device's current coordinates AND real OS sample timestamp (Unix ms) off the render thread:
+/// `Ok((lat, lon, accuracy_m, sample_ts_ms))`, or `Err("denied" | "unavailable")`.
+pub fn os_location_read(timeout_ms~ : Int = 6000) -> Result[(Double, Double, Option[Double], Int64), String] {
+  let lat_p = ptr_alloc(8L)
+  let lon_p = ptr_alloc(8L)
+  let acc_p = ptr_alloc(8L)
+  let ts_p = ptr_alloc(8L)
+  ptr_write_f64(lat_p, 0L, 0.0)
+  ptr_write_f64(lon_p, 0L, 0.0)
+  ptr_write_f64(acc_p, 0L, -1.0)
+  ptr_write_i64(ts_p, 0L, 0L)
+  let rc = comma_os_location_read(lat_p, lon_p, acc_p, ts_p, timeout_ms)
+  let lat = ptr_read_f64(lat_p, 0L)
+  let lon = ptr_read_f64(lon_p, 0L)
+  let acc = ptr_read_f64(acc_p, 0L)
+  let ts_ms = ptr_read_i64(ts_p, 0L)
+  ptr_free(lat_p)
+  ptr_free(lon_p)
+  ptr_free(acc_p)
+  ptr_free(ts_p)
+  if rc == 1 {
+    Ok((lat, lon, if acc >= 0.0 { Some(acc) } else { None }, ts_ms))
+  } else if rc < 0 {
+    Err("denied")
+  } else {
+    Err("unavailable")
+  }
+}
+
+///|
+/// OS Calendar authorization status (macOS EventKit; Unsupported elsewhere).
+pub fn os_calendar_status() -> hostapi::PermissionStatus {
+  os_perm_status_of(comma_os_calendar_status())
+}
+
+///|
+/// Requests OS Calendar full-access authorization (macOS EventKit).
+pub fn os_calendar_request() -> Bool {
+  comma_os_calendar_request() != 0
+}
+
+fn sleep_guard_status_of(code : Int) -> String {
+  match code {
+    1 => "not-registered"
+    2 => "requires-approval"
+    3 => "available"
+    _ => "unavailable"
+  }
+}
+
+///|
+/// macOS SleepGuard privileged daemon status (`"unavailable" | "not-registered" | "requires-approval" | "available"`).
+pub fn os_sleep_guard_status() -> String {
+  sleep_guard_status_of(comma_os_sleep_guard_status())
+}
+
+///|
+/// Registers the macOS SleepGuard LaunchDaemon via SMAppService; returns updated status.
+pub fn os_sleep_guard_register() -> String {
+  sleep_guard_status_of(comma_os_sleep_guard_register())
+}
+
+///|
+/// Opens macOS System Settings › General › Login Items so the user can approve the SleepGuard daemon.
+pub fn os_sleep_guard_open_login_items() -> Bool {
+  comma_os_sleep_guard_open_login_items() != 0
+}
+
+///|
+/// Holds or releases the kernel `SleepDisabled` flag over the privileged SleepGuard XPC Mach service.
+pub fn os_sleep_guard_set(disable : Bool) -> Bool {
+  comma_os_sleep_guard_set(if disable { 1 } else { 0 }) != 0
+}
+
+///|
+/// Ensures the persistent NotchHost child process is running and sends an Electron-compatible NDJSON `bridge` line.
+pub fn os_notch_send_bridge(prog : String, json_line : String) -> Bool {
+  comma_os_notch_send_bridge(prog.as_cstr(), json_line.as_cstr()) != 0
+}
+
+///|
+/// Stops the persistent NotchHost child process.
+pub fn os_notch_stop() -> Bool {
+  comma_os_notch_stop() != 0
+}
+
+///|
+/// A listener on every interface, IPv6 and IPv4 together, a free port, non-blocking: (fd, port), or None where IPv6 is
+/// off (the caller listens on IPv4 alone).
+pub fn os_listen_any() -> Option[(Int, Int)] {
+  let pb = ptr_alloc(8L)
+  ptr_write_i64(pb, 0L, 0L)
+  let fd = comma_os_listen_any(pb)
+  let port = ptr_read_i64(pb, 0L).to_int()
+  ptr_free(pb)
+  if fd < 0 { None } else { Some((fd, port)) }
 }

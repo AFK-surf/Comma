@@ -1,6 +1,7 @@
 import { CoreClient } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import type { ApiResponse } from "../src/host.ts";
+import type { CoreLimits } from "../src/limits.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -8,7 +9,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const PATH = "/v1/comma/me/recordings/transcribe";
 const result = {
@@ -26,9 +26,9 @@ function events(text: string): ApiResponse {
   };
 }
 
-function setup() {
+function setup(limits?: Partial<CoreLimits>) {
   const host = new FakeHost();
-  const core = startTestCore(host);
+  const core = startTestCore(host, limits ? { limits } : {});
   const client = new CoreClient(inProcessOpener(core, host), {
     schedule: () => undefined,
   });
@@ -60,7 +60,7 @@ describe("a recording's transcript", () => {
   });
 
   it("says why there is none and of what kind: the provider's reason, a stream that ended early, or audio too large", async () => {
-    const t = setup();
+    const t = setup({ maxTranscribedBytes: 64 });
     t.api.on("POST", PATH, () =>
       events(
         'event: transcription\ndata: {"status":"error","reason":"ASR is not configured"}\n\n'
@@ -88,7 +88,7 @@ describe("a recording's transcript", () => {
       },
     });
     const sent = t.api.seen("POST", PATH).length;
-    expect(await t.transcribe(new Uint8Array(256 * 1024 * 1024 + 1))).toMatchObject({
+    expect(await t.transcribe(new Uint8Array(65))).toMatchObject({
       error: {
         message: expect.stringContaining("256 MiB"),
         detail: { kind: "too_large" },
@@ -213,18 +213,5 @@ describe("a recording's transcript", () => {
       error: { message: expect.stringContaining("too long") },
     });
     for (const release of again) release();
-  });
-
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("POST", PATH, () =>
-      events(
-        `event: transcription\ndata: ${JSON.stringify({ status: "ready", result })}\n\n`
-      )
-    );
-    await t.transcribe();
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });

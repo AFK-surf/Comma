@@ -2410,7 +2410,7 @@ defmodule SalixIM.ProviderHTTP do
         :handled ->
           {:ok, %{ok: true, status: "handled"}}
 
-        # A request for the bot gets `OnIt` from its progress card
+        # A request for the bot gets a receipt reaction from its progress card
         # (`SalixIM.LarkSuiteProgressCardActor`), which removes it again.
         :queued ->
           {:ok, %{ok: true, status: "queued"}}
@@ -2618,7 +2618,7 @@ defmodule SalixIM.ProviderHTTP do
         {:ok, result} ->
           emit_feishu_diagnostic(connect, envelope, {:lifecycle, :delivered, source_message_id})
 
-          # A request for the bot gets `OnIt` until the Worker's turn ends.
+          # A request for the bot gets a receipt reaction until the Worker's turn ends.
           if assigned?,
             do:
               LarkSuiteProgressCard.record_conversation_inbound(

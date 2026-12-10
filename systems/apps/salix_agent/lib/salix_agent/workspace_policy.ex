@@ -6,7 +6,7 @@ defmodule SalixAgent.WorkspacePolicy do
     "guest" => [:local_computers],
     # Standalone Salix Groups have no Comma Workspace.
     nil => [:local_computers],
-    "team" => [:cft_swarms, :team_admin]
+    "team" => [:local_computers, :cft_swarms, :team_admin]
   }
 
   def tool_grants(ctx) do

@@ -8,6 +8,7 @@ import "comma_tokens"
 import "headless"
 import "paint"
 import "signals"
+import "ui"
 import "view"
 
 ///|
@@ -214,7 +215,9 @@ fn is_link(h : Hierarchy) -> Bool {
 /// Comma's button in `parent`: `label` its words (read out a button named so), `press` done as it is pressed; of
 /// `hierarchy` and `size`; `leading` / `trailing` icons in its icon slots; `icon_only` a square of its leading icon
 /// (Central's placeholder where none); `dot` the success dot before its words (dotLeading); `disabled` while it cannot
-/// be pressed; `adornment` made after its trailing icon (adornmentTrailing). The node.
+/// be pressed; `adornment` made after its trailing icon (adornmentTrailing). A caller's own class on it
+/// (`h-[…] text-xs [&_.comma-icon-slot]:size-3.5`) as `height`, `words` and `icon_side`; `words_shown` drawn in place
+/// of `label`, which it is still read out as (a shorter word over its `aria-label`). The node.
 pub fn button_node(
   parent : view::View,
   label : () -> String,
@@ -225,125 +228,215 @@ pub fn button_node(
   trailing? : comma_icons::Icon,
   icon_only~ : Bool = false,
   dot~ : Bool = false,
-  disabled~ : () -> Bool = fn() { false },
+  disabled? : () -> Bool,
   full_width~ : Bool = false,
   adornment~ : (view::View) -> Unit = fn(_v : view::View) { () },
   compact? : (Double, Double),
   hover_ground? : () -> Int64,
+  height? : Double,
+  words? : comma_tokens::TypeRole,
+  icon_side? : Double,
+  words_shown? : () -> String,
+  spins~ : Bool = false,
 ) -> view::View {
-  let live = fn() { !disabled() }
+  let is_disabled = match disabled {
+    Some(d) => d
+    None => fn() { false }
+  }
+  let has_disabled = disabled is Some(_)
+  let live = fn() { !is_disabled() }
+  let glyph = icon_side.unwrap_or(size.icon())
+  let role = words.unwrap_or(size.type_role())
   let link = is_link(hierarchy)
   let corner = if icon_only { comma_tokens::radius_sm } else { comma_tokens::radius_md }
+  let build_btn = fn(host : view::View) -> view::View {
+    headless::button(host, label, fn(_v : view::View) { press() }, disabled=is_disabled, fn(v : view::View, _b : headless::Button) -> Unit {
+      if full_width {
+        let _ = v.fills_across(view::Live::Is(true))
+      }
+      // Lazy hover & disabled `Eased` animation handles: avoid allocating Eased structs & clock hooks on every idle button.
+      let hand_ref : signals::Ref[Option[Eased]] = signals::ref_new(None)
+      let hand_last = signals::ref_new(false)
+      let hand_shown = fn() -> Double {
+        let on = lit(v, live)
+        match hand_ref.v {
+          Some(e) => {
+            if hand_last.v != on {
+              hand_last.v = on
+              e.go(v, if on { 1.0 } else { 0.0 }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+            }
+            e.shown(v)
+          }
+          None =>
+            if on {
+              hand_last.v = true
+              let e = Eased::new(0.0)
+              e.go(v, 1.0, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+              hand_ref.v = Some(e)
+              e.shown(v)
+            } else {
+              0.0
+            }
+        }
+      }
+      let off_ref : signals::Ref[Option[Eased]] = signals::ref_new(None)
+      let off_last = signals::ref_new(false)
+      let off_shown = fn() -> Double {
+        if !has_disabled {
+          return 0.0
+        }
+        let on = is_disabled()
+        match off_ref.v {
+          Some(e) => {
+            if off_last.v != on {
+              off_last.v = on
+              e.go(v, if on { 1.0 } else { 0.0 }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+            }
+            e.shown(v)
+          }
+          None =>
+            if on {
+              off_last.v = true
+              let e = Eased::new(1.0)
+              off_ref.v = Some(e)
+              1.0
+            } else {
+              0.0
+            }
+        }
+      }
+      let now = fn() -> (Int64, Int64, Int64) {
+        let c = colors()
+        let (rest0, on0) = looks(hierarchy, c)
+        // (`--comma-button-hover-bg` set by the caller: the ground under the hand, none at rest)
+        let (rest, on) = match hover_ground {
+          Some(hg) => ((alpha(hg(), 0.0), rest0.1, rest0.2), (hg(), on0.1, on0.2))
+          None => (rest0, on0)
+        }
+        let h = hand_shown()
+        let o = off_shown()
+        if o <= 0.001 {
+          if h <= 0.001 {
+            rest
+          } else {
+            (mix(on.0, h, rest.0), mix(on.1, h, rest.1), mix(on.2, h, rest.2))
+          }
+        } else {
+          let (dg, de, dw) = disabled_looks(hierarchy, c)
+          let one = fn(a : Int64, b : Int64, d : Int64) -> Int64 { mix(d, o, mix(b, h, a)) }
+          (one(rest.0, on.0, dg), one(rest.1, on.1, de), one(rest.2, on.2, dw))
+        }
+      }
+      let _ = v
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .gap(view::Live::Is(if icon_only { 0.0 } else { tw(1.0) }))
+      .shrink(view::Live::Is(0.0))
+      .cursor(view::Live::By(fn() { if link { link_cursor(disabled=is_disabled) } else { interactive_cursor(disabled=is_disabled) } }))
+      // (`:active` / `[data-pressed]`: the tactile surface settles flush into the plane)
+      let held = fn() { live() && v.pressed() }
+      if !link {
+        let pad = if icon_only { size.icon_only_pad() } else { size.pad() }
+        // (`compact`: a caller's `h-auto px-… py-…`: as tall as its words and that padding)
+        match compact {
+          Some((px, py)) => { let _ = v.padding(view::Live::Is((px, py, px, py))) }
+          None => {
+            let _ = v.height(view::Live::Is(Some(height.unwrap_or(size.height()))))
+            let _ = v.padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+          }
+        }
+        if icon_only {
+          let _ = v.width(view::Live::Is(Some(size.height())))
+        }
+        let has_edge = match hierarchy {
+          Hierarchy::TertiaryColor | Hierarchy::TertiaryGray => false
+          _ => true
+        }
+        let surf = hierarchy.surface()
+        face(
+          v,
+          fn() { corner },
+          fn() { now().0 },
+          edge?=if has_edge { Some(fn() { (comma_tokens::border_width_default, now().1) }) } else { None },
+          shadow?=if hierarchy.raised() {
+            Some(fn() {
+              if !is_disabled() && !held() {
+                elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+              } else {
+                []
+              }
+            })
+          } else {
+            None
+          },
+          gradient?=if surf == Surface::Lit { Some(fn() { if !held() { Some(surface_sheen()) } else { None } }) } else { None },
+          insets?=if surf != Surface::Bare { Some(fn() { if is_disabled() { [] } else { surface_insets(surf, held(), is_dark()) } }) } else { None },
+          radius=corner,
+        )
+        press_scale(v, size.press(icon_only), on=live)
+      }
+      let words_ink = fn() { now().2 }
+      if dot {
+        // (dotSizeClasses: size-1.5 xs/sm, size-2 md/lg; bg-fg-success-primary)
+        let side = match size {
+          Size::Xs | Size::Sm => tw(1.5)
+          _ => tw(2.0)
+        }
+        let _ = v.box(fn(d : view::View) -> Unit {
+          let _ = d
+          .width(view::Live::Is(Some(side)))
+          .height(view::Live::Is(Some(side)))
+          .radius(view::Live::Is(side / 2.0))
+          .shrink(view::Live::Is(0.0))
+          .ground(view::Live::By(fn() { colors().fg_success_primary }))
+        })
+      } else if icon_only {
+        let _ = icon_node(v, leading.unwrap_or(comma_icons::outlined_placeholder), glyph, words_ink)
+      } else {
+        match leading {
+          Some(i) => {
+            let n = icon_node(v, i, glyph, words_ink)
+            // (`spins`: the leading icon turning, LoadingIndicator's `animate-spin`, still under reduced motion)
+            if spins {
+              let _ = n.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * n.cycle(1000.0) } }))
+            }
+          }
+          None => ()
+        }
+      }
+      if !icon_only {
+        // (the label in its own span: `min-w-0 px-0.5`; flattened directly onto `w` without an extra inner text box)
+        let _ = v.box(fn(w : view::View) -> Unit {
+          let _ = w
+          .padding(view::Live::Is((tw(0.5), 0.0, tw(0.5), 0.0)))
+          .shrink(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+          .words(view::Live::By(words_shown.unwrap_or(label)), look=words_in(role, weight=comma_tokens::weight_medium))
+          .ink(view::Live::By(words_ink))
+        })
+        match trailing {
+          Some(i) => { let _ = icon_node(v, i, glyph, words_ink) }
+          None => ()
+        }
+        // (adornmentTrailing: wider than a glyph, after it, e.g. a dialog's shortcut keycap)
+        adornment(v)
+      }
+      ring_node(v, ink=hierarchy.ring())
+    })
+  }
+  if !has_disabled {
+    return build_btn(parent)
+  }
   let out : Array[view::View] = []
   let _ = parent.box(fn(wrap : view::View) -> Unit {
     let _ = wrap.shrink(view::Live::Is(0.0))
     if full_width {
       let _ = wrap.fills_across(view::Live::Is(true))
     }
-    let btn = headless::button(wrap, label, fn(_v : view::View) { press() }, disabled=disabled, fn(v : view::View, _b : headless::Button) -> Unit {
-    if full_width {
-      let _ = v.fills_across(view::Live::Is(true))
-    }
-    let hand = eased_by(v, fn() { lit(v, live) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
-    let off = eased_by(v, disabled, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
-    let now = fn() -> (Int64, Int64, Int64) {
-      let c = colors()
-      let (rest0, on0) = looks(hierarchy, c)
-      // (`--comma-button-hover-bg` set by the caller: the ground under the hand, none at rest)
-      let (rest, on) = match hover_ground {
-        Some(hg) => ((alpha(hg(), 0.0), rest0.1, rest0.2), (hg(), on0.1, on0.2))
-        None => (rest0, on0)
-      }
-      let (dg, de, dw) = disabled_looks(hierarchy, c)
-      let h = hand.shown(v)
-      let o = off.shown(v)
-      let one = fn(a : Int64, b : Int64, d : Int64) -> Int64 { mix(d, o, mix(b, h, a)) }
-      (one(rest.0, on.0, dg), one(rest.1, on.1, de), one(rest.2, on.2, dw))
-    }
-    let _ = v
-    .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .lies_along(view::Live::Is(view::Lies::Middle))
-    .gap(view::Live::Is(if icon_only { 0.0 } else { tw(1.0) }))
-    .shrink(view::Live::Is(0.0))
-    .cursor(view::Live::By(fn() { if link { link_cursor(disabled~) } else { interactive_cursor(disabled~) } }))
-    // (`:active` / `[data-pressed]`: the tactile surface settles flush into the plane)
-    let held = fn() { live() && v.pressed() }
-    if !link {
-      let pad = if icon_only { size.icon_only_pad() } else { size.pad() }
-      // (`compact`: a caller's `h-auto px-… py-…`: as tall as its words and that padding)
-      match compact {
-        Some((px, py)) => { let _ = v.padding(view::Live::Is((px, py, px, py))) }
-        None => {
-          let _ = v.height(view::Live::Is(Some(size.height())))
-          let _ = v.padding(view::Live::Is((pad, 0.0, pad, 0.0)))
-        }
-      }
-      if icon_only {
-        let _ = v.width(view::Live::Is(Some(size.height())))
-      }
-      face(
-        v,
-        fn() { corner },
-        fn() { now().0 },
-        edge=fn() { (comma_tokens::border_width_default, now().1) },
-        shadow=fn() {
-          if hierarchy.raised() && !disabled() && !held() {
-            elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
-          } else {
-            []
-          }
-        },
-        gradient=fn() { if hierarchy.surface() == Surface::Lit && !held() { Some(surface_sheen()) } else { None } },
-        insets=fn() { if disabled() { [] } else { surface_insets(hierarchy.surface(), held(), is_dark()) } },
-      )
-      press_scale(v, size.press(icon_only), on=live)
-    }
-    let words_ink = fn() { now().2 }
-    if dot {
-      // (dotSizeClasses: size-1.5 xs/sm, size-2 md/lg; bg-fg-success-primary)
-      let side = match size {
-        Size::Xs | Size::Sm => tw(1.5)
-        _ => tw(2.0)
-      }
-      let _ = v.box(fn(d : view::View) -> Unit {
-        let _ = d
-        .width(view::Live::Is(Some(side)))
-        .height(view::Live::Is(Some(side)))
-        .radius(view::Live::Is(side / 2.0))
-        .shrink(view::Live::Is(0.0))
-        .ground(view::Live::By(fn() { colors().fg_success_primary }))
-      })
-    } else if icon_only {
-      let _ = icon_node(v, leading.unwrap_or(comma_icons::outlined_placeholder), size.icon(), words_ink)
-    } else {
-      match leading {
-        Some(i) => { let _ = icon_node(v, i, size.icon(), words_ink) }
-        None => ()
-      }
-    }
-    if !icon_only {
-      // (the label in its own span: `min-w-0 px-0.5`)
-      let _ = v.box(fn(w : view::View) -> Unit {
-        let _ = w
-        .padding(view::Live::Is((tw(0.5), 0.0, tw(0.5), 0.0)))
-        .shrink(view::Live::Is(1.0))
-        .min_width(view::Live::Is(Some(0.0)))
-        let _ = w.box(fn(t : view::View) -> Unit {
-          let _ = t.words(view::Live::By(label), look=words_in(size.type_role(), weight=comma_tokens::weight_medium)).ink(view::Live::By(words_ink))
-        })
-      })
-      match trailing {
-        Some(i) => { let _ = icon_node(v, i, size.icon(), words_ink) }
-        None => ()
-      }
-      // (adornmentTrailing: wider than a glyph, after it, e.g. a dialog's shortcut keycap)
-      adornment(v)
-    }
-    ring_node(v, ink=hierarchy.ring())
-    })
+    let btn = build_btn(wrap)
     out.push(btn)
-    disabled_cursor_overlay(wrap, disabled)
+    disabled_cursor_overlay(wrap, is_disabled)
   })
   out[0]
 }
@@ -361,12 +454,12 @@ pub fn icon_button_node(
   press : () -> Unit,
   hierarchy~ : Hierarchy = Hierarchy::TertiaryGray,
   size~ : Size = Size::Sm,
-  disabled~ : () -> Bool = fn() { false },
+  disabled? : () -> Bool,
 ) -> view::View {
   if hierarchy == Hierarchy::TertiaryGray {
-    button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled=disabled, hover_ground=fn() { colors().sidebar_bg_item })
+    button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled?=disabled, hover_ground=fn() { colors().sidebar_bg_item })
   } else {
-    button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled=disabled)
+    button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled?=disabled)
   }
 }
 
@@ -388,12 +481,35 @@ pub fn plain_button_node(
     let used_face = signals::ref_new(false)
     let prev_host = plain_button_face_host.v
     if hover_ground {
-      let hand = eased_by(b, fn() { lit(b, fn() { !disabled() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+      let hand : signals::Ref[Option[Eased]] = signals::ref_new(None)
+      let last_on = signals::ref_new(false)
       let _ = b
       .radius(view::Live::Is(comma_tokens::radius_sm))
       .ground(view::Live::By(fn() {
-        let s = hand.shown(b)
-        if used_face.v || s <= 0.001 { 0L } else { alpha(colors().bg_secondary_hover, s) }
+        if used_face.v {
+          return 0L
+        }
+        let on = lit(b, fn() { !disabled() })
+        let s = match hand.v {
+          Some(e) => {
+            if last_on.v != on {
+              last_on.v = on
+              e.go(b, if on { 1.0 } else { 0.0 }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+            }
+            e.shown(b)
+          }
+          None =>
+            if on {
+              last_on.v = true
+              let e = Eased::new(0.0)
+              e.go(b, 1.0, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+              hand.v = Some(e)
+              e.shown(b)
+            } else {
+              0.0
+            }
+        }
+        if s <= 0.001 { 0L } else { alpha(colors().bg_secondary_hover, s) }
       }))
       plain_button_face_host.v = Some((b, used_face))
     }

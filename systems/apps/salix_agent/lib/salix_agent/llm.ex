@@ -272,11 +272,21 @@ defmodule SalixAgent.LLM do
           do: max(config.deadline - SystemsClock.monotonic_time(:millisecond), 0),
           else: 2_000
 
-      case SalixAgent.DependencyJob.start(
-             :llm,
-             identity.tenant_id,
-             fn -> SalixAgent.Decide.Provider.request(args, config) end,
-             timeout_ms: remaining
+      # A Proactive file request yields tight `:llm` capacity to foreground
+      # rounds, and does not start a provider request its budget cannot cover.
+      proactive? = config[:profile] == :proactive_file
+
+      request = fn ->
+        if proactive? and
+             config.deadline - SystemsClock.monotonic_time(:millisecond) <
+               SalixAgent.Decide.proactive_file_min_budget_ms(),
+           do: {:error, :budget_exhausted},
+           else: SalixAgent.Decide.Provider.request(args, config)
+      end
+
+      case SalixAgent.DependencyJob.start(:llm, identity.tenant_id, request,
+             timeout_ms: remaining,
+             yield_when_tight: proactive?
            ) do
         {:ok, job} ->
           case SalixAgent.DependencyJob.yield(job, remaining) do
@@ -293,6 +303,9 @@ defmodule SalixAgent.LLM do
               SalixAgent.DependencyJob.cancel(job, :timeout)
               {:error, :timeout}
           end
+
+        {:error, :dependency_yielded} ->
+          {:error, :yielded}
 
         {:error, _} ->
           {:error, :unavailable}

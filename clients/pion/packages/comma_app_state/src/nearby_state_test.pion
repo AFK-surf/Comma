@@ -1,0 +1,57 @@
+// Nearby and AirDrop as the pages read them: names as nearby shows them, a peer's row as its ask says, a file's kind,
+// and the host's states taken only when newer.
+
+test "nearby names: “Ada’s Comma” is Ada, initials of two words, the default name the receiver shows" {
+  debug_assert(nearby_owner_name("Ada’s Comma") == "Ada", "the suffix goes")
+  debug_assert(nearby_owner_name("Studio Mac") == "Studio Mac", "a chosen name stays")
+  debug_assert(nearby_owner_name("’s Comma") == "’s Comma", "nothing before it: kept whole")
+  debug_assert(nearby_initials("Ada Lovelace Byron") == "AL", "two words")
+  debug_assert(nearby_initials("lin") == "L", "upper case")
+  debug_assert(nearby_initials("林 小明") == "林小", "whole characters, not bytes")
+  debug_assert(airdrop_default_name("Ada Lovelace", "ada@example.com") == "Ada Lovelace’s Comma", "the account's name")
+  debug_assert(airdrop_default_name("  ", "lin@example.com") == "lin’s Comma", "the email's local part")
+  debug_assert(airdrop_default_name("a\nb", "") == "a b’s Comma", "control characters as spaces")
+  debug_assert(airdrop_default_name("", "") == "Comma", "neither")
+  let long = airdrop_default_name("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl", "")
+  debug_assert(long == "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd’s Comma", "64 characters in all: " + long)
+}
+
+test "nearby rows: idle until asked; asking, connected, unanswered, unreachable as the ask says" {
+  let s = NearbySnapshot::{
+    ..nearby_empty(),
+    peers: [NearbyPeer::{ id: "p1", name: "Ada’s Comma", via: "airdrop" }, NearbyPeer::{ id: "lan:r2", name: "Lin", via: "wifi" }],
+    asks: [NearbyAsk::{ peer_id: "p1", status: "accepted" }, NearbyAsk::{ peer_id: "lan:r2", status: "unreachable" }],
+  }
+  debug_assert(nearby_peer_status(s, "p1") == "connected", "accepted is connected")
+  debug_assert(nearby_peer_status(s, "lan:r2") == "unreachable", "unreachable")
+  debug_assert(nearby_peer_status(s, "p3") == "idle", "not asked")
+  debug_assert(nearby_peer_status({ ..s, asks: [NearbyAsk::{ peer_id: "p1", status: "asking" }] }, "p1") == "asking", "asking")
+}
+
+test "airdrop kinds: images, videos, documents, archives, anything else a file" {
+  debug_assert(airdrop_file_kind("IMG_0001.HEIC") == "image", "upper-case extension")
+  debug_assert(airdrop_file_kind("clip.mov") == "video", "video")
+  debug_assert(airdrop_file_kind("Q4.report.pdf") == "document", "the last dot")
+  debug_assert(airdrop_file_kind("site.tar") == "archive", "archive")
+  debug_assert(airdrop_file_kind("README") == "file", "no extension")
+}
+
+test "nearby state: the host's says replace the model's only when newer; the pages' asks become the host's effects" {
+  let m = AppModel::new(people=[])
+  let fx : Array[Effect] = []
+  m.on_effect(fn(e : Effect) { fx.push(e) })
+  let newer = NearbySnapshot::{ ..nearby_empty(), revision: 5, available: true, scan: "done" }
+  m.act(AppAction::Nearby(NearbyAct::Said(newer)))
+  m.act(AppAction::Nearby(NearbyAct::Said(NearbySnapshot::{ ..nearby_empty(), revision: 3, scan: "scanning" })))
+  debug_assert(signals::untracked(fn() { m.nearby.state.get() }) == newer, "an older snapshot is dropped")
+  debug_assert(signals::untracked(fn() { m.nearby.available() }), "available")
+  let t = AirDropTransfer::{ request_id: "r1", phase: "offer", sender_name: "Ada", chat_title: "Home", workspace_label: "", files: [], link_count: 0, progress: None, can_reveal: false, unattached: 0, failure: "" }
+  m.act(AppAction::Nearby(NearbyAct::AirDropSaid(AirDropSnapshot::{ revision: 2, transfers: [t] })))
+  m.act(AppAction::Nearby(NearbyAct::AirDropSaid(AirDropSnapshot::{ revision: 1, transfers: [] })))
+  debug_assert(signals::untracked(fn() { m.nearby.airdrop.get() }).transfers == [t], "the offer stays")
+  m.act(AppAction::Nearby(NearbyAct::Find))
+  m.act(AppAction::Nearby(NearbyAct::Ask("https://x/?invite=t", "p1")))
+  m.act(AppAction::Nearby(NearbyAct::Answer(true, "r9")))
+  m.act(AppAction::Nearby(NearbyAct::AirDrop("accept", "r1")))
+  debug_assert(fx == [Effect::Nearby(NearbyFx::NearbyFind), Effect::Nearby(NearbyFx::NearbyAsk("https://x/?invite=t", "p1")), Effect::Nearby(NearbyFx::NearbyAnswer(true, "r9")), Effect::Nearby(NearbyFx::AirDropAct("accept", "r1"))], "each ask goes to the host")
+}

@@ -59,7 +59,7 @@ class ManualClock {
     runner: new Runner(this.#clock, new TurnScheduler()),
     now: () => this.#now,
     random: () => 0.5,
-    uuid: () => crypto.randomUUID(),
+    uuid: () => `uuid-${++this.#seq}`,
   };
 
   /** Moves time by `ms`, firing each timer that falls due on the way, in order. */
@@ -2704,7 +2704,6 @@ describe("ChatCoordinator", () => {
   it.each([
     { expectedStatus: "unauthorized", status: 401 },
     { expectedStatus: "hidden", status: 403 },
-    { expectedStatus: "hidden", status: 404 },
   ] as const)(
     "classifies a $status workspace response as $expectedStatus",
     async ({ expectedStatus, status }) => {

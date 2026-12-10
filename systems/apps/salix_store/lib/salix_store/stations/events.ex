@@ -36,7 +36,15 @@ defmodule SalixStore.Stations.Events do
     do: broadcast(station_topic(station_id), {:comma_station, :removed})
 
   @doc "A newer presence socket of the station took over: older ones close."
-  def station_replaced(station_id, pid),
+  def station_replaced(station_id, pid, enrolled_at_us \\ nil)
+
+  def station_replaced(station_id, pid, enrolled_at_us) when is_integer(enrolled_at_us) do
+    topic = station_topic(station_id)
+    _ = broadcast(topic, {:comma_station, :replaced_v2, pid, enrolled_at_us})
+    broadcast(topic, {:comma_station, :replaced, pid})
+  end
+
+  def station_replaced(station_id, pid, _enrolled_at_us),
     do: broadcast(station_topic(station_id), {:comma_station, :replaced, pid})
 
   @doc "A Group's roster changed: its stations get new state, clients refetch."
@@ -46,6 +54,17 @@ defmodule SalixStore.Stations.Events do
   @doc "A committed revocation of the Group: its stations get a `revoke` frame."
   def revoked(group_id, revocation),
     do: broadcast(group_topic(group_id), {:comma_station_ws, :revoke, revocation})
+
+  @doc "Group-level connector/workspace authority changed: live gated sockets recheck immediately."
+  def group_authority_changed(group_id) when is_binary(group_id) and group_id != "" do
+    if SystemsRuntime.Proc.whereis(@pubsub) do
+      _ = broadcast(group_topic(group_id), {:comma_station_ws, :authority_changed})
+    end
+
+    :ok
+  end
+
+  def group_authority_changed(_group_id), do: :ok
 
   @doc "Tells what `SalixStore.Stations.Revocations.revoke/4` answered, once it is committed."
   def publish(revocations) do

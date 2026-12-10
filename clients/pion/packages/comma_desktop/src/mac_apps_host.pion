@@ -15,9 +15,9 @@
 //
 // Each call runs MacAppsHost on its own (`helper_rpc`) on this host's worker, never the render thread: a permission
 // macOS reads into a process once (screen recording) is read afresh by each, so no server is kept to start again for a
-// grant (Electron's `restartWhenIdle`). The recent calls are the calls this Mac served; this app serves the Mac apps to
-// no MCP client (it runs no connector), so it says none. Only macOS has them: elsewhere nothing is said, and the pages
-// show no Mac apps.
+// grant (Electron's `restartWhenIdle`). The recent calls are the calls this Mac served (`record`, kept in memory, the
+// newest 50): this app serves the Mac apps to no MCP client (it runs no connector), so they are a Mini App's calendar
+// reads (miniapp_calendar.pion). Only macOS has them: elsewhere nothing is said, and the pages show no Mac apps.
 
 import "comma_app_state"
 import "comma_bridge"
@@ -409,14 +409,72 @@ pub struct MacAppsHost {
   mut icons_read : Bool
   // (reads asked and not answered yet: a focus while one waits asks none more)
   mut reading : Int
+  // (this Mac's recent calls of its apps, newest first, at most 50: what a Mini App's calendar read made)
+  activity : Array[comma_app_state::MacAppActivity]
+  // (the snapshot last said, said again with the calls as one is made)
+  mut last : Option[comma_app_state::MacAppsSnapshot]
+}
+
+///|
+/// How many recent calls are kept (ACTIVITY_LIMIT).
+pub let mac_activity_limit : Int = 50
+
+///|
+/// A call's outcome as the recent calls say it (`#record`): its tool error's code, `error` for an error without one,
+/// else `ok`.
+pub fn mac_outcome_of(result : json::Json) -> String {
+  if result.get_bool("isError") != Some(true) {
+    return "ok"
+  }
+  let code = match result.get("structuredContent") {
+    Some(d) =>
+    match d.get("error") {
+      Some(e) => e.get_str("code")
+      None => None
+    }
+    None => None
+  }
+  code.unwrap_or("error")
 }
 
 ///|
 /// The Mac apps of the bridge's app, their switches in the data directory `dir`; `on_mac` this is macOS.
 pub fn MacAppsHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[MacCmd, MacEv], dir : String, on_mac : Bool, reset_gen~ : AtomicInt = AtomicInt::new(0)) -> MacAppsHost {
-  let h = MacAppsHost::{ bridge, worker, path: mac_switches_path(dir), on_mac, reset_gen, program: "", revision: 0, switched: None, icons_read: false, reading: 0 }
+  let h = MacAppsHost::{ bridge, worker, path: mac_switches_path(dir), on_mac, reset_gen, program: "", revision: 0, switched: None, icons_read: false, reading: 0, activity: [], last: None }
   worker.bind(fn(ev : MacEv) { h.heard(ev) })
   h
+}
+
+///|
+/// A call of app `app`'s tool `tool` this Mac served at `at_ms` (ms since 1970) with `result` (`#record`): first in
+/// the recent calls, the snapshot said again with it.
+pub fn MacAppsHost::record(self : MacAppsHost, app : String, tool : String, result : json::Json, at_ms : Int64) -> Unit {
+  let next = [comma_app_state::MacAppActivity::{ at: comma_protocol::format_utc_iso_ms(at_ms), at_ms, app, tool, outcome: mac_outcome_of(result) }]
+  for a in self.activity {
+    if next.length() >= mac_activity_limit {
+      break
+    }
+    next.push(a)
+  }
+  self.activity.clear()
+  self.activity.extend(next)
+  match self.last {
+    Some(s) => self.say(s)
+    None => ()
+  }
+}
+
+///|
+/// This Mac's recent calls, newest first.
+pub fn MacAppsHost::recent(self : MacAppsHost) -> Array[comma_app_state::MacAppActivity] {
+  self.activity.copy()
+}
+
+// A snapshot said with the recent calls, a newer revision.
+fn MacAppsHost::say(self : MacAppsHost, s : comma_app_state::MacAppsSnapshot) -> Unit {
+  let snap = comma_app_state::MacAppsSnapshot::{ ..s, revision: self.next_revision(), activity: self.activity.copy() }
+  self.last = Some(snap)
+  self.act(comma_app_state::MacAppsAct::MacSnapshot(snap))
 }
 
 fn MacAppsHost::act(self : MacAppsHost, a : comma_app_state::MacAppsAct) -> Unit {
@@ -448,7 +506,10 @@ pub fn MacAppsHost::probed(self : MacAppsHost, helpers : String) -> Unit {
   }
   self.program = found
   if found == "" {
-    self.act(comma_app_state::MacAppsAct::MacSnapshot(mac_unavailable(self.next_revision())))
+    let none = mac_unavailable(self.next_revision())
+    // (what a late call says again is this, never the ready one before it)
+    self.last = Some(none)
+    self.act(comma_app_state::MacAppsAct::MacSnapshot(none))
     return
   }
   self.read()
@@ -480,6 +541,8 @@ pub fn MacAppsHost::focused(self : MacAppsHost) -> Unit {
 pub fn MacAppsHost::begin_reset(self : MacAppsHost) -> Unit {
   self.reset_gen.store(self.reset_gen.load() + 1)
   self.switched = None
+  self.activity.clear()
+  self.last = None
   self.act(comma_app_state::MacAppsAct::MacReset)
 }
 
@@ -539,7 +602,9 @@ fn MacAppsHost::heard(self : MacAppsHost, ev : MacEv) -> Unit {
       if gen != self.reset_gen.load() {
         return
       }
-      let snap = mac_snapshot(self.next_revision(), switches, mac_answer(tok, tools), mac_answer(pok, perms))
+      let read = mac_snapshot(self.next_revision(), switches, mac_answer(tok, tools), mac_answer(pok, perms))
+      let snap = comma_app_state::MacAppsSnapshot::{ ..read, activity: self.activity.copy() }
+      self.last = Some(snap)
       match self.switched {
         Some((app, on, now, sgen, op)) if sgen == gen => {
           self.switched = None

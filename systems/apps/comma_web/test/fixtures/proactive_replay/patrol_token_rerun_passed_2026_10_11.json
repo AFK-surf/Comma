@@ -285,7 +285,7 @@
     ]
    },
    {
-    "query": "in:#patrol-test after:2026-10-10",
+    "query": "in:#patrol-test after:2026-10-09",
     "matches": [
      {
       "type": "message",
@@ -434,7 +434,7 @@
     ]
    },
    {
-    "query": "in:#app-dev after:2026-10-10",
+    "query": "in:#app-dev after:2026-10-09",
     "matches": [
      {
       "type": "message",

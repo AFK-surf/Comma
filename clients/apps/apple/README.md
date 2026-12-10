@@ -156,23 +156,29 @@ A message's Select Text puts Share as Image in the edit menu. It opens the selec
 the selection in ink, about two lines of the text before and after it fading into the page, the Task's title, and the
 App Store and Google Play codes. A selection of more than 600 visible characters shows a toast and stays selected.
 The action opens the system share sheet with the PNG, which Copy and Save Image take as a picture, over a blurred
-backdrop with a floating preview card above the sheet. On compact widths (candybar iPhone, iPhone Duo cover portrait,
-and iPad compact Split View), the sheet hosts `UIActivityViewController` inside a native `.pageSheet`
-(`UISheetPresentationController` with `[.medium(), .large()]` detents) so it slides in and out from the bottom edge
-across iOS 18–27, while the preview mounts inside the sheet's `presentationController.containerView` directly below
+backdrop with a floating preview card above the sheet. `UIActivityViewController` is always a child of a container
+the overlay presents: presented by itself on an iPhone, an unfolded iPhone Duo too, iOS 27 scales it up in the middle
+of the screen whatever its style or anchor. On compact widths (candybar iPhone, iPhone Duo cover portrait, and iPad compact Split View), the container is a
+native `.pageSheet` (`UISheetPresentationController` with `[.medium(), .large()]` detents) so it slides in and out from
+the bottom edge across iOS 18–27, while the preview mounts inside the sheet's `presentationController.containerView` directly below
 `presentedView` (with a safe fallback to the overlay view if UIKit's presentation hierarchy changes), keeping the card
 undimmed and scrollable while `.large` expansion and secondary sheets layer above it; in compact-height landscape
 (`verticalSizeClass == .compact`, including Pro Max landscape) the floating preview hides so the full-height landscape
-sheet stands unobstructed; on regular×regular layouts (iPhone Duo unfolded and iPad) it stays below the popover with
-`passthroughViews`, splitting card and popover side-by-side across the vertical hinge in wide/landscape layouts
+sheet stands unobstructed; on regular×regular layouts (iPhone Duo unfolded and iPad) the container is a native
+popover and the preview stays below it with `passthroughViews`, splitting card and popover side-by-side across the vertical hinge in wide/landscape layouts
 (`usableWidth >= 700 pt`) and stacking the card above the horizontal hinge in portrait/laptop layouts while respecting
 Duo's leading/trailing vertical status column, and synchronizing `.pageSheet` ↔ `.popover` live across size-class
 changes. On phones with a Dynamic Island, the card emerges from and retracts into
 the island along a tapered, elastically stretched genie warp drawn by a runtime-compiled Metal `CAMetalLayer` shader
 (`ShareCardGenieRenderer`, needing no build-time Metal Toolchain) while an aligned black capsule briefly pulses wider and
 springs back in sync with the card and share sheet (an intentional exception to `clients/AGENTS.md` rule 5: the physical
-Dynamic Island occludes the emergence slit, so the card emerges at full opacity rather than fading in); on iPhone Duo and
-iPad (no top Dynamic Island) the card warps cleanly from the top edge above its column without a capsule pulse; Reduce
+Dynamic Island occludes the emergence slit, so the card emerges at full opacity rather than fading in); on iPhone Duo
+the card comes out of the sensor housing the system reports (the smallest `ReservedRegion.Kind.occlusion`, a circle at
+the top of the status column), travelling straight away from it, across the screen where the housing is beside the
+card, with a circular black housing pulse over the camera cutout and progressive transition blur. Beside a side housing the card uses a curved diagonal suction warp directly between the
+housing and its resting frame, scaling and tilting gently into place over the full transition without emerging as a
+rigid horizontal strip; where the system reports no housing (iPad) the card warps from the top edge above its
+column; Reduce
 Motion replaces the warp and pulse with a fade. Long cards keep a readable width inside a bounded rounded viewport above
 the sheet and scroll vertically in place with paper edge fades instead of shrinking into a thin strip. Extreme multi-line
 selections scale down strictly within `ShareCardRenderer.maxPixelHeight` while expanding or stacking the QR footer as

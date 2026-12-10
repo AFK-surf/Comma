@@ -30,6 +30,8 @@ pub struct ExtraBridge {
   // The waiting request open in the Inbox ("" none): its card's models are read as it opens.
   mut request_seen : String
   mut prefs_given : Bool
+  // The Router's stored name last told the model (None: none told for this workspace).
+  mut router_named : Option[String]
   // The Tasks asked to be archived, not yet told how it went.
   archiving : Array[String]
   // The account changes and the refused names already told (the core counts them).
@@ -41,10 +43,12 @@ pub struct ExtraBridge {
   team_admin : TeamSettingsBridge
   // Settings › Devices (devices_wire.pion).
   devices : DevicesBridge
+  // Settings › Models › Local model servers & host RPCs (local_models_wire.pion).
+  local_models : LocalModelsBridge
 }
 
 pub fn ExtraBridge::new() -> ExtraBridge {
-  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, archiving: [], account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new() }
+  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, router_named: None, archiving: [], account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new(), local_models: LocalModelsBridge::new() }
 }
 
 // The account changed or signed out: what is shown is read again for the next one.
@@ -56,12 +60,14 @@ fn ExtraBridge::forget(self : ExtraBridge) -> Unit {
   self.inbox_seen = false
   self.request_seen = ""
   self.accepted_seen = 0
+  self.router_named = None
   self.ver = -1
   self.tasks_ver = -1
   self.archiving.clear()
   self.net.forget()
   self.team_admin.forget()
   self.devices.forget()
+  self.local_models.forget()
 }
 
 fn extra(c : comma_core::ExtraCmd) -> comma_core::CoreCmd {
@@ -114,6 +120,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::StopSharing(id) => send(extra(comma_core::ExtraCmd::StopSharing(id)))
     comma_app_state::SettingsCmd::MoreShared => send(extra(comma_core::ExtraCmd::MoreShared))
     comma_app_state::SettingsCmd::SetBriefing(w, v) => send(extra(comma_core::ExtraCmd::SetBriefing(w, v)))
+    comma_app_state::SettingsCmd::SetProactive(on) => send(extra(comma_core::ExtraCmd::SetProactive(on)))
     comma_app_state::SettingsCmd::RemoveVoiceNumber(n) => send(extra(comma_core::ExtraCmd::RemoveVoiceNumber(n)))
     comma_app_state::SettingsCmd::VoiceVerifyStart(e, line) => send(extra(comma_core::ExtraCmd::VoiceVerifyStart(e, line)))
     comma_app_state::SettingsCmd::VoiceVerifyCheck(e, code, line) => send(extra(comma_core::ExtraCmd::VoiceVerifyCheck(e, code, line)))
@@ -168,6 +175,9 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::EnterInvite(t) => send(extra(comma_core::ExtraCmd::EnterInvite(t)))
     comma_app_state::SettingsCmd::AcceptEntered => send(extra(comma_core::ExtraCmd::AcceptEntered))
     comma_app_state::SettingsCmd::ClearInvite => send(extra(comma_core::ExtraCmd::ClearInvite))
+    comma_app_state::SettingsCmd::NearbyRead(t, ws) => send(extra(comma_core::ExtraCmd::NearbyRead(t, ws)))
+    comma_app_state::SettingsCmd::NearbyAccept(t, back) => send(extra(comma_core::ExtraCmd::NearbyAccept(t, back)))
+    comma_app_state::SettingsCmd::NearbyForget => send(extra(comma_core::ExtraCmd::NearbyForget))
     comma_app_state::SettingsCmd::Unlink(id) => send(extra(comma_core::ExtraCmd::Unlink(id)))
     comma_app_state::SettingsCmd::SetOwnAuto(on) => send(extra(comma_core::ExtraCmd::SetOwnAuto(on)))
     comma_app_state::SettingsCmd::UnlinkCft(org) => send(extra(comma_core::ExtraCmd::UnlinkCft(org)))
@@ -196,6 +206,10 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     | comma_app_state::SettingsCmd::RenameDevice(_, _)
     | comma_app_state::SettingsCmd::RemoveDevice(_)
     | comma_app_state::SettingsCmd::ClearDeviceError => self.devices_effect(c)
+    comma_app_state::SettingsCmd::RefreshLocalModels
+    | comma_app_state::SettingsCmd::SetLocalModelEndpoint(_, _, _)
+    | comma_app_state::SettingsCmd::DisableLocalModel(_)
+    | comma_app_state::SettingsCmd::ClearLocalModelError => self.local_models_effect(c)
   }
 }
 
@@ -253,6 +267,11 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
   let x = self.extra
   let tab = m.settings.get()
   if tab != x.tab_seen {
+    // (the category left stops what it alone reads, as a page's topic stops with its last watcher)
+    match x.tab_seen {
+      Some(t) => if t.area() != "" { (self.ports.dispatch)(extra(comma_core::ExtraCmd::Close(t.area()))) }
+      None => ()
+    }
     x.tab_seen = tab
     match tab {
       Some(t) => if t.area() != "" { (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open(t.area()))) }
@@ -263,6 +282,7 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
   self.net_from_model(tab)
   self.team_admin_from_model(tab)
   self.devices_from_model(tab)
+  self.local_models_from_model(tab)
   let people = m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People)
   if people != x.people_seen {
     x.people_seen = people
@@ -433,10 +453,15 @@ fn profile_rows_of(v : comma_core::ExtraView) -> Array[comma_app_state::ProfileR
 // included, and the models with the usable profiles serving each.
 fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -> comma_app_state::ModelsView {
   let profiles = profile_rows_of(v)
+  let router = choice_of(mm.router)
+  let task = choice_of(mm.task)
   let models : Array[comma_app_state::PickModel] = []
   match v.catalog {
     Some(c) => {
       for m in comma_protocol::choosable(c, v.profiles) {
+        if !m.listed && m.id != router.0 && m.id != task.0 {
+          continue
+        }
         let serving : Array[String] = []
         for p in v.profiles {
           if comma_protocol::profile_usable(p) && !p.disabled_models.contains(m.id) && comma_protocol::servable(m, p, c) {
@@ -448,12 +473,21 @@ fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -
     }
     None => ()
   }
-  comma_app_state::ModelsView::{ router: choice_of(mm.router), task: choice_of(mm.task), place: mm.place, sandboxes: mm.sandboxes, reply_style: mm.reply_style, profiles, models, listed: v.profiles_read && v.catalog is Some(_) }
+  comma_app_state::ModelsView::{ router, task, place: mm.place, sandboxes: mm.sandboxes, reply_style: mm.reply_style, profiles, models, listed: v.profiles_read && v.catalog is Some(_) }
 }
 
 ///|
 /// The core's Settings and People as the model's feed (`tasks`: loaded tasks for computing per-label task counts).
 // (a person as People names them: name, else address)
+// (a person's face in People as a media key (`comma_app::person_avatar_key`): by its revision, read through the source
+// the core named (`Bridge::media_source`); "" none)
+fn person_avatar_of(c : comma_protocol::Contact) -> String {
+  match c.avatar {
+    Some(comma_protocol::FileSource::TargetAvatar(_, r, _)) | Some(comma_protocol::FileSource::GrantAvatar(_, _, r)) => comma_app::person_avatar_key(c.id, r)
+    _ => ""
+  }
+}
+
 fn person_name_of(p : Option[comma_protocol::RequestPerson]) -> String {
   match p {
     Some(o) => {
@@ -585,6 +619,16 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       None => if v.profiles_read { Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, profiles: profile_rows_of(v), listed: false }) } else { None }
     },
     models_failed: v.models_error.unwrap_or(""),
+    catalog: match v.catalog {
+      Some(c) => {
+        let rows : Array[comma_app_state::CatalogRow] = []
+        for m in c.models {
+          rows.push(comma_app_state::CatalogRow::{ id: m.id, name: m.name, family: m.family, vendor: m.vendor, listed: m.listed })
+        }
+        Some(rows)
+      }
+      None => None
+    },
     sign_in: match v.sign_in {
       Some(si) => Some(comma_app_state::SubscriptionSignInView::{ id: si.id, url: si.url, mode: si.mode, user_code: si.user_code, provider: v.sign_in_provider })
       None => None
@@ -641,6 +685,13 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       None => None
     },
     briefing_failed: v.briefing_error.unwrap_or(""),
+    proactive: match (v.proactive, v.proactive_error) {
+      (Some(true), _) => "on"
+      (Some(false), _) => "off"
+      (None, Some("owner_only")) => "owner_only"
+      (None, Some(_)) => "failed"
+      (None, None) => ""
+    },
     voice: match (v.voice_line, v.voice_keys) {
       (None, None) => None
       (line, keys) => {
@@ -704,7 +755,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       Some(cs) => {
         let out : Array[comma_app_state::PersonRow] = []
         for c in cs {
-          out.push(comma_app_state::PersonRow::{ id: c.id, name: c.name, email: c.email, sends: c.sends, receives: c.receives.unwrap_or(""), blocked: c.blocked })
+          out.push(comma_app_state::PersonRow::{ id: c.id, name: c.name, email: c.email, sends: c.sends, receives: c.receives.unwrap_or(""), blocked: c.blocked, avatar: person_avatar_of(c) })
         }
         Some(out)
       }
@@ -738,6 +789,8 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
         let out : Array[comma_app_state::IncomingRequestRow] = []
         for r in rs {
           out.push(comma_app_state::IncomingRequestRow::{
+            // (the sender's avatar, read for the workspace it waits in (TaskRequestInbox.tsx `SenderAvatar`))
+            avatar: comma_app::sender_avatar_key(v.workspace, r.id, r.sender_avatar),
             id: r.id,
             sender_id: r.sender_id,
             task: r.task_id.unwrap_or(""),
@@ -791,6 +844,8 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
             }
           }
           out.push(comma_app_state::SentRequestRow::{
+            // (whom it went to (TaskRequestInbox.tsx InboxSentRowView: `recipient-avatar`, in the workspace worked in))
+            avatar: comma_app::recipient_avatar_key(r.id, r.owner_avatar, v.workspace),
             id: r.id,
             to_id: r.owner_id,
             to,
@@ -839,11 +894,27 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
         })
       None => None
     },
+    nearby_invite: match v.nearby {
+      Some(n) =>
+        Some(comma_app_state::NearbyInviteRead::{
+          token: n.token,
+          ready: n.preview.is_some(),
+          unreadable: n.unreadable,
+          // (NearbyInvites.tsx: the owner's name, their email, else the workspace's name)
+          name: match n.preview { Some(p) => if p.owner_name != "" { p.owner_name } else if p.owner_email != "" { p.owner_email } else { p.workspace_name }; None => "" },
+          email: match n.preview { Some(p) => p.owner_email; None => "" },
+          own: match n.preview { Some(p) => p.own; None => false },
+          back: match n.preview { Some(p) => match p.back { Some((id, _, _)) => id; None => "" }; None => "" },
+          accepted: n.accepted,
+          accept_failed: n.accept_failed,
+        })
+      None => None
+    },
     linked_accounts: match v.provider_links {
       Some(ls) => {
         let out : Array[comma_app_state::LinkedAccountRow] = []
         for l in ls {
-          out.push(comma_app_state::LinkedAccountRow::{ id: l.id, provider: l.provider, title: if l.name != "" { l.name } else { l.email } })
+          out.push(comma_app_state::LinkedAccountRow::{ id: l.id, provider: l.provider, title: l.name, email: l.email, workspace: l.workspace, bot: l.bot })
         }
         Some(out)
       }
@@ -879,6 +950,7 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
   self.net_from_core()
   self.team_admin_from_core()
   self.devices_from_core()
+  self.local_models_from_core()
   let core = self.ports.core
   let x = self.extra
   let ver_changed = core.version_extra() != x.ver
@@ -890,11 +962,20 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
   x.tasks_ver = self.tasks_ver
   let v = core.extra()
   self.archives_told(v)
+  self.meeting_bot_failed_told(v)
   if !x.prefs_given {
     x.prefs_given = true
     self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded(v.prefs)))
   }
   self.account_told(v)
+  // (the Router's name as the agent models read it: a failed read leaves the one shown)
+  match v.models {
+    Some(mm) if x.router_named != Some(mm.router_name) => {
+      x.router_named = Some(mm.router_name)
+      self.model_do(comma_app_state::AppAction::RouterNamed(mm.router_name))
+    }
+    _ => ()
+  }
   let feed = settings_feed_of(v, tasks=self.tasks_seen, tasks_loaded=true)
   if feed != signals::untracked(fn() { self.model.settings_feed.get() }) {
     self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
@@ -963,6 +1044,38 @@ fn Bridge::account_told(self : Bridge, v : comma_core::ExtraView) -> Unit {
   x.name_failures_seen = v.name_failures
 }
 
+fn Bridge::meeting_bot_failed_told(self : Bridge, v : comma_core::ExtraView) -> Unit {
+  let f = self.follow
+  match self.ports.core.personal_meeting_joined() {
+    Some((seq, mid, bot_name, ws_id, group_id, cid)) if seq > f.bot_joined_seq_seen => {
+      f.bot_joined_seq_seen = seq
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::NotifyBotJoined(mid, bot_name, ws_id, group_id, cid)))
+    }
+    _ => ()
+  }
+  match v.failed {
+    Some((k, code)) if k.starts_with("meeting_bot:") || k.starts_with("meeting_bot_enable:") || k.starts_with("meeting_bot_leave:") =>
+      if f.bot_fail_seen != Some((k, code)) {
+        f.bot_fail_seen = Some((k, code))
+        let msg_key = if k.starts_with("meeting_bot_leave:") {
+          "personal_meeting_bot_leave_failed"
+        } else if code == "personal_meeting_concurrency_limit" {
+          "personal_meeting_bot_join_limit"
+        } else if code == "personal_meeting_bot_disabled" {
+          "personal_meeting_bot_join_disabled"
+        } else {
+          "personal_meeting_bot_join_failed"
+        }
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+          comma_app::msg(msg_key),
+          "",
+          comma_app_state::NoticeTone::NoticeFailed,
+        )))
+      }
+    _ => f.bot_fail_seen = None
+  }
+}
+
 // Each Task asked to be archived, once the core is done with it, said in a notice: refused (the core's failed change is
 // its `archive:<id>`) Could not update task; gone from the Tasks, Task archived. One still in flight, or not yet taken
 // by the core, waits.
@@ -1019,6 +1132,8 @@ pub struct DemoExtra {
   mut hour : Int
   mut minute : Int
   mut zone : String
+  // The owner's automatic proactive messages (the demo's person owns the workspace).
+  mut proactive : Bool
   mut name : String
   mut instructions : String
   mut style : String
@@ -1044,6 +1159,7 @@ pub fn DemoExtra::new() -> DemoExtra {
     hour: 9,
     minute: 0,
     zone: "Asia/Shanghai",
+    proactive: true,
     name: "Lin",
     instructions: "",
     style: "chat",
@@ -1309,6 +1425,14 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
     None => ()
   }
   answer("GET", ws + "/recommendations", self.briefing())
+  match h.find("PUT", g + "/proactive") {
+    Some(r) => {
+      self.proactive = r.req.body.unwrap_or("").contains("\"enabled\":true")
+      answer("PUT", r.req.path, "{\"enabled\":" + self.proactive.to_string() + "}")
+    }
+    None => ()
+  }
+  answer("GET", g + "/proactive", "{\"enabled\":" + self.proactive.to_string() + "}")
   // Voice: one line, a verified number, presets, and a key.
   answer("GET", ws + "/integrations/voice", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}],\"readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":null,\"custom_voice\":null,\"router_calls\":true},\"voices\":[\"alloy\",\"nova\"]}")
   answer("PUT", ws + "/integrations/voice/preferences", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}],\"readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":{\"kind\":\"preset\",\"name\":\"nova\"},\"custom_voice\":null,\"router_calls\":false},\"voices\":[\"alloy\",\"nova\"]}")

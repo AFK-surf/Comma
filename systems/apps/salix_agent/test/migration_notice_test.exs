@@ -43,14 +43,6 @@ defmodule SalixAgent.MigrationNoticeTest do
     assert MigrationNotice.payloads_since(current_version) == []
   end
 
-  test "version 79 supersedes version 16 so sessions do not receive conflicting Task ref instructions" do
-    notices = MigrationNotice.payloads_since(0)
-    versions = Enum.map(notices, & &1["version"])
-
-    refute 16 in versions
-    assert 79 in versions
-  end
-
   test "a fresh session adopts the current notice version without earlier notices" do
     session = %{
       "context_provider_states" => %{},

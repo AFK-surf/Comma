@@ -133,4 +133,20 @@ defmodule BridgeForTeams.ModelsOfferedTest do
     org = %Organization{allowed_models: [choice("gpt-5.5", true)]}
     assert [%{"key" => "catalog:gpt-5.5+paid"}] = offered(org)
   end
+
+  test "without an allowed list, served catalog models hidden from the catalog are not re-added" do
+    org = %Organization{allowed_models: []}
+
+    served =
+      {:ok,
+       Map.put(elem(@served, 1), "gpt-4o", %{
+         "served_by" => "api_key",
+         "key_sources" => ["OpenAI"],
+         "label" => "GPT-4o",
+         "vendor" => "openai"
+       })}
+
+    refute Enum.any?(offered(org, served), &(&1["choice"]["model"] == "gpt-4o"))
+    assert Enum.any?(offered(org, served), &(&1["choice"]["model"] == "team-model"))
+  end
 end

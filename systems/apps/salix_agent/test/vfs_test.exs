@@ -228,12 +228,12 @@ defmodule SalixAgent.VFSTest do
                  billing_context: billing_context
                )
 
-      assert_receive {:storage_authorize,
-                      %{
-                        agent_id: ^a,
-                        events: [%{"type" => "vfs_write"}],
-                        billing_context: ^billing_context
-                      }}
+      assert_received {:storage_authorize,
+                       %{
+                         agent_id: ^a,
+                         events: [%{"type" => "vfs_write"}],
+                         billing_context: ^billing_context
+                       }}
 
       assert {:error, :not_found} = AgentWorkspace.read(a, "/notes/blocked.txt")
       assert {:ok, "still readable"} = SalixAgent.Workspace.read(a, "/notes/existing.txt")
@@ -277,12 +277,12 @@ defmodule SalixAgent.VFSTest do
         )
       end
 
-      assert_receive {:storage_authorize,
-                      %{
-                        agent_id: ^a,
-                        events: [%{"type" => "vfs_write"}],
-                        billing_context: %{"billing_account_id" => "ba-storage-tool-zero"}
-                      }}
+      assert_received {:storage_authorize,
+                       %{
+                         agent_id: ^a,
+                         events: [%{"type" => "vfs_write"}],
+                         billing_context: %{"billing_account_id" => "ba-storage-tool-zero"}
+                       }}
 
       {:ok, after_blobs} = S3.list_all("blobs/")
       assert Enum.map(after_blobs, & &1.key) == Enum.map(before_blobs, & &1.key)

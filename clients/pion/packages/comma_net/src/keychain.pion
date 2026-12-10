@@ -4,6 +4,8 @@ extern "C" fn comma_keychain_set(service : Ptr, account : Ptr, data : Ptr) -> In
 extern "C" fn comma_keychain_get(service : Ptr, account : Ptr, out_len : Ptr) -> Ptr
 extern "C" fn comma_keychain_delete(service : Ptr, account : Ptr) -> Int
 extern "C" fn comma_keychain_here() -> Int
+extern "C" fn comma_keychain_read(service : Ptr, account : Ptr, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn comma_keychain_free(p : Ptr, n : Int64) -> Unit
 
 // Whether this build has the login Keychain (macOS).
 pub fn keychain_available() -> Bool {
@@ -40,4 +42,33 @@ impl SecretStore for KeychainSecretStore {
     // errSecItemNotFound (-25300) is already deleted.
     if rc == 0 || rc == -25300 { Ok(()) } else { Err("Keychain delete failed (OSStatus " + rc.to_string() + ")") }
   }
+}
+
+// One generic password another app may own (a browser's "<name> Safe Storage"), read as this app itself
+// (SecItemCopyMatching, native/secret_apple.c `comma_keychain_read`): its OSStatus and, on errSecSuccess (0), its
+// bytes. macOS asks the person first when the item is another app's, naming this app; this waits for the answer, so
+// call it off the render thread. On macOS only: elsewhere, iOS included, errSecUnimplemented (-4). A service or an
+// account that is empty or longer than 256 bytes is errSecParam (-50), as Electron's addon refuses them.
+// The native copy of the bytes is overwritten before it is freed; the returned Bytes are the caller's to clear.
+pub fn keychain_read(service : String, account : String) -> (Int, Option[Bytes]) {
+  let sl = service.to_bytes().length()
+  let al = account.to_bytes().length()
+  if sl == 0 || sl > 256 || al == 0 || al > 256 {
+    return (-50, None)
+  }
+  let lb = len_buf()
+  let sb = ptr_alloc(8L)
+  ptr_write_i64(sb, 0L, 0L)
+  let p = comma_keychain_read(service.as_cstr(), account.as_cstr(), lb, sb)
+  let _ = service.length() + account.length()
+  let status = ptr_read_i32(sb, 0L)
+  let n = ptr_read_i64(lb, 0L)
+  comma_secret_free(sb)
+  comma_secret_free(lb)
+  if ptr_is_null(p) {
+    return (status, None)
+  }
+  let b = if n > 0L { bytes_from_ptr(p, n.to_int()) } else { Bytes::new(0) }
+  comma_keychain_free(p, if n > 0L { n } else { 0L })
+  if status == 0 { (status, Some(b)) } else { (status, None) }
 }

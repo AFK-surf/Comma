@@ -19,6 +19,7 @@ import {
   ArchiveIcon,
   ChevronTriangleDownSmallIcon,
   CircleCheckIcon,
+  CircleMinusOutlineIcon,
   CircleXIcon,
   InviteIcon,
   MoreHorizontalIcon,
@@ -36,6 +37,7 @@ import { useContext, useMemo, useState, type ReactNode } from "react";
 import { useWorkspacePreference } from "../activeWorkspace";
 import { CommaAuthContext } from "../auth-context";
 import {
+  chatSidebarHostKey,
   peopleSidebarHost,
   useOptionalChatSidebarActions,
 } from "../chat-sidebar/ChatSidebarContext";
@@ -54,7 +56,7 @@ import { AvatarStack, type Face } from "./AvatarStack";
 type Kind = "together" | "request";
 
 type RowAction = {
-  kind: "archive" | "complete" | "cancel" | "withdraw" | "decline" | "delete";
+  kind: "archive" | "complete" | "cancel" | "withdraw" | "decline" | "delete" | "leave";
   label: string;
   run: () => void;
 };
@@ -126,6 +128,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
   const [optimisticallyArchived, setOptimisticallyArchived] = useState<
     ReadonlySet<string>
   >(() => new Set());
+  const [leavingIds, setLeavingIds] = useState<ReadonlySet<string>>(() => new Set());
   const name = person.name || person.email || "";
   const auth = useContext(CommaAuthContext);
   const requestFailed = (failure: unknown) => {
@@ -201,6 +204,42 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
     }, requestFailed);
   };
 
+  const leaveCollaboration = (item: Collaboration) => {
+    setLeavingIds((prev) => {
+      const next = new Set(prev);
+      next.add(item.id);
+      return next;
+    });
+    const clearLeaving = () => {
+      setLeavingIds((prev) => {
+        if (!prev.has(item.id)) return prev;
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+    };
+    void call("collaborations.answer", { id: item.id, answer: "leave" }).then(
+      () => {
+        clearLeaving();
+        toast.success(m.people_member_left_toast());
+        if (sidebar && own) {
+          sidebar.closeChat(
+            peopleSidebarHost(own),
+            chatSidebarHostKey({
+              conversationId: item.task.id,
+              groupId: item.task.group_id,
+              workspaceId: own,
+            })
+          );
+        }
+      },
+      () => {
+        clearLeaving();
+        toast.error(m.task_requests_failed());
+      }
+    );
+  };
+
   const rows: Row[] = [
     // Tasks together the account hosts with them.
     ...tasks
@@ -250,10 +289,12 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
     ...collaborations
       .filter(
         (item: Collaboration) =>
-          item.host?.id === person.id ||
-          item.members.some(
-            (member) => member.status === "active" && member.person?.id === person.id
-          )
+          (item.status === "active" || item.status === "invited") &&
+          !leavingIds.has(item.id) &&
+          (item.host?.id === person.id ||
+            item.members.some(
+              (member) => member.status === "active" && member.person?.id === person.id
+            ))
       )
       .map(
         (item): Row => ({
@@ -292,6 +333,17 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
               )}
             />
           ),
+          ...(item.status === "active"
+            ? {
+                actions: [
+                  {
+                    kind: "leave" as const,
+                    label: m.people_member_leave(),
+                    run: () => leaveCollaboration(item),
+                  },
+                ],
+              }
+            : {}),
           ...(item.status === "invited"
             ? { open: () => void navigate({ to: "/inbox" }) }
             : {
@@ -655,12 +707,14 @@ const actionIcon = (kind: RowAction["kind"]) => {
       return <ResetIcon />;
     case "decline":
       return <CircleXIcon />;
+    case "leave":
+      return <CircleMinusOutlineIcon />;
   }
 };
 
 /**
  * One row of a person's Tasks: opens the Task or request, and for actionable rows offers archive/complete/cancel/
- * withdraw/decline/delete via both right-click context menu and a quiet hover/focus menu button in the tail slot.
+ * withdraw/decline/delete/leave via both right-click context menu and a quiet hover/focus menu button in the tail slot.
  */
 function PersonTaskRow({
   locale,
@@ -673,15 +727,16 @@ function PersonTaskRow({
 }) {
   const m = useCommaMessages();
   const [menuOpen, setMenuOpen] = useState(false);
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [confirming, setConfirming] = useState<"delete" | "leave" | null>(null);
   const actions = row.actions;
   const hasActions = Boolean(actions && actions.length > 0);
   const deleteAction = actions?.find((action) => action.kind === "delete");
+  const leaveAction = actions?.find((action) => action.kind === "leave");
   const triggerAction = (key: string | number) => {
     const picked = actions?.find((action) => action.kind === String(key));
     if (!picked) return;
-    if (picked.kind === "delete") {
-      setConfirmingDelete(true);
+    if (picked.kind === "delete" || picked.kind === "leave") {
+      setConfirming(picked.kind);
       return;
     }
     picked.run();
@@ -694,7 +749,11 @@ function PersonTaskRow({
           icon={actionIcon(action.kind)}
           id={action.kind}
           key={action.kind}
-          tone={action.kind === "delete" ? "destructive" : "default"}
+          tone={
+            action.kind === "delete" || action.kind === "leave"
+              ? "destructive"
+              : "default"
+          }
         >
           {action.label}
         </MenuItem>
@@ -798,19 +857,19 @@ function PersonTaskRow({
           </MenuPopover>
         </MenuTrigger>
       </div>
-      {confirmingDelete && deleteAction ? (
+      {confirming === "delete" && deleteAction ? (
         <Dialog
           actions={[
             {
               hierarchy: "secondary-gray",
               label: m.people_cancel(),
-              onPress: () => setConfirmingDelete(false),
+              onPress: () => setConfirming(null),
             },
             {
               hierarchy: "destructive",
               label: m.task_requests_delete(),
               onPress: () => {
-                setConfirmingDelete(false);
+                setConfirming(null);
                 deleteAction.run();
               },
             },
@@ -818,9 +877,34 @@ function PersonTaskRow({
           description={m.task_requests_delete_description()}
           isOpen
           onOpenChange={(open) => {
-            if (!open) setConfirmingDelete(false);
+            if (!open) setConfirming(null);
           }}
           title={m.task_requests_delete_title()}
+        />
+      ) : null}
+      {confirming === "leave" && leaveAction ? (
+        <Dialog
+          actions={[
+            {
+              hierarchy: "secondary-gray",
+              label: m.people_cancel(),
+              onPress: () => setConfirming(null),
+            },
+            {
+              hierarchy: "destructive",
+              label: m.people_member_leave_confirm(),
+              onPress: () => {
+                setConfirming(null);
+                leaveAction.run();
+              },
+            },
+          ]}
+          description={m.people_member_leave_description()}
+          isOpen
+          onOpenChange={(open) => {
+            if (!open) setConfirming(null);
+          }}
+          title={m.people_member_leave_title()}
         />
       ) : null}
     </div>

@@ -32,8 +32,10 @@ fn person_name(m : comma_app_state::AppModel, p : comma_app_state::TaskPerson) -
   msg("people_member_unnamed")
 }
 
+// (MemberAvatar: People's avatar where the account has them (`usePeopleAvatars`: its own, else People's), else their
+// initials, or "@" for a seat by address)
 fn person_face(parent : view::View, m : comma_app_state::AppModel, p : comma_app_state::TaskPerson, size : comma_ui::AvatarSize) -> Unit {
-  let _ = comma_ui::avatar_node(parent, fn() { if p.at_sign { comma_ui::email_seat_name } else { person_name(m, p) } }, size~)
+  let _ = keyed_face(parent, m, fn() { if p.at_sign { comma_ui::email_seat_name } else { person_name(m, p) } }, fn() { if p.at_sign { "" } else { people_avatar_of(m, p.id) } }, size~)
 }
 
 // (a person's row: `gap-sm`, their 32 face (half there while they have not joined), their name over a guest's address, one
@@ -178,7 +180,9 @@ fn add_people_node(p : view::View, f : Frame, v : comma_app_state::TaskPeople, b
         let on = fn() { picked.get().contains(x.id) }
         let _ = s.box(fn(r : view::View) -> Unit {
           let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(8.0))))
-          let _ = comma_ui::avatar_node(r, fn() { name }, size=comma_ui::AvatarSize::AvatarXs)
+          // (PickAvatar: their avatar as People has it)
+          let face = x.avatar
+          let _ = keyed_face(r, m, fn() { name }, fn() { face })
           let _ = r.box(fn(w : view::View) -> Unit {
             let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
@@ -278,10 +282,13 @@ pub fn task_members_section(p : view::View, f : Frame, id : String) -> Unit {
         b.switch_by(fn() { (match m.task_people(id) { Some(x) => x.people; None => [] }, locale()) }, fn(s : view::View, k : (Array[comma_app_state::TaskPerson], comma_i18n::Locale)) -> Unit {
           let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
           let names : Array[String] = []
+          // (each face by People's avatar where the account has them (TaskMembers.tsx `avatarOf`))
+          let pictures : Array[String] = []
           for p in k.0 {
             names.push(if p.at_sign { comma_ui::email_seat_name } else { person_name(m, p) })
+            pictures.push(if p.at_sign { "" } else { signals::untracked(fn() { people_avatar_of(m, p.id) }) })
           }
-          let _ = face_stack(s, names, max=5)
+          let _ = face_stack(s, names, max=5, pictures~, model=m)
           let _ = words_node(s, fn() { msg("people_member_count", args=[("count", k.0.length().to_string())]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
         })
       })

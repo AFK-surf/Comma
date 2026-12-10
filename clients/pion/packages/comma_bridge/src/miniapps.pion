@@ -991,7 +991,13 @@ pub fn Bridge::mini_app_take(self : Bridge, key : String) -> Array[(String, json
       comma_protocol::MiniAppAnswer::NeedsGrant(capability) => self.mini_ask(key, call, "grant", capability, "", "")
       comma_protocol::MiniAppAnswer::NeedsConfirm(capability, op, args) => {
         r.calls.remove(key + "\u{0}" + call)
-        self.mini_ask(key, call, "confirm", capability, op, comma_protocol::encode(args))
+        if capability == "camera" {
+          // (the host's own camera sheet is the confirmation, as MiniAppFrame's: the viewer takes the one photo the
+          // app gets, or closes it and the app gets none)
+          send_mini(self, comma_core::MiniAppCmd::Invoke(key, call, op, comma_protocol::encode(args), true))
+        } else {
+          self.mini_ask(key, call, "confirm", capability, op, comma_protocol::encode(args))
+        }
       }
       _ => {
         r.calls.remove(key + "\u{0}" + call)

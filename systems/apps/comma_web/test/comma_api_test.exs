@@ -643,6 +643,7 @@ defmodule CommaWeb.CommaApiTest do
                "text" => "hello"
              })
            ]
+
     assert recent["message_count"] == final["message_count"]
     assert recent["final_message_id"] == assistant_message["message_id"]
 
@@ -1334,7 +1335,7 @@ defmodule CommaWeb.CommaApiTest do
              "/v1/comma/groups/#{other_workspace["default_group_id"]}/conversations/search?q=needle"
            ).status == 403
 
-    refute_receive {:task_search_backend_called, _opts}, 50
+    refute_received {:task_search_backend_called, _opts}
     SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
 
     Repo.query!(
@@ -1349,7 +1350,7 @@ defmodule CommaWeb.CommaApiTest do
     SystemsRuntime.put_env(:comma_core, :salix_client, SearchFailureSalixClient)
     timed_out = user_req(session["token"], :get, path, retry: false) |> expect_status(503)
     assert timed_out.body == %{"error" => "conversation_unavailable"}
-    assert_receive {:task_search_backend_called, _opts}
+    assert_received {:task_search_backend_called, _opts}
   end
 
   test "Task files list a Group's attached files, keep a Task session to its Task and wait for the index" do

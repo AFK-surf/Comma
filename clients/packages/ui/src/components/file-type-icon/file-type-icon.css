@@ -6,3 +6,71 @@
     --file-type-icon-edge: var(--color-fg-quinary);
   }
 }
+
+/* The paper icon (FilePaperIcon): a soft sheet, its folded corner a shade
+   lighter than the page with a shadow on the page under it, and a glyph and
+   type label in quiet grey. Dark mode keeps a soft grey sheet, never a white
+   block on a dark surface. */
+@layer components {
+  .comma-file-paper-icon {
+    --file-paper-top: var(--color-bg-primary);
+    --file-paper-bottom: var(--color-bg-tertiary);
+    --file-paper-edge: color-mix(in srgb, var(--color-fg-primary) 9%, transparent);
+    --file-paper-flap-fold: var(--color-bg-primary);
+    --file-paper-flap-tip: var(--color-bg-secondary);
+    --file-paper-flap-edge: color-mix(in srgb, var(--color-fg-primary) 5%, transparent);
+    --file-paper-flap-shadow: color-mix(
+      in srgb,
+      var(--color-base-black) 20%,
+      transparent
+    );
+    --file-paper-shadow: color-mix(in srgb, var(--color-base-black) 14%, transparent);
+    --file-paper-contact: color-mix(in srgb, var(--color-base-black) 7%, transparent);
+    /* The glyph and the type read at 3:1 or more on the page. */
+    --file-paper-glyph: color-mix(
+      in srgb,
+      var(--color-fg-quaternary) 85%,
+      var(--color-fg-quinary)
+    );
+    --file-paper-label: var(--color-fg-quaternary);
+    overflow: visible;
+  }
+
+  :where(.dark, [data-theme="Dark mode"]) .comma-file-paper-icon {
+    --file-paper-top: var(--color-fg-senary);
+    --file-paper-bottom: color-mix(
+      in srgb,
+      var(--color-fg-senary) 72%,
+      var(--color-bg-quaternary)
+    );
+    --file-paper-edge: var(--color-alpha-white-10);
+    --file-paper-flap-fold: color-mix(
+      in srgb,
+      var(--color-fg-senary) 62%,
+      var(--color-fg-quinary)
+    );
+    --file-paper-flap-tip: color-mix(
+      in srgb,
+      var(--color-fg-senary) 85%,
+      var(--color-fg-quinary)
+    );
+    --file-paper-flap-edge: color-mix(in srgb, var(--color-base-white) 6%, transparent);
+    --file-paper-flap-shadow: color-mix(
+      in srgb,
+      var(--color-base-black) 50%,
+      transparent
+    );
+    --file-paper-shadow: color-mix(in srgb, var(--color-base-black) 50%, transparent);
+    --file-paper-contact: color-mix(in srgb, var(--color-base-black) 35%, transparent);
+    --file-paper-glyph: color-mix(
+      in srgb,
+      var(--color-text-secondary) 50%,
+      var(--color-fg-tertiary)
+    );
+    --file-paper-label: color-mix(
+      in srgb,
+      var(--color-text-secondary) 35%,
+      var(--color-fg-tertiary)
+    );
+  }
+}

@@ -1,0 +1,7 @@
+// Without the library the mesh is unavailable, and says so: nothing is pretended to answer.
+
+test "a library that is not there, or not the mesh's, loads no mesh" {
+  debug_assert(!mesh_load(""), "no path")
+  debug_assert(!mesh_load("/nonexistent/" + mesh_library_name("linux")), "no file")
+  debug_assert(mesh_library_name("macos") == "libcomma_mesh.dylib" && mesh_library_name("windows") == "comma_mesh.dll", "native.ts's names")
+}

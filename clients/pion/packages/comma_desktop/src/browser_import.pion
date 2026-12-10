@@ -7,8 +7,10 @@
 // - Copies the live SQLite database (plus `-wal`, `-shm`, `-journal` if present) into a 0700 private temporary
 //   directory with 0600 file permissions before reading, and always cleans up files and directory on every exit path.
 // - Decrypts encrypted cookie values:
-//   - macOS: Keychain (`security find-generic-password -w -s "<service>" -a "<account>"`, cached once per browser,
-//     distinguishing Found/Denied/Missing/Failed) + PBKDF2-HMAC-SHA1("saltysalt", 1003, 16) + AES-128-CBC (IV=16 spaces)
+//   - macOS: Keychain, read by this app itself (`SecItemCopyMatching` through comma_net's `keychain_read`, as Electron's
+//     KeychainPassword addon reads it), never by the `security` tool: macOS then asks for this app, and an "Always
+//     Allow" given now is this app's. (An "Always Allow" an earlier build got for `security` stays on the item until the
+//     person removes it in Keychain Access.) Cached once per browser, distinguishing Found/Denied/Missing/Failed + PBKDF2-HMAC-SHA1("saltysalt", 1003, 16) + AES-128-CBC (IV=16 spaces)
 //     + v10 prefix + Chromium v130+ (DB version >= 24) 32-byte SHA-256(host_key) prefix verification & stripping.
 //   - Windows: `Local State` `os_crypt.encrypted_key` -> Base64 -> strip "DPAPI" -> CryptUnprotectData -> AES-256-GCM
 //     for `v10`/`v11` (+ DB version >= 24 32-byte SHA-256(host_key) stripping), honest error if DPAPI/APPB fails.
@@ -382,27 +384,21 @@ pub fn native_dpapi_protect(plain : Bytes) -> Option[Bytes] {
 // --- Real OS Keychain & Secret Service readers ------------------------------------------------------------------------
 
 ///|
-/// Classify stderr/output from `security find-generic-password` on macOS.
-pub fn classify_macos_keychain_error(err : String) -> KeychainRead {
-  let lower = ascii_lower_str(err)
-  if lower.contains("user interaction is not allowed") ||
-    lower.contains("user canceled") ||
-    lower.contains("user cancelled") ||
-    lower.contains("authfailed") ||
-    lower.contains("denied") ||
-    lower.contains("-128") ||
-    lower.contains("-25293") {
-    return KeychainRead::KeyDenied
+/// A macOS keychain read's outcome (`keychain_read`: its OSStatus and data), named as Electron's KeychainPassword addon
+/// names it (keychain_password.mm `StatusName`): errSecSuccess with data is Found (no data: Failed); errSecItemNotFound
+/// (-25300) Missing; errSecUserCanceled (-128), errSecAuthFailed (-25293) and errSecInteractionNotAllowed (-25308)
+/// Denied; anything else Failed.
+pub fn macos_keychain_read_of(status : Int, data : Option[Bytes]) -> KeychainRead {
+  match status {
+    0 =>
+    match data {
+      Some(b) if b.length() > 0 => KeychainRead::KeyFound(b.to_string())
+      _ => KeychainRead::KeyFailed
+    }
+    -25300 => KeychainRead::KeyMissing
+    -128 | -25293 | -25308 => KeychainRead::KeyDenied
+    _ => KeychainRead::KeyFailed
   }
-  if lower.contains("could not be found") ||
-    lower.contains("seckeychainsearchcopynext") ||
-    lower.contains("itemnotfound") ||
-    lower.contains("-25300") ||
-    lower.contains("exit 44") ||
-    lower.contains("status 44") {
-    return KeychainRead::KeyMissing
-  }
-  KeychainRead::KeyFailed
 }
 
 fn ascii_lower_str(s : String) -> String {
@@ -419,7 +415,7 @@ fn trim_trailing_newlines(s : String) -> String {
 
 ///|
 /// Run a POSIX command directly via `execvp` (no shell) capturing `stdout` and `stderr` separately so OS keyring
-/// refusal diagnostics printed to `stderr` (`secret-tool`, `/usr/bin/security`) are never lost.
+/// refusal diagnostics printed to `stderr` (`secret-tool`) are never lost.
 pub fn native_exec_capture_posix(args : Array[String]) -> (Int, String, String) {
   let argc = args.length()
   if argc <= 0 || argc > 16 {
@@ -467,12 +463,19 @@ pub fn native_exec_capture_posix(args : Array[String]) -> (Int, String, String) 
 }
 
 fn real_read_macos_keychain(_w : World, service : String, account : String) -> KeychainRead {
-  let (rc, out, err) = native_exec_capture_posix(["/usr/bin/security", "find-generic-password", "-w", "-s", service, "-a", account])
-  if rc == 0 {
-    KeychainRead::KeyFound(trim_trailing_newlines(out))
-  } else {
-    classify_macos_keychain_error(if err != "" { err } else { out })
+  let (status, data) = comma_net::keychain_read(service, account)
+  let read = macos_keychain_read_of(status, data)
+  match data {
+    // (this copy of the key's bytes is cleared; the String in the result, kept in the import's cache, and the key
+    // derived from it are not)
+    Some(b) => {
+      for i in 0..<b.length() {
+        b[i] = (0).to_byte()
+      }
+    }
+    None => ()
   }
+  read
 }
 
 ///|

@@ -1,4 +1,8 @@
-import type { UpcomingMeetingItem } from "@comma/core/contract";
+import type {
+  Collaboration,
+  TaskRequestContact,
+  UpcomingMeetingItem,
+} from "@comma/core/contract";
 import { formatDate, formatRelativeDate, type CommaLocale } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type {
@@ -13,6 +17,8 @@ import {
   CalendarRepeatIcon,
   ChatBubbleIcon,
   CheckLargeIcon,
+  ChevronLeftSmallIcon,
+  ChevronRightSmallIcon,
   CircleCheckIcon,
   ClockIcon,
   LoadingCircleIcon,
@@ -30,6 +36,7 @@ import {
   type LinkContextMenuAction,
   useTextEditContextMenuState,
 } from "@comma/ui/components/menu";
+import { NativeSurfaceSuppressor } from "@comma/ui/components/native-surface/NativeSurfaceSuppressor";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { copyWithFeedback } from "@comma/ui/components/toast";
 import { Tooltip } from "@comma/ui/components/tooltip";
@@ -41,12 +48,16 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { Button as AriaButton } from "react-aria-components";
-import { normalizeProviderBrandName } from "@comma/ui/components/provider-brand-logos";
-import { useChatSidebarOpen } from "../chat-sidebar/ChatSidebarContext";
+import {
+  Button as AriaButton,
+  Dialog as RacDialog,
+  Modal,
+  ModalOverlay,
+} from "react-aria-components";
 import {
   copyTextToClipboard,
   openUrlInExternalBrowser,
@@ -59,21 +70,31 @@ import {
   briefingGreeting,
   RecommendationsNoBriefing,
 } from "../recommendations/briefingShared";
-import { RoutinesCleared } from "../recommendations/RoutinesCleared";
 import {
   commaHomeGreetPreferredMinWidth,
   commaHomeRailFoldsOpen,
+  type CommaHomeRailFolds,
   type CommaHomeRailName,
 } from "../shellGeometry";
-import { useCommaSidebar } from "../sidebar/SidebarContext";
 import { useOnboardingOpen } from "../onboarding/onboardingPresence";
 import type { TaskViewModel } from "../tasks/useWorkspaceTasks";
-import { toggleHomeDeskCollapsed, useHomeDeskCollapsed } from "./homeDeskCollapse";
+import {
+  subscribeHomeDeckOpen,
+  toggleHomeGreetCollapsed,
+  useHomeGreetCollapsed,
+} from "./homeDeskCollapse";
 import { HomeDailyReminders } from "./HomeDailyReminders";
+import {
+  playDeckCardEnter,
+  playDeckCardExit,
+  useDeckSwipe,
+  type DeckCardEnter,
+} from "./homeDeckMotion";
 import {
   HomeLayout,
   HomeRail,
   HomeRailFoldProvider,
+  HomeRailFolds,
   type CommaHomeRailState,
 } from "./HomeRailFolds";
 import { HomeRailCollapseHandle } from "./HomeRailHandle";
@@ -145,10 +166,24 @@ export interface HomeFirstPrinciplesProps {
   ) => Promise<void> | void;
   /** Opens a card's Task on its own page (Cmd/Ctrl-click on its Details). */
   onOpenTaskPage?: ((task: TaskViewModel) => void) | undefined;
+  /** Opens a collaboration hosted by another person (or Inbox for an unanswered invite). */
+  onOpenCollaboration?: ((collaboration: Collaboration) => void) | undefined;
+  /** Leaves an active collaboration hosted by another person. */
+  onLeaveCollaboration?:
+    | ((collaboration: Collaboration) => Promise<boolean> | boolean | void)
+    | undefined;
   onOpenSource?: ((item: HomeReviewItem) => void) | undefined;
   onOpenUrl?:
     | ((url: string, options?: { sourceId?: string | undefined }) => void)
     | undefined;
+  /** Active/invited collaborations hosted by other people for Home's left daily reminders panel. */
+  collaborations?: readonly Collaboration[] | undefined;
+  /** Signed-in member's user ID, used to omit self from collaboration participant summaries. */
+  currentUserId?: string | undefined;
+  /** Known People contacts used to resolve collaborator display names in Home's left panel. */
+  people?: readonly TaskRequestContact[] | undefined;
+  /** Whether People (collaborations) is enabled for the active workspace. */
+  peopleEnabled?: boolean | undefined;
   /** Active workspace Tasks shown in Home's left daily reminders panel. */
   tasks?: readonly TaskViewModel[] | undefined;
   /** Direct calendar meetings from bound calendar plugins (Google Calendar, Outlook). */
@@ -176,9 +211,9 @@ export interface HomeFirstPrinciplesProps {
   /**
    * The result a Task waiting for review is decided on, drawn in its card when
    * the card has no summary of its own (the Task list carries no message text).
-   * `active`: the deck is open, so the preview may read; `eager`: the card is
-   * among the deck's first Task cards, which read without being asked;
-   * `openDetail` opens the Task in place of the deck.
+   * `active`: the deck window is open, so the preview may read; `eager`: the
+   * card reads without being asked (the deck's card on top always does);
+   * `openDetail` opens the Task beside Home.
    */
   renderTaskPreview?:
     | ((opts: {
@@ -239,36 +274,6 @@ function dismissKeyFor(item: HomeReviewItem): string {
 export const DISMISS_UNDO_WINDOW_MS = 5000;
 /** A note with nothing to undo stays this long. */
 const SETTLED_NOTICE_MS = 4000;
-
-/**
- * A card's header wears the colour of the platform it comes from (a Gmail
- * reply, a Linear issue); Comma's own cards (Tasks, automations) and platforms
- * without a colour of their own (Notion) stay neutral grey.
- */
-const CARD_HEADER_BRANDS: Readonly<Record<string, string>> = {
-  gmail: "gmail",
-  googlemail: "gmail",
-  outlook: "outlook",
-  microsoft: "outlook",
-  microsoftoutlook: "outlook",
-  linear: "linear",
-  slack: "slack",
-  github: "github",
-  googlecalendar: "calendar",
-  calendar: "calendar",
-  discord: "discord",
-  jira: "atlassian",
-  confluence: "atlassian",
-  feishu: "feishu",
-  lark: "feishu",
-  telegram: "telegram",
-  whatsapp: "whatsapp",
-};
-
-function cardHeaderBrand(item: HomeReviewItem): string | undefined {
-  const app = normalizeProviderBrandName(item.source?.appId);
-  return app ? CARD_HEADER_BRANDS[app] : undefined;
-}
 
 function DeckItemGlyph({ item }: { item: HomeReviewItem }) {
   if (item.body.kind === "automation_proposal") {
@@ -433,8 +438,6 @@ function quoteLinesToCleanText(
   return cleanRecommendationText(joined, title);
 }
 
-const FP_EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)";
-
 /** One line of a prompt for a tooltip: its start, whitespace folded. */
 function previewLine(text: string, max = 120): string {
   const line = text.replace(/\s+/g, " ").trim();
@@ -450,6 +453,16 @@ function isInteractiveCardTarget(target: EventTarget | null): boolean {
   );
 }
 
+/** Where Left and Right move a caret, a slider or a menu's focus. */
+function isTextEntryTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest(
+      'input, textarea, select, [contenteditable="true"], [role="menu"], [role="menuitem"], [role="slider"], [role="textbox"]'
+    )
+  );
+}
+
 function resolveExternalHttpUrl(raw: string | undefined): string | null {
   if (!raw) return null;
   try {
@@ -459,14 +472,6 @@ function resolveExternalHttpUrl(raw: string | undefined): string | null {
   } catch {
     return null;
   }
-}
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
 }
 
 /** Marks a node live two frames after it mounts, so `@starting-style`
@@ -480,70 +485,9 @@ function markLiveAfterMount(node: HTMLElement) {
   });
 }
 
-function findCard(feed: HTMLElement, id: string): HTMLElement | undefined {
-  for (const el of feed.querySelectorAll<HTMLElement>("[data-fp-card-id]")) {
-    if (el.dataset.fpCardId === id) return el;
-  }
-  return undefined;
-}
-
-/**
- * Leaves an inert, fading copy of a card where it stood while React removes
- * the real one, so the cards below glide (FLIP) into its slot instead of the
- * card blinking out. Opacity and transform only.
- */
-function playCardExit(feed: HTMLElement | null, id: string) {
-  if (!feed || prefersReducedMotion()) return;
-  const card = findCard(feed, id);
-  const layer = feed.querySelector<HTMLElement>(".comma-fp-feed-ghosts");
-  if (!card || !layer || typeof card.animate !== "function") return;
-  const ghost = card.cloneNode(true) as HTMLElement;
-  const sourceFields = card.querySelectorAll("textarea");
-  ghost.querySelectorAll("textarea").forEach((field, index) => {
-    field.value = sourceFields[index]?.value ?? field.value;
-  });
-  for (const node of [ghost, ...ghost.querySelectorAll("[data-testid]")]) {
-    node.removeAttribute("data-testid");
-  }
-  ghost.removeAttribute("data-fp-card-id");
-  ghost.setAttribute("aria-hidden", "true");
-  ghost.inert = true;
-  ghost.classList.add("comma-fp-feed-ghost");
-  ghost.style.top = `${card.offsetTop}px`;
-  ghost.style.width = `${card.offsetWidth}px`;
-  ghost.style.height = `${card.offsetHeight}px`;
-  layer.append(ghost);
-  const remove = () => ghost.remove();
-  ghost
-    .animate(
-      [
-        { opacity: 1, transform: "scale(1)" },
-        { opacity: 0, transform: "scale(0.98)" },
-      ],
-      { duration: 180, easing: FP_EASE_OUT, fill: "forwards" }
-    )
-    .finished.then(remove, remove);
-}
-
-/**
- * The deck's first Task cards read their result as soon as they show; the
- * ones past them wait for the reader to ask. One read per card, kept by the
- * core (task-conversations.ts), so a deck of any length starts at most this many.
- */
-const EAGER_TASK_PREVIEWS = 8;
-
-/** The deck is Home's trailing rail: the native Tasks seam folds and resizes it. */
-const DECK_RAIL: CommaHomeRailName = "tasks";
-const DECK_PANEL_ID = "comma-home-desk-panel";
-/** At or below this desk width the deck folds away and Router Chat takes the desk. */
-const DECK_NARROW_MAX_WIDTH = 820;
-
-/** The deck's first width: a little under half of the window, as the deck and
- * the chat carry equal weight. The reader's drag replaces it. */
-function initialDeckWidth(): number {
-  const viewport = typeof window === "undefined" ? 1440 : window.innerWidth;
-  return Math.round(Math.min(640, Math.max(420, (viewport - 96) * 0.42)));
-}
+/** Home's leading greeting/reminders rail. */
+const GREET_RAIL: CommaHomeRailName = "greet";
+const GREET_PANEL_ID = "comma-home-greet-panel";
 
 /** Router Chat inside the desk has no rails of its own: both fold away, so its
  * HomeLayout neither holds the chat's width nor animates a track. */
@@ -552,66 +496,35 @@ const routerChatRailState: CommaHomeRailState = {
   folds: { greet: true, tasks: true },
   toggleCollapsed: () => {},
 };
-
 /**
- * Whether the desk is too narrow to hold the deck beside Router Chat. Sets
- * state only when the answer flips, never per frame of a window drag.
+ * First-Principles Home (Two-Column Executive Desk + Decision Deck Window):
  *
- * The Chat Sidebar beside it takes its width in one step, so the fold has to
- * land in the commit that opens or closes the sidebar (or brings Home back
- * into view), before the browser paints. Waiting for ResizeObserver lets a
- * frame paint with the deck still open beside the opened sidebar (crushing
- * Router Chat) or still folded after closing (centering Router Chat behind
- * the exiting sidebar).
- */
-function useDeskNarrow(
-  surfaceActive: boolean
-): [boolean, (node: HTMLDivElement | null) => void] {
-  const [narrow, setNarrow] = useState(false);
-  const [node, setNode] = useState<HTMLDivElement | null>(null);
-  const trailingOpen = useChatSidebarOpen();
-  const { collapsed: leftCollapsed } = useCommaSidebar();
-  useLayoutEffect(() => {
-    if (!surfaceActive || !node || typeof ResizeObserver === "undefined") {
-      return undefined;
-    }
-    const measure = () => {
-      const width = node.clientWidth;
-      if (width > 0) setNarrow(width <= DECK_NARROW_MAX_WIDTH);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [leftCollapsed, node, surfaceActive, trailingOpen]);
-  return [narrow, setNode];
-}
-/**
- * First-Principles Redesigned Home (Two-Hemisphere Executive Desk):
- *
- * - Router Chat (Living Proactive Router Chat): always-on, full-height Router
- *   Chat to the left of the deck; with the deck folded it centres in Home.
- * - Trailing rail (Scrollable Editorial Decision Feed):
- *   a normal vertical scroll stream of crisp, single-surface editorial cards
- *   (soft brand-tinted header strip, hairline dividers, zero nested grey boxes,
- *   strikethrough field diffs, inline-editable prose, and quiet `[Action] [💬] [🔔] [✓]`
- *   footer controls), the full height of the rail. It is Home's trailing rail: the
- *   native seam handle resizes it, folds it to the right edge and brings it
- *   back from there.
+ * - Leading rail (`greet`): Greeting + Daily Reminders (meetings, running tasks,
+ *   connected apps), collapsible and resizable via its seam handle.
+ * - Main column (`comma-home-chat`): Always-on Proactive Router Chat,
+ *   keeping its 393px floor as the leading rail folds on narrow viewports.
+ * - Decision Deck ("To decide"): Modal window opened from the greeting
+ *   subtitle button or card anchors.
  */
 export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   briefing,
   calendarConnected = false,
+  collaborations,
+  currentUserId,
   greetingName,
   items,
   onConnectApps,
   onDiscuss,
   onDismiss,
   onExecute,
+  onLeaveCollaboration,
+  onOpenCollaboration,
   onOpenTaskPage,
   onOpenSource,
   onOpenUrl,
   onRefreshBriefing,
+  people,
+  peopleEnabled = false,
   stagedPromptTexts,
   isRefreshingBriefing = false,
   refreshBriefingDisabled = false,
@@ -633,6 +546,10 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const deskRef = useRef<HTMLDivElement | null>(null);
+  /** The deck window's content while it is open: a link menu opened from a
+   * card anchors there, inside the dialog, so the dialog keeps it as its own. */
+  const deckViewRef = useRef<HTMLDivElement | null>(null);
+  const linkMenuAnchorRef = useRef<HTMLDivElement | null>(null);
   const linkMenuTargetRef = useRef<{
     openInComma?: (() => void) | undefined;
     url: string;
@@ -647,17 +564,14 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     isEnabled: true,
     preserveTextSelection: true,
   });
-  const [deckWidth, setDeckWidth] = useState(initialDeckWidth);
-  const [narrow, setDeskObserved] = useDeskNarrow(surfaceActive);
-  // Folding the deck is the reader's choice on this desk alone, open until
-  // they make it (homeDeskCollapse.ts). A desk too narrow for both folds the
-  // deck the way a route folds a rail it cannot hold: no seam, Router Chat
-  // takes the desk, and the deck is back once the desk is wide again unless
-  // the reader folded it.
-  const userDeckCollapsed = useHomeDeskCollapsed();
-  const deckCollapsed = userDeckCollapsed || narrow;
-  const userDeckCollapsedRef = useRef(userDeckCollapsed);
-  userDeckCollapsedRef.current = userDeckCollapsed;
+  const [greetWidth, setGreetWidth] = useState(commaHomeGreetPreferredMinWidth);
+  const [autoFolds, setAutoFolds] =
+    useState<CommaHomeRailFolds>(commaHomeRailFoldsOpen);
+  const [deckOpen, setDeckOpen] = useState(false);
+  const userGreetCollapsed = useHomeGreetCollapsed();
+  const deckCollapsed = !deckOpen;
+
+  useEffect(() => subscribeHomeDeckOpen(() => setDeckOpen(true)), []);
   const [completedMap, setCompletedMap] = useState<Record<string, string>>({});
   const [lastCompleted, setLastCompleted] = useState<SettledRecord | null>(null);
   const [dismissedIds, setDismissedIds] = useState<ReadonlySet<string>>(
@@ -685,38 +599,20 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   );
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const [flash, setFlash] = useState<{ id: string; turn: number }>();
-  const pendingCardTopsRef = useRef<Map<string, number>>(undefined);
-  const deckScrollRef = useRef<HTMLDivElement | null>(null);
+  /** How the next top card arrives, set by the action that replaces it. */
+  const pendingEnterRef = useRef<DeckCardEnter | undefined>(undefined);
 
-  /** FLIP "first": where every card is painted right before a user action. */
-  const captureCardTops = useCallback(() => {
-    const feed = feedRef.current;
-    if (!feed) return;
-    const tops = new Map<string, number>();
-    for (const card of feed.querySelectorAll<HTMLElement>("[data-fp-card-id]")) {
-      if (card.dataset.fpCardId) {
-        tops.set(card.dataset.fpCardId, card.getBoundingClientRect().top);
-      }
-    }
-    pendingCardTopsRef.current = tops;
-  }, []);
-
-  const setFeedNode = useCallback((node: HTMLDivElement | null) => {
-    feedRef.current = node;
+  const setDeskNode = useCallback((node: HTMLDivElement | null) => {
+    deskRef.current = node;
     if (node) markLiveAfterMount(node);
   }, []);
 
-  const setDeskNode = useCallback(
-    (node: HTMLDivElement | null) => {
-      deskRef.current = node;
-      setDeskObserved(node);
-      if (node) markLiveAfterMount(node);
-    },
-    [setDeskObserved]
-  );
+  const openDeck = useCallback(() => {
+    setDeckOpen(true);
+  }, []);
 
-  const expandDeck = useCallback(() => {
-    if (userDeckCollapsedRef.current) toggleHomeDeskCollapsed();
+  const toggleDeck = useCallback(() => {
+    setDeckOpen((open) => !open);
   }, []);
 
   const snoozedEntries = useSnoozedReviewItems(workspaceId);
@@ -756,39 +652,31 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     return deckItems.find((item) => item.id === activeId) ?? deckItems[0];
   }, [activeId, deckItems]);
 
+  const activeIndex = activeItem ? deckItems.indexOf(activeItem) : -1;
+
+  // A card anchor in Router Chat (or a reminder row) opens the deck window on
+  // that card, which washes once so the eye lands on it.
   const focusItem = useCallback(
     (id: string) => {
-      captureCardTops();
-      // A card anchor in Router Chat brings a folded deck back first.
-      expandDeck();
+      openDeck();
       setSnoozedOpen(false);
       setActiveId(id);
       setFlash((current) => ({ id, turn: (current?.turn ?? 0) + 1 }));
-      uiClock.frame(() => {
-        const container = feedRef.current;
-        const viewport = deckScrollRef.current;
-        const card = container ? findCard(container, id) : undefined;
-        if (!card || !viewport) return;
-        // Scroll the feed only. scrollIntoView would also scroll the Home
-        // layout and the rail track while the deck is still unfolding.
-        const viewportBox = viewport.getBoundingClientRect();
-        const cardBox = card.getBoundingClientRect();
-        const above = cardBox.top - viewportBox.top - 12;
-        const below = cardBox.bottom - viewportBox.bottom + 12;
-        const delta = above < 0 ? above : below > 0 ? Math.min(below, above) : 0;
-        if (delta === 0) return;
-        const top = viewport.scrollTop + delta;
-        if (typeof viewport.scrollTo === "function") {
-          viewport.scrollTo({
-            behavior: prefersReducedMotion() ? "auto" : "smooth",
-            top,
-          });
-        } else {
-          viewport.scrollTop = top;
-        }
-      });
     },
-    [captureCardTops, expandDeck]
+    [openDeck]
+  );
+
+  /** Shows the card `direction` places away (1: next, -1: previous), if any. */
+  const goToCard = useCallback(
+    (direction: -1 | 1) => {
+      const target = deckItems[activeIndex + direction];
+      if (!activeItem || !target) return;
+      playDeckCardExit(feedRef.current, activeItem.id, direction > 0 ? "next" : "prev");
+      pendingEnterRef.current = "promote";
+      setFlash(undefined);
+      setActiveId(target.id);
+    },
+    [activeIndex, activeItem, deckItems]
   );
 
   const getActiveBriefOption = useCallback(
@@ -850,6 +738,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       const remaining = deckItems.filter((item) => item.id !== removedId);
       const removedIndex = deckItems.findIndex((item) => item.id === removedId);
       const next = remaining[removedIndex] ?? remaining[0];
+      if (next) pendingEnterRef.current = "promote";
       setActiveId(next?.id);
     },
     [deckItems]
@@ -982,8 +871,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         } else {
           await onExecute(item, getDraftValue(item));
         }
-        playCardExit(feedRef.current, item.id);
-        captureCardTops();
+        playDeckCardExit(feedRef.current, item.id, "execute");
         const summary = doneSummaryFor(item);
         setCompletedMap((prev) => ({ ...prev, [item.id]: summary }));
         // Approved, sent or started: done on the server, nothing to undo.
@@ -1000,7 +888,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     [
       advanceAfterRemoving,
       busyIds,
-      captureCardTops,
       doneSummaryFor,
       getActiveBriefOption,
       getDraftValue,
@@ -1012,7 +899,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   const handleUndoSettled = useCallback(
     (record: SettledRecord) => {
       if (record.kind === "completed") return;
-      captureCardTops();
       if (record.kind === "dismissed") {
         const pending = pendingDismissRef.current.get(record.dismissKey);
         // Sent already: the briefing no longer has it, so there is no Undo.
@@ -1028,15 +914,15 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         unsnoozeReviewItem(workspaceId, record.snooze.kind, record.snooze.key);
       }
       showSettled(null);
+      pendingEnterRef.current = "return";
       setActiveId(record.id);
     },
-    [captureCardTops, showSettled, workspaceId]
+    [showSettled, workspaceId]
   );
 
   const handleSnooze = useCallback(
     (item: HomeReviewItem, preset: ReviewSnoozePreset) => {
-      playCardExit(feedRef.current, item.id);
-      captureCardTops();
+      playDeckCardExit(feedRef.current, item.id, "snooze");
       const time = `${preset.label} ${preset.timeText}`;
       snoozeReviewItem({
         key: item.snoozeKey,
@@ -1057,14 +943,13 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         DISMISS_UNDO_WINDOW_MS
       );
     },
-    [advanceAfterRemoving, captureCardTops, messages, showSettled, workspaceId]
+    [advanceAfterRemoving, messages, showSettled, workspaceId]
   );
 
   const handleDismiss = useCallback(
     (item: HomeReviewItem) => {
       const dismissKey = dismissKeyFor(item);
-      playCardExit(feedRef.current, item.id);
-      captureCardTops();
+      playDeckCardExit(feedRef.current, item.id, "dismiss");
       setDismissedIds((prev) => new Set([...prev, dismissKey]));
       advanceAfterRemoving(item.id);
       // Held for the Undo window, then sent; Undo inside it sends nothing.
@@ -1086,7 +971,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         DISMISS_UNDO_WINDOW_MS
       );
     },
-    [advanceAfterRemoving, captureCardTops, messages, sendDismiss, showSettled]
+    [advanceAfterRemoving, messages, sendDismiss, showSettled]
   );
 
   const handleDiscussInRouter = useCallback(
@@ -1106,6 +991,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       setStagedByCard((current) => ({ ...current, [item.id]: staged }));
       setStagedContext({ id: item.id, label: item.title, text });
       setActiveId(item.id);
+      setDeckOpen(false);
       if (activeOption) {
         onDiscuss?.(item, draftText, activeOption);
       } else {
@@ -1121,6 +1007,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     (item: HomeReviewItem, event?: MouseEvent) => {
       const task = item.task;
       if (!task) return;
+      setDeckOpen(false);
       if ((event?.metaKey || event?.ctrlKey) && onOpenTaskPage) {
         onOpenTaskPage(task);
         return;
@@ -1133,6 +1020,9 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   const handleOpenReference = useCallback(
     (item: HomeReviewItem, explicitUrl?: string) => {
       const targetUrl = explicitUrl ?? item.sourceUrl;
+      // The source opens beside Home: the window steps out of its way, as
+      // for a Task's Details.
+      setDeckOpen(false);
       if (
         onOpenSource &&
         (item.task ||
@@ -1172,14 +1062,15 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       openInComma?: (() => void) | undefined
     ) => {
       const url = resolveExternalHttpUrl(rawUrl);
-      const desk = deskRef.current;
-      if (!url || !desk) return;
+      const anchor = deckViewRef.current ?? deskRef.current;
+      if (!url || !anchor) return;
       event.preventDefault();
       event.stopPropagation();
       linkMenuTargetRef.current = { openInComma, url };
+      linkMenuAnchorRef.current = anchor;
       setLinkMenuCanOpenInComma(Boolean(openInComma));
       openLinkMenuAtPointer(
-        desk,
+        anchor,
         event.clientX,
         event.clientY,
         event.target instanceof Element ? event.target : event.currentTarget
@@ -1245,134 +1136,85 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
 
   const hasDeckContent =
     deckItems.length > 0 || snoozedEntries.length > 0 || Boolean(lastCompleted);
-  // Only the reader folds the deck: with nothing to decide it stays
-  // open and says so, and its seam stays where they can fold it.
-  const isClearedRail = !deckCollapsed && deckItems.length === 0;
-  const deckMode = deckCollapsed ? "collapsed" : isClearedRail ? "cleared" : "active";
+  const isClearedRail = deckOpen && deckItems.length === 0;
+  const deckMode = !deckOpen ? "collapsed" : isClearedRail ? "cleared" : "active";
 
-  // The deck rides Home's own rail machinery: the Tasks seam handle resizes
-  // and folds it, the fold spring moves it, and Router Chat takes the room.
+  // Home's leading rail (Greeting/Reminders) rides the shared Home rail
+  // machinery; the trailing tasks track stays permanently folded because the
+  // Decision Deck lives in its own modal window.
   const deskRailState = useMemo<CommaHomeRailState>(
     () => ({
-      collapsed: { greet: false, tasks: userDeckCollapsed },
-      folds: { greet: true, tasks: narrow },
+      collapsed: { greet: userGreetCollapsed, tasks: true },
+      folds: { greet: autoFolds.greet, tasks: true },
       setWidth: (rail, width) => {
-        if (rail === DECK_RAIL) setDeckWidth(width);
+        if (rail === GREET_RAIL) setGreetWidth(width);
       },
       toggleCollapsed: (rail) => {
-        if (rail === DECK_RAIL) toggleHomeDeskCollapsed();
+        if (rail === GREET_RAIL) toggleHomeGreetCollapsed();
       },
-      widths: { greet: commaHomeGreetPreferredMinWidth, tasks: deckWidth },
+      widths: { greet: greetWidth, tasks: 0 },
     }),
-    [deckWidth, narrow, userDeckCollapsed]
+    [autoFolds.greet, greetWidth, userGreetCollapsed]
   );
 
-  // FLIP for what nobody caused here: a card that arrives live (or leaves
-  // from another device) and the settled bar's own expiry move the cards
-  // around it. Each card's place in the deck's content (offsets: free of
-  // scroll and of a transform still playing) is kept as it was last laid
-  // out, refreshed whenever the feed resizes. When the cards or the bar
-  // change, the cards that moved glide from that place to their new one, so
-  // the list makes room instead of jumping. Only once the feed is live: a
-  // first paint, a refetch on mount and another workspace stay static.
-  const settledTopsRef = useRef<{ tops: Map<string, number>; workspace: string }>(
-    undefined
-  );
-  const layoutKey = `${deckItems.map((item) => item.id).join("\n")}|${lastCompleted?.id ?? ""}`;
+  // The new top card rises from the stack, or drops back on top for an Undo,
+  // only when an action here replaced it: a first paint, a refetch and
+  // another workspace stay still.
+  const activeCardId = activeItem?.id;
   useLayoutEffect(() => {
-    const feed = feedRef.current;
-    if (!feed) {
-      settledTopsRef.current = undefined;
-      return undefined;
-    }
-    const read = () => {
-      const tops = new Map<string, number>();
-      for (const card of feed.querySelectorAll<HTMLElement>("[data-fp-card-id]")) {
-        if (card.dataset.fpCardId) {
-          tops.set(card.dataset.fpCardId, feed.offsetTop + card.offsetTop);
-        }
-      }
-      return tops;
-    };
-    const previous = settledTopsRef.current;
-    const now = read();
-    settledTopsRef.current = { tops: now, workspace: workspaceId };
-    const unprompted = !pendingCardTopsRef.current;
-    if (
-      unprompted &&
-      previous &&
-      previous.workspace === workspaceId &&
-      feed.dataset.live === "true" &&
-      !prefersReducedMotion()
-    ) {
-      for (const card of feed.querySelectorAll<HTMLElement>("[data-fp-card-id]")) {
-        const id = card.dataset.fpCardId ?? "";
-        const from = previous.tops.get(id);
-        const to = now.get(id);
-        if (from === undefined || to === undefined) continue;
-        if (Math.abs(from - to) < 0.5 || typeof card.animate !== "function") continue;
-        card.animate(
-          [{ transform: `translateY(${from - to}px)` }, { transform: "translateY(0)" }],
-          { duration: 220, easing: FP_EASE_OUT }
-        );
-      }
-    }
-    if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(() => {
-      settledTopsRef.current = { tops: read(), workspace: workspaceId };
-    });
-    observer.observe(feed);
-    return () => observer.disconnect();
-  }, [layoutKey, workspaceId]);
+    const enter = pendingEnterRef.current;
+    pendingEnterRef.current = undefined;
+    if (!enter || !activeCardId || !feedRef.current) return;
+    const card = [
+      ...feedRef.current.querySelectorAll<HTMLElement>("[data-fp-card-id]"),
+    ].find((node) => node.dataset.fpCardId === activeCardId);
+    playDeckCardEnter(card ?? null, enter);
+  }, [activeCardId]);
 
-  // FLIP: a user action that adds, removes or pushes cards (done, snooze,
-  // Undo, the snoozed tray) first records where each card is on screen. After
-  // React lays the feed out again, a scrolled feed keeps the topmost card the
-  // user could see where it was (the browser's own scroll anchoring is off for
-  // this list, as it would land a frame later), then each card that still moved
-  // starts from where it was painted and glides to its new slot (transform
-  // only). Updates nobody caused here (refetch, a live item) stay static.
-  useLayoutEffect(() => {
-    const before = pendingCardTopsRef.current;
-    if (!before) return;
-    pendingCardTopsRef.current = undefined;
-    const feed = feedRef.current;
-    if (!feed) return;
-    const cards = [...feed.querySelectorAll<HTMLElement>("[data-fp-card-id]")];
-    const viewport = deckScrollRef.current;
-    if (viewport && viewport.scrollTop > 0) {
-      const viewportTop = viewport.getBoundingClientRect().top;
-      for (const card of cards) {
-        const top = before.get(card.dataset.fpCardId ?? "");
-        if (top === undefined || top + card.offsetHeight <= viewportTop) continue;
-        viewport.scrollTop += card.getBoundingClientRect().top - top;
-        break;
-      }
+  // A click on a plain button does not focus it on macOS, so focus would
+  // fall to the page: keep it in the window, where Escape and the arrow keys
+  // work.
+  const turnFromArrow = (direction: -1 | 1) => {
+    goToCard(direction);
+    const view = deckViewRef.current;
+    if (view && !view.contains(document.activeElement)) {
+      view.focus({ preventScroll: true });
     }
-    if (prefersReducedMotion()) return;
-    for (const card of cards) {
-      const top = before.get(card.dataset.fpCardId ?? "");
-      if (top === undefined || typeof card.animate !== "function") continue;
-      const delta = top - card.getBoundingClientRect().top;
-      if (Math.abs(delta) < 0.5) continue;
-      card.animate(
-        [{ transform: `translateY(${delta}px)` }, { transform: "translateY(0)" }],
-        { duration: 220, easing: FP_EASE_OUT }
-      );
-    }
+  };
+
+  const deckSwipe = useDeckSwipe({
+    canGo: (direction) => Boolean(deckItems[activeIndex + direction]),
+    isInteractive: isInteractiveCardTarget,
+    onCommit: goToCard,
   });
 
-  // Which Task card is which among the deck's Task cards, for the eager reads.
-  const taskCardOrdinals = new Map<string, number>();
-  for (const item of deckItems) {
-    if (item.task) taskCardOrdinals.set(item.id, taskCardOrdinals.size);
-  }
+  // Left and right arrows switch cards, except where they move a caret or a
+  // menu's focus.
+  const handleDeckKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.defaultPrevented || isTextEntryTarget(event.target)) return;
+    event.preventDefault();
+    goToCard(event.key === "ArrowRight" ? 1 : -1);
+  };
+
+  // One way out of the window, at the top right of whatever card is on the
+  // stage (a decision, the later list, the empty note).
+  const deckCloseButton = (
+    <AriaButton
+      aria-label={messages.common_close()}
+      className="comma-fp-refresh-btn comma-fp-deck-close"
+      data-testid="fp-deck-sheet-close"
+      onPress={() => setDeckOpen(false)}
+    >
+      <XIcon aria-hidden />
+    </AriaButton>
+  );
 
   const renderFeedCard = (item: HomeReviewItem) => {
     const itemDraftValue = getDraftValue(item);
     const isBusy = busyIds.has(item.id);
     const isFocused = activeId === item.id;
-    const brand = cardHeaderBrand(item);
     const canOpenSource = Boolean(
       (onOpenSource && (item.task || item.sourceUrl)) || (onOpenUrl && item.sourceUrl)
     );
@@ -1412,8 +1254,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     const activeBriefOption = activeBriefChoice?.option;
     const activeBriefIndex = activeBriefChoice?.index ?? 0;
     const isBriefCard = Boolean(item.brief && activeBriefOption);
-    const briefHeaderTarget =
-      headerSourceChannel || item.origin?.author || headerSourceShortName;
     const itemDraftKey = getDraftKey(item);
     const isOriginalExpanded = expandedOriginalIds.has(item.id);
     const rawTaskProse =
@@ -1522,6 +1362,61 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       openLinkMenu(event, cardExternalUrl, openCardInComma);
     };
 
+    const toggleOriginal = () =>
+      setExpandedOriginalIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(item.id)) next.delete(item.id);
+        else next.add(item.id);
+        return next;
+      });
+    const toggleTaskProse = () =>
+      setExpandedTextIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(item.id)) next.delete(item.id);
+        else next.add(item.id);
+        return next;
+      });
+    const headerSource = (
+      <>
+        <span className="comma-fp-card-source-name">{headerSourceShortName}</span>
+        {headerSourceChannel ? (
+          <span className="comma-fp-card-source-channel">{headerSourceChannel}</span>
+        ) : null}
+      </>
+    );
+    // What the main button sends, shown before it is pressed: the reader
+    // decides on the words, not on a label.
+    const showsPromptPreview =
+      !itemTask &&
+      !item.brief &&
+      item.body.kind === "task_action" &&
+      Boolean(executePromptPreview.trim());
+    const sourceQuote =
+      taskProse && item.body.kind === "task_action" ? (
+        <>
+          <blockquote
+            className="comma-fp-quote"
+            data-threaded={item.origin?.author ? "true" : undefined}
+          >
+            <HomeReviewProse
+              clamped={isLongTaskProse && !isTaskProseExpanded}
+              text={taskProse}
+            />
+          </blockquote>
+          {isLongTaskProse ? (
+            <button
+              className="comma-fp-expand-prose-btn"
+              onClick={toggleTaskProse}
+              type="button"
+            >
+              {isTaskProseExpanded
+                ? messages.home_review_show_less()
+                : messages.home_review_show_more()}
+            </button>
+          ) : null}
+        </>
+      ) : null;
+
     return (
       // oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-noninteractive-element-interactions -- clicking the card surface jumps to the same destination as its keyboard-focusable header button while preserving text selection.
       <article
@@ -1541,241 +1436,210 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         onClick={canOpenCard ? handleCardClick : undefined}
         onContextMenu={!itemTask ? handleCardContextMenu : undefined}
       >
-        {/* Subtle Brand-Tinted Top Header Strip (1 icon + 1 clean title, zero chrome clutter) */}
-        <header className="comma-fp-feed-card-head" data-brand={brand}>
-          <span aria-hidden className="comma-fp-card-icon-badge">
+        {/* Where it comes from, then what is to be decided: one quiet line
+            of provenance over the page's one title. */}
+        <header className="comma-fp-feed-card-head">
+          <div className="comma-fp-card-provenance">
             <DeckItemGlyph item={item} />
-          </span>
+            {itemTask ? (
+              <span className="comma-fp-card-source-label">
+                <span className="comma-fp-card-source-name">
+                  {messages.home_review_task_source()}
+                </span>
+              </span>
+            ) : showsSourceInHeader && canOpenHeaderSource ? (
+              <button
+                aria-label={
+                  isZh
+                    ? `在 ${headerSourceAccessibleName} 中打开`
+                    : `Open in ${headerSourceAccessibleName}`
+                }
+                className="comma-fp-card-source-btn"
+                data-testid={`fp-source-${item.id}`}
+                onClick={() => handleOpenReference(item, sourceLink)}
+                onContextMenu={
+                  cardExternalUrl
+                    ? (event) => openLinkMenu(event, cardExternalUrl, openCardInComma)
+                    : undefined
+                }
+                title={
+                  isZh
+                    ? `在 ${headerSourceAccessibleName} 中打开`
+                    : `Open in ${headerSourceAccessibleName}`
+                }
+                type="button"
+              >
+                {headerSource}
+                <ArrowUpRightIcon aria-hidden className="comma-fp-card-ref-arrow" />
+              </button>
+            ) : showsSourceInHeader && item.sourceLabel ? (
+              <span
+                className="comma-fp-card-source-label"
+                title={headerSourceAccessibleName}
+              >
+                {headerSource}
+              </span>
+            ) : null}
+            {item.at ? <DeckItemTime at={item.at} locale={locale} /> : null}
+          </div>
+          {deckCloseButton}
           <h3 className="comma-fp-feed-card-title" title={item.title}>
             {item.title}
           </h3>
-          {item.at ? <DeckItemTime at={item.at} locale={locale} /> : null}
-          {itemTask ? (
-            <button
-              className="comma-fp-card-details-btn"
-              data-testid={`fp-details-${item.id}`}
-              onClick={(event) => handleOpenItemTask(item, event)}
-              type="button"
-            >
-              {messages.home_review_task_details()}
-            </button>
-          ) : showsSourceInHeader && canOpenHeaderSource ? (
-            // Where a suggestion came from opens from the header, where a
-            // Task card keeps its Details.
-            <button
-              aria-label={
-                isZh
-                  ? `在 ${headerSourceAccessibleName} 中打开`
-                  : `Open in ${headerSourceAccessibleName}`
-              }
-              className="comma-fp-card-details-btn comma-fp-card-source-btn"
-              data-testid={`fp-source-${item.id}`}
-              onClick={() => handleOpenReference(item, sourceLink)}
-              onContextMenu={
-                cardExternalUrl
-                  ? (event) => openLinkMenu(event, cardExternalUrl, openCardInComma)
-                  : undefined
-              }
-              title={
-                isZh
-                  ? `在 ${headerSourceAccessibleName} 中打开`
-                  : `Open in ${headerSourceAccessibleName}`
-              }
-              type="button"
-            >
-              {isBriefCard ? (
-                <>
-                  {item.origin?.author ? (
-                    <OriginAvatar
-                      author={item.origin.author}
-                      authorAvatarRef={item.origin.authorAvatarRef}
-                      compact
-                    />
-                  ) : null}
-                  <span className="comma-fp-card-source-channel">
-                    {briefHeaderTarget}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="comma-fp-card-source-name">
-                    {headerSourceShortName}
-                  </span>
-                  {headerSourceChannel ? (
-                    <span className="comma-fp-card-source-channel">
-                      {headerSourceChannel}
-                    </span>
-                  ) : null}
-                </>
-              )}
-              <ArrowUpRightIcon aria-hidden className="comma-fp-card-ref-arrow" />
-            </button>
-          ) : showsSourceInHeader && item.sourceLabel ? (
-            <span
-              className="comma-fp-card-source-label"
-              title={headerSourceAccessibleName}
-            >
-              {isBriefCard ? (
-                <>
-                  {item.origin?.author ? (
-                    <OriginAvatar
-                      author={item.origin.author}
-                      authorAvatarRef={item.origin.authorAvatarRef}
-                      compact
-                    />
-                  ) : null}
-                  <span className="comma-fp-card-source-channel">
-                    {briefHeaderTarget}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="comma-fp-card-source-name">
-                    {headerSourceShortName}
-                  </span>
-                  {headerSourceChannel ? (
-                    <span className="comma-fp-card-source-channel">
-                      {headerSourceChannel}
-                    </span>
-                  ) : null}
-                </>
-              )}
-            </span>
-          ) : null}
         </header>
 
-        {/* Hairline-Divided Content Sections (Zero nested grey boxes) */}
-        <div className="comma-fp-feed-card-sections">
-          {item.brief && activeBriefOption ? (
-            <>
-              <div className="comma-fp-card-section comma-fp-brief-context">
-                <p
-                  className="comma-fp-brief-understanding"
-                  data-testid={`fp-brief-understanding-${item.id}`}
-                >
-                  {item.brief.understanding}
-                  {taskProse ? (
-                    <button
-                      aria-expanded={isOriginalExpanded}
-                      className="comma-fp-brief-original-inline"
-                      data-expanded={isOriginalExpanded ? "true" : undefined}
-                      data-testid={`fp-original-toggle-${item.id}`}
-                      onClick={() =>
-                        setExpandedOriginalIds((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(item.id)) next.delete(item.id);
-                          else next.add(item.id);
-                          return next;
-                        })
-                      }
-                      type="button"
-                    >
-                      {isOriginalExpanded
-                        ? messages.home_review_brief_original_hide()
-                        : messages.home_review_brief_original_toggle()}
-                    </button>
-                  ) : null}
-                </p>
-
-                {taskProse && isOriginalExpanded ? (
-                  <div className="comma-fp-brief-original-expanded">
-                    {item.origin?.author || originTimeLabel ? (
-                      <div className="comma-fp-brief-original-meta">
-                        {item.origin?.author ? (
-                          <span className="comma-fp-origin-author">
-                            <OriginAvatar
-                              author={item.origin.author}
-                              authorAvatarRef={item.origin.authorAvatarRef}
-                            />
-                            <span className="comma-fp-brief-original-author">
-                              {item.origin.author}
-                            </span>
-                          </span>
-                        ) : null}
-                        {originTimeLabel ? (
-                          <span className="comma-fp-brief-original-time">
-                            {originTimeLabel}
-                          </span>
-                        ) : null}
-                      </div>
+        {/* Context, then what will be done: the page reads top to bottom and
+            only this middle scrolls; the header and the decision stay put. */}
+        <ScrollArea
+          className="comma-fp-card-scroll"
+          edgeEffect="mask"
+          orientation="vertical"
+          scrollbarVisibility="scroll"
+        >
+          <div className="comma-fp-feed-card-sections">
+            {item.brief && activeBriefOption ? (
+              <>
+                <section className="comma-fp-card-block comma-fp-brief-context">
+                  <p
+                    className="comma-fp-brief-understanding"
+                    data-testid={`fp-brief-understanding-${item.id}`}
+                  >
+                    {item.brief.understanding}
+                    {taskProse ? (
+                      <button
+                        aria-expanded={isOriginalExpanded}
+                        className="comma-fp-brief-original-inline"
+                        data-expanded={isOriginalExpanded ? "true" : undefined}
+                        data-testid={`fp-original-toggle-${item.id}`}
+                        onClick={toggleOriginal}
+                        type="button"
+                      >
+                        {isOriginalExpanded
+                          ? messages.home_review_brief_original_hide()
+                          : messages.home_review_brief_original_toggle()}
+                      </button>
                     ) : null}
-                    <blockquote
-                      className="comma-fp-quote comma-fp-brief-original-quote"
-                      data-testid={`fp-original-quote-${item.id}`}
-                      data-threaded={item.origin?.author ? "true" : undefined}
-                    >
-                      <HomeReviewProse text={taskProse} />
-                    </blockquote>
-                  </div>
-                ) : null}
-              </div>
-
-              {item.brief.options.length > 1 ||
-              activeBriefOption.draft !== undefined ||
-              activeBriefOption.label.trim().toLowerCase() !==
-                item.title.trim().toLowerCase() ? (
-                <div className="comma-fp-card-body-section comma-fp-brief-action">
-                  {item.brief.options.length > 1 ? (
-                    <div
-                      className="comma-fp-brief-options"
-                      data-testid={`fp-brief-options-${item.id}`}
-                    >
-                      {item.brief.options.map((option, index) => {
-                        const selected = index === activeBriefIndex;
-                        return (
-                          <button
-                            aria-pressed={selected}
-                            className="comma-fp-brief-option-chip"
-                            data-selected={selected ? "true" : undefined}
-                            data-testid={`fp-brief-option-${item.id}-${index}`}
-                            key={`${option.label}-${index}`}
-                            onClick={() =>
-                              setSelectedOptionByCard((current) => ({
-                                ...current,
-                                [item.id]: index,
-                              }))
-                            }
-                            type="button"
-                          >
-                            {option.label}
-                          </button>
-                        );
-                      })}
+                  </p>
+                  {taskProse && isOriginalExpanded ? (
+                    <div className="comma-fp-brief-original-expanded">
+                      {item.origin?.author || originTimeLabel ? (
+                        <div className="comma-fp-brief-original-meta">
+                          {item.origin?.author ? (
+                            <span className="comma-fp-origin-author">
+                              <OriginAvatar
+                                author={item.origin.author}
+                                authorAvatarRef={item.origin.authorAvatarRef}
+                              />
+                              <span className="comma-fp-brief-original-author">
+                                {item.origin.author}
+                              </span>
+                            </span>
+                          ) : null}
+                          {originTimeLabel ? (
+                            <span className="comma-fp-brief-original-time">
+                              {originTimeLabel}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      <blockquote
+                        className="comma-fp-quote comma-fp-brief-original-quote"
+                        data-testid={`fp-original-quote-${item.id}`}
+                        data-threaded={item.origin?.author ? "true" : undefined}
+                      >
+                        <HomeReviewProse text={taskProse} />
+                      </blockquote>
                     </div>
                   ) : null}
+                </section>
 
-                  {activeBriefOption.draft !== undefined ? (
-                    <HomeEditableDraft
-                      label={
-                        activeBriefOption.effect === "reply"
-                          ? messages.home_review_brief_draft_label()
-                          : messages.home_review_brief_plan_label()
-                      }
-                      onChange={(value) =>
-                        setEditedDrafts((current) => ({
-                          ...current,
-                          [itemDraftKey]: value,
-                        }))
-                      }
-                      testId={`fp-editor-${item.id}`}
-                      value={itemDraftValue ?? activeBriefOption.draft}
-                    />
-                  ) : item.brief.options.length === 1 &&
-                    activeBriefOption.label.trim().toLowerCase() !==
-                      item.title.trim().toLowerCase() ? (
-                    <p className="comma-fp-brief-single-choice">
-                      {activeBriefOption.label}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-            </>
-          ) : item.body.kind === "draft_reply" ? (
-            <>
-              {item.body.draft.recipient ||
-              item.body.draft.subject ||
-              item.body.draft.channelLabel ? (
-                <div className="comma-fp-card-section comma-fp-card-meta-section">
+                {item.brief.options.length > 1 ||
+                activeBriefOption.draft !== undefined ||
+                activeBriefOption.label.trim().toLowerCase() !==
+                  item.title.trim().toLowerCase() ? (
+                  <section className="comma-fp-card-block comma-fp-brief-action">
+                    {item.brief.options.length > 1 ? (
+                      <div className="comma-fp-card-field">
+                        <span className="comma-fp-card-block-label">
+                          {messages.home_review_brief_options_label()}
+                        </span>
+                        <div
+                          className="comma-fp-brief-options"
+                          data-testid={`fp-brief-options-${item.id}`}
+                        >
+                          {item.brief.options.map((option, index) => {
+                            const selected = index === activeBriefIndex;
+                            return (
+                              <button
+                                aria-pressed={selected}
+                                className="comma-fp-brief-option-chip"
+                                data-selected={selected ? "true" : undefined}
+                                data-testid={`fp-brief-option-${item.id}-${index}`}
+                                key={`${option.label}-${index}`}
+                                onClick={() =>
+                                  setSelectedOptionByCard((current) => ({
+                                    ...current,
+                                    [item.id]: index,
+                                  }))
+                                }
+                                type="button"
+                              >
+                                <span
+                                  aria-hidden
+                                  className="comma-fp-brief-option-radio"
+                                />
+                                {option.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {activeBriefOption.draft !== undefined ? (
+                      <div className="comma-fp-card-field">
+                        <span className="comma-fp-card-block-label">
+                          {activeBriefOption.effect === "reply"
+                            ? messages.home_review_brief_draft_label()
+                            : messages.home_review_brief_plan_label()}
+                        </span>
+                        <HomeEditableDraft
+                          label={
+                            activeBriefOption.effect === "reply"
+                              ? messages.home_review_brief_draft_label()
+                              : messages.home_review_brief_plan_label()
+                          }
+                          onChange={(value) =>
+                            setEditedDrafts((current) => ({
+                              ...current,
+                              [itemDraftKey]: value,
+                            }))
+                          }
+                          testId={`fp-editor-${item.id}`}
+                          value={itemDraftValue ?? activeBriefOption.draft}
+                        />
+                      </div>
+                    ) : item.brief.options.length === 1 &&
+                      activeBriefOption.label.trim().toLowerCase() !==
+                        item.title.trim().toLowerCase() ? (
+                      <div className="comma-fp-card-field">
+                        <span className="comma-fp-card-block-label">
+                          {messages.home_deck_prompt()}
+                        </span>
+                        <p className="comma-fp-brief-single-choice">
+                          {activeBriefOption.label}
+                        </p>
+                      </div>
+                    ) : null}
+                  </section>
+                ) : null}
+              </>
+            ) : item.body.kind === "draft_reply" ? (
+              <>
+                <section className="comma-fp-card-block">
+                  <span className="comma-fp-card-block-label">
+                    {messages.home_deck_context()}
+                  </span>
                   {item.body.draft.recipient || item.body.draft.subject ? (
                     <dl className="comma-fp-meta-grid">
                       {item.body.draft.recipient ? (
@@ -1815,227 +1679,189 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
                       {item.body.draft.channelLabel}
                     </span>
                   ) : null}
-                </div>
-              ) : null}
-
-              {item.body.draft.contextExcerpt ? (
-                <div className="comma-fp-card-section comma-fp-card-context-section">
-                  <OriginMeta
-                    author={draftOriginAuthor}
-                    authorAvatarRef={item.origin?.authorAvatarRef}
-                    relationship={originRelationLabel}
-                    relationshipTone={originRelationTone}
-                    testId={`fp-origin-${item.id}`}
-                    time={originTimeLabel}
-                  />
-                  <blockquote
-                    className="comma-fp-quote comma-fp-card-context-strip"
-                    data-threaded={draftOriginAuthor ? "true" : undefined}
-                  >
-                    <HomeReviewProse
-                      plainClassName="comma-fp-card-context-text"
-                      text={stripDuplicateAuthorPrefix(
-                        item.body.draft.contextExcerpt,
-                        draftOriginAuthor
-                      )}
-                    />
-                  </blockquote>
-                </div>
-              ) : null}
-
-              <div className="comma-fp-card-body-section">
-                <span className="comma-fp-card-field-label">
-                  {messages.home_review_draft_reply_tag()}
-                </span>
-                <HomeEditableDraft
-                  label={messages.home_review_draft_editor_label()}
-                  onChange={(value) =>
-                    setEditedDrafts((current) => ({ ...current, [item.id]: value }))
-                  }
-                  testId={`fp-editor-${item.id}`}
-                  value={itemDraftValue ?? item.body.draft.body}
-                />
-              </div>
-            </>
-          ) : item.body.kind === "field_diff" ? (
-            <>
-              <div className="comma-fp-card-section">
-                <HomeFieldDiffTable fields={item.body.diff.fields} />
-              </div>
-
-              {item.body.diff.commentDraft !== undefined ? (
-                <div className="comma-fp-card-body-section">
-                  {/* With no comment yet, the add button says it all. */}
-                  {(itemDraftValue ?? item.body.diff.commentDraft).trim() ? (
-                    <span className="comma-fp-card-field-label">
-                      {messages.home_review_comment_label()}
-                    </span>
+                  {item.body.draft.contextExcerpt ? (
+                    <div className="comma-fp-card-context-section">
+                      <OriginMeta
+                        author={draftOriginAuthor}
+                        authorAvatarRef={item.origin?.authorAvatarRef}
+                        relationship={originRelationLabel}
+                        relationshipTone={originRelationTone}
+                        testId={`fp-origin-${item.id}`}
+                        time={originTimeLabel}
+                      />
+                      <blockquote
+                        className="comma-fp-quote comma-fp-card-context-strip"
+                        data-threaded={draftOriginAuthor ? "true" : undefined}
+                      >
+                        <HomeReviewProse
+                          plainClassName="comma-fp-card-context-text"
+                          text={stripDuplicateAuthorPrefix(
+                            item.body.draft.contextExcerpt,
+                            draftOriginAuthor
+                          )}
+                        />
+                      </blockquote>
+                    </div>
                   ) : null}
+                </section>
+
+                <section className="comma-fp-card-block comma-fp-card-field">
+                  <span className="comma-fp-card-block-label">
+                    {messages.home_review_draft_reply_tag()}
+                  </span>
                   <HomeEditableDraft
-                    label={messages.home_review_comment_label()}
+                    label={messages.home_review_draft_editor_label()}
                     onChange={(value) =>
                       setEditedDrafts((current) => ({ ...current, [item.id]: value }))
                     }
                     testId={`fp-editor-${item.id}`}
-                    value={itemDraftValue ?? item.body.diff.commentDraft}
+                    value={itemDraftValue ?? item.body.draft.body}
                   />
-                </div>
-              ) : null}
-            </>
-          ) : item.body.kind === "automation_proposal" ? (
-            <>
-              <div className="comma-fp-card-section">
-                <dl className="comma-fp-diff-table">
-                  <div className="comma-fp-diff-row">
-                    <dt className="comma-fp-diff-label">
-                      {messages.home_review_spec_name()}
-                    </dt>
-                    <dd className="comma-fp-diff-to">{item.body.spec.name}</dd>
-                  </div>
-                  {item.body.spec.scope ? (
+                </section>
+              </>
+            ) : item.body.kind === "field_diff" ? (
+              <>
+                <section className="comma-fp-card-block">
+                  <span className="comma-fp-card-block-label">
+                    {messages.home_deck_context()}
+                  </span>
+                  <HomeFieldDiffTable fields={item.body.diff.fields} />
+                </section>
+
+                {item.body.diff.commentDraft !== undefined ? (
+                  <section className="comma-fp-card-block comma-fp-card-field">
+                    {/* With no comment yet, the add button says it all. */}
+                    {(itemDraftValue ?? item.body.diff.commentDraft).trim() ? (
+                      <span className="comma-fp-card-block-label">
+                        {messages.home_review_comment_label()}
+                      </span>
+                    ) : null}
+                    <HomeEditableDraft
+                      label={messages.home_review_comment_label()}
+                      onChange={(value) =>
+                        setEditedDrafts((current) => ({ ...current, [item.id]: value }))
+                      }
+                      testId={`fp-editor-${item.id}`}
+                      value={itemDraftValue ?? item.body.diff.commentDraft}
+                    />
+                  </section>
+                ) : null}
+              </>
+            ) : item.body.kind === "automation_proposal" ? (
+              <>
+                <section className="comma-fp-card-block">
+                  <span className="comma-fp-card-block-label">
+                    {messages.home_deck_context()}
+                  </span>
+                  <dl className="comma-fp-diff-table">
                     <div className="comma-fp-diff-row">
                       <dt className="comma-fp-diff-label">
-                        {messages.home_review_spec_scope()}
+                        {messages.home_review_spec_name()}
                       </dt>
-                      <dd className="comma-fp-spec-val">{item.body.spec.scope}</dd>
+                      <dd className="comma-fp-diff-to">{item.body.spec.name}</dd>
                     </div>
-                  ) : null}
-                  <div className="comma-fp-diff-row">
-                    <dt className="comma-fp-diff-label">
-                      {messages.home_review_spec_schedule()}
-                    </dt>
-                    <dd className="comma-fp-spec-val">{item.body.spec.schedule}</dd>
-                  </div>
-                </dl>
-              </div>
-              <div className="comma-fp-card-body-section">
-                <span className="comma-fp-card-field-label">
-                  {messages.home_review_spec_prompt()}
+                    {item.body.spec.scope ? (
+                      <div className="comma-fp-diff-row">
+                        <dt className="comma-fp-diff-label">
+                          {messages.home_review_spec_scope()}
+                        </dt>
+                        <dd className="comma-fp-spec-val">{item.body.spec.scope}</dd>
+                      </div>
+                    ) : null}
+                    <div className="comma-fp-diff-row">
+                      <dt className="comma-fp-diff-label">
+                        {messages.home_review_spec_schedule()}
+                      </dt>
+                      <dd className="comma-fp-spec-val">{item.body.spec.schedule}</dd>
+                    </div>
+                  </dl>
+                </section>
+                <section className="comma-fp-card-block comma-fp-card-field">
+                  <span className="comma-fp-card-block-label">
+                    {messages.home_review_spec_prompt()}
+                  </span>
+                  <p className="comma-fp-card-prompt">{item.body.spec.prompt}</p>
+                </section>
+              </>
+            ) : itemTask ? (
+              // A Task's card is its result: the summary it came with, else what
+              // its Worker wrote, read for the card. Details sit in the footer.
+              <section className="comma-fp-card-block">
+                <span className="comma-fp-card-block-label">
+                  {messages.home_deck_context()}
                 </span>
-                <p className="comma-fp-card-prose">{item.body.spec.prompt}</p>
-              </div>
-            </>
-          ) : itemTask ? (
-            // A Task's card is its result: the summary it came with, else what
-            // its Worker wrote, read for the card. Details sit in the header.
-            item.body.summary ? (
-              <HomeReviewResult
-                testId={`fp-task-result-${itemTask.id}`}
-                text={item.body.summary}
-              />
-            ) : (
-              renderTaskPreview?.({
-                active: !deckCollapsed,
-                eager: (taskCardOrdinals.get(item.id) ?? 0) < EAGER_TASK_PREVIEWS,
-                item,
-                openDetail: () => handleOpenItemTask(item),
-                task: itemTask,
-              })
-            )
-          ) : (
-            <>
-              {taskProse ? (
-                <div className="comma-fp-card-body-section">
-                  <OriginMeta
-                    author={item.origin?.author}
-                    authorAvatarRef={item.origin?.authorAvatarRef}
-                    relationship={originRelationLabel}
-                    relationshipTone={originRelationTone}
-                    testId={`fp-origin-${item.id}`}
-                    time={originTimeLabel}
+                {item.body.summary ? (
+                  <HomeReviewResult
+                    testId={`fp-task-result-${itemTask.id}`}
+                    text={item.body.summary}
                   />
-                  <blockquote
-                    className="comma-fp-quote"
-                    data-threaded={item.origin?.author ? "true" : undefined}
-                  >
-                    <HomeReviewProse
-                      clamped={isLongTaskProse && !isTaskProseExpanded}
-                      text={taskProse}
-                    />
-                  </blockquote>
-                  {isLongTaskProse ? (
-                    <button
-                      className="comma-fp-expand-prose-btn"
-                      onClick={() =>
-                        setExpandedTextIds((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(item.id)) next.delete(item.id);
-                          else next.add(item.id);
-                          return next;
-                        })
-                      }
-                      type="button"
-                    >
-                      {isTaskProseExpanded
-                        ? isZh
-                          ? "收起"
-                          : "Show less"
-                        : isZh
-                          ? "展开全文"
-                          : "Show more"}
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-            </>
-          )}
-        </div>
-
-        {/* Quiet Editorial Action Footer: [ Primary ] [ 💬 ] [ 🔔 ] [ ✓ ] */}
-        <footer className="comma-fp-card-footer">
-          <div className="comma-fp-card-primary-group">
-            {item.primaryAction.kind === "start_task" ||
-            item.primaryAction.kind === "send_reply" ||
-            item.primaryAction.kind === "apply_changes" ? (
-              // Show the exact message sent into Router Chat so the button is never a black box.
-              <Tooltip
-                content={messages.home_review_send_to_comma()}
-                supportingText={previewLine(executePromptPreview, 160)}
-                placement="top"
-              >
-                {primaryButton}
-              </Tooltip>
-            ) : (
-              primaryButton
-            )}
-            {/* Reworded text goes back to the card's own with one quiet press. */}
-            {isDraftEdited ? (
-              <button
-                className="comma-fp-card-reset-btn"
-                data-testid={`fp-reset-${item.id}`}
-                onClick={() =>
-                  setEditedDrafts((current) => {
-                    const next = { ...current };
-                    delete next[itemDraftKey];
-                    return next;
+                ) : (
+                  renderTaskPreview?.({
+                    active: deckOpen,
+                    // Only the card on top is shown, so it reads at once: one
+                    // read per card the reader turns to, kept by the core
+                    // (task-conversations.ts), however long the deck is.
+                    eager: true,
+                    item,
+                    openDetail: () => handleOpenItemTask(item),
+                    task: itemTask,
                   })
-                }
-                type="button"
-              >
-                {messages.home_review_edit_reset()}
-              </button>
-            ) : null}
+                )}
+              </section>
+            ) : (
+              <>
+                {sourceQuote ? (
+                  <section className="comma-fp-card-block">
+                    <span className="comma-fp-card-block-label">
+                      {messages.home_deck_context()}
+                    </span>
+                    <OriginMeta
+                      author={item.origin?.author}
+                      authorAvatarRef={item.origin?.authorAvatarRef}
+                      relationship={originRelationLabel}
+                      relationshipTone={originRelationTone}
+                      testId={`fp-origin-${item.id}`}
+                      time={originTimeLabel}
+                    />
+                    {sourceQuote}
+                  </section>
+                ) : null}
+                {showsPromptPreview ? (
+                  <section className="comma-fp-card-block comma-fp-card-field">
+                    <span className="comma-fp-card-block-label">
+                      {messages.home_deck_prompt()}
+                    </span>
+                    <p
+                      className="comma-fp-card-prompt"
+                      data-testid={`fp-prompt-${item.id}`}
+                    >
+                      {executePromptPreview}
+                    </p>
+                  </section>
+                ) : null}
+              </>
+            )}
           </div>
+        </ScrollArea>
 
-          {/* The card's other actions: three icon buttons on a wide card, one
-              "More" menu naming them on a narrow one (home-desk.css). */}
+        {/* The decision: the quieter ways out on the left, each named; the
+            one that carries the card out on the right. */}
+        <footer className="comma-fp-card-footer">
           <div
             className="comma-fp-card-secondary-actions"
             data-foldable={isTaskCard ? undefined : "true"}
           >
-            {/* Staged into the chat's composer to edit, never sent from here.
-                A Task has no prompt to stage: it is talked to in its own
-                conversation (Details). */}
+            {/* A Task is done by its main action; dismissing it would only
+                hide it until the next read. */}
             {isTaskCard ? null : (
-              <Tooltip content={messages.home_review_edit_in_chat()} placement="top">
+              <Tooltip content={markDoneLabel} placement="top">
                 <AriaButton
-                  aria-label={messages.home_review_edit_in_chat()}
-                  className="comma-fp-quiet-icon-btn"
-                  data-active={isStaged ? "true" : undefined}
-                  data-testid={`fp-discuss-${item.id}`}
-                  onPress={() => handleDiscussInRouter(item)}
+                  className="comma-fp-deck-action"
+                  data-testid={`fp-dismiss-${item.id}`}
+                  onPress={() => handleDismiss(item)}
                 >
-                  <ChatBubbleIcon aria-hidden className="size-4" />
+                  <CheckLargeIcon aria-hidden />
+                  <span>{messages.home_deck_action_done()}</span>
                 </AriaButton>
               </Tooltip>
             )}
@@ -2043,14 +1869,14 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
             <MenuTrigger>
               <Tooltip content={messages.home_review_snooze()} placement="top">
                 <AriaButton
-                  aria-label={messages.home_review_snooze()}
-                  className="comma-fp-quiet-icon-btn"
+                  className="comma-fp-deck-action"
                   data-testid={`fp-snooze-${item.id}`}
                 >
-                  <BellIcon aria-hidden className="size-4" />
+                  <BellIcon aria-hidden />
+                  <span>{messages.home_deck_action_later()}</span>
                 </AriaButton>
               </Tooltip>
-              <MenuPopover placement="bottom start">
+              <MenuPopover placement="top start">
                 <Menu
                   aria-label={messages.home_review_snooze()}
                   onAction={(key) => {
@@ -2078,20 +1904,32 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               </MenuPopover>
             </MenuTrigger>
 
-            {/* A Task is done by its main action; dismissing it would only
-                hide it until the next read. */}
+            {/* Staged into the chat's composer to edit, never sent from here.
+                A Task has no prompt to stage: it is talked to in its own
+                conversation (Details). */}
             {isTaskCard ? null : (
-              <Tooltip content={markDoneLabel} placement="top">
-                <AriaButton
-                  aria-label={markDoneLabel}
-                  className="comma-fp-quiet-icon-btn"
-                  data-testid={`fp-dismiss-${item.id}`}
-                  onPress={() => handleDismiss(item)}
-                >
-                  <CheckLargeIcon aria-hidden className="size-4" />
-                </AriaButton>
-              </Tooltip>
+              <AriaButton
+                className="comma-fp-deck-action"
+                data-active={isStaged ? "true" : undefined}
+                data-testid={`fp-discuss-${item.id}`}
+                onPress={() => handleDiscussInRouter(item)}
+              >
+                <ChatBubbleIcon aria-hidden />
+                <span>{messages.home_review_edit_in_chat()}</span>
+              </AriaButton>
             )}
+
+            {itemTask ? (
+              <button
+                className="comma-fp-deck-action"
+                data-testid={`fp-details-${item.id}`}
+                onClick={(event) => handleOpenItemTask(item, event)}
+                type="button"
+              >
+                <ArrowUpRightIcon aria-hidden />
+                <span>{messages.home_review_task_details()}</span>
+              </button>
+            ) : null}
           </div>
 
           {isTaskCard ? null : (
@@ -2099,14 +1937,14 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               <Tooltip content={messages.home_review_more_actions()} placement="top">
                 <AriaButton
                   aria-label={messages.home_review_more_actions()}
-                  className="comma-fp-quiet-icon-btn comma-fp-card-more"
+                  className="comma-fp-deck-action comma-fp-card-more"
                   data-active={isStaged ? "true" : undefined}
                   data-testid={`fp-more-${item.id}`}
                 >
-                  <MoreHorizontalIcon aria-hidden className="size-4" />
+                  <MoreHorizontalIcon aria-hidden />
                 </AriaButton>
               </Tooltip>
-              <MenuPopover placement="bottom end">
+              <MenuPopover placement="top start">
                 <Menu
                   aria-label={messages.home_review_more_actions()}
                   onAction={(key) => {
@@ -2164,12 +2002,46 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               </MenuPopover>
             </MenuTrigger>
           )}
+
+          <div className="comma-fp-card-primary-group">
+            {/* Reworded text goes back to the card's own with one quiet press. */}
+            {isDraftEdited ? (
+              <button
+                className="comma-fp-card-reset-btn"
+                data-testid={`fp-reset-${item.id}`}
+                onClick={() =>
+                  setEditedDrafts((current) => {
+                    const next = { ...current };
+                    delete next[itemDraftKey];
+                    return next;
+                  })
+                }
+                type="button"
+              >
+                {messages.home_review_edit_reset()}
+              </button>
+            ) : null}
+            {item.primaryAction.kind === "start_task" ||
+            item.primaryAction.kind === "send_reply" ||
+            item.primaryAction.kind === "apply_changes" ? (
+              // Show the exact message sent into Router Chat so the button is never a black box.
+              <Tooltip
+                content={messages.home_review_send_to_comma()}
+                supportingText={previewLine(executePromptPreview, 160)}
+                placement="top"
+              >
+                {primaryButton}
+              </Tooltip>
+            ) : (
+              primaryButton
+            )}
+          </div>
         </footer>
       </article>
     );
   };
 
-  const deckLabel = isZh ? "待拍板" : "Decisions";
+  const deckLabel = messages.home_deck_title();
   const greetingDateLabel = useMemo(() => {
     try {
       return new Intl.DateTimeFormat(locale, {
@@ -2189,87 +2061,84 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       ? messages.home_greeting_pending({ count: deckItems.length })
       : !briefing || justCleared || briefing.envelope?.snapshot
         ? messages.recommendations_status_cleared()
-        : undefined;
+        : messages.home_deck_title();
 
-  const decisionDeckView = (
-    <div className="comma-fp-deck-hemisphere" data-testid="fp-deck-hemisphere">
-      <div className="comma-fp-deck-view">
-        <header className="comma-fp-deck-header">
-          <div className="comma-fp-deck-header-left">
-            <h2 className="comma-fp-deck-title">{isZh ? "待拍板" : "To decide"}</h2>
-            {/* Cleared, the feed itself says so: the header stays bare. */}
-            {deckItems.length > 0 ? (
-              <span className="comma-fp-deck-count" data-testid="fp-deck-counter">
-                {deckItems.length}
-              </span>
-            ) : null}
-          </div>
+  const deckTitle = messages.home_deck_title();
+  const stackDepth = Math.min(Math.max(deckItems.length - 1, 0), 2);
+  const canGoPrev = activeIndex > 0;
+  const canGoNext = activeIndex >= 0 && activeIndex < deckItems.length - 1;
 
-          {snoozedEntries.length > 0 ? (
-            <button
-              aria-expanded={snoozedOpen}
-              className="comma-fp-later-link"
-              data-active={snoozedOpen ? "true" : undefined}
-              data-testid="fp-later-toggle"
-              onClick={() => {
-                if (snoozedOpen) {
-                  captureCardTops();
-                  setSnoozedOpen(false);
-                  return;
-                }
-                // The tray opens at the top of the feed: go there, where
-                // it fades in, instead of opening out of sight.
-                const viewport = deckScrollRef.current;
-                if (viewport) viewport.scrollTop = 0;
-                captureCardTops();
-                setSnoozedOpen(true);
-              }}
-              type="button"
-            >
-              <ClockIcon aria-hidden className="size-3.5" />
-              <span>
-                {messages.home_review_snoozed_count({
-                  count: snoozedEntries.length,
-                })}
-              </span>
-            </button>
-          ) : null}
-          {onRefreshBriefing ? (
-            <Tooltip
-              content={messages.home_review_refresh_briefing()}
-              placement="bottom"
-            >
-              <AriaButton
-                aria-label={messages.home_review_refresh_briefing()}
-                className="comma-fp-refresh-btn"
-                data-refreshing={
-                  isRefreshingBriefing || flushingRefresh ? "true" : undefined
-                }
-                data-testid="fp-refresh-briefing"
-                isDisabled={
-                  isRefreshingBriefing || flushingRefresh || refreshBriefingDisabled
-                }
-                onPress={() => void handleRefreshBriefing()}
-              >
-                {isRefreshingBriefing || flushingRefresh ? (
-                  <LoadingCircleIcon aria-hidden className="motion-safe:animate-spin" />
-                ) : (
-                  <ReloadIcon aria-hidden />
-                )}
-              </AriaButton>
-            </Tooltip>
-          ) : null}
-        </header>
-
-        <ScrollArea
-          className="comma-fp-deck-scroll"
-          contentClassName="comma-fp-deck-scroll-content"
-          edgeEffect="mask"
-          edgeMask={{ startSize: 12 }}
-          orientation="vertical"
-          ref={deckScrollRef}
-          scrollbarVisibility="scroll"
+  // The later list is a card of its own on the stage, in the deck's material.
+  const snoozedTray = (
+    <div className="comma-fp-snoozed-tray" data-testid="fp-snoozed-tray">
+      <div className="comma-fp-snoozed-tray-head">
+        <AriaButton
+          aria-label={messages.shell_back()}
+          className="comma-fp-refresh-btn"
+          onPress={() => setSnoozedOpen(false)}
         >
+          <ChevronLeftSmallIcon aria-hidden />
+        </AriaButton>
+        <span className="comma-fp-snoozed-tray-title">
+          {isZh ? "稍后处理清单" : "Snoozed for later"}
+        </span>
+        {deckCloseButton}
+      </div>
+      <ScrollArea
+        className="comma-fp-snoozed-scroll"
+        edgeEffect="mask"
+        orientation="vertical"
+        scrollbarVisibility="scroll"
+      >
+        <ul className="comma-review-snoozed-list">
+          {snoozedEntries.map((entry) => (
+            <li className="comma-review-snoozed-row" key={`${entry.kind}:${entry.key}`}>
+              <div className="comma-review-snoozed-copy">
+                <span className="comma-review-snoozed-title">{entry.title}</span>
+                <span className="comma-review-snoozed-time">{entry.label}</span>
+              </div>
+              <button
+                className="comma-review-restore-button"
+                onClick={() => {
+                  unsnoozeReviewItem(workspaceId, entry.kind, entry.key);
+                  // The restored card comes back on top, where it is seen.
+                  const restored = items.find(
+                    (item) => item.kind === entry.kind && item.snoozeKey === entry.key
+                  );
+                  if (restored) {
+                    pendingEnterRef.current = "return";
+                    setActiveId(restored.id);
+                  }
+                  setSnoozedOpen(false);
+                }}
+                type="button"
+              >
+                {messages.home_review_restore()}
+              </button>
+            </li>
+          ))}
+        </ul>
+      </ScrollArea>
+    </div>
+  );
+
+  // No frame around the deck: the card (with the sheets fanned out above
+  // it) floats on the scrim by itself, and the window's few controls ride a
+  // light bar under it.
+  const decisionDeckView = (
+    // oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- Left/Right switch cards anywhere in the deck window; each card and control keeps its own keyboard role.
+    <div
+      className="comma-fp-deck-hemisphere"
+      data-testid="fp-deck-hemisphere"
+      onKeyDown={handleDeckKeyDown}
+      ref={deckViewRef}
+      tabIndex={-1}
+    >
+      <div className="comma-fp-deck-view">
+        {/* What was just settled, with its Undo when there is one: a floating
+            toast anchored above the card so it stays out of the bottom bar's
+            way and never shifts the card when it comes or goes. */}
+        <div className="comma-fp-deck-note-slot">
           {lastCompleted ? (
             <div
               className="comma-fp-settled-banner"
@@ -2290,81 +2159,156 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               )}
             </div>
           ) : null}
-
+        </div>
+        <div className="comma-fp-deck-stage">
           {snoozedOpen && snoozedEntries.length > 0 ? (
-            <div className="comma-fp-snoozed-tray" data-testid="fp-snoozed-tray">
-              <div className="comma-fp-snoozed-tray-head">
-                <span>{isZh ? "稍后处理清单" : "Snoozed for later"}</span>
-                <button
-                  aria-label={isZh ? "关闭" : "Close"}
-                  className="comma-review-icon-btn"
-                  onClick={() => {
-                    captureCardTops();
-                    setSnoozedOpen(false);
-                  }}
-                  type="button"
-                >
-                  <XIcon aria-hidden className="size-3.5" />
-                </button>
-              </div>
-              <ul className="comma-review-snoozed-list">
-                {snoozedEntries.map((entry) => (
-                  <li
-                    className="comma-review-snoozed-row"
-                    key={`${entry.kind}:${entry.key}`}
-                  >
-                    <div className="comma-review-snoozed-copy">
-                      <span className="comma-review-snoozed-title">{entry.title}</span>
-                      <span className="comma-review-snoozed-time">{entry.label}</span>
-                    </div>
-                    <button
-                      className="comma-review-restore-button"
-                      onClick={() => {
-                        unsnoozeReviewItem(workspaceId, entry.kind, entry.key);
-                        captureCardTops();
-                        setSnoozedOpen(false);
-                      }}
-                      type="button"
-                    >
-                      {messages.home_review_restore()}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-
-          {deckItems.length > 0 ? (
-            <div className="comma-fp-feed" data-testid="fp-card-feed" ref={setFeedNode}>
+            snoozedTray
+          ) : activeItem ? (
+            // One card on top; the sheets under it say how many more wait.
+            // oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- dragging the card is a pointer shortcut for the Previous/Next buttons and arrow keys.
+            <div
+              className="comma-fp-feed comma-fp-stack"
+              data-depth={stackDepth}
+              data-testid="fp-card-feed"
+              onClickCapture={deckSwipe.onClickCapture}
+              onPointerDown={deckSwipe.onPointerDown}
+              ref={feedRef}
+            >
+              <div aria-hidden className="comma-fp-stack-layer" data-layer="2" />
+              <div aria-hidden className="comma-fp-stack-layer" data-layer="1" />
+              {renderFeedCard(activeItem)}
               <div aria-hidden className="comma-fp-feed-ghosts" />
-              {deckItems.map(renderFeedCard)}
-            </div>
-          ) : briefing && !justCleared && !briefing.envelope?.snapshot ? (
-            // No briefing made yet: the feed's place says what it
-            // waits for (an app to read, a run), centred as the
-            // cleared note is.
-            <div className="comma-fp-deck-empty" data-testid="fp-briefing-empty">
-              <RecommendationsNoBriefing
-                discovering={briefing.discovering}
-                envelope={briefing.envelope}
-                isRefreshing={isRefreshingBriefing}
-                onConnectApps={onConnectApps}
-              />
             </div>
           ) : (
-            // Cleared: the feed's own place says so, centred in
-            // the rail.
-            // Cleared by the reader's own hand, it celebrates as the
-            // briefing does (RoutinesCleared): once, then it rests.
-            <div className="comma-fp-deck-empty" data-testid="fp-cleared-state">
-              <RoutinesCleared
-                celebrate={justCleared}
-                detail={messages.home_deck_cleared_detail()}
-                title={messages.home_deck_cleared_title()}
-              />
+            <div className="comma-fp-deck-empty-card">
+              <div className="comma-fp-empty-close">{deckCloseButton}</div>
+              {briefing && !justCleared && !briefing.envelope?.snapshot ? (
+                // No briefing made yet: the card says what it waits for (an
+                // app to read, a run).
+                <div className="comma-fp-deck-empty" data-testid="fp-briefing-empty">
+                  <RecommendationsNoBriefing
+                    discovering={briefing.discovering}
+                    envelope={briefing.envelope}
+                    isRefreshing={isRefreshingBriefing}
+                    onConnectApps={onConnectApps}
+                  />
+                </div>
+              ) : (
+                // Pure typographic cleared state matching Comma's calm empty grammar.
+                <div className="comma-fp-deck-empty" data-testid="fp-cleared-state">
+                  <div
+                    className="comma-fp-cleared-copy"
+                    data-celebrating={justCleared ? "true" : undefined}
+                    data-testid="routines-cleared"
+                  >
+                    <p className="comma-fp-cleared-title">
+                      {messages.home_deck_cleared_title()}
+                    </p>
+                    <p className="comma-fp-cleared-detail">
+                      {messages.home_deck_cleared_detail()}
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
           )}
-        </ScrollArea>
+        </div>
+
+        {/* The window's own controls, on the scrim right under the card. */}
+        <div className="comma-fp-deck-foot">
+          <div className="comma-fp-deck-bar">
+            <h2 className="comma-fp-deck-title">{deckTitle}</h2>
+            {/* Cleared, the card itself says so: the bar stays bare. */}
+            {deckItems.length > 0 ? (
+              // At an end the arrow stays focusable (aria-disabled, not
+              // disabled), so its focus never drops out of the window.
+              <div className="comma-fp-deck-pager">
+                <button
+                  aria-disabled={canGoPrev ? undefined : true}
+                  aria-label={messages.home_deck_previous()}
+                  className="comma-fp-refresh-btn comma-fp-deck-nav-btn"
+                  data-testid="fp-deck-prev"
+                  onClick={() => turnFromArrow(-1)}
+                  type="button"
+                >
+                  <ChevronLeftSmallIcon aria-hidden />
+                </button>
+                <output
+                  aria-label={messages.home_deck_position({
+                    current: activeIndex + 1,
+                    total: deckItems.length,
+                  })}
+                  aria-live="polite"
+                  className="comma-fp-deck-count"
+                  data-testid="fp-deck-counter"
+                >
+                  {activeIndex + 1}
+                  <span aria-hidden className="comma-fp-deck-count-total">
+                    {` / ${deckItems.length}`}
+                  </span>
+                </output>
+                <button
+                  aria-disabled={canGoNext ? undefined : true}
+                  aria-label={messages.home_deck_next()}
+                  className="comma-fp-refresh-btn comma-fp-deck-nav-btn"
+                  data-testid="fp-deck-next"
+                  onClick={() => turnFromArrow(1)}
+                  type="button"
+                >
+                  <ChevronRightSmallIcon aria-hidden />
+                </button>
+              </div>
+            ) : null}
+            {snoozedEntries.length > 0 || onRefreshBriefing ? (
+              <span aria-hidden className="comma-fp-deck-bar-rule" />
+            ) : null}
+            {snoozedEntries.length > 0 ? (
+              <button
+                aria-expanded={snoozedOpen}
+                className="comma-fp-later-link"
+                data-active={snoozedOpen ? "true" : undefined}
+                data-testid="fp-later-toggle"
+                onClick={() => setSnoozedOpen((open) => !open)}
+                type="button"
+              >
+                <ClockIcon aria-hidden className="size-3.5" />
+                <span>
+                  {messages.home_review_snoozed_count({
+                    count: snoozedEntries.length,
+                  })}
+                </span>
+              </button>
+            ) : null}
+            {onRefreshBriefing ? (
+              <Tooltip
+                content={messages.home_review_refresh_briefing()}
+                placement="top"
+              >
+                <AriaButton
+                  aria-label={messages.home_review_refresh_briefing()}
+                  className="comma-fp-refresh-btn"
+                  data-refreshing={
+                    isRefreshingBriefing || flushingRefresh ? "true" : undefined
+                  }
+                  data-testid="fp-refresh-briefing"
+                  isDisabled={
+                    isRefreshingBriefing || flushingRefresh || refreshBriefingDisabled
+                  }
+                  onPress={() => void handleRefreshBriefing()}
+                >
+                  {isRefreshingBriefing || flushingRefresh ? (
+                    <LoadingCircleIcon
+                      aria-hidden
+                      className="motion-safe:animate-spin"
+                    />
+                  ) : (
+                    <ReloadIcon aria-hidden />
+                  )}
+                </AriaButton>
+              </Tooltip>
+            ) : null}
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -2377,70 +2321,57 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       onAction={handleLinkMenuAction}
       onOpenChange={handleLinkMenuOpenChange}
       pointerOffsets={linkMenuPointerOffsets}
-      triggerRef={deskRef}
+      triggerRef={linkMenuAnchorRef}
     />
   );
 
-  if (!renderRouterChat) {
-    return (
-      <div
-        className="comma-fp-desk"
-        ref={setDeskNode}
-        data-deck-collapsed="false"
-        data-deck-mode={deckMode}
-        data-layout="greeting-desk"
-        data-onboarding-hold={onboardingOpen ? "true" : undefined}
-        data-testid="home-first-principles"
+  const greetLabel = messages.home_greet_panel();
+  const greetingColumn = (
+    <div className="comma-fp-greeting-col" data-testid="fp-greeting-column">
+      {greetingDateLabel ? (
+        <p className="comma-fp-greeting-date" data-testid="fp-greeting-date">
+          {greetingDateLabel}
+        </p>
+      ) : null}
+      <h1 className="comma-fp-greeting-title" data-testid="fp-greeting-title">
+        {greetingTitle}
+      </h1>
+      <button
+        aria-expanded={deckOpen}
+        aria-haspopup="dialog"
+        className="comma-fp-greeting-subtitle comma-fp-greeting-subtitle-button"
+        data-testid="fp-greeting-subtitle"
+        onClick={openDeck}
+        type="button"
       >
-        <div className="comma-fp-greeting-shell" data-testid="home-desk-layout">
-          <aside
-            aria-label={messages.home_greet_panel()}
-            className="comma-fp-greeting-col"
-            data-testid="fp-greeting-column"
-          >
-            {greetingDateLabel ? (
-              <p className="comma-fp-greeting-date" data-testid="fp-greeting-date">
-                {greetingDateLabel}
-              </p>
-            ) : null}
-            <h1 className="comma-fp-greeting-title" data-testid="fp-greeting-title">
-              {greetingTitle}
-            </h1>
-            {greetingSubtitle ? (
-              <p
-                className="comma-fp-greeting-subtitle"
-                data-testid="fp-greeting-subtitle"
-              >
-                {greetingSubtitle}
-              </p>
-            ) : null}
-            <HomeDailyReminders
-              calendarConnected={calendarConnected}
-              discovering={briefing?.discovering}
-              envelope={briefing?.envelope}
-              items={deckItems}
-              onConnectApps={onConnectApps}
-              onFocusItem={focusItem}
-              onLinkContextMenu={handleDailyLinkContextMenu}
-              onOpenTask={onOpenTaskPage}
-              onOpenUrl={onOpenUrl}
-              tasks={tasks}
-              upcomingMeetings={upcomingMeetings}
-              upcomingMeetingsError={upcomingMeetingsError}
-              upcomingMeetingsLoading={upcomingMeetingsLoading}
-            />
-          </aside>
+        {greetingSubtitle}
+      </button>
+      <HomeDailyReminders
+        calendarConnected={calendarConnected}
+        collaborations={collaborations}
+        currentUserId={currentUserId}
+        discovering={briefing?.discovering}
+        envelope={briefing?.envelope}
+        items={deckItems}
+        onConnectApps={onConnectApps}
+        onFocusItem={focusItem}
+        onLeaveCollaboration={onLeaveCollaboration}
+        onLinkContextMenu={handleDailyLinkContextMenu}
+        onOpenCollaboration={onOpenCollaboration}
+        onOpenTask={onOpenTaskPage}
+        onOpenUrl={onOpenUrl}
+        people={people}
+        peopleEnabled={peopleEnabled}
+        tasks={tasks}
+        upcomingMeetings={upcomingMeetings}
+        upcomingMeetingsError={upcomingMeetingsError}
+        upcomingMeetingsLoading={upcomingMeetingsLoading}
+        workspaceId={workspaceId}
+      />
+    </div>
+  );
 
-          <section aria-label={deckLabel} className="comma-fp-greeting-deck">
-            {decisionDeckView}
-          </section>
-        </div>
-        {linkContextMenu}
-      </div>
-    );
-  }
-
-  const routerChat = (
+  const routerChat = renderRouterChat ? (
     <HomeRailFoldProvider state={routerChatRailState}>
       {renderRouterChat({
         activeItemId: activeItem?.id,
@@ -2448,11 +2379,11 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         focusItem,
         isEmptyWorkspace: !hasDeckContent,
         onClearStagedContext: () => setStagedContext(undefined),
-        onToggleDeck: toggleHomeDeskCollapsed,
+        onToggleDeck: toggleDeck,
         stagedContext,
       })}
     </HomeRailFoldProvider>
-  );
+  ) : null;
 
   return (
     <HomeRailFoldProvider state={deskRailState}>
@@ -2465,27 +2396,73 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         data-testid="home-first-principles"
       >
         <HomeLayout testId="home-desk-layout">
-          {/* Always-On Proactive Router Chat, centred once the deck folds */}
+          {/* Leading rail: Greeting & Daily Reminders */}
+          <HomeRail id={GREET_PANEL_ID} label={greetLabel} name={GREET_RAIL}>
+            {greetingColumn}
+          </HomeRail>
+          <HomeRailCollapseHandle
+            controls={GREET_PANEL_ID}
+            label={greetLabel}
+            name={GREET_RAIL}
+          />
+          {/* Main column: Always-On Proactive Router Chat */}
           <section
             aria-label={isZh ? "Comma 对话与主动提醒" : "Comma Router Chat"}
             className="comma-home-chat comma-fp-chat-hemisphere"
           >
+            {/* With the greeting folded away (a narrow window, or the
+                reader's fold) its button goes with it: the window's own
+                button stands in for it over Router Chat. */}
+            {autoFolds.greet || userGreetCollapsed ? (
+              <button
+                aria-expanded={deckOpen}
+                aria-haspopup="dialog"
+                className="comma-fp-deck-pill"
+                data-testid="fp-deck-pill"
+                onClick={openDeck}
+                type="button"
+              >
+                <span>{deckLabel}</span>
+                {deckItems.length > 0 ? (
+                  <span className="comma-fp-deck-pill-count">{deckItems.length}</span>
+                ) : null}
+              </button>
+            ) : null}
             <div className="comma-fp-chat-body" data-testid="fp-router-hemisphere">
               {routerChat}
             </div>
           </section>
-          <HomeRailCollapseHandle
-            controls={DECK_PANEL_ID}
-            label={deckLabel}
-            name={DECK_RAIL}
-          />
-          {/* Trailing rail: Scrollable Editorial Card Feed */}
-          <HomeRail id={DECK_PANEL_ID} label={deckLabel} name={DECK_RAIL}>
-            {decisionDeckView}
-          </HomeRail>
         </HomeLayout>
-        {linkContextMenu}
+        <ModalOverlay
+          className="comma-fp-deck-sheet-overlay comma-dialog-scrim comma-native-surface-overlay"
+          isDismissable
+          isOpen={deckOpen}
+          onOpenChange={(open) => {
+            if (!open) setDeckOpen(false);
+          }}
+        >
+          <Modal className="comma-fp-deck-sheet-modal comma-native-surface-modal">
+            <NativeSurfaceSuppressor />
+            <RacDialog
+              aria-label={deckLabel}
+              className="comma-fp-deck-sheet"
+              data-testid="fp-deck-sheet"
+            >
+              {decisionDeckView}
+              {linkContextMenu}
+            </RacDialog>
+          </Modal>
+        </ModalOverlay>
+        {deckOpen ? null : linkContextMenu}
       </div>
+      <HomeRailFolds
+        active={surfaceActive}
+        greetCollapsed={userGreetCollapsed}
+        greetWidth={greetWidth}
+        onStateChange={setAutoFolds}
+        routeRef={deskRef}
+        tasksCollapsed
+      />
     </HomeRailFoldProvider>
   );
 });

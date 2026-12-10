@@ -794,7 +794,7 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
     assert get_in(api_args, ["params", "text"]) == marker
     assert get_in(api_args, ["params", "manual_code"]) == help_code
     _session = Live.await_session_settled!(agent_id, session_id)
-    refute_receive {:integration_im_call, ^agent_id, "feishu", _, _}, 100
+    refute_received {:integration_im_call, ^agent_id, "feishu", _, _}
   end
 
   test "MCP summary disclosure drives help before the exact dynamic operation", %{llm: llm} do
@@ -837,7 +837,7 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
 
     assert_receive {:integration_mcp_call, ^agent_id, ^expected_params}, 180_000
     _session = Live.await_session_settled!(agent_id, session_id)
-    refute_receive {:integration_mcp_call, ^agent_id, _}, 100
+    refute_received {:integration_mcp_call, ^agent_id, _}
   end
 
   test "Slack named DM paginates list_users and sends once to the returned id", %{llm: llm} do
@@ -886,7 +886,7 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
     assert get_in(dm_args, ["params", "user_id"]) == "U_ADA_LIVE"
     assert get_in(dm_args, ["params", "text"]) == marker
     _session = Live.await_session_settled!(agent_id, session_id)
-    refute_receive {:integration_im_call, ^agent_id, "slack", "slack.send_dm", _}, 100
+    refute_received {:integration_im_call, ^agent_id, "slack", "slack.send_dm", _}
   end
 
   test "Slack channel message resolves a named user into a native mention", %{llm: llm} do
@@ -938,8 +938,8 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
     refute posted_text =~ "@Ada"
 
     _session = Live.await_session_settled!(agent_id, session_id)
-    refute_receive {:integration_im_call, ^agent_id, "slack", "slack.send_dm", _}, 100
-    refute_receive {:integration_im_call, ^agent_id, "slack", "slack.post_message", _}, 100
+    refute_received {:integration_im_call, ^agent_id, "slack", "slack.send_dm", _}
+    refute_received {:integration_im_call, ^agent_id, "slack", "slack.post_message", _}
   end
 
   test "Slack named channel follows a sparse page cursor before posting", %{llm: llm} do
@@ -992,8 +992,8 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
     assert get_in(post_args, ["params", "channel"]) == "C_HIPPO_LIVE"
     assert get_in(post_args, ["params", "text"]) == marker
     _session = Live.await_session_settled!(agent_id, session_id)
-    refute_receive {:integration_im_call, ^agent_id, "slack", "slack.list_channels", _}, 100
-    refute_receive {:integration_im_call, ^agent_id, "slack", "slack.post_message", _}, 100
+    refute_received {:integration_im_call, ^agent_id, "slack", "slack.list_channels", _}
+    refute_received {:integration_im_call, ^agent_id, "slack", "slack.post_message", _}
   end
 
   test "Slack thread reply reads every earlier page before acting on its ambiguous trigger", %{
@@ -1066,7 +1066,7 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
     assert get_in(post_args, ["params", "text"]) == marker
 
     _session = Live.await_session_settled!(agent_id, session_id)
-    refute_receive {:integration_im_call, ^agent_id, "slack", "slack.post_message", _}, 100
+    refute_received {:integration_im_call, ^agent_id, "slack", "slack.post_message", _}
   end
 
   for {scenario, request} <- [
@@ -1135,7 +1135,7 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
       end
 
       _session = Live.await_session_settled!(agent_id, session_id)
-      refute_receive {:integration_im_call, ^agent_id, "slack", "slack.post_message", _}, 100
+      refute_received {:integration_im_call, ^agent_id, "slack", "slack.post_message", _}
     end
   end
 
@@ -1182,7 +1182,7 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
     assert get_in(invite, ["params", "users"]) == ["U_ADA_LIVE"]
     assert get_in(reply, ["params", "channel"]) == "C_CONTEXT_LIVE"
     _session = Live.await_session_settled!(agent_id, session_id)
-    refute_receive {:integration_im_call, ^agent_id, "slack", _, _}, 100
+    refute_received {:integration_im_call, ^agent_id, "slack", _, _}
   end
 
   @tag :slack_prompt_boundaries
@@ -1233,8 +1233,8 @@ defmodule SalixAgent.LiveLlmIntegrationsE2eTest do
              SalixIM.Conversations.list_group_conversations(group_id, limit: 20)
 
     refute Enum.any?(conversations, &(&1["kind"] == "agent_task"))
-    refute_receive {:integration_im_call, ^agent_id, "internal", _, _}, 100
-    refute_receive {:integration_im_call, ^agent_id, "slack", _, _}, 100
+    refute_received {:integration_im_call, ^agent_id, "internal", _, _}
+    refute_received {:integration_im_call, ^agent_id, "slack", _, _}
   end
 
   test "Feishu decision activation opens the trigger then records not_required in the same run",

@@ -131,7 +131,7 @@ defmodule SalixAgent.ProactiveHandoffGuard do
       when is_map(args) and is_map(ctx) do
     with %{key: key, generation: generation, conversation_id: home_id} <-
            ctx[:proactive_implicit_notify],
-         "done" <- ctx[:terminal_decision_outcome],
+         outcome when outcome in ["done", "blocked"] <- ctx[:terminal_decision_outcome],
          %{"kind" => "internal_system"} <- ctx[:terminal_reply_binding],
          ^home_id <- field(args, :conversation_id),
          "internal" <- field(args, :connect_id) do
@@ -190,7 +190,7 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   end
 
   defp refuse?(call, session, role, phase) do
-    role in ["router", :router] and phase == :clean and done_end_turn?(call) and
+    role in ["router", :router] and phase == :clean and guarded_end_turn?(call) and
       proactive_handoff_active?(session) and unrecorded_in_activation?(session) and
       not single_handoff_terminal_reply?(call, session, role)
   end
@@ -216,9 +216,12 @@ defmodule SalixAgent.ProactiveHandoffGuard do
       (is_nil(filter) or filter == %{})
   end
 
-  defp done_end_turn?(call) do
+  defp guarded_end_turn?(call) do
     args = field(call, :args)
-    field(call, :name) == "end_turn" and is_map(args) and field(args, :outcome) == "done"
+
+    field(call, :name) == "end_turn" and is_map(args) and
+      (field(args, :outcome) == "done" or
+         (field(args, :outcome) == "blocked" and is_map(field(args, :reply))))
   end
 
   defp proactive_handoff_active?(session) do
@@ -250,12 +253,72 @@ defmodule SalixAgent.ProactiveHandoffGuard do
          messages when is_list(messages) <- InternalSession.get(session, :messages) do
       rejected_ids = rejected_tool_call_ids(messages, ack)
 
-      prior_refusals(messages, ack) < @max_refusals and
-        not Enum.any?(messages, &proactive_act_attempt?(&1, ack, rejected_ids))
+      if prior_refusals(messages, ack) >= @max_refusals do
+        false
+      else
+        {handoff_keys, has_human?} = activation_handoff_info(session)
+        actions = if has_human?, do: ["handled" | @recording_actions], else: @recording_actions
+        recorded = recorded_proactive_acts(messages, ack, rejected_ids, actions)
+
+        case handoff_keys do
+          [] -> recorded == []
+          keys -> Enum.any?(keys, fn k -> not Enum.any?(recorded, &(&1 == k)) end)
+        end
+      end
     else
       _unseen -> false
     end
   end
+
+  defp activation_handoff_info(session) do
+    case InternalSession.current_source_ids(session) do
+      ids when is_list(ids) and ids != [] ->
+        origins = InternalSession.current_turn_trusted_origins(session, ids)
+        has_human? = Enum.any?(origins, &Principal.human_authored?/1)
+
+        keys =
+          origins
+          |> Enum.filter(&proactive_handoff_origin?/1)
+          |> Enum.map(&field(&1, :proactive_handoff_key))
+          |> Enum.filter(&(is_binary(&1) and &1 != ""))
+          |> Enum.uniq()
+
+        {keys, has_human?}
+
+      _ ->
+        {[], false}
+    end
+  end
+
+  defp recorded_proactive_acts(messages, ack, rejected_ids, actions) do
+    for message <- messages,
+        id = field(message, :id),
+        is_integer(id) and id > ack and field(message, :role) == "assistant",
+        call <- List.wrap(field(message, :tool_calls)),
+        not MapSet.member?(rejected_ids, field(call, :id)),
+        {:ok, key} <- [proactive_act_key(call, actions)],
+        do: key
+  end
+
+  defp proactive_act_key(call, actions) when is_map(call) do
+    args = field(call, :args)
+    args = if is_map(args), do: args, else: %{}
+
+    params =
+      case field(call, :name) do
+        "call" -> if field(args, :tool) == "proactive.act", do: field(args, :params), else: nil
+        "proactive.act" -> args
+        _ -> nil
+      end
+
+    if is_map(params) and field(params, :action) in actions do
+      {:ok, field(params, :key) || :unkeyed}
+    else
+      :none
+    end
+  end
+
+  defp proactive_act_key(_call, _actions), do: :none
 
   defp prior_refusals(messages, ack) do
     Enum.count(messages, fn message ->
@@ -292,41 +355,6 @@ defmodule SalixAgent.ProactiveHandoffGuard do
         false
     end
   end
-
-  defp proactive_act_attempt?(message, ack, rejected_ids) do
-    id = field(message, :id)
-
-    is_integer(id) and id > ack and field(message, :role) == "assistant" and
-      message
-      |> field(:tool_calls)
-      |> List.wrap()
-      |> Enum.any?(fn call ->
-        not MapSet.member?(rejected_ids, field(call, :id)) and proactive_act_call?(call)
-      end)
-  end
-
-  defp proactive_act_call?(call) when is_map(call) do
-    args = field(call, :args)
-    args = if is_map(args), do: args, else: %{}
-
-    case field(call, :name) do
-      "call" ->
-        field(args, :tool) == "proactive.act" and recording_action?(field(args, :params))
-
-      "proactive.act" ->
-        recording_action?(args)
-
-      _ ->
-        false
-    end
-  end
-
-  defp proactive_act_call?(_call), do: false
-
-  defp recording_action?(params) when is_map(params),
-    do: field(params, :action) in @recording_actions
-
-  defp recording_action?(_params), do: false
 
   defp refusal(call) do
     call

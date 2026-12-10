@@ -336,7 +336,7 @@ defmodule SalixAgent.TriageCallProvenanceTest do
 
       assert result.error
       assert result.error_class == expected
-      refute_receive {:triage_provider_call, _, _}, 0
+      refute_received {:triage_provider_call, _, _}
     end
   end
 

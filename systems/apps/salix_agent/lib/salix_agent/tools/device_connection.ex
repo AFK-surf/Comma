@@ -155,12 +155,6 @@ defmodule SalixAgent.Tools.DeviceConnection do
           "Station setup needs the Workspace member who asked, and that member must not be a read-only member."
         )
 
-      {:error, :team_workspace_cloud_only} ->
-        failure(
-          "team_workspace_cloud_only",
-          "A Team Workspace runs only in the cloud and never connects a member's own computer. Run the work as a sandbox Task instead (runs_on {\"kind\": \"sandbox\"})."
-        )
-
       {:error, :station_install_unavailable} ->
         failure(
           "station_install_unavailable",

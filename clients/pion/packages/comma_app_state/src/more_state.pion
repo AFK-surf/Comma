@@ -803,6 +803,79 @@ pub enum MediaState {
 }
 
 ///|
+/// A part of a file read for a player that streams it (`MoreCmd::ReadMediaSpan`): its bytes and the file's whole size
+/// (no bytes past its end), or why it could not be read.
+#derive(Eq, Debug)
+pub enum SpanRead {
+  SpanHere(Bytes, Int64)
+  SpanRefused(String)
+}
+
+///|
+/// The most of a file one part a player reads asks of the core (Electron Main's file-streams.ts `CORE_PART`, 8 MiB):
+/// a video of any size plays a part at a time, never read whole.
+pub let media_part_max : Int = 8388608
+
+///|
+/// The media type a message's attachment plays in place as (runtime-files/inlineMedia.ts `inlineMediaTypeOf`, its
+/// videos): `video/mp4` or `video/webm`, else "" (a file card). Its name's extension and its declared type must agree
+/// where both are said; an undeclared type (`""`, `application/octet-stream`) goes by the name alone.
+pub fn inline_video_type(name : String, mime : String) -> String {
+  // (`inlineMediaName`: a locator-shaped name keeps its type in the path, not the query)
+  let mut cut = name.length()
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 0x3F || c == 0x23 {
+      cut = i
+      break
+    }
+  }
+  let bare = name.slice(0, cut).trim(" \t\r\n").to_string()
+  let mut dot = -1
+  for i in 0..<bare.length() {
+    if bare.code_unit_at(i) == 0x2E {
+      dot = i
+    }
+  }
+  let has_ext = dot > 0
+  let by_ext = if has_ext {
+    match lower_ascii(bare.slice(dot + 1, bare.length())) {
+      "mp4" | "m4v" => "video/mp4"
+      "webm" => "video/webm"
+      // (a picture's: never played)
+      "png" | "jpg" | "jpeg" | "gif" | "webp" => "image"
+      _ => ""
+    }
+  } else {
+    ""
+  }
+  let declared = lower_ascii(cut_at(mime, 0x3B).0.trim(" \t\r\n").to_string())
+  let undeclared = declared == "" || declared == "application/octet-stream"
+  let typed = if undeclared {
+    by_ext
+  } else {
+    match declared {
+      "video/mp4" | "video/x-m4v" => "video/mp4"
+      "video/webm" => "video/webm"
+      "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" => "image"
+      _ => ""
+    }
+  }
+  if typed == "" || typed == "image" || (!undeclared && has_ext && by_ext != typed) {
+    ""
+  } else {
+    typed
+  }
+}
+
+///|
+/// Whether a message's file plays in its message (useInlineVideos.ts): an attachment of the message's own (`file` block,
+/// an `attachmentIndex`), not a path on the sender's machine, of a type `inline_video_type` admits.
+pub fn chat_file_plays_inline(f : ChatFile) -> Bool {
+  f.kind != "image" && f.index >= 0 && !f.local && inline_video_type(f.name, f.mime) != ""
+}
+
+///|
 /// A file a message of the open thread carries: the message, its index (-1 for workspace/local files parsed from
 /// user message text), name, media type, presentation kind (`image | video | audio | file`), optional workspace/local
 /// path, byte size (0 when unknown), and whether it is a local path on the sender's machine.
@@ -816,6 +889,9 @@ pub struct ChatFile {
   pub path : String
   pub size : Int64
   pub local : Bool
+  // Kept by the station that hosts its Task, not by Comma's server (`comma_protocol::attachment_owner`): no download
+  // from here, as Electron's file card has none.
+  pub hosted : Bool
 }
 
 ///|
@@ -875,6 +951,57 @@ pub fn path_media_key(path : String) -> String {
 }
 
 ///|
+/// Whether a media key is an avatar's (useProfileAvatarUrl.ts `useAvatarUrl`): a person's (`team-avatar:…`, the
+/// bridge's `team_avatar_key`; one of People's, `person-avatar:…`, comma_app's `person_avatar_key`; a request's sender
+/// or recipient, `sender-avatar:…` and `recipient-avatar:…`, comma_app's `sender_avatar_key` and
+/// `recipient_avatar_key`) or a Team Workspace's org icon (`org-icon:…`, comma_app's `org_icon_key`).
+pub fn avatar_media_key(key : String) -> Bool {
+  key.starts_with("team-avatar:") ||
+  key.starts_with("org-icon:") ||
+  key.starts_with("person-avatar:") ||
+  key.starts_with("sender-avatar:") ||
+  key.starts_with("recipient-avatar:")
+}
+
+///|
+/// An avatar's refusal as the model keeps it: the core's `code`, with the HTTP status it was refused with in front
+/// whenever the server answered (`http_404:missing_icon`, `http_404:http_upstream`, `http_404:http_404`).
+pub fn avatar_refusal(code : String, status : Option[Int]) -> String {
+  match status {
+    Some(s) if s > 0 => "http_\{s}:" + code
+    _ => code
+  }
+}
+
+// (useProfileAvatarUrl.ts `NON_RETRYABLE_CODES`, the core's `invalid` and the bridge's `unknown` source)
+let avatar_permanent_codes : Array[String] = ["forbidden", "invalid_params", "no_core", "not_found", "org_icon_unsupported", "too_large", "unsupported", "invalid", "unknown"]
+
+///|
+/// Whether an avatar's read refused `why` may be read again as the window or the connection comes back
+/// (useProfileAvatarUrl.ts `isRetryableError`): not a refusal the next read would meet too (`avatar_permanent_codes`,
+/// a 4xx but 401, 408 and 429).
+pub fn avatar_read_retryable(why : String) -> Bool {
+  // (refused by the server, `http_<status>:<code>` (`avatar_refusal`): a 4xx but 401, 408 and 429 never read again
+  // whatever its code; the code after it is the server's own, only looked up among the permanent codes, never read as
+  // a status)
+  let at = why.index_of(":")
+  if at > 0 && why.starts_with("http_") {
+    let status = why.slice(0, at)
+    if status.starts_with("http_4") && status != "http_401" && status != "http_408" && status != "http_429" {
+      return false
+    }
+    return !avatar_permanent_codes.contains(why.slice(at + 1, why.length()))
+  }
+  if avatar_permanent_codes.contains(why) {
+    return false
+  }
+  if why.starts_with("http_4") && why.length() == 8 {
+    return why == "http_401" || why == "http_408" || why == "http_429"
+  }
+  true
+}
+
+///|
 /// Whether the send `id` failed (its key `send:<id>` says so), and why.
 pub fn AppModel::send_failed(self : AppModel, id : String) -> Option[String] {
   let st = self.change_of("send:" + id)
@@ -931,16 +1058,6 @@ pub enum ClaimState {
 }
 
 ///|
-/// A desktop helper as the host found it: its name (synch, nearby, notch-host, mac-apps, opendropkit, computer-use,
-/// blender), whether it is there, and why not.
-#derive(Eq, Debug)
-pub struct HelperRow {
-  pub name : String
-  pub found : Bool
-  pub reason : String
-}
-
-///|
 /// The ability a browser host tells the model (`MoreFeed::Abilities`): sign-in is the browser's (LoginScreen.tsx: no
 /// `requestGoogleLogin`, Google drawing its own control), so the sign-in page is LegacyLoginScreen's.
 pub let web_sign_in : String = "web_sign_in"
@@ -970,6 +1087,8 @@ pub struct TeamInvitationRow {
   pub org_name : String
   pub invited_by : String
   pub comma_email : String
+  // The inviter's email ("" none said): the account menu's review names them `name (email)` where both are known.
+  pub invited_by_email : String
 }
 
 ///|
@@ -1014,6 +1133,13 @@ pub enum MoreFeed {
   Together(Array[String])
   Search(Option[SearchFeed])
   Media(String, MediaState)
+  // A part of a file a player asked for (its media key, the offset asked from) as it was read.
+  MediaSpan(String, Int64, SpanRead)
+  // The messages the open threads' held messages begin at after messages read around one they did not hold
+  // (`historyBoundaryMessageId`), one per thread that has one.
+  HistoryBoundaries(Array[String])
+  // How many times the connection came back (the core's `connection_back`).
+  ConnectionBack(Int)
   ChatFiles(Array[ChatFile])
   ChatReplies(Array[ReplyLink])
   ChatSenders(Array[ChatSender])
@@ -1037,8 +1163,6 @@ pub enum MoreFeed {
   Channel(String)
   // Web guest mode state: (available, signed_in_as_guest, signed_out_after_handoff).
   GuestState(Bool, Bool, Bool)
-  // The desktop's helpers as probed.
-  Helpers(Array[HelperRow])
   // An IM guest claim's page as the host knows it.
   Claim(ClaimState)
   // Worker session execution history in the Chat Sidebar.
@@ -1134,7 +1258,8 @@ pub struct TaskActivityRow {
   pub request : String
   pub text : String
   pub at_ms : Int64
-  pub entries : Array[(String, Int64)]
+  // (each milestone's title, when it was reached and the message it was recorded in)
+  pub entries : Array[(String, Int64, String)]
 }
 
 ///|
@@ -1158,6 +1283,9 @@ pub struct TaskDetail {
   pub blocked : Option[(String, String)]
   pub turn_failed : Option[(String, TurnFailure)]
   pub activity : Array[TaskActivityRow]
+  // Where reading its history before its thread stands for the Activity (`ChatTaskActivity.earlier`): "reading",
+  // "unread" (a press reads on), "" none.
+  pub activity_earlier : String
   pub files : Array[TaskFileRow]
   pub files_status : String
 }
@@ -1222,6 +1350,9 @@ pub struct PluginSourceRow {
   pub candidates : Array[String]
   pub mcp_ids : Array[String]
   pub missing_scopes : Array[String]
+  // A Colab account's compute units left (None unknown) and its VMs running (`metadata.ccuBalance`, `activeVmCount`).
+  pub ccu_balance : Option[Double]
+  pub active_vm_count : Int
 }
 
 ///|
@@ -1253,6 +1384,8 @@ pub struct PluginInstallFeed {
   pub said : String
   pub url : String
   pub step : String
+  // A reconnect's credential (`operation: "reauthorize"`): the form says Reconnect, not Connect.
+  pub reconnect : Bool
 }
 
 ///|
@@ -1297,12 +1430,14 @@ pub enum TaskPreviewState {
 }
 
 ///|
-/// A real participant known from `task_participant_statuses` SSE (never guessed).
+/// A real participant known from `task_participant_statuses` SSE (never guessed): its conversation, its id, its name as
+/// it joined, its role (`router`, `worker`; "" not said) and its state (`active`, `error`, `stopped`).
 #derive(Eq, Debug)
 pub struct TaskParticipantRow {
   pub conversation : String
   pub participant_id : String
   pub name : String
+  pub actor_role : String
   pub state : String
 }
 
@@ -1513,7 +1648,17 @@ pub enum MoreCmd {
   // --- The chat (ChatMoreCmd) ---
   // The page of messages before the oldest a thread holds ("home" or a Task's id).
   LoadOlder(String)
+  // A Task's history before what its thread holds, read for its Activity alone (ConversationView.tsx
+  // `readEarlierActivity`, `chatView.readTaskActivity`).
+  ReadTaskActivity(String)
+  // The messages around one a thread does not hold (thread, message id), so it is shown in place
+  // (useReplyHistory.ts `loadReplyTarget`, `chat.messageContext`).
+  MessageContext(String, String)
   LoadMedia(String)
+  // A part of a file for a player that streams it (media key, offset, length at most `media_part_max`); the part let go
+  // of once the player took it (media key, offset).
+  ReadMediaSpan(String, Int64, Int)
+  ForgetMediaSpan(String, Int64)
   // Download a chat attachment or workspace file to Downloads: (media_key, file_name).
   DownloadChatFile(String, String)
   // (thread, query)
@@ -1527,7 +1672,9 @@ pub enum MoreCmd {
   OpenSkillFile(String)
   // (thread, words after `@`)
   Mentions(String, String)
-  ForwardTargets
+  // The Tasks together a message may be sent into read, Send to collaboration opened for the message (its id): where
+  // it is sent from is fixed now (MessageForwarding.tsx `open`), whatever is opened before it is sent.
+  ForwardTargets(String)
   // (target group, target task, the message, key)
   Forward(String, String, String, String)
   // The message sent into a new Task together started for it: the workspace ("" the one worked in), the people it
@@ -1676,6 +1823,9 @@ pub enum MoreAct {
   SearchType(String)
   SearchMove(Int)
   SearchClose
+  // A Task's Activity milestone pressed (its Task, the message it was recorded in): that message shown in the Task's
+  // thread (TaskActivitySection.tsx `onRevealStep`).
+  RevealStep(String, String)
   // A preview's tab opened (its key), closed.
   PreviewOpen(String)
   PreviewClose(String)
@@ -1747,6 +1897,9 @@ pub struct MoreState {
   search : signals::Signal[Option[SearchFeed]]
   // The Message a search shown in a Task should show first, once its matches come (a palette hit's; "" none).
   search_reveal : signals::Signal[String]
+  // The message an Activity milestone asked shown (its Task, the message, how many were asked: each press shows it
+  // again).
+  step_reveal : signals::Signal[(String, String, Int)]
   // The command palette: what the server found for its words, the Task its preview shows (where the pointer settled
   // or the keys lit; "" the lit row's or the first), and the Messages its previews read.
   palette_found : signals::Signal[Option[PaletteFound]]
@@ -1755,9 +1908,18 @@ pub struct MoreState {
   // The names of the files opened from the palette, by their preview tab's key, before their Task's files are read.
   preview_names : signals::Signal[Array[(String, String)]]
   media : signals::Signal[Array[(String, MediaState)]]
+  // The parts read for players (media key, offset, the part) until each is taken (`MoreCmd::ForgetMediaSpan`).
+  media_spans : signals::Signal[Array[(String, Int64, SpanRead)]]
+  // The parts asked for players and not let go of since (media key, offset): a part read for none of them (its player
+  // let go of it, or gone) is dropped as it comes, never held.
+  media_asked : Array[(String, Int64)]
+  // How many times the connection came back (`MoreFeed::ConnectionBack`): faces whose read failed read again on it.
+  connection_back : signals::Signal[Int]
   chat_files : signals::Signal[Array[ChatFile]]
   chat_replies : signals::Signal[Array[ReplyLink]]
   chat_senders : signals::Signal[Array[ChatSender]]
+  // Where held messages begin after messages read around one not held (`MoreFeed::HistoryBoundaries`).
+  history_boundaries : signals::Signal[Array[String]]
   targets : signals::Signal[Array[CollabTarget]]
   roster : signals::Signal[Array[CollabMember]]
   changes : signals::Signal[Array[(String, String)]]
@@ -1787,6 +1949,8 @@ pub struct MoreState {
   quick : signals::Signal[QuickChat]
   onboarding : signals::Signal[Option[Onboarding]]
   meeting_paused : signals::Signal[Bool]
+  meeting_paused_at : signals::Signal[Option[Int64]]
+  meeting_paused_total : signals::Signal[Int64]
   meeting_local_path : signals::Signal[String]
   meeting_pending_syncs : signals::Signal[Array[MeetingPendingSync]]
   meeting_devices : signals::Signal[Array[String]]
@@ -1795,18 +1959,21 @@ pub struct MoreState {
   meeting_ending : signals::Signal[Bool]
   // Stable key of the currently displayed Detected offer (paired atomically with `meeting = Detected(app)`).
   meeting_detected_key : signals::Signal[String]
+  // Upcoming calendar meeting occurrence key when local recording was started from its reminder card.
+  meeting_occurrence_key : signals::Signal[String]
   // Active capture tracks during recording (`meeting_tracks_ready` stays false until Started/TracksChanged confirms).
   meeting_tracks_ready : signals::Signal[Bool]
   meeting_sys_active : signals::Signal[Bool]
   meeting_mic_active : signals::Signal[Bool]
   // Non-empty when a recording was interrupted mid-capture (partial audio preserved) or has zero active inputs.
   meeting_capture_issue : signals::Signal[String]
+  // True when continuous silence during live capture triggers suspected-denied permission warning.
+  meeting_silent_denied : signals::Signal[Bool]
   abilities : signals::Signal[Array[String]]
   channel : signals::Signal[String]
   guest_available : signals::Signal[Bool]
   guest_session : signals::Signal[Bool]
   guest_handoff : signals::Signal[Bool]
-  helpers : signals::Signal[Array[HelperRow]]
   // The route beyond the shell the page shows (None: the shell's own), an IM claim's state on it, and whether a
   // signed-out person chose to sign in from its preview.
   route : signals::Signal[Option[WebRoute]]
@@ -2104,14 +2271,19 @@ pub fn MoreState::new() -> MoreState {
     search_query: signals::signal(""),
     search: signals::signal(None),
     search_reveal: signals::signal(""),
+    step_reveal: signals::signal(("", "", 0)),
     palette_found: signals::signal(None),
     palette_preview: signals::signal(""),
     preview_threads: signals::signal([]),
     preview_names: signals::signal([]),
     media: signals::signal([]),
+    media_spans: signals::signal([]),
+    media_asked: [],
+    connection_back: signals::signal(0),
     chat_files: signals::signal([]),
     chat_replies: signals::signal([]),
     chat_senders: signals::signal([]),
+    history_boundaries: signals::signal([]),
     targets: signals::signal([]),
     roster: signals::signal([]),
     changes: signals::signal([]),
@@ -2135,6 +2307,8 @@ pub fn MoreState::new() -> MoreState {
     quick: signals::signal(QuickChat::new()),
     onboarding: signals::signal(None),
     meeting_paused: signals::signal(false),
+    meeting_paused_at: signals::signal(None),
+    meeting_paused_total: signals::signal(0L),
     meeting_local_path: signals::signal(""),
     meeting_pending_syncs: signals::signal([]),
     meeting_devices: signals::signal([]),
@@ -2142,16 +2316,17 @@ pub fn MoreState::new() -> MoreState {
     meeting_folder_opening: signals::signal(false),
     meeting_ending: signals::signal(false),
     meeting_detected_key: signals::signal(""),
+    meeting_occurrence_key: signals::signal(""),
     meeting_tracks_ready: signals::signal(false),
     meeting_sys_active: signals::signal(false),
     meeting_mic_active: signals::signal(false),
     meeting_capture_issue: signals::signal(""),
+    meeting_silent_denied: signals::signal(false),
     abilities: signals::signal([]),
     channel: signals::signal("prod"),
     guest_available: signals::signal(false),
     guest_session: signals::signal(false),
     guest_handoff: signals::signal(false),
-    helpers: signals::signal([]),
     route: signals::signal(None),
     claim: signals::signal(ClaimState::ClaimLoading),
     claim_signing: signals::signal(false),
@@ -2244,6 +2419,8 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
     self.reset.set(AppReset::Idle)
     self.meeting.set(MeetingRecorder::NotRecording)
     self.meeting_paused.set(false)
+    self.meeting_paused_at.set(None)
+    self.meeting_paused_total.set(0L)
     self.meeting_local_path.set("")
     self.meeting_pending_syncs.set([])
     self.meeting_devices.set([])
@@ -2251,10 +2428,12 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
     self.meeting_folder_opening.set(false)
     self.meeting_ending.set(false)
     self.meeting_detected_key.set("")
+    self.meeting_occurrence_key.set("")
     self.meeting_tracks_ready.set(false)
     self.meeting_sys_active.set(false)
     self.meeting_mic_active.set(false)
     self.meeting_capture_issue.set("")
+    self.meeting_silent_denied.set(false)
     self.onboarding.set(None)
     self.pending_task_link = None
     let dc = signals::untracked(fn() { self.desktop_call.get() })
@@ -2375,6 +2554,18 @@ pub fn AppModel::media_of(self : AppModel, key : String) -> Option[MediaState] {
 }
 
 ///|
+/// The parts read for media `key`'s player, by offset, until each is taken.
+pub fn AppModel::media_spans_of(self : AppModel, key : String) -> Array[(Int64, SpanRead)] {
+  let out : Array[(Int64, SpanRead)] = []
+  for r in self.more.media_spans.get() {
+    if r.0 == key {
+      out.push((r.1, r.2))
+    }
+  }
+  out
+}
+
+///|
 /// The Home "To decide" lightweight message preview state for `task_id` (None: not requested yet).
 pub fn AppModel::task_preview_of(self : AppModel, task_id : String) -> Option[TaskPreviewState] {
   for p in self.more.task_previews.get() {
@@ -2486,6 +2677,34 @@ fn with_pair[T](xs : Array[(String, T)], key : String, v : T) -> Array[(String, 
 // (the media kept for the views: at most this many files' bytes (the core keeps its own cache besides))
 let media_kept : Int = 48
 
+// (the parts kept for players till taken: at most this many, the oldest let go (a player that let go of its read
+// takes none))
+let media_spans_kept : Int = 8
+
+// `rows` with the part of `key` from `offset` set to `r` (None: let go), the oldest past `media_spans_kept` let go.
+fn with_span(rows : Array[(String, Int64, SpanRead)], key : String, offset : Int64, r : Option[SpanRead]) -> Array[(String, Int64, SpanRead)] {
+  let out : Array[(String, Int64, SpanRead)] = []
+  for x in rows {
+    if !(x.0 == key && x.1 == offset) {
+      out.push(x)
+    }
+  }
+  match r {
+    Some(v) => out.push((key, offset, v))
+    None => ()
+  }
+  if out.length() <= media_spans_kept {
+    return out
+  }
+  let kept : Array[(String, Int64, SpanRead)] = []
+  for i, x in out {
+    if i >= out.length() - media_spans_kept {
+      kept.push(x)
+    }
+  }
+  kept
+}
+
 fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
   let s = self.more
   let busy = signals::untracked(fn() { s.busy.get() })
@@ -2587,6 +2806,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       }
     MoreFeed::PaletteFound(x) => if signals::untracked(fn() { s.palette_found.get() }) != x { s.palette_found.set(x) }
     MoreFeed::PreviewThreads(x) => if signals::untracked(fn() { s.preview_threads.get() }) != x { s.preview_threads.set(x) }
+    MoreFeed::ConnectionBack(n) => s.connection_back.set(n)
     MoreFeed::Media(key, st) => {
       let now = with_pair(signals::untracked(fn() { s.media.get() }), key, st)
       let drop = if now.length() > media_kept { now.length() - media_kept } else { 0 }
@@ -2598,9 +2818,14 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       }
       s.media.set(kept)
     }
+    MoreFeed::MediaSpan(key, offset, r) =>
+      if s.media_asked.contains((key, offset)) {
+        s.media_spans.set(with_span(signals::untracked(fn() { s.media_spans.get() }), key, offset, Some(r)))
+      }
     MoreFeed::ChatFiles(xs) => s.chat_files.set(xs)
     MoreFeed::ChatReplies(xs) => s.chat_replies.set(xs)
     MoreFeed::ChatSenders(xs) => s.chat_senders.set(xs)
+    MoreFeed::HistoryBoundaries(xs) => if signals::untracked(fn() { s.history_boundaries.get() }) != xs { s.history_boundaries.set(xs) }
     MoreFeed::Targets(xs) => s.targets.set(xs)
     MoreFeed::Roster(xs) => {
       s.roster.set(xs)
@@ -2624,13 +2849,14 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::Lost(l) => s.lost.set(l)
     MoreFeed::Attachments(a) => {
       let prev = signals::untracked(fn() { s.attachments.get() })
-      let mut qc_added = false
+      let qc_added_ws : Array[String] = []
       for entry in a.by {
-        let is_qc = quick_chat_thread_workspace(entry.0).is_some()
-        let prev_items = if is_qc { prev.of(entry.0).items } else { [] }
+        let qc_ws = quick_chat_thread_workspace(entry.0)
+        let prev_items = if qc_ws.is_some() { prev.of(entry.0).items } else { [] }
+        let mut added_here = false
         for d in entry.1.items {
           let _ = self.note_attachment_order(d.key)
-          if is_qc && !qc_added {
+          if qc_ws.is_some() && !added_here {
             let mut existed = false
             for old in prev_items {
               if old.key == d.key {
@@ -2639,13 +2865,19 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
               }
             }
             if !existed {
-              qc_added = true
+              added_here = true
             }
           }
         }
+        if added_here {
+          match qc_ws {
+            Some(ws_id) => qc_added_ws.push(ws_id)
+            None => ()
+          }
+        }
       }
-      if qc_added {
-        self.bump_quick_chat_draft_epoch()
+      for ws_id in qc_added_ws {
+        self.bump_quick_chat_draft_epoch(ws_id~)
       }
       s.attachments.set(a)
     }
@@ -2667,7 +2899,6 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
         s.guest_handoff.set(handoff)
       }
     }
-    MoreFeed::Helpers(xs) => if signals::untracked(fn() { s.helpers.get() }) != xs { s.helpers.set(xs) }
     MoreFeed::Claim(c) => s.claim.set(c)
     MoreFeed::SessionHistory(h) => s.session_history.set(h)
     MoreFeed::SessionHistoryRich(h) => s.session_history_rich.set(h)
@@ -2731,8 +2962,33 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
     MoreCmd::Work(w) => self.note_work(w)
     // (asked: what the last add ended with is no longer said)
     MoreCmd::AddMcp(_, _) => s.mcp_adding.set(McpAdding::McpAddPending)
+    // (asked anew: an older answer of the same part is not this one's)
+    MoreCmd::ReadMediaSpan(key, offset, _) => {
+      if !s.media_asked.contains((key, offset)) {
+        s.media_asked.push((key, offset))
+      }
+      s.media_spans.set(with_span(signals::untracked(fn() { s.media_spans.get() }), key, offset, None))
+    }
+    // (taken by its player, or let go of before it came (a read stopped, its player gone): nothing for the host to do;
+    // a part that comes after is held for no one)
+    MoreCmd::ForgetMediaSpan(key, offset) => {
+      let mut at = -1
+      for i, x in s.media_asked {
+        if x.0 == key && x.1 == offset {
+          at = i
+          break
+        }
+      }
+      if at >= 0 {
+        let _ = s.media_asked.remove(at)
+      }
+      s.media_spans.set(with_span(signals::untracked(fn() { s.media_spans.get() }), key, offset, None))
+      return []
+    }
     MoreCmd::LoadMedia(key) =>
       match signals::untracked(fn() { self.media_of(key) }) {
+        // (an avatar's failed read is never kept as its answer: asked again, it is read anew (useProfileAvatarUrl.ts))
+        Some(MediaState::MediaRefused(_)) if avatar_media_key(key) => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
         // (asked once: a refusal stays until the thread is read again)
         Some(_) => return []
         None => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
@@ -2770,24 +3026,28 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
         None => ()
       }
     MoreCmd::Attach(thread, _, _) | MoreCmd::AttachDriveFile(thread, _, _) =>
-      if quick_chat_thread_workspace(thread).is_some() {
-        self.bump_quick_chat_draft_epoch()
+      match quick_chat_thread_workspace(thread) {
+        Some(ws_id) => self.bump_quick_chat_draft_epoch(ws_id~)
+        None => ()
       }
     MoreCmd::RemoveAttachment(key) => {
       let cur_att = signals::untracked(fn() { s.attachments.get() })
-      let mut qc_removed = false
+      let mut qc_ws = ""
       for entry in cur_att.by {
-        if quick_chat_thread_workspace(entry.0).is_some() {
-          for d in entry.1.items {
-            if d.key == key {
-              qc_removed = true
-              break
+        match quick_chat_thread_workspace(entry.0) {
+          Some(ws_id) => {
+            for d in entry.1.items {
+              if d.key == key {
+                qc_ws = ws_id
+                break
+              }
             }
           }
+          None => ()
         }
       }
-      if qc_removed {
-        self.bump_quick_chat_draft_epoch()
+      if qc_ws != "" {
+        self.bump_quick_chat_draft_epoch(ws_id=qc_ws)
       }
       s.attachments.set(cur_att.remove(key))
     }
@@ -3005,9 +3265,7 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       let effective = match e {
         MeetingEvent::MeetingFound(app) => {
           let mode = signals::untracked(fn() { self.pref("meetingStartRecording", "reminder") })
-          if mode == "manual" {
-            return []
-          } else if mode == "auto" && (before == MeetingRecorder::NotRecording || (match before { MeetingRecorder::Saved(_) => true; _ => false })) {
+          if mode == "auto" && (before == MeetingRecorder::NotRecording || (match before { MeetingRecorder::Saved(_) => true; _ => false })) {
             MeetingEvent::Record(signals::untracked(fn() { self.clock.get() }))
           } else {
             MeetingEvent::MeetingFound(app)
@@ -3015,9 +3273,7 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         }
         MeetingEvent::MeetingOffered(key, app) => {
           let mode = signals::untracked(fn() { self.pref("meetingStartRecording", "reminder") })
-          if mode == "manual" {
-            return []
-          } else if mode == "auto" && (before == MeetingRecorder::NotRecording || (match before { MeetingRecorder::Saved(_) | MeetingRecorder::Detected(_) => true; _ => false })) {
+          if mode == "auto" && (before == MeetingRecorder::NotRecording || (match before { MeetingRecorder::Saved(_) | MeetingRecorder::Detected(_) => true; _ => false })) {
             MeetingEvent::RecordDetected(signals::untracked(fn() { self.clock.get() }), key, app)
           } else {
             MeetingEvent::MeetingOffered(key, app)
@@ -3047,7 +3303,11 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         MeetingRecorder::Recording(_, _) => ()
         _ => {
           if signals::untracked(fn() { s.meeting_paused.get() }) { s.meeting_paused.set(false) }
+          if signals::untracked(fn() { s.meeting_paused_at.get() }) is Some(_) { s.meeting_paused_at.set(None) }
+          if signals::untracked(fn() { s.meeting_paused_total.get() }) != 0L { s.meeting_paused_total.set(0L) }
           if signals::untracked(fn() { s.meeting_ending.get() }) { s.meeting_ending.set(false) }
+          if signals::untracked(fn() { s.meeting_silent_denied.get() }) { s.meeting_silent_denied.set(false) }
+          if signals::untracked(fn() { s.meeting_occurrence_key.get() }) != "" { s.meeting_occurrence_key.set("") }
         }
       }
       match (before, next) {
@@ -3060,19 +3320,34 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         (MeetingRecorder::Recording(_, _), MeetingRecorder::Recording(_, _)) => []
         (_, MeetingRecorder::Recording(_, _)) => {
           s.meeting_local_path.set("")
+          s.meeting_paused_at.set(None)
+          s.meeting_paused_total.set(0L)
           s.meeting_ending.set(false)
           s.meeting_tracks_ready.set(false)
           s.meeting_sys_active.set(false)
           s.meeting_mic_active.set(false)
           s.meeting_capture_issue.set("")
+          s.meeting_silent_denied.set(false)
           match effective {
-            MeetingEvent::StartManual(_) => [Effect::More(MoreCmd::RecordMeetingManual)]
-            MeetingEvent::RecordDetected(_, key, app) => [Effect::More(MoreCmd::RecordMeetingFor(key, app))]
-            MeetingEvent::Record(_) =>
+            MeetingEvent::StartManualFor(_, occ_key) => {
+              s.meeting_occurrence_key.set(occ_key)
+              [Effect::More(MoreCmd::RecordMeetingManual)]
+            }
+            MeetingEvent::StartManual(_) => {
+              s.meeting_occurrence_key.set("")
+              [Effect::More(MoreCmd::RecordMeetingManual)]
+            }
+            MeetingEvent::RecordDetected(_, key, app) => {
+              s.meeting_occurrence_key.set("")
+              [Effect::More(MoreCmd::RecordMeetingFor(key, app))]
+            }
+            MeetingEvent::Record(_) => {
+              s.meeting_occurrence_key.set("")
               match before {
                 MeetingRecorder::Detected(app) if cur_key != "" => [Effect::More(MoreCmd::RecordMeetingFor(cur_key, app))]
                 _ => [Effect::More(MoreCmd::RecordMeeting)]
               }
+            }
             _ => [Effect::More(MoreCmd::RecordMeeting)]
           }
         }
@@ -3080,17 +3355,20 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         (MeetingRecorder::Recording(_, _), MeetingRecorder::NotRecording) => {
           s.meeting_local_path.set("")
           s.meeting_capture_issue.set("")
+          s.meeting_silent_denied.set(false)
           [Effect::More(MoreCmd::DiscardMeeting)]
         }
         (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::Uploading(_)) => [Effect::More(MoreCmd::RetryMeeting)]
         (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::NotRecording) => {
           s.meeting_local_path.set("")
           s.meeting_capture_issue.set("")
+          s.meeting_silent_denied.set(false)
           [Effect::More(MoreCmd::DiscardMeeting)]
         }
         (MeetingRecorder::Saved(_), MeetingRecorder::NotRecording) => {
           s.meeting_local_path.set("")
           s.meeting_capture_issue.set("")
+          s.meeting_silent_denied.set(false)
           []
         }
         _ => []
@@ -3237,6 +3515,16 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       match signals::untracked(fn() { s.meeting.get() }) {
         MeetingRecorder::Recording(_, _) =>
           if signals::untracked(fn() { s.meeting_paused.get() }) != on {
+            let now = signals::untracked(fn() { self.clock.get() })
+            if on {
+              s.meeting_paused_at.set(Some(now))
+            } else {
+              match signals::untracked(fn() { s.meeting_paused_at.get() }) {
+                Some(p) if now > p => s.meeting_paused_total.set(signals::untracked(fn() { s.meeting_paused_total.get() }) + (now - p))
+                _ => ()
+              }
+              s.meeting_paused_at.set(None)
+            }
             s.meeting_paused.set(on)
             [Effect::More(MoreCmd::PauseMeeting(on))]
           } else {
@@ -3349,6 +3637,11 @@ fn AppModel::apply_more(self : AppModel, a : MoreAct) -> Array[Effect] {
     MoreAct::Fed(f) => self.more_fed(f)
     MoreAct::Do(c) => self.more_do(c)
     MoreAct::SearchOpen(_) | MoreAct::SearchType(_) | MoreAct::SearchMove(_) | MoreAct::SearchClose => self.more_search(a)
+    MoreAct::RevealStep(thread, message) => {
+      let n = signals::untracked(fn() { self.more.step_reveal.get() }).2
+      self.more.step_reveal.set((thread, message, n + 1))
+      []
+    }
     _ => self.more_life(a)
   }
 }
@@ -3361,12 +3654,24 @@ fn AppModel::more_thread_left(self : AppModel) -> Unit {
     s.search_query.set("")
     s.search.set(None)
   }
-  s.chat_files.set([])
-  s.roster.set([])
-  s.keepalive.set(None)
-  s.session_history.set(None)
-  s.session_history_rich.set(None)
-  s.participant_status.set(None)
+  if !signals::untracked(fn() { s.chat_files.get() }).is_empty() {
+    s.chat_files.set([])
+  }
+  if !signals::untracked(fn() { s.roster.get() }).is_empty() {
+    s.roster.set([])
+  }
+  if signals::untracked(fn() { s.keepalive.get() }) is Some(_) {
+    s.keepalive.set(None)
+  }
+  if signals::untracked(fn() { s.session_history.get() }) is Some(_) {
+    s.session_history.set(None)
+  }
+  if signals::untracked(fn() { s.session_history_rich.get() }) is Some(_) {
+    s.session_history_rich.set(None)
+  }
+  if signals::untracked(fn() { s.participant_status.get() }) is Some(_) {
+    s.participant_status.set(None)
+  }
 }
 
 // (a key a Task open takes: K and M the Task before and after it on the board as the board lists them (its columns in

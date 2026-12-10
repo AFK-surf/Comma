@@ -1,5 +1,6 @@
 import { formatDate } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { SegmentedIndicator, useSegmentedIndicator } from "@comma/ui/components/Button";
 import { cx } from "@comma/ui/components/utils";
 import { Dialog } from "@comma/ui/components/dialog";
 import {
@@ -176,26 +177,12 @@ export function DriveSyncHistoryDialog({
         {/* The title is the dialog's, so the tabs carry the section names.
             The row backs out of the pill's own px-md so the first label starts
             on the title's left edge, not eight pixels inside it. */}
-        <div className="-ml-md flex items-center gap-xs">
-          <button
-            aria-pressed={tab === "history"}
-            className={panelTabButton(tab === "history")}
-            data-testid="drive-sync-history-tab-history"
-            onClick={() => setTab("history")}
-            type="button"
-          >
-            {messages.drive_sync_history_tab_history()}
-          </button>
-          <button
-            aria-pressed={tab === "failures"}
-            className={panelTabButton(tab === "failures")}
-            data-testid="drive-sync-history-tab-failures"
-            onClick={() => setTab("failures")}
-            type="button"
-          >
-            {messages.drive_sync_history_tab_failures()}
-          </button>
-        </div>
+        <DriveSyncHistoryTabs
+          failuresLabel={messages.drive_sync_history_tab_failures()}
+          historyLabel={messages.drive_sync_history_tab_history()}
+          onChange={setTab}
+          tab={tab}
+        />
 
         {/* One fixed frame for both tabs: switching between them must not
             resize the dialog under the pointer, so the list scrolls inside a
@@ -269,5 +256,51 @@ export function DriveSyncHistoryDialog({
         </div>
       </div>
     </Dialog>
+  );
+}
+
+function DriveSyncHistoryTabs({
+  tab,
+  onChange,
+  historyLabel,
+  failuresLabel,
+}: {
+  tab: HistoryTab;
+  onChange: (next: HistoryTab) => void;
+  historyLabel: string;
+  failuresLabel: string;
+}) {
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLDivElement>(tab);
+
+  return (
+    <div
+      className="comma-segmented-track -ml-md flex items-center gap-xs"
+      data-segmented-ready={ready ? "true" : undefined}
+      ref={containerRef}
+    >
+      <SegmentedIndicator
+        className="rounded-md bg-quaternary"
+        indicatorRef={indicatorRef}
+      />
+      <button
+        aria-pressed={tab === "history"}
+        className={panelTabButton(tab === "history", ready)}
+        data-testid="drive-sync-history-tab-history"
+        onClick={() => onChange("history")}
+        type="button"
+      >
+        {historyLabel}
+      </button>
+      <button
+        aria-pressed={tab === "failures"}
+        className={panelTabButton(tab === "failures", ready)}
+        data-testid="drive-sync-history-tab-failures"
+        onClick={() => onChange("failures")}
+        type="button"
+      >
+        {failuresLabel}
+      </button>
+    </div>
   );
 }

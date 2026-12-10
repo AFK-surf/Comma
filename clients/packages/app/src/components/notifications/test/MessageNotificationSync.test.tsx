@@ -197,7 +197,7 @@ describe("MessageNotificationSync", () => {
     expect(selectedWorkspaces).toEqual([]);
   });
 
-  it("leaves routed /settings and opens the floating Router expanded when floating layout is enabled", async () => {
+  it("leaves routed /settings and navigates to Home to focus Router without expanding the floating window", async () => {
     const { emit, getFloating, ready, router, selectedWorkspaces } = setup("/tasks", {
       floatingRouter: true,
     });
@@ -221,7 +221,10 @@ describe("MessageNotificationSync", () => {
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/");
       expect(getFloating().isOpen).toBe(true);
-      expect(getFloating().isExpanded).toBe(true);
+      expect(getFloating().isExpanded).toBe(false);
+      expect(
+        (router.state.location.search as { router?: unknown }).router
+      ).toBeUndefined();
     });
     expect(selectedWorkspaces).toEqual(["ws_personal"]);
   });

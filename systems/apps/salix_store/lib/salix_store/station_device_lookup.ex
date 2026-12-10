@@ -64,6 +64,20 @@ defmodule SalixStore.StationDeviceLookup do
     )
   end
 
+  @doc "All device ids associated with `station` in `(tenant, group)`."
+  def devices_of_station(tenant, group, station)
+      when is_binary(tenant) and is_binary(group) and is_binary(station) do
+    Repo.all(
+      from(d in __MODULE__,
+        where: d.tenant_id == ^tenant and d.group_id == ^group and d.station_id == ^station,
+        order_by: d.device_id,
+        select: d.device_id
+      )
+    )
+  end
+
+  def devices_of_station(_, _, _), do: []
+
   def remove(tenant, group, device) do
     Repo.delete_all(
       from(d in __MODULE__,

@@ -26,6 +26,7 @@ defmodule CommaWeb.Application do
     )
 
     SystemsRuntime.put_env(:salix_agent, :task_request_adapter_mod, CommaWeb.TaskRequestTools)
+    SystemsRuntime.put_env(:salix_agent, :collaboration_adapter_mod, CommaWeb.CollaborationTools)
 
     SystemsRuntime.put_env(
       :salix_web,

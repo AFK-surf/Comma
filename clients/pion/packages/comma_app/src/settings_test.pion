@@ -9,7 +9,7 @@ import "ui"
 import "view"
 
 fn opened(tab : comma_app_state::SettingsTab, feed~ : comma_app_state::SettingsFeed = comma_app_state::settings_feed_empty, reset_locale~ : Bool = true) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
@@ -21,7 +21,7 @@ fn opened(tab : comma_app_state::SettingsTab, feed~ : comma_app_state::SettingsF
   // (a dialog or a menu fades in over the page's words, as the pictures allow)
   // (a person's act is a transition's cause now (`AppModel::act`), so a toggle's knob is judged as it stretches: its
   // two edges each on its own curve (check.pion, styles.css `--toggle-*`), the trailing one starting after the leading)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   (m, t, fx)
 }
 
@@ -84,11 +84,11 @@ test "Settings: the search finds the settings themselves as it is typed, under t
   debug_assert(shows(t, msg("settings_labels")) && shows(t, msg("settings_usage_billing")), "all of them")
   t.tap_text(msg("settings_search_placeholder"))
   t.type_text("billing")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.settings_query.get() == "billing", "the query: \{m.settings_query.get()}")
   debug_assert(shows(t, msg("settings_usage_billing") + " · " + msg("settings_redeem_credits")) && !shows(t, msg("settings_labels")), "Usage & billing's rows alone: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("")))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("settings_labels")), "all again")
   t.dispose()
 }
@@ -96,7 +96,7 @@ test "Settings: the search finds the settings themselves as it is typed, under t
 test "Settings: Language lists English and Chinese; choosing Chinese speaks it at once and asks the host to keep it" {
   let (m, t, fx) = opened(comma_app_state::SettingsTab::General)
   t.click(view::Role::Button, label=msg("settings_language") + ": " + msg("settings_language_english"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::MenuItem, label=msg("settings_language_simplified_chinese")) is Some(_), "the choices")
   t.dispose()
   // (the switch itself, as the menu's row does it: every word of the app re-reads the one locale signal, past the
@@ -115,7 +115,7 @@ test "Settings: Language lists English and Chinese; choosing Chinese speaks it a
 test "Settings: Appearance's font size, pointer cursors and Theme Studio's back button work" {
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Appearance)
   t.click(view::Role::Button, label=msg("settings_font_size") + ": " + msg("settings_default"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   // (a pointer's tap where the row is drawn: the menu floats over the card, inside Settings' modal)
   match t.query(view::Role::MenuItem, label=msg("settings_font_size_large")) {
     Some(n) => {
@@ -124,19 +124,19 @@ test "Settings: Appearance's font size, pointer cursors and Theme Studio's back 
     }
     None => debug_assert(false, "the menu is open")
   }
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.pref("fontSize", "default") == "large" && sent(fx, comma_app_state::SettingsCmd::SetPref("fontSize", "large")), "font size")
   t.click(view::Role::Switch, label=msg("settings_pointer_cursors"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.pref_on("pointerCursors", false), "pointer cursors on")
   // (the theme picker's Custom opens the studio: ThemePicker)
   t.click(view::Role::Button, label=msg("settings_theme_select") + ": " + msg("settings_theme_default"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.click(view::Role::MenuItem, label=msg("settings_theme_custom"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(shows(t, msg("settings_theme_custom_hue")), "the studio")
   t.click(view::Role::Button, label=msg("settings_theme_custom_back"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(!shows(t, msg("settings_theme_custom_hue")), "back closes it")
   t.dispose()
   // (Custom chosen drew the app in its sample: Comma's own again for the tests after)
@@ -155,17 +155,17 @@ test "Settings: Task labels list the host's labels with their filter; New label 
   // (TaskLabelsSettings: "Task labels", the filter, New label; a label's actions in its menu)
   debug_assert(shows(t, msg("settings_labels_title")) && t.query(view::Role::TextField, label=msg("settings_labels_filter_placeholder")) is Some(_), "the page's title and its filter")
   t.click(view::Role::Button, label=msg("settings_labels_actions"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("settings_labels_delete"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::DeleteLabel("lb1")), "deleted")
   t.tap_text(msg("settings_labels_new"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NewLabel, "its dialog")
   t.tap_text(msg("settings_labels_name_placeholder"))
   t.type_text("Ops")
   t.tap_text(msg("settings_profile_save"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::CreateLabel("Ops", "#3B82F6", "")), "created")
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "closed")
   t.dispose()
@@ -180,13 +180,13 @@ test "Settings: Archived and Shared tasks show the host's rows; Unarchive and St
   let (m, t, fx) = opened(comma_app_state::SettingsTab::ArchivedTasks, feed~)
   debug_assert(shows(t, "Old report"), "the archived Task")
   t.tap_text(msg("tasks_unarchive"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::Unarchive("t-old")), "unarchive")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::SharedTasks))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(shows(t, "Shared deck"), "the shared Task")
   t.tap_text(msg("task_share_stop"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::StopSharing("t-sh")), "stop sharing")
   t.dispose()
 }
@@ -202,56 +202,56 @@ test "Settings: Privacy holds its two rows, Usage & billing's portal and Profile
   // (AppSettingsRoute's Privacy: location and analytics; deleting the account is Profile's)
   debug_assert(shows(t, msg("settings_share_location")) && shows(t, msg("settings_usage_analytics")) && t.query(view::Role::Button, label=msg("settings_delete_account")) is None, "Privacy's two rows: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(shows(t, "Pro") && shows(t, "12,840"), "plan and balance: \{joined(drawn_words(t))}")
   t.tap_text(msg("settings_manage"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenBillingPortal), "the portal")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   t.click(view::Role::Button, label=msg("settings_delete_account"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::DeleteAccount && shows(t, msg("settings_delete_account_continue")), "the deletion dialog")
   t.click(view::Role::Button, label=msg("settings_delete_account_continue"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // (AccountDeletionDialog's type-email step: no code asked till the account's email is typed)
   t.click(view::Role::Button, label=msg("settings_delete_account_send_code"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!sent(fx, comma_app_state::SettingsCmd::RequestDeletionCode), "nothing asked before the email is typed")
   t.click(view::Role::TextField, label=msg("settings_delete_account_type_email_label"))
   t.type_text(m.account.get().email)
   t.click(view::Role::Button, label=msg("settings_delete_account_send_code"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::RequestDeletionCode), "a code asked")
   t.dispose()
 }
 
 test "People: the host's people; Request their Comma opens a request through their grant; the menu sets their mode" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    people: Some([comma_app_state::PersonRow::{ id: "u_kai", name: "Kai", email: "kai@example.com", sends: Some(("gr1", false)), receives: "gt1", blocked: false }]),
+    people: Some([comma_app_state::PersonRow::{ id: "u_kai", name: "Kai", email: "kai@example.com", sends: Some(("gr1", false)), receives: "gt1", blocked: false, avatar: "" }]),
   })))
   // (People offered on this device: Debug's choice, as a personal workspace needs it; a request goes from a workspace)
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Acme", kind: "standard", org_name: "", icon_hash: "" }], "ws_a")))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_a")))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
   let t = page(m)
-  t.run_shown(800.0)
+  t.run_for(800.0)
   t.tap_text("Kai")
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(shows(t, "kai@example.com"), "the person")
   t.tap_text(msg("people_send_request"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   // (the New task window as a request to them, PeopleRoute.tsx:533 `newTask.open(workspace, { requestTo })`)
   debug_assert(match m.new_task.get() { Some(d) => d.asking && d.recipient == "gt1" && d.recipient_name == "Kai"; None => false }, "the request window")
   t.tap_text(msg("station_task_first_message"))
   t.type_text("Review the deck")
-  t.run_shown(100.0)
+  t.run_for(100.0)
   t.click(view::Role::Button, label=msg("task_requests_send"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let mut asked = ""
   for e in fx {
     match e {
@@ -262,17 +262,17 @@ test "People: the host's people; Request their Comma opens a request through the
   debug_assert(asked != "", "sent through their grant")
   // (the server took it: the window closes)
   m.act(comma_app_state::AppAction::NewTaskStarted(asked, "rq_1"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   t.click(view::Role::Button, label=msg("people_actions", args=[("name", "Kai")]))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.click(view::Role::MenuItem, label=msg("task_requests_mode_auto"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetRequestMode("gr1", true))), "auto-accept")
   t.dispose()
 }
 
 test "Appearance: Font size scales every word at once; Reduce motion puts motion at its end" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = page(m)
   t.run_shown(400.0)
   let height_of = fn(w : String) -> Double {
@@ -283,7 +283,7 @@ test "Appearance: Font size scales every word at once; Reduce motion puts motion
     }
     -1.0
   }
-  let label = msg("nav_inbox")
+  let label = msg("nav_tasks")
   let before = height_of(label)
   debug_assert(before > 0.0 && ui::font_scale() == 1.0, "the system's size first")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "large"))))
@@ -348,7 +348,7 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
   t_plain.dispose()
 
   // Desktop host advertising Quick Chat + native helper abilities shows those rows.
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat", "keep_awake_lid", "airdrop", "notch", "computer_use_notch"]))))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("onboardingCompleted", "true"))))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
@@ -356,44 +356,44 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   let t = page(m)
-  t.run_shown(800.0)
+  t.run_for(800.0)
   debug_assert(shows(t, msg("settings_quick_chat")) && shows(t, msg("settings_keep_awake_lid_closed")), "General shows Quick Chat and Keep awake when host supports them")
   debug_assert(shows(t, msg("settings_airdrop")) && shows(t, msg("settings_notch")) && shows(t, msg("settings_onboarding_replay")), "General shows AirDrop, Notch, Replay onboarding")
   debug_assert(t.query(view::Role::Button, label=msg("settings_onboarding_replay_action"), disabled=false) is Some(_), "Replay onboarding enabled after onboarding completes")
   // Launch at login requires-approval disables toggle and shows approval description.
   m.act(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: false, in_menu_bar: true, launch_at_login_requires_approval: true }))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, msg("settings_launch_at_login_requires_approval_description")), "requires-approval description shown")
   // About is in System sidebar on desktop, absent on Web.
   debug_assert(shows(t, msg("settings_about")), "About shown in desktop sidebar")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, msg("settings_about_check_updates")), "About page shows Check for Updates")
   // Condensed Workspace hidden until Debug flag enabled.
   debug_assert(!shows(t, msg("settings_condensed_workspace")), "Condensed Workspace hidden by default")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("condensedWorkspaceSettingsVisible", "true"))))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, msg("settings_condensed_workspace")), "Condensed Workspace visible when Debug switch enabled")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::CondensedWorkspace))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, "Deploy on Fridays only with approval"), "Condensed Workspace shows statements")
   // Write failure surfaces error description in Condensed Workspace.
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, failed: Some(("condensed:s1", "server_error")) })))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, msg("settings_condensed_workspace_failed")), "Condensed Workspace surfaces write failure")
   // Condensed Add statement: fail -> preserves input & stays open -> retry -> succeeds & closes.
   t.click(view::Role::Button, label=msg("settings_condensed_workspace_add"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::TextField, label=msg("settings_condensed_workspace_statement"))
   t.type_text("Never push directly to prod")
-  t.run_shown(150.0)
+  t.run_for(150.0)
   t.click(view::Role::Button, label=msg("settings_condensed_workspace_save"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   // Core enters busy -> fails -> dialog stays open with error description and input preserved.
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["condensed:add"], failed: None })))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: Some(("condensed:add", "server_error")) })))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_add")) is Some(_), "editor stays open on save failure")
   debug_assert(shows(t, msg("settings_condensed_workspace_failed")) && t.query(view::Role::Button, label=msg("settings_condensed_workspace_save"), disabled=false) is Some(_), "failure shown in dialog and input preserved (Save stays enabled)")
   // Retry Save while stale `sf.failed` is still present before bridge sync -> does NOT immediately fail and resends exact text!
@@ -404,7 +404,7 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
     }
   }
   t.click(view::Role::Button, label=msg("settings_condensed_workspace_save"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let mut add_count_after = 0
   for e in fx {
     if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AddCondensed("Never push directly to prod")) {
@@ -414,7 +414,7 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
   debug_assert(add_count_before == 1 && add_count_after == 2, "retry resends preserved statement text")
   debug_assert(t.query(view::Role::Button, label=msg("settings_condensed_workspace_save"), disabled=true) is Some(_), "retry enters saving state despite stale prior failed")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["condensed:add"], failed: None })))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let cw_ok = Some(comma_app_state::CondensedView::{
     enabled: true,
     statements: [
@@ -425,27 +425,32 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
     recommended_max_bytes: 4096L,
   })
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, condensed: cw_ok, busy: [], failed: None })))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_add")) is None, "retry success closes editor cleanly")
   // Labels shows real task_count ("7") instead of dash.
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, "7"), "Labels renders real task count")
-  // Devices Add device button is enabled, emits EnrollDevice, shows HH:MM UTC expiry, and emits ClearEnrollment on close.
+  // Devices Add device button is enabled for the workspace the list was read for (useDeviceSettingsCategory.tsx
+  // `addDisabled={!shownWorkspace}`), whatever the account's name says (before: disabled while the account's workspace
+  // name was not known yet, as on a desktop that never read it), emits EnrollDevice, shows HH:MM UTC expiry, and emits
+  // ClearEnrollment on close.
+  m.act(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..m.account.get(), workspace: "" }))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace: "ws_1", loaded: true })))
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   t.click(view::Role::Button, label=msg("settings_devices_add"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::EnrollDevice), "Add device emits EnrollDevice")
   debug_assert(shows(t, "curl -fsSL https://comma.surf/install.sh | sh -s -- --token=demo"), "Add device dialog renders enrollment command")
   debug_assert(shows(t, msg("settings_devices_install_expires", args=[("time", time_hm_of(1796590000L * 1000L))])), "Add device dialog shows HH:MM UTC expiration time")
   t.click(view::Role::Button, label=msg("common_close"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearEnrollment), "Closing Add device clears enrollment token")
   t.dispose()
 
   // Web hides About from sidebar and redirects OpenSettings(About) to General.
-  let mw = comma_app_state::AppModel::new()
+  let mw = comma_app_state::AppModel::new(tasks=[])
   mw.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
   mw.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
   debug_assert(mw.settings.get() == Some(comma_app_state::SettingsTab::General), "Web redirects OpenSettings(About) to General")
@@ -474,22 +479,22 @@ test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, cus
   // P1-b: Voice preview button is hidden when host lacks `voice_preview_audio` ability, and appears when advertised.
   debug_assert(t.query(view::Role::Button, label=msg("settings_voice_preview_play")).is_none(), "Preview hidden when host lacks audio playback ability")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::voice_preview_audio]))))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   t.click(view::Role::Button, label=msg("settings_voice_preview_play"))
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::VoicePreview("preset", "nova", "en")), "Play preview emits VoicePreview when host advertises voice_preview_audio")
   // Custom voice dialog (description-only field matching React).
   t.click(view::Role::Button, label=msg("settings_voice_custom_create"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_custom_title")) is Some(_), "Custom voice dialog opens")
   t.click(view::Role::Button, label=msg("settings_profile_cancel"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // P1-c & P1-d: Add phone number step 1 -> step 2 renders {e164} substituted -> Cancel -> Reopen returns to step 1!
   t.click(view::Role::Button, label=msg("settings_voice_add_number"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_add_number_title")) is Some(_), "Add phone number dialog opens on step 1")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..vf, verify_sent_e164: "+14155550199" }) })))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_code_title")) is Some(_), "Step 2 code dialog shown after verify_start")
   let mut saw_code_e164 = false
   let mut saw_raw_placeholder = false
@@ -499,16 +504,16 @@ test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, cus
   }
   debug_assert(saw_code_e164 && !saw_raw_placeholder, "Code dialog interpolates {e164} properly")
   t.click(view::Role::Button, label=msg("settings_profile_cancel"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceVerify), "Cancelling step 2 emits ClearVoiceVerify")
   t.click(view::Role::Button, label=msg("settings_voice_add_number"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_add_number_title")) is Some(_), "Reopening Add number starts cleanly on step 1 (not stuck on step 2)")
   t.click(view::Role::Button, label=msg("settings_profile_cancel"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // P1-d & settle guard: Set PIN dialog interpolates {e164}, stays open on failure, closes after retry settles.
   t.click(view::Role::Button, label=msg("settings_voice_set_pin"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is Some(_), "Set PIN dialog opens")
   let mut saw_pin_e164 = false
   let mut saw_pin_raw = false
@@ -518,31 +523,31 @@ test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, cus
   }
   debug_assert(saw_pin_e164 && !saw_pin_raw, "PIN dialog interpolates {e164} properly")
   t.click(view::Role::Button, label=msg("settings_voice_clear_pin"))
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetPin("+14155550199", "")), "Clear PIN emits VoiceSetPin empty")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["voice:pin:+14155550199"] })))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: Some(("voice:pin:+14155550199", "pin_locked")) })))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is Some(_) && shows(t, msg("settings_voice_rate_limited")), "Set PIN dialog stays open with specific error on failure")
   t.click(view::Role::Button, label=msg("settings_voice_clear_pin"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["voice:pin:+14155550199"] })))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: None })))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is None, "Set PIN dialog closes after retry settles")
   // P2 #2: New Voice API key dialog displays shown-once badge, secret, CLI command example, Copy command, and clears on Done.
   t.click(view::Role::Button, label=msg("settings_voice_new_key"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_new_key")) is Some(_), "New Voice API key dialog opens")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..vf, created_key_secret: "cvk_live_secret_99", created_key_readiness_url: "https://api.comma.surf/v1/agent-groups/g_9/voice" }) })))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, "cvk_live_secret_99"), "Created voice key displays secret")
   debug_assert(shows(t, msg("settings_inbound_api_shown_once")), "Created voice key displays shown-once badge")
   debug_assert(shows(t, "export COMMA_VOICE_GROUP='g_9'") && shows(t, "comma-voice check --key-file ~/.comma-voice-key && comma-voice call --key-file ~/.comma-voice-key") && shows(t, msg("settings_voice_copy_command")), "Created voice key displays CLI command and copy button")
   t.click(view::Role::Button, label=msg("settings_inbound_api_done"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceCreatedKey), "Closing key dialog clears plaintext secret")
   t.dispose()
 }
@@ -592,7 +597,7 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
   let tok = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
   let t0 = ui::Tester::tree(fn(root : view::View) { login_page(root, m0) }, w=1200.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
   m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/s/" + tok)))
-  t0.run_shown(250.0)
+  t0.run_for(250.0)
   debug_assert(shows(t0, msg("share_view_loading")), "Public share loading shown signed out")
   debug_assert(t0.query(view::Role::Group, label="public-share:" + tok).is_none() && t0.query(view::Role::Group, label="public-share").is_some(), "Public share a11y label omits raw token")
   m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PublicShare(
@@ -607,27 +612,27 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
       false,
     ),
   ))))
-  t0.run_shown(250.0)
+  t0.run_for(250.0)
   debug_assert(shows(t0, "Release Brief") && shows(t0, "All checks passed.") && shows(t0, msg("share_view_linked_task")) && shows(t0, msg("share_view_files")), "Public share task Markdown, task_ref, and artifacts rendered")
   // Document share renders markdown preview and dispatches DownloadPublicDocument on Download click.
   m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PublicShare(
     comma_app_state::PublicShareState::PublicShareDocument("spec.md", 18L, 1720000000000L, "# Spec Heading\nBody".to_bytes(), "text/markdown", false),
   ))))
-  t0.run_shown(250.0)
+  t0.run_for(250.0)
   debug_assert(shows(t0, "spec.md") && shows(t0, "Spec Heading"), "Public share document markdown preview rendered")
   t0.click(view::Role::Button, label=msg("share_view_download"))
-  t0.run_shown(200.0)
+  t0.run_for(200.0)
   debug_assert(fx0.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DownloadPublicDocument(tok))), "Download button dispatches DownloadPublicDocument")
   // IM Claim Done renders import status banner and Return to provider button.
   m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/cimc_done1234")))
   m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Claim(
     comma_app_state::ClaimState::ClaimDone(comma_app_state::ClaimPreview::{ provider: "telegram", peer: "@lin", replaces: false }, false, "https://t.me/comma_bot", "completed"),
   ))))
-  t0.run_shown(250.0)
+  t0.run_for(250.0)
   let ret_btn = msg("im_claim_return_provider", args=[("provider", msg("im_claim_provider_telegram"))])
   debug_assert(shows(t0, msg("im_claim_import_completed")) && shows(t0, ret_btn), "ClaimDone shows import completed banner and Return to Telegram button")
   t0.click(view::Role::Button, label=ret_btn)
-  t0.run_shown(200.0)
+  t0.run_for(200.0)
   debug_assert(fx0.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://t.me/comma_bot"))), "Return to Telegram opens return_url")
   t0.dispose()
 
@@ -640,19 +645,19 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
   m1.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Workers))
   let t1 = page(m1)
   ui::words_over_known([("", 16)])
-  t1.run_shown(350.0)
+  t1.run_for(350.0)
   let kai_hist = msg("session_history_open", args=[("name", "Kai")])
   debug_assert(!shows(t1, kai_hist), "Session history hidden when Debug flag is off")
   m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
-  t1.run_shown(250.0)
+  t1.run_for(250.0)
   debug_assert(!shows(t1, kai_hist), "Session history stays hidden when no real SSE participant is known")
   m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskParticipants([
-    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "worker-q4-real", name: "Kai", state: "active" },
+    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "worker-q4-real", name: "Kai", actor_role: "worker", state: "active" },
   ]))))
-  t1.run_shown(250.0)
+  t1.run_for(250.0)
   debug_assert(shows(t1, kai_hist), "Session history button shown once real participant is known")
   t1.click(view::Role::Button, label=kai_hist, within=t1.get(view::Role::Group, label=msg("settings_toggle_right_sidebar")))
-  t1.run_shown(200.0)
+  t1.run_for(200.0)
   let mut asked_hist = false
   for c in more_fx {
     match c { comma_app_state::MoreCmd::LoadSessionHistory("t-q4", "worker-q4-real", None) => asked_hist = true; _ => () }
@@ -667,12 +672,12 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
     next_before: "",
     error: "",
   })))))
-  t1.run_shown(250.0)
+  t1.run_for(250.0)
   debug_assert(shows(t1, "grep_files") && shows(t1, msg("session_history_start")), "Session history records rendered")
   // (its own tab, closed as any: ChatSidebar.tsx's history pages)
   t1.get(view::Role::Tab, label=msg("session_history_title") + " · Kai", selected=true) |> ignore
   m1.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyW", mods="cmd"), 0.0, false))
-  t1.run_shown(200.0)
+  t1.run_for(200.0)
   debug_assert(m1.more.session_history.get().is_none() && more_fx.contains(comma_app_state::MoreCmd::CloseSessionHistory), "closing its tab lets its records go")
   // 5) Desktop Task Requests category maps senders (`sends`) vs targets (`receives`) and formats `people_blocked` with `{name}`.
   m1.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
@@ -680,11 +685,11 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
     ..comma_app_state::settings_feed_empty,
     incoming_requests: Some([]),
     people: Some([
-      comma_app_state::PersonRow::{ id: "p1", name: "Dana", email: "dana@example.com", sends: Some(("g1", true)), receives: "", blocked: false },
-      comma_app_state::PersonRow::{ id: "p2", name: "Evan", email: "evan@example.com", sends: Some(("g2", false)), receives: "", blocked: true },
+      comma_app_state::PersonRow::{ id: "p1", name: "Dana", email: "dana@example.com", sends: Some(("g1", true)), receives: "", blocked: false, avatar: "" },
+      comma_app_state::PersonRow::{ id: "p2", name: "Evan", email: "evan@example.com", sends: Some(("g2", false)), receives: "", blocked: true, avatar: "" },
     ]),
   })))
-  t1.run_shown(300.0)
+  t1.run_for(300.0)
   debug_assert(shows(t1, msg("task_requests_mode_auto")) && shows(t1, msg("people_blocked", args=[("name", "Evan")])), "Task Requests senders show auto-accept and interpolated blocked label")
   t1.dispose()
 }
@@ -715,7 +720,7 @@ test "Team Security: reflects live SSO status, admin details & external console 
     sso_last_verified_at: "2026-12-01T10:00:00Z",
     sso_manage_url: "https://cft.example.test/security",
   }))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("team_settings_sso_on")), "admin sees SSO on")
   debug_assert(shows(t, msg("team_settings_sso_provider", args=[("provider", "Okta")])), "admin sees SSO provider")
   debug_assert(shows(t, "acme.test") && shows(t, "corp.test"), "admin sees allowed domains")
@@ -724,7 +729,7 @@ test "Team Security: reflects live SSO status, admin details & external console 
   debug_assert(shows(t, "2026-12-01"), "admin sees formatted verification date")
   debug_assert(shows(t, msg("team_settings_sso_manage")), "admin sees Manage button")
   t.click(view::Role::Button, label=msg("team_settings_sso_manage"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(opened_urls == ["https://cft.example.test/security"], "Manage opens external security URL")
   // 2) Member with SSO enabled: sees On badge + member description, no Manage button or admin-only rows.
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
@@ -742,7 +747,7 @@ test "Team Security: reflects live SSO status, admin details & external console 
     sso_last_verified_at: "2026-12-01T10:00:00Z",
     sso_manage_url: "",
   }))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("team_settings_sso_on")) && shows(t, msg("team_settings_sso_member_description")), "member sees real SSO on status")
   debug_assert(!shows(t, msg("team_settings_sso_manage")) && !shows(t, "acme.test"), "member does not see admin-only controls or details")
   // 3) Admin with SSO off: sees Off badge + Set up button, no detail rows.
@@ -756,7 +761,7 @@ test "Team Security: reflects live SSO status, admin details & external console 
     sso_enabled: false,
     sso_manage_url: "https://cft.example.test/dashboard",
   }))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("team_settings_sso_off")) && shows(t, msg("team_settings_sso_set_up")), "admin sees Off and Set up")
   debug_assert(!shows(t, msg("team_settings_sso_domains")), "detail rows hidden when SSO is off")
   // 4) Invalid verification date falls back to Never.
@@ -772,7 +777,7 @@ test "Team Security: reflects live SSO status, admin details & external console 
     sso_provider: "Okta",
     sso_last_verified_at: "not-a-date",
   }))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("team_settings_sso_never")) && !shows(t, "not-a-date"), "invalid verified date falls back to Never")
   // 5) Unloaded team overview shows Loading / error + Retry instead of false SSO Off.
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
@@ -781,7 +786,7 @@ test "Team Security: reflects live SSO status, admin details & external console 
     loaded: false,
     load_error: "",
   }))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(!shows(t, msg("team_settings_sso_off")), "loading overview does not falsely show SSO Off")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
     ..comma_app_state::team_none,
@@ -789,7 +794,7 @@ test "Team Security: reflects live SSO status, admin details & external console 
     loaded: false,
     load_error: "network",
   }))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("tasks_archive_retry")) && !shows(t, msg("team_settings_sso_off")), "failed overview shows Retry, not SSO Off")
   t.dispose()
 }
@@ -809,10 +814,10 @@ test "Meeting recorder overlay: UploadFailed exposes Retry and Show in folder wh
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(16000L))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/recording-1.wav"))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("network"))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("ui_meeting_recorder_failed")) && shows(t, msg("tasks_archive_retry")), "failed pill offers Retry")
   t.click(view::Role::Button, label=msg("tasks_archive_retry"))
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::Uploading(15000L), "Retry returns recorder to Uploading")
   let mut saw_retry = false
   for c in more_cmds {
@@ -821,7 +826,7 @@ test "Meeting recorder overlay: UploadFailed exposes Retry and Show in folder wh
   debug_assert(saw_retry, "Retry dispatches MoreCmd::RetryMeeting")
   // Oversized (>10 MB) recording hides Retry and keeps Show in folder + honest limit message.
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("too_large"))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(!shows(t, msg("tasks_archive_retry")) && shows(t, "Show in folder"), "too_large hides Retry and retains Show in folder")
   t.dispose()
 }
@@ -844,38 +849,38 @@ fn devices_fixture() -> comma_app_state::DevicesFeed {
 test "Settings › Devices: the list opens a computer's page; Rename and Delete device confirm in a dialog; this computer and the Cloud VM offer no removal" {
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Lin Mac") && shows(t, "Studio") && shows(t, "Cloud VM"), "the rows")
   // (this computer's page: Rename, no Delete device)
   t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("settings_devices_rename")) && !shows(t, msg("settings_devices_remove")), "this computer: renamed, not removed")
   // (back to the list: the page's way back, as its Devices link does)
   let _ = settings_pop_subpage()
-  t.run_shown(400.0)
+  t.run_for(400.0)
   // (the Cloud VM: no removal either)
   t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Cloud VM")]))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(!shows(t, msg("settings_devices_remove")), "the Cloud VM: not removed")
   // (back to the list: the page's way back, as its Devices link does)
   let _ = settings_pop_subpage()
-  t.run_shown(400.0)
+  t.run_for(400.0)
   // (another computer: Delete device opens its confirmation; nothing sent until it is confirmed)
   t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Studio")]))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.click(view::Role::Button, label=msg("settings_devices_remove"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::RemoveDevice("mbp-2"), "its confirmation")
   debug_assert(!sent(fx, comma_app_state::SettingsCmd::RemoveDevice("mbp-2")), "nothing removed yet")
   t.key(ui::key_escape)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && !sent(fx, comma_app_state::SettingsCmd::RemoveDevice("mbp-2")), "Escape: put away, nothing sent")
   // (Rename: its field starts at the computer's name; Save sends it)
   t.click(view::Role::Button, label=msg("settings_devices_rename"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::RenameDevice("mbp-2"), "rename dialog")
   t.click(view::Role::Button, label=msg("settings_profile_save"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::RenameDevice("mbp-2", "Studio")), "renamed")
   // (P2-2: real window blur → refocus emits RefreshDevices exactly once)
   let mut refreshes = 0
@@ -883,9 +888,9 @@ test "Settings › Devices: the list opens a computer's page; Rename and Delete 
     if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RefreshDevices) { refreshes = refreshes + 1 }
   }
   t.app_state(true, false)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   t.app_state(true, true)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let mut refreshes_after = 0
   for e in fx {
     if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RefreshDevices) { refreshes_after = refreshes_after + 1 }
@@ -898,12 +903,12 @@ test "Settings › Devices P1-2: offline local computer rejects Off and routes R
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
   let offline_local = comma_app_state::DeviceRow::{ id: "mac-1", name: "Lin Mac", kind: "computer", connected: false, access: "read", station_id: "", screen_view: false, tasks_readiness: "offline", task_models: [], os: "darwin", source: "comma", hostname: "mac-1.local", cpu_model: "", memory_gb: 0, os_version: "15.2", disconnected_at: 0L, runtimes: [] }
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace: "ws_1", local: "mac-1", rows: [offline_local], loaded: true, loading: false })))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   // Pick Off: rejected locally, error shown, 0 SetDeviceAccess / SetLocalConnectorScope emitted.
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mac-1", "off"))))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.devices.get().access_failed && shows(t, msg("settings_devices_permission_failed")), "Off rejected locally on offline local")
   // Pick Full: routes to SetLocalConnectorScope("") (0 remote SetDeviceAccess).
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mac-1", "full"))))

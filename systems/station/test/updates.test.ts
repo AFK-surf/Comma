@@ -8,7 +8,9 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
+import { type Clock, Effect } from "effect";
 import { ConfigFile } from "../src/ops/config.ts";
+import { liveClock } from "../src/ops/fibers.ts";
 import { type Env, type Found, howToInstall, howToUpdate, findCommand, pinNpmVersion, run, runLines, Unable, kindCommand, kindPackage } from "../src/updates/runtimes.ts";
 import { Updates, type UpdatesOptions } from "../src/updates/updates.ts";
 import { WINDOWS } from "../src/platform/index.ts";
@@ -200,14 +202,17 @@ describe("updates", { concurrency: true }, () => {
     assert.deepEqual(offer("0.1.12", null, "stable", "beta"), [false, false]);
   });
 
+  const FIXED_NOW = 1_700_000_000_000;
+  const fixedClock = (now: number): Clock.Clock => ({ ...liveClock, currentTimeMillisUnsafe: () => now, currentTimeMillis: Effect.succeed(now) });
+
   test("an update started before a handover is followed to its end", async (t) => {
     const dir = temp();
     const runDir = join(dir, "run");
     mkdirSync(runDir, { recursive: true });
     // Started by the release this one took over from, which was 0.1.1299; the installer is handing over.
-    writeFileSync(join(runDir, "update.started"), JSON.stringify({ at: Date.now(), from: "0.1.1299" }));
+    writeFileSync(join(runDir, "update.started"), JSON.stringify({ at: FIXED_NOW, from: "0.1.1299" }));
     writeFileSync(join(runDir, "update.step"), "handoff\n");
-    const updates = installed(dir, "1300", null);
+    const updates = installed(dir, "1300", null, { clock: fixedClock(FIXED_NOW) });
     t.after(() => updates.close());
     updates.countRunning(() => 2);
     updates.followStarted();
@@ -231,9 +236,9 @@ describe("updates", { concurrency: true }, () => {
     const dir = temp();
     const runDir = join(dir, "run");
     mkdirSync(runDir, { recursive: true });
-    writeFileSync(join(runDir, "update.started"), JSON.stringify({ at: Date.now() - 21 * 60_000, from: "0.1.1299" }));
+    writeFileSync(join(runDir, "update.started"), JSON.stringify({ at: FIXED_NOW - 21 * 60_000, from: "0.1.1299" }));
     writeFileSync(join(runDir, "update.step"), "drain\n");
-    const updates = installed(dir, "1300", null);
+    const updates = installed(dir, "1300", null, { clock: fixedClock(FIXED_NOW) });
     t.after(() => updates.close());
     updates.followStarted();
     assert.equal(station(updates).state, "idle");
@@ -256,13 +261,13 @@ describe("updates", { concurrency: true }, () => {
     const dir = temp();
     const runDir = join(dir, "run");
     mkdirSync(runDir, { recursive: true });
-    const updates = installed(dir, "1300", null);
+    const updates = installed(dir, "1300", null, { clock: fixedClock(FIXED_NOW) });
     t.after(() => updates.close());
     let told = 0;
     updates.changes(() => told++);
     writeFileSync(join(runDir, "update.step"), "download\n");
     writeFileSync(join(runDir, "update.log"), "\r### 12.4%");
-    updates.follow({ at: Date.now(), from: "0.1.1300" });
+    updates.follow({ at: FIXED_NOW, from: "0.1.1300" });
     assert.equal(station(updates).percent, 12);
     writeFileSync(join(runDir, "update.log"), "\r### 12.4%\r######## 44.9%");
     await until("44%", () => station(updates).percent === 44);
@@ -281,10 +286,10 @@ describe("updates", { concurrency: true }, () => {
     const dir = temp();
     const runDir = join(dir, "run");
     mkdirSync(runDir, { recursive: true });
-    const updates = installed(dir, "1300", null);
+    const updates = installed(dir, "1300", null, { clock: fixedClock(FIXED_NOW) });
     t.after(() => updates.close());
     writeFileSync(join(runDir, "update.log"), "one\ntwo\nthree\nfour\nfive\n");
-    updates.follow({ at: Date.now(), from: "0.1.1300" });
+    updates.follow({ at: FIXED_NOW, from: "0.1.1300" });
     writeFileSync(join(runDir, "update.exit"), "1\n");
     await until("failed", () => station(updates).state === "failed");
     assert.equal(station(updates).message, "two\nthree\nfour\nfive");
@@ -348,13 +353,13 @@ describe("updates", { concurrency: true }, () => {
     updates.stationWith("0.1.1320");
     assert.equal(updates.toUpdateTo(), "0.1.1320");
     // While a runtime installs: not yet, nor by hand (a handover or restart would leave it unfollowed).
-    updates.poke("codex", (i) => (i.updating = Date.now()));
+    updates.poke("codex", (i) => (i.updating = FIXED_NOW));
     assert.equal(updates.toUpdateTo(), null);
     await assert.rejects(updates.update("station", "zh"), (e: Error) => e.message.includes("Codex 正在安装"));
     updates.poke("codex", (i) => (i.updating = null));
     assert.equal(updates.toUpdateTo(), "0.1.1320");
     // While an update goes on: nothing more, nor a runtime installed meanwhile.
-    updates.poke("station", (i) => (i.updating = Date.now()));
+    updates.poke("station", (i) => (i.updating = FIXED_NOW));
     assert.equal(updates.toUpdateTo(), null);
     await assert.rejects(updates.update("codex", "zh"), (e: Error) => e.message.includes("station 正在更新"));
 

@@ -1,0 +1,71 @@
+// A file of a Task a station hosts is the station's (`comma_protocol::attachment_owner`): pressing Download on its card
+// (`DownloadChatFile`), on a host that streams downloads or one that reads them whole, never asks Comma's server for
+// it, and says the download failed as the desktop does when the station cannot be reached (fileDownloads.ts
+// `showRetrievalFailed`: "Download failed", the network's words), again at each press.
+
+import "comma_app_state"
+import "comma_core"
+
+fn sf_station_requests(host : comma_core::FakeHost, from : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in from..<host.sent.length() {
+    let p = host.sent[i].req.path
+    if p.contains("station%3A") || p.contains("station:") || p.contains("/attachments/") {
+      out.push(host.sent[i].req.method + " " + p)
+    }
+  }
+  out
+}
+
+fn sf_station_file(b : Bridge) -> String {
+  let f = comma_app_state::ChatFile::{ message: "m1", index: 0, name: "clip.mp4", mime: "video/mp4", path: "", size: 451694249L, local: false, kind: "video", hosted: false }
+  b.wire.work.side = "station:device1:task1"
+  b.wire.work.side_files = [f]
+  comma_app_state::chat_file_key(f)
+}
+
+fn sf_failed_said(b : Bridge) -> Option[Int] {
+  match b.model.ui.notice.get() {
+    Some(n) =>
+      if n.tone == comma_app_state::NoticeTone::NoticeFailed && n.said == "file_download_failed_title" && n.detail == comma_app::msg("file_download_network_description", args=[("fileName", "clip.mp4")]) {
+        Some(n.serial)
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
+test "a station-hosted Task's file: Download on a streaming host asks no server, says it failed at each press" {
+  let (host, b, settle) = signed_in_fake()
+  b.on_stream_downloads(true)
+  let from = host.sent.length()
+  // (the open Task's side files are the bridge's own from the core: put again before each press, as the probe does)
+  let mut key = sf_station_file(b)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaSpan(key, 0L, 8))))
+  key = sf_station_file(b)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+  key = sf_station_file(b)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(key, "clip.mp4"))))
+  settle()
+  let first = sf_failed_said(b)
+  debug_assert(first is Some(_), "said failed")
+  key = sf_station_file(b)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(key, "clip.mp4"))))
+  settle()
+  let again = sf_failed_said(b)
+  debug_assert(again is Some(_) && again != first, "said again at the second press")
+  let asked = sf_station_requests(host, from)
+  debug_assert(asked.length() == 0, "asked the server: " + asked.join(", "))
+}
+
+test "a station-hosted Task's file: Download on a host that reads files whole asks no server, says it failed" {
+  let (host, b, settle) = signed_in_fake()
+  let key = sf_station_file(b)
+  let from = host.sent.length()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(key, "clip.mp4"))))
+  settle()
+  debug_assert(sf_failed_said(b) is Some(_), "said failed")
+  let asked = sf_station_requests(host, from)
+  debug_assert(asked.length() == 0, "asked the server: " + asked.join(", "))
+}

@@ -148,6 +148,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
                "startDateTime" => DateTime.to_iso8601(now),
                "endDateTime" => until,
                "$top" => 40,
+               "$orderby" => "start/dateTime",
                "$select" =>
                  "id,subject,start,end,webLink,organizer,attendees,isCancelled,bodyPreview,location,onlineMeeting,onlineMeetingUrl"
              }), []},
@@ -238,7 +239,10 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
   # before it judges one marked unread.
   defp mail_context(message) do
     context =
-      RecommendationSourceContext.attach(mail_text(message), ~w(body bodyPreview))["context"]
+      RecommendationSourceContext.attach(
+        mail_text(message),
+        ~w(sender body bodyPreview)
+      )["context"]
 
     if message["hasAttachments"] == true,
       do: Map.put(context, "attachments", "unread"),
@@ -246,11 +250,45 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
   end
 
   defp mail_text(message) do
-    case ProactiveOutlookMailSource.message_text(message) do
-      {:ok, text} when text != "" -> %{"body" => String.replace(text, ~r/\s+/u, " ")}
-      _ -> %{"bodyPreview" => message["bodyPreview"]}
+    body =
+      case ProactiveOutlookMailSource.message_text(message) do
+        {:ok, text} when text != "" -> %{"body" => String.replace(text, ~r/\s+/u, " ")}
+        _ -> %{"bodyPreview" => message["bodyPreview"]}
+      end
+
+    case mail_sender(message) do
+      sender when is_binary(sender) and sender != "" -> Map.put(body, "sender", sender)
+      _ -> body
     end
   end
+
+  defp mail_sender(message) do
+    name = get_in(message, ["from", "emailAddress", "name"]) |> trim_blank()
+    address = get_in(message, ["from", "emailAddress", "address"]) |> trim_blank()
+
+    cond do
+      is_binary(name) and is_binary(address) and String.downcase(name) != String.downcase(address) ->
+        "#{name} <#{address}>"
+
+      is_binary(address) ->
+        address
+
+      is_binary(name) ->
+        name
+
+      true ->
+        nil
+    end
+  end
+
+  defp trim_blank(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp trim_blank(_value), do: nil
 
   # The unique body keeps its lines. The model context collapses them.
   defp mail_quote(message),
@@ -308,7 +346,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
   defp outlook_url?(url) do
     case URI.parse(url) do
       %URI{scheme: "https", host: host, userinfo: nil} ->
-        host in ~w(outlook.office.com outlook.office365.com outlook.live.com)
+        host in ~w(outlook.office.com outlook.office365.com outlook.live.com outlook.cloud.microsoft)
 
       _ ->
         false

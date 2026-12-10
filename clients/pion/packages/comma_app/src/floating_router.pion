@@ -25,10 +25,11 @@ let router_header_button : Double = 28.0
 let router_badge_side : Double = 18.0
 
 ///|
-/// How far the floating Router's corner sits from the window's right edge: the content panel's `xs` inset and the Chat
-/// Sidebar while it is open beside the route (AppLayout.tsx: the floating layer is the route outlet's, not the frame's).
+/// How far the floating Router's corner sits from the window's right edge: the content panel's `xs` inset and, while the
+/// Chat Sidebar is open beside the route, its width and the gap before its card (AppLayout.tsx: the floating layer is the
+/// route outlet's, not the frame's).
 pub fn router_corner_right(m : comma_app_state::AppModel) -> Double {
-  comma_tokens::space_xs + (if m.right_sidebar_open.get() { m.clamped_sidebar_width() } else { 0.0 })
+  comma_tokens::space_xs + (if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_app_state::split_panel_gap } else { 0.0 })
 }
 
 ///|
@@ -49,7 +50,7 @@ pub fn router_window_now(m : comma_app_state::AppModel) -> (Double, Double) {
 /// Whether what is modal over the app covers the floating Router now (the command palette, New task, Settings): it
 /// floats under them in the React app; here it steps aside while they show.
 pub fn router_covered(m : comma_app_state::AppModel) -> Bool {
-  m.palette.get() != None || m.new_task.get() != None || m.settings.get() != None
+  m.palette.get() != None || m.new_task_open.get() || m.settings.get() != None
 }
 
 ///|
@@ -58,54 +59,75 @@ pub fn router_covered(m : comma_app_state::AppModel) -> Bool {
 pub fn floating_router(f : Frame) -> Unit {
   let m = f.model
   let l = f.layer.node()
-  l.show(fn() { m.floating_router_on() }, fn(holder : view::View) -> Unit {
-    // (each read once for all its parts, so a change of the model's signals reaches a handful of readers here;
-    // when the window is closed only the bottom-right launcher is shown, so avoid subscribing to route width until open;
-    // remember the last clamped open size so closing from expanded or a narrow route never snaps to 420×620 on frame 1)
-    let open = holder.memo_by(fn() { m.router_open() }, fn(a, b) { a == b })
-    let covered = holder.memo_by(fn() { router_covered(m) }, fn(a, b) { a == b })
-    let last_size : signals::Ref[(Double, Double)] = signals::ref_new(comma_app_state::router_compact_size)
-    let size = holder.memo_by(fn() {
-      if open() {
-        let (_, _, lw, lh) = l.rect()
-        let (rw, rh) = if lw > 0.0 && lh > 0.0 {
-          let right = router_corner_right(m)
-          let left = if m.rail_shown() { comma_app_state::left_rail_width } else { comma_tokens::space_xs }
-          (lw - left - right, lh - comma_app_state::window_bar_height - comma_tokens::space_xs)
+  // Park the floating router subtree via `View::each(..., keeps=...)` across Home <-> non-Home switches so
+  // returning from Home unparks in O(1) with rested inactive bindings instead of tearing down and rebuilding.
+  let visible = signals::computed(fn(_) { m.floating_router_visible() })
+  let mounted = signals::ref_new(signals::untracked(fn() { visible.get() }))
+  l.each(
+    fn() {
+      if visible.get() {
+        mounted.v = true
+        [0]
+      } else {
+        []
+      }
+    },
+    fn(id : Int) { id },
+    fn(holder : view::View, _id : signals::Signal[Int]) -> Unit {
+      // (each read once for all its parts, so a change of the model's signals reaches a handful of readers here;
+      // when the window is closed only the bottom-right launcher is shown, so avoid subscribing to route width until open;
+      // remember the last clamped open size so closing from expanded or a narrow route never snaps to 420×620 on frame 1)
+      let open = holder.memo_by(fn() { m.router_open() }, fn(a, b) { a == b })
+      let covered = holder.memo_by(fn() { router_covered(m) }, fn(a, b) { a == b })
+      let last_size : signals::Ref[(Double, Double)] = signals::ref_new(comma_app_state::router_compact_size)
+      let size = holder.memo_by(fn() {
+        if open() {
+          let (_, _, lw, lh) = l.rect()
+          let (rw, rh) = if lw > 0.0 && lh > 0.0 {
+            let right = router_corner_right(m)
+            let left = if m.rail_shown() { comma_app_state::left_rail_width } else { comma_tokens::space_xs }
+            (lw - left - right, lh - comma_app_state::window_bar_height - comma_tokens::space_xs)
+          } else {
+            router_room(m)
+          }
+          let s = comma_app_state::router_window_size(m.router_expanded(), rw, rh, router_edge_inset)
+          last_size.v = s
+          s
         } else {
-          router_room(m)
+          last_size.v
         }
-        let s = comma_app_state::router_window_size(m.router_expanded(), rw, rh, router_edge_inset)
-        last_size.v = s
-        s
-      } else {
-        last_size.v
-      }
-    }, fn(a, b) { a == b })
-    let r = RouterLive::{ open, covered, size }
-    let clear = router_eased(holder, fn() { !covered() }, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
-    let _ = holder.alpha(view::Live::By(fn() { clear.shown(holder) })).hides(view::Live::By(covered))
-    // (the route outlet's rectangle: under the window bar, its right edge the content panel's (less the Chat Sidebar))
-    let _ = holder
-    .over(view::Live::Is(true))
-    .points(view::Live::Is(false))
-    .padding(view::Live::By(fn() {
-      let right = router_corner_right(m)
-      let left = if open() {
-        let (w, _h) = m.window.get()
-        let l = w - right - m.route_width()
-        if l < 0.0 { 0.0 } else { l }
-      } else {
-        0.0
-      }
-      (left, comma_app_state::window_bar_height, right, comma_tokens::space_xs)
-    }))
-    let _ = holder.box(fn(area : view::View) -> Unit {
-      let _ = area.fill().points(view::Live::Is(false))
-      router_launcher(area, f, r)
-      router_window(area, f, r)
-    })
-  })
+      }, fn(a, b) { a == b })
+      let r = RouterLive::{ open, covered, size }
+      let clear = router_eased(holder, fn() { !covered() }, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
+      let _ = holder.alpha(view::Live::By(fn() { clear.shown(holder) })).hides(view::Live::By(covered))
+      // (the route outlet's rectangle: under the window bar, its right edge the content panel's (less the Chat Sidebar))
+      let _ = holder
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .lays_anew(view::Live::By(fn() { router_corner_right(m) }))
+      .padding(view::Live::By(fn() {
+        let right = router_corner_right(m)
+        let left = if open() {
+          let (w, _h) = m.window.get()
+          let l = w - right - m.route_width()
+          if l < 0.0 { 0.0 } else { l }
+        } else {
+          0.0
+        }
+        (left, comma_app_state::window_bar_height, right, comma_tokens::space_xs)
+      }))
+      let _ = holder.box(fn(area : view::View) -> Unit {
+        let _ = area.fill().points(view::Live::Is(false))
+        router_launcher(area, f, r)
+        router_window(area, f, r)
+      })
+    },
+    at_once=true,
+    keeps=fn() {
+      if mounted.v && !visible.get() { [0] } else { [] }
+    },
+    keeps_holds=fn(_) { true },
+  )
 }
 
 // (the floating Router's state as its parts read it: open, covered by what is modal, the window's size)
@@ -151,7 +173,8 @@ fn router_launcher(area : view::View, f : Frame, r : RouterLive) -> Unit {
     .alpha(view::Live::By(fn() { seen.shown(host) }))
     let label = fn() {
       let n = m.router_unread.get()
-      let name = comma_app_state::ASSISTANT_BRAND_NAME
+      // (FloatingRouterChat.tsx: `routerDisplayName`, the Router's name)
+      let name = m.assistant_name.get()
       if n > 0L && !(r.open)() {
         msg("router_chat_open_unread", args=[("count", n.to_string()), ("name", name)])
       } else {
@@ -251,8 +274,8 @@ fn router_window(area : view::View, f : Frame, r : RouterLive) -> Unit {
     let e = router_eased(shell, open, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out, comma_tokens::ms_state_change, css_ease_out)
     let _ = shell
     .over(view::Live::Is(true), edges=(None, None, Some(router_edge_inset), Some(router_edge_inset)))
-    .width(view::Live::By(fn() { Some((r.size)().0) }))
-    .height(view::Live::By(fn() { Some((r.size)().1) }))
+    .width(view::Live::By(fn() { Some(if open() || e.shown(shell) > 0.001 { (r.size)().0 } else { 0.0 }) }))
+    .height(view::Live::By(fn() { Some(if open() || e.shown(shell) > 0.001 { (r.size)().1 } else { 0.0 }) }))
     .points(view::Live::By(fn() { open() && !(r.covered)() }))
     // (closed: read out by nothing and pressed by nothing (`aria-hidden`, `inert`))
     .hides(view::Live::By(fn() { !open() }))
@@ -267,6 +290,7 @@ fn router_window(area : view::View, f : Frame, r : RouterLive) -> Unit {
     let _ = shell.box(fn(stage : view::View) -> Unit {
       let _ = stage
       .fill()
+      .points(view::Live::By(fn() { open() && !(r.covered)() }))
       .radius(view::Live::Is(comma_tokens::radius_2xl))
       .clips(view::Live::Is(true))
       .alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(shell)) }))

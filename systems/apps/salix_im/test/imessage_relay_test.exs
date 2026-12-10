@@ -25,9 +25,9 @@ defmodule SalixIM.IMessageRelayTest do
       end
 
     assert final == ""
-    assert_receive {:event, "1"}
-    assert_receive {:event, "2"}
-    refute_receive {:event, _}
+    assert_received {:event, "1"}
+    assert_received {:event, "2"}
+    refute_received {:event, _}
   end
 
   test "failed admission stops before processing a later event in the same chunk" do
@@ -43,8 +43,8 @@ defmodule SalixIM.IMessageRelayTest do
                handler
              )
 
-    assert_receive {:seen, "1"}
-    refute_receive {:seen, "2"}
+    assert_received {:seen, "1"}
+    refute_received {:seen, "2"}
   end
 end
 

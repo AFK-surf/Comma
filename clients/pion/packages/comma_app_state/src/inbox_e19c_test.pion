@@ -33,6 +33,7 @@ test "P1-112: collaboration invitation id helpers, filtering, and participant li
 
 test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent result, people joined)" {
   let req = IncomingRequestRow::{
+    avatar: "",
     id: "rq-1",
     sender_id: "u-maya",
     task: "",
@@ -85,6 +86,7 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
 
   // 3) Sent request declined -> task_requests_declined_by (no sound); accepted+done -> task_requests_result (no sound).
   let sent_pending = SentRequestRow::{
+    avatar: "",
     id: "sr-1",
     to_id: "u-kai",
     to: "Kai",
@@ -174,4 +176,36 @@ test "P2-323: opening a needs-review Task from Tasks board / Home / Cmd+K clears
   // Opening a NeedsReview task from Tasks board / Home / Cmd+K clears its Inbox unread.
   let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-nr"))))
   debug_assert(!m.inbox_unread.get().contains("t-nr"), "needs-review task unread cleared on Tasks open")
+}
+
+test "the rail's Inbox dot: a waiting request or a listed unread Task, never a Task together's invitation alone" {
+  let t1 = TaskItem::{ id: "t-1", title: "Ship", state: TaskState::Done, assignee: "Comma", priority: 0, updated_ms: 1720000000000L, report: "" }
+  let m = AppModel::new(tasks=[t1])
+  m.inbox_unread.set([])
+  let invite = CollabRow::{ id: "col-1", invited: true, title: "Plan", task: "t-9", group: "g-9", workspace: "ws-h", host: "u-h", host_name: "Maya", host_avatar: "", members: [], member_people: [], at_ms: 1720000000000L }
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, collabs: Some([invite]), incoming_requests: Some([]) })))
+  debug_assert(!m.inbox_tab_unread(), "an invitation puts no dot on the rail (SidebarChrome.tsx useInboxTabUnread)")
+  // (an unread mark of a row the Inbox no longer lists puts none either)
+  m.inbox_unread.set(["t-gone"])
+  debug_assert(!m.inbox_tab_unread(), "a mark of no listed row")
+  m.inbox_unread.set(["t-1"])
+  debug_assert(m.inbox_tab_unread(), "a listed Task unread")
+  m.inbox_unread.set([])
+  let waiting = IncomingRequestRow::{
+    avatar: "",
+    id: "rq-1",
+    sender_id: "u-a",
+    task: "",
+    sender: "Ann",
+    email: "",
+    title: "T",
+    content: "C",
+    status: "pending",
+    task_status: "",
+    created_ms: 0L,
+    decline_reason: "",
+    cft: None,
+  }
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, collabs: Some([invite]), incoming_requests: Some([waiting]) })))
+  debug_assert(m.inbox_tab_unread(), "a request waits for the owner")
 }

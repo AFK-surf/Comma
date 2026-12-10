@@ -87,7 +87,9 @@ async function openTab(
   const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
   render(<WebSettings core={core} />);
   await flush();
-  await user.click(within(sidebar()).getByRole("button", { name: tab }));
+  const orgGroup = within(sidebar()).getByText("Organization (Acme)").parentElement;
+  expect(orgGroup).not.toBeNull();
+  await user.click(within(orgGroup as HTMLElement).getByRole("button", { name: tab }));
   await flush();
   return { core, user, subscribed };
 }

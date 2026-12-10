@@ -1,0 +1,26 @@
+# This device's endpoint on the mesh: the clients' iroh (clients/packages/mesh/native, its C ABI), loaded at run time
+# from where the app carries it (native/mesh_native.c), and `comma/mesh/1` (src/wire.pion, no IO) on it to a
+# station. Outside the workspace: it has native code. Its end-to-end run is e2e/run.sh.
+[package]
+name = "comma_mesh"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+
+[link.macos]
+c_sources = ["native/mesh_native.c"]
+
+[link.linux]
+c_sources = ["native/mesh_native.c"]
+
+[link.windows]
+c_sources = ["native/mesh_native.c"]
+
+# The phones load nothing at run time (their apps link the library into their engine): there it says unavailable.
+[link.ios]
+c_sources = ["native/mesh_native.c"]
+
+[link.android]
+c_sources = ["native/mesh_native.c"]

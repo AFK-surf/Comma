@@ -115,9 +115,10 @@ test("archive cleanup keeps running jobs and shared projects", async () => {
   writeFileSync(join(workspace, "unfinished.rs"), "uncommitted work");
   // The archive operation is deferred while another task still needs these files.
   r.store.setArchived(key, true, MANUAL);
+  const FIXED_NOW = 1_700_000_000_000;
   const job = {
     id: "archive_job", sessionKey: "another-session", name: "preview", command: "serve", cwd: join(workspace, "app"), port: 9123,
-    token: "archive_job_token", state: "running", pgid: null, exitCode: null, startedAt: Date.now(), endedAt: null, restarts: 0,
+    token: "archive_job_token", state: "running", pgid: null, exitCode: null, startedAt: FIXED_NOW, endedAt: null, restarts: 0,
     log: "/dev/null", watch: false,
   };
   r.store.insertJob(job);
@@ -129,7 +130,7 @@ test("archive cleanup keeps running jobs and shared projects", async () => {
   r.store.jobEnded(job.id, "stopped", null);
   r.store.insertSession({
     key: "shared_archive_project", connect: "cl", runtime: "claude", profile: "cc", token: "shared_archive_token", workspace: r.dir,
-    cwd: join(workspace, "app"), createdAt: Date.now(), lastActiveAt: Date.now(),
+    cwd: join(workspace, "app"), createdAt: FIXED_NOW, lastActiveAt: FIXED_NOW,
   });
   await finishArchive(r, key);
   assert.ok(existsSync(join(workspace, "app/node_modules")), "another session is working inside the archived directory");
@@ -146,14 +147,16 @@ test("archive cleanup keeps running jobs and shared projects", async () => {
   await r.close();
 });
 
-test("the auto-archive timer does not sweep previously archived workspaces", async () => {
+test("the auto-archive timer does not sweep previously archived workspaces", async (t) => {
+  const FIXED_NOW = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: FIXED_NOW });
   const [r] = coldRig();
   const { key } = await idleSession(r);
   const workspace = r.session(key).workspace;
   mkdirSync(join(workspace, "node_modules"), { recursive: true });
   writeFileSync(join(workspace, "source.rs"), "old archive");
   r.store.setArchived(key, true, MANUAL);
-  autoArchive(r.hub, Date.now() + 3 * 86_400_000);
+  autoArchive(r.hub, FIXED_NOW + 3 * 86_400_000);
   await settle();
   assert.ok(existsSync(join(workspace, "node_modules")), "a timer must not clean old archives");
   assert.ok(existsSync(join(workspace, "source.rs")));

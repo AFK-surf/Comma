@@ -55,7 +55,7 @@ function station(cloud: FakeCloud, id: string, others: () => Map<string, Station
     },
     agentHome: () => join(data, "agent"),
     env: {},
-    claudeToken: async (p) => (lent.push(p.id), { token: `token-of-${p.id}`, expiresAt: Date.now() + 3600_000 }),
+    claudeToken: async (p) => (lent.push(p.id), { token: `token-of-${p.id}`, expiresAt: 4_102_444_800_000 }),
     codexRunning: () => false,
     status: (pid) => ({ check: { state: "ok", detail: `checked ${pid}`, models: null, checkedAt: 1 }, quota: null }),
     changed: () => { state.changedCount++; events.push("changed"); },

@@ -21,12 +21,11 @@ import {
 } from "react";
 import { toast } from "@comma/ui/components/toast";
 import type { CommaConversation, CommaSkill } from "@comma/core/api-schemas";
-import { useCall, useTopic } from "@comma/core-client";
+import { useCall, useTopic, type Collaboration } from "@comma/core-client";
 import { useNavigate } from "@tanstack/react-router";
 import { openTaskTarget } from "./tasks/openTaskTarget";
 import { HomeFirstPrinciples } from "./home/HomeFirstPrinciples";
 import { useUpcomingMeetings } from "./meetings/useUpcomingMeetings";
-import { useFloatingLayoutEnabled } from "./home/floatingLayoutPreference";
 import {
   buildHomeReviewItems,
   buildReviewExecutePrompt,
@@ -37,10 +36,17 @@ import { HomeRailFoldProvider, type CommaHomeRailState } from "./home/HomeRailFo
 import { commaHomeRailFoldsOpen } from "./shellGeometry";
 import { AppIcon, type AppIconName } from "./icons";
 import {
+  chatSidebarHostKey,
+  peopleSidebarHost,
   useChatSidebarActions,
+  useOptionalChatSidebarActions,
   useRegisterChatSidebarHost,
 } from "./chat-sidebar/ChatSidebarContext";
-import { isMailPreviewLink, isStillfailChatLink } from "./links/useLinkPreview";
+import {
+  isMailPreviewLink,
+  isStillfailChatLink,
+  parseSystemFileLink,
+} from "./links/useLinkPreview";
 import type { ChatDraftEntry } from "@comma/chat-contract";
 import {
   ConversationView,
@@ -57,14 +63,12 @@ import {
   useComposerDraftSelector,
   type ConversationViewState,
 } from "./chat/composer/conversationDraft";
-import {
-  isStaleChatSessionError,
-  useChatRegistry,
-  useHomeConversationTarget,
-} from "./chat/ChatProvider";
+import { isStaleChatSessionError, useChatRegistry } from "./chat/ChatProvider";
 import {
   useActiveWorkspace,
+  usePeopleEnabled,
   useWorkspaceCapabilityInScope,
+  useWorkspacePreference,
   useWorkspaces,
 } from "./activeWorkspace";
 import {
@@ -81,10 +85,8 @@ import { useOnboardingHandoff } from "./onboarding/onboardingHandoff";
 import { useOnboardingOpen } from "./onboarding/onboardingPresence";
 import { useOnboardingAhead } from "./onboarding/useOnboardingAhead";
 import { getUserDisplayName } from "./UserAvatar";
-import {
-  useOptionalRouterChatFloatingActions,
-  useRouterChatFloatingBridgeMeta,
-} from "./router-floating/RouterChatFloatingContext";
+import { useHomeRouterFocusRequest } from "./router-floating/RouterChatFloatingContext";
+import { useSyncRouterCreatedTasks } from "./router-floating/useSyncRouterCreatedTasks";
 import {
   parseRenderableRecommendationCard,
   type RecommendationComposerPrompt,
@@ -109,107 +111,6 @@ export const HomeRoute = memo(function HomeRoute({
   surfaceActive?: boolean;
   workspaceId?: string | undefined;
 } = {}) {
-  const auth = useContext(CommaAuthContext);
-  const routerFloating = useOptionalRouterChatFloatingActions();
-  const floatingLayoutEnabled = useFloatingLayoutEnabled();
-  const guest = auth?.isGuest === true;
-
-  if (routerFloating?.enabled && floatingLayoutEnabled && !guest) {
-    return (
-      <HomeFloatingDeskRoute
-        onConnectApps={onConnectApps}
-        surfaceActive={surfaceActive}
-        workspaceId={workspaceId}
-      />
-    );
-  }
-
-  return (
-    <HomeEmbeddedRoute
-      onConnectApps={onConnectApps}
-      onRequestedDraftTaken={onRequestedDraftTaken}
-      requestedDraft={requestedDraft}
-      requestedDraftEntry={requestedDraftEntry}
-      surfaceActive={surfaceActive}
-      workspaceId={workspaceId}
-    />
-  );
-});
-
-/**
- * Refactored Home route: left greeting + right Decision Desk, delegating
- * Router Chat actions to the persistent shell-level floating Router launcher.
- */
-function HomeFloatingDeskRoute({
-  onConnectApps,
-  surfaceActive,
-  workspaceId: routeWorkspaceId,
-}: {
-  onConnectApps?: (() => void) | undefined;
-  surfaceActive: boolean;
-  workspaceId?: string | undefined;
-}) {
-  useEffect(() => {
-    if (!import.meta.env.DEV) return undefined;
-    traceCommaNav("home-mount");
-    return () => {
-      traceCommaNav("home-unmount");
-    };
-  }, []);
-
-  const auth = useContext(CommaAuthContext);
-  const greetingName = auth
-    ? getUserDisplayName({ displayName: auth.userDisplayName, email: auth.userEmail })
-    : undefined;
-  const routerFloating = useOptionalRouterChatFloatingActions()!;
-  const routerMeta = useRouterChatFloatingBridgeMeta();
-  const activeWorkspace = useActiveWorkspace(!routeWorkspaceId);
-  const homeConversationTarget = useHomeConversationTarget();
-  const workspaceId =
-    routeWorkspaceId ??
-    activeWorkspace?.workspace?.id ??
-    routerMeta.workspaceId ??
-    homeConversationTarget?.workspaceId;
-  const personalRecommendations =
-    useWorkspaceCapabilityInScope("personalRecommendations", { workspaceId }) !== false;
-
-  const homeHost = routerMeta.conversationTarget ?? homeConversationTarget;
-  useRegisterChatSidebarHost(surfaceActive ? homeHost : undefined, {
-    awaitingHost: surfaceActive,
-    commaCenter: true,
-  });
-  useOpenPendingScreen(surfaceActive ? homeHost : undefined);
-
-  return (
-    <HomeFirstPrinciplesHost
-      greetingName={greetingName}
-      onConnectApps={onConnectApps}
-      onOpenInCommaBrowser={routerFloating.openInCommaBrowser}
-      onSendPrompt={routerFloating.sendPrompt}
-      onStagePrompt={routerFloating.stagePrompt}
-      personalRecommendations={personalRecommendations}
-      stagedPromptTexts={routerMeta.stagedPromptTexts}
-      surfaceActive={surfaceActive}
-      workspaceId={workspaceId}
-    />
-  );
-}
-
-const HomeEmbeddedRoute = memo(function HomeEmbeddedRoute({
-  onConnectApps,
-  onRequestedDraftTaken,
-  requestedDraft,
-  requestedDraftEntry,
-  surfaceActive = true,
-  workspaceId,
-}: {
-  onConnectApps?: (() => void) | undefined;
-  onRequestedDraftTaken?: (() => void) | undefined;
-  requestedDraft?: string | undefined;
-  requestedDraftEntry?: ChatDraftEntry | undefined;
-  surfaceActive?: boolean;
-  workspaceId?: string | undefined;
-}) {
   useEffect(() => {
     if (!import.meta.env.DEV) return undefined;
     traceCommaNav("home-mount");
@@ -557,17 +458,35 @@ function HomeConversation({
   const groupId = conversationTarget?.groupId;
   const workspaceId = conversationTarget?.workspaceId;
   const conversation = useConversation(workspaceId, groupId, conversationId);
+  useSyncRouterCreatedTasks({
+    conversationId,
+    messages: conversation.state.messages,
+    status: conversation.state.status,
+    workspaceId,
+  });
   const skills = useWorkspaceSkills(guest ? "" : (workspaceId ?? ""));
-  const { openBrowser, openChat, openMailPreview, openStillfailPreview } =
-    useChatSidebarActions();
+  const {
+    openBrowser,
+    openChat,
+    openDrivePreview,
+    openMailPreview,
+    openStillfailPreview,
+  } = useChatSidebarActions();
   // A computer's screen asked for from Settings › Devices opens beside this chat.
   useOpenPendingScreen(
     conversationId && groupId && workspaceId
       ? { conversationId, groupId, workspaceId }
       : undefined
   );
-  // The onboarding's "Start chatting" lands on this composer.
+  // The onboarding's "Start chatting" and shell Router shortcuts (⌘J / notification click) land on this composer.
   const [composerFocusRequest, setComposerFocusRequest] = useState(0);
+  const homeRouterFocusRequest = useHomeRouterFocusRequest();
+  const lastHomeRouterFocusRef = useRef(homeRouterFocusRequest);
+  useEffect(() => {
+    if (homeRouterFocusRequest === lastHomeRouterFocusRef.current) return;
+    lastHomeRouterFocusRef.current = homeRouterFocusRequest;
+    if (surfaceActive) setComposerFocusRequest((request) => request + 1);
+  }, [homeRouterFocusRequest, surfaceActive]);
   useOnboardingHandoff(() => {
     if (surfaceActive) setComposerFocusRequest((request) => request + 1);
   });
@@ -626,6 +545,14 @@ function HomeConversation({
   const handleOpenInCommaBrowser = useCallback(
     (url: string, options?: { sourceId?: string | undefined }) => {
       if (!conversationId || !groupId || !workspaceId) return;
+      const systemFile = parseSystemFileLink(url);
+      if (systemFile) {
+        openDrivePreview(
+          { conversationId, groupId, workspaceId },
+          { id: systemFile.driveFileId, name: systemFile.name }
+        );
+        return;
+      }
       if (isStillfailChatLink(url)) {
         openStillfailPreview(
           { conversationId, groupId, workspaceId },
@@ -651,6 +578,7 @@ function HomeConversation({
       conversationId,
       groupId,
       openBrowser,
+      openDrivePreview,
       openMailPreview,
       openStillfailPreview,
       workspaceId,
@@ -860,7 +788,6 @@ function HomeConversation({
         }
       >
         <HomeFirstPrinciplesHost
-          embeddedRouterChat
           greetingName={greetingName}
           onConnectApps={onConnectApps}
           onOpenInCommaBrowser={handleOpenInCommaBrowser}
@@ -939,7 +866,6 @@ function HomeDeskRouterChatOutlet() {
 }
 
 const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
-  embeddedRouterChat = false,
   greetingName,
   onConnectApps,
   onOpenInCommaBrowser,
@@ -950,7 +876,6 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   workspaceId,
   stagedPromptTexts,
 }: {
-  embeddedRouterChat?: boolean | undefined;
   greetingName?: string | undefined;
   onConnectApps?: (() => void) | undefined;
   onOpenInCommaBrowser?:
@@ -968,6 +893,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   const locale = useCommaLocale();
   const call = useCall();
   const navigate = useNavigate();
+  const sidebar = useOptionalChatSidebarActions();
   // The Routines wait for the first-launch onboarding: its apps step starts
   // them once, with every app it connected (useOnboardingRoutines). Read
   // before or under it, they would start before any app is connected and
@@ -986,11 +912,22 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   ).value;
   const isTeamWorkspace =
     useWorkspaceCapabilityInScope("orgSettings", { workspaceId }) === true;
+  const auth = useContext(CommaAuthContext);
+  const peopleEnabled = usePeopleEnabled(surfaceActive);
+  const workspacePreference = useWorkspacePreference(surfaceActive);
+  const collaborationsValue = useTopic(
+    surfaceActive && peopleEnabled ? { topic: "collaborations" } : null
+  ).value;
+  const peopleContacts = useTopic(
+    surfaceActive && peopleEnabled && workspacePreference !== undefined
+      ? { topic: "taskRequests", prefer: workspacePreference }
+      : null
+  ).value?.people;
   // Reuses the shell's live `tasks` projection so Home's left daily to-do
   // list (and Team Decision Desk) stays in real-time sync when Router creates
   // or updates Tasks.
   const { result: workspaceTasksResult, tasks: rawWorkspaceTasks } = useWorkspaceTasks({
-    enabled: surfaceActive && (!embeddedRouterChat || isTeamWorkspace),
+    enabled: surfaceActive,
   });
   const briefingActive =
     surfaceActive &&
@@ -1066,6 +1003,49 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
       void navigate(openTaskTarget(task));
     },
     [navigate]
+  );
+  const handleOpenCollaboration = useCallback(
+    (collaboration: Collaboration) => {
+      if (collaboration.status === "invited") {
+        void navigate({ to: "/inbox" });
+        return;
+      }
+      void navigate(
+        openTaskTarget({
+          conversationId: collaboration.task.id,
+          groupId: collaboration.task.group_id,
+          workspaceId: workspaceId || collaboration.task.workspace_id,
+        })
+      );
+    },
+    [navigate, workspaceId]
+  );
+  const handleLeaveCollaboration = useCallback(
+    async (collaboration: Collaboration) => {
+      try {
+        await call("collaborations.answer", {
+          id: collaboration.id,
+          answer: "leave",
+        });
+        toast.success(messages.people_member_left_toast());
+        const sidebarWorkspaceId = workspacePreference || workspaceId;
+        if (sidebar && sidebarWorkspaceId) {
+          sidebar.closeChat(
+            peopleSidebarHost(sidebarWorkspaceId),
+            chatSidebarHostKey({
+              conversationId: collaboration.task.id,
+              groupId: collaboration.task.group_id,
+              workspaceId: sidebarWorkspaceId,
+            })
+          );
+        }
+        return true;
+      } catch {
+        toast.error(messages.task_requests_failed());
+        return false;
+      }
+    },
+    [call, messages, sidebar, workspaceId, workspacePreference]
   );
 
   const renderableCards = useMemo(
@@ -1250,15 +1230,21 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
 
   return (
     <HomeFirstPrinciples
+      collaborations={collaborationsValue?.items ?? undefined}
+      currentUserId={auth?.userId ?? undefined}
       greetingName={greetingName}
       items={items}
       onDiscuss={handleDiscuss}
       onDismiss={handleDismiss}
       onExecute={handleExecute}
+      onLeaveCollaboration={handleLeaveCollaboration}
+      onOpenCollaboration={handleOpenCollaboration}
       onOpenSource={handleOpenSource}
       onOpenTaskPage={handleOpenTaskPage}
       onOpenUrl={onOpenInCommaBrowser}
-      tasks={embeddedRouterChat ? undefined : homeTasks}
+      people={peopleContacts ?? undefined}
+      peopleEnabled={peopleEnabled}
+      tasks={homeTasks}
       {...(personalRecommendations
         ? {
             // Before the workspace is known the briefing is not read yet:
@@ -1274,7 +1260,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
               : {}),
           }
         : {})}
-      {...(embeddedRouterChat ? { renderRouterChat } : {})}
+      renderRouterChat={renderRouterChat}
       surfaceActive={surfaceActive}
       workspaceId={workspaceId ?? ""}
       stagedPromptTexts={stagedPromptTexts}

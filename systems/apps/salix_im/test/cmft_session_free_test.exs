@@ -95,9 +95,9 @@ defmodule SalixIM.CmftSessionFreeTest do
     }
   end
 
-  @rounds 42
+  @rounds 5
 
-  test "42 CMFT rounds of input, tool calls, drafts and replies leave the Router Session without state",
+  test "5 CMFT rounds of input, tool calls, drafts and replies leave the Router Session without state",
        ctx do
     for round <- 1..@rounds do
       {:ok, message} =

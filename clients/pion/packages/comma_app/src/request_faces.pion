@@ -1,0 +1,89 @@
+// The faces of the people requests and Tasks together come from (useProfileAvatarUrl.ts `useAvatarUrl`,
+// people/usePersonName.ts `usePeopleAvatars`, inbox/InboxAvatars.tsx): a request's sender (`sender-avatar`), a sent
+// request's recipient (`recipient-avatar`) and anyone the account works with (their own avatar, else People's), each a
+// media key read through `face_picture`, their initials until it is here or without one.
+
+import "comma_app_state"
+import "comma_ui"
+import "view"
+
+///|
+/// The media key of a request's sender's avatar (`sender-avatar`: the workspace it waits in, the request, the
+/// revision); "" where any is missing.
+pub fn sender_avatar_key(workspace : String, request : String, revision : String) -> String {
+  if workspace == "" || request == "" || revision == "" {
+    return ""
+  }
+  "sender-avatar:" + workspace + ":" + request + ":" + revision
+}
+
+///|
+/// The workspace, request and revision a `sender_avatar_key` names; None for another key.
+pub fn sender_avatar_of_key(key : String) -> Option[(String, String, String)] {
+  if !key.starts_with("sender-avatar:") {
+    return None
+  }
+  let parts = key_parts(key.slice(14, key.length()).to_string())
+  if parts.length() != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+    return None
+  }
+  Some((parts[0], parts[1], parts[2]))
+}
+
+///|
+/// The media key of a sent request's recipient's avatar (`recipient-avatar`: the request, the revision, the workspace
+/// it is read from, "" none); "" where the request or revision is missing.
+pub fn recipient_avatar_key(request : String, revision : String, workspace : String) -> String {
+  if request == "" || revision == "" {
+    return ""
+  }
+  "recipient-avatar:" + request + ":" + revision + ":" + workspace
+}
+
+///|
+/// The request, revision and workspace ("" none) a `recipient_avatar_key` names; None for another key.
+pub fn recipient_avatar_of_key(key : String) -> Option[(String, String, String)] {
+  if !key.starts_with("recipient-avatar:") {
+    return None
+  }
+  let parts = key_parts(key.slice(17, key.length()).to_string())
+  if parts.length() != 3 || parts[0] == "" || parts[1] == "" {
+    return None
+  }
+  Some((parts[0], parts[1], parts[2]))
+}
+
+///|
+/// Where the avatar of someone the account works with is read, by User id (usePersonName.ts `usePeopleAvatars`): the
+/// account's own, else People's; "" for anyone else (their initials).
+pub fn people_avatar_of(m : comma_app_state::AppModel, id : String) -> String {
+  if id == "" {
+    return ""
+  }
+  let sf = m.settings_feed.get()
+  if id == m.user_id() {
+    return if sf.avatar_id == "" { "" } else { own_avatar_key(sf.avatar_id) }
+  }
+  for p in sf.people.unwrap_or([]) {
+    if p.id == id {
+      return p.avatar
+    }
+  }
+  ""
+}
+
+///|
+/// UserAvatar in `parent` for `name` of `size`: their picture by its media key (`key`, "" none) once its bytes are here,
+/// their initials until then or without one. The node.
+pub fn keyed_face(parent : view::View, m : comma_app_state::AppModel, name : () -> String, key : () -> String, size~ : comma_ui::AvatarSize = comma_ui::AvatarSize::AvatarXs) -> view::View {
+  comma_ui::avatar_node(parent, name, size~, src=face_picture(parent, m, key))
+}
+
+// (a key's fields after its kind, split at each ":")
+fn key_parts(rest : String) -> Array[String] {
+  let out : Array[String] = []
+  for x in rest.split(":") {
+    out.push(x.to_string())
+  }
+  out
+}

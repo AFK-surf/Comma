@@ -398,6 +398,39 @@ defmodule SalixVerifiedKernel.LoopHostTest do
       assert Session.query(clean, :tool_batch_checkpoint, [misuse("fs.read")]) == {:required, 0}
       assert Session.query(repair, :tool_batch_checkpoint, [misuse("fs.read")]) == {:exhausted, 2}
     end
+
+    test "read-only help guidance neither opens repair nor uses a repair attempt" do
+      clean = session()
+      repair = session(%{visible_reply_repair: %{"status" => "required", "attempts" => 1}})
+      sent = %{id: "s1", name: "im_api.internal.send_message", status: "completed"}
+
+      help_not_callable = %{
+        id: "h1",
+        name: "help",
+        status: "guidance",
+        diagnostic_visibility: "model_only",
+        guidance_reason: "not_callable"
+      }
+
+      help_invalid = %{
+        id: "h2",
+        name: "help",
+        status: "guidance",
+        diagnostic_visibility: "model_only",
+        guidance_reason: "invalid_params"
+      }
+
+      assert Session.query(clean, :tool_batch_checkpoint, [help_not_callable]) == :none
+      assert Session.query(clean, :tool_batch_checkpoint, [help_invalid]) == :none
+
+      assert Session.query(clean, :tool_batch_checkpoint, [help_not_callable, misuse("fs.read")]) ==
+               {:required, 0}
+
+      assert Session.query(repair, :tool_batch_checkpoint, [help_not_callable]) == {:required, 1}
+
+      assert Session.query(repair, :tool_batch_checkpoint, [help_not_callable, sent]) ==
+               :completed
+    end
   end
 
   describe "conversation header" do

@@ -191,6 +191,10 @@ defmodule CommaWeb.Proactive do
          true <- Enum.map(workspace["members"] || [], & &1["user_id"]) in [[], [owner]],
          {:ok, profile} <- Comma.Recommendations.get_runtime_profile(workspace["id"], owner),
          {:ok, thread} <- Comma.OpenThreads.set_status(profile.id, id, status) do
+      if status in ~w(resolved dismissed) and is_binary(thread.url) and thread.url != "" do
+        _ = Comma.MemberSourceItems.clear_due_by_url(profile.id, thread.url)
+      end
+
       {:ok, %{"id" => thread.id, "status" => thread.status, "summary" => thread.summary}}
     else
       false -> {:error, :open_thread_not_found}

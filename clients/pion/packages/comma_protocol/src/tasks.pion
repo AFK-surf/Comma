@@ -217,6 +217,22 @@ pub enum TaskPlace {
   StationPlace(String, String, String, String)
   RepoPlace(String, String, String)
   SandboxPlace(String, String, String, String, String, String)
+  // A Team Workspace's cloud Task on a cloud catalog model (`id`, `effort`, as `CloudModelPlace`) bound to one of the
+  // member's own computers (`work_device {device_id}`, #7034).
+  WorkDevicePlace(String, String, String)
+}
+
+// A cloud catalog model as `chat.startTask` names it (`id == ""`: `{kind: platform}`).
+fn cloud_model_json(id : String, effort : String) -> json::Json {
+  if id == "" {
+    jobj([("kind", jstr("platform"))])
+  } else {
+    let fields : Array[(String, json::Json)] = [("id", jstr(id))]
+    if effort != "" {
+      fields.push(("effort", jstr(effort)))
+    }
+    jobj(fields)
+  }
 }
 
 // `chat.startTask`'s body with its place (a repository Task goes through `coding_start_body`).
@@ -237,18 +253,9 @@ pub fn start_task_body_at(key : String, text : String, place : TaskPlace) -> jso
       }
       jobj(body)
     }
-    TaskPlace::CloudModelPlace(id, effort) => {
-      let model = if id == "" {
-        jobj([("kind", jstr("platform"))])
-      } else {
-        let fields : Array[(String, json::Json)] = [("id", jstr(id))]
-        if effort != "" {
-          fields.push(("effort", jstr(effort)))
-        }
-        jobj(fields)
-      }
-      jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("model", model)])
-    }
+    TaskPlace::CloudModelPlace(id, effort) => jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("model", cloud_model_json(id, effort))])
+    TaskPlace::WorkDevicePlace(id, effort, device) =>
+    jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("work_device", jobj([("device_id", jstr(device))])), ("model", cloud_model_json(id, effort))])
     _ => start_task_body(key, text)
   }
 }
@@ -290,6 +297,7 @@ pub fn task_place_problem(place : TaskPlace) -> Option[String] {
   match place {
     TaskPlace::CloudPlace => None
     TaskPlace::CloudModelPlace(id, effort) => if id.length() > 256 || effort.length() > 32 || (id == "" && effort != "") { Some("invalid") } else { None }
+    TaskPlace::WorkDevicePlace(id, effort, device) => if device == "" || device.length() > 256 || id.length() > 256 || effort.length() > 32 || (id == "" && effort != "") { Some("invalid") } else { None }
     TaskPlace::StationPlace(device, station, provider, model) =>
     if device == "" || device.length() > 256 || station.length() > 256 || provider.length() > 64 || model.length() > 256 || (model != "" && provider == "") { Some("invalid") } else { None }
     TaskPlace::RepoPlace(owner, name, base) =>
@@ -969,6 +977,20 @@ pub fn parse_salix_turn_failure(m : SalixMessage) -> Option[TurnFailure] {
 
 // A message's Task milestones (taskActivity.ts `milestonesOfBlocks`): the titles of its `milestone` blocks, and whether
 // the message holds nothing else (one the transcript does not show).
+///| An Agent's message's milestones as the client core reads them (taskActivity.ts `milestonesOfBlocks`, read only for an
+///| Agent's message that is no platform message, conversationChannel.ts): their titles, and whether the message records
+///| nothing else (`standalone`: shown nowhere but the Task's Activity). No titles: none.
+pub fn agent_milestones(m : SalixMessage) -> (Array[String], Bool) {
+  let platform = match m.raw.get("platform_message") {
+    Some(json::Json::Null) | None => false
+    Some(_) => true
+  }
+  if platform || m.actor_type != "agent" {
+    return ([], false)
+  }
+  message_milestones(m)
+}
+
 pub fn message_milestones(m : SalixMessage) -> (Array[String], Bool) {
   let titles : Array[String] = []
   let mut only = true
@@ -1034,6 +1056,9 @@ pub struct TaskFeedEntry {
   pub review_version : Int64
   pub origin : String
   pub is_loop : Bool
+  // The Loop's kind where it is one (`loop_kind`: "scheduled", "cron", "interval", "event_triggered", "events"; ""
+  // not said).
+  pub loop_kind : String
   pub occurred_ms : Int64
   pub milestones : Array[TaskFeedMilestone]
   pub milestone_count : Int
@@ -1197,6 +1222,7 @@ pub fn decode_task_feed_entry(v : json::Json) -> Option[TaskFeedEntry] {
     review_version,
     origin: feed_str(v, "origin", 256)?,
     is_loop,
+    loop_kind: feed_str(v, "loop_kind", 128)?,
     occurred_ms: feed_epoch_ms(feed_num(v, "occurred_at")?),
     milestones,
     milestone_count,

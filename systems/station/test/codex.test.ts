@@ -60,7 +60,7 @@ function profile(extra: Record<string, unknown> = {}): Profile & { dump: string 
 }
 
 function options(p: Profile, extra: Partial<OpenOptions> = {}): OpenOptions {
-  return { key: `chat:${p.id}:${++n}`, profile: p, cwd: data, instructions: "be brief", mcpToken: "tok", mcpUrl: "http://127.0.0.1:4750/mcp", route: "r", ...extra };
+  return { key: `chat:${p.id}:${++n}`, profile: p, cwd: data, instructions: "be brief", mcpToken: "tok", mcpUrl: "https://station.example.test/mcp", route: "r", ...extra };
 }
 
 function listen() {
@@ -133,7 +133,7 @@ describe("the Codex driver", { concurrency: true }, () => {
         sandbox: "danger-full-access",
         developerInstructions: "be brief",
         config: {
-          "mcp_servers.comma-station.url": "http://127.0.0.1:4750/mcp",
+          "mcp_servers.comma-station.url": "https://station.example.test/mcp",
           "mcp_servers.comma-station.http_headers": { Authorization: "Bearer tok" },
           "mcp_servers.comma-station.tool_timeout_sec": 1230,
           "shell_environment_policy.set": { COMMA_STATION_MCP_URL: o.mcpUrl, COMMA_STATION_MCP_TOKEN: o.mcpToken },

@@ -347,7 +347,7 @@ defmodule SalixIM.Provider.Lark.Manual do
           "parameters" => %{
             "message_id" => "The message to react to.",
             "emoji_type" =>
-              "Lark's name of the emoji, such as THUMBSUP, OK, DONE, SMILE, or an org custom emoji_type observed via lark.list_reactions."
+              "Lark's case-sensitive name of the emoji, such as THUMBSUP, OK, DONE, SMILE, Fire, LGTM, or an org custom emoji_type observed via lark.list_reactions."
           }
         },
         %{

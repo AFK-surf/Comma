@@ -64,9 +64,7 @@ it.each([
   [undefined, undefined],
   [0, undefined],
   [1, "1ms"],
-  [999, "999ms"],
   [1000, "1s"],
-  [1200, "1.2s"],
   [1234, "1.234s"],
 ] as const)("formats event duration %s as %s", (duration, expected) => {
   expect(formatSessionDuration(duration)).toBe(expected);

@@ -1,0 +1,156 @@
+// A conversation opens at its newest content (useStickToBottom.ts: `forceFollow()` on its first layout, then
+// `syncBottom()` the next frame; `showScrollToBottom` false until a read finds it short of its foot): a Task whose
+// history arrives after it opened, a Task open at once, and the command palette's preview of a Task
+// (TaskConversationPreview.tsx renders ConversationThread, the same hook) land at the foot, and Back to bottom shows in
+// no frame on the way there.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (`n` messages: an Agent's run, the person's ask three from the end, the Agent's answer under it; `agent_only` none of
+// the person's (a Task the Router delegated: useThreadNavigation.ts `followTarget: "bottom"`))
+fn cof_messages(n : Int, agent_only~ : Bool = false) -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  for i in 0..<n {
+    let at = comma_app_state::fixture_now_ms + i.to_int64() * 60000L
+    if i == n - 3 && !agent_only {
+      out.push(comma_app_state::Message::{ id: "u-\{i}", from: "", at_ms: at, parts: [comma_app_state::Part::Said("Try again, please.")] })
+    } else {
+      out.push(comma_app_state::Message::{ id: "a-\{i}", from: "Worker", at_ms: at, parts: [comma_app_state::Part::Markdown("Step \{i}: the download goes on.\n\nThe checks ran on every platform and the notes are drafted for review.")] })
+    }
+  }
+  out
+}
+
+fn cof_tester(m : comma_app_state::AppModel) -> (ui::Tester, Array[view::Scroll]) {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let made : Array[view::Scroll] = []
+  thread_scroll_probe[0] = Some(fn(sc : view::Scroll) { made.push(sc) })
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  (t, made)
+}
+
+fn cof_back_shown(t : ui::Tester) -> Bool {
+  for d in t.drawn() {
+    if d.words == msg("chat_back_to_bottom") && d.alpha > 0.01 {
+      return true
+    }
+  }
+  false
+}
+
+// (`ms` of frames, each looked at: whether Back to bottom showed in any)
+fn cof_frames_show_back(t : ui::Tester, ms : Double) -> Bool {
+  let mut left = ms
+  let mut seen = false
+  while left > 0.0 {
+    t.run_shown(16.0)
+    if cof_back_shown(t) {
+      seen = true
+    }
+    left = left - 16.0
+  }
+  seen
+}
+
+test "Chat open: a Task whose history arrives after it opened lands at its foot, no Back to bottom on the way" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-late")))
+  let (t, made) = cof_tester(m)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("t-late", cof_messages(40, agent_only=true)))
+  let flashed = cof_frames_show_back(t, 800.0)
+  debug_assert(made.length() >= 1, "the conversation's scroll made")
+  let sc = made[made.length() - 1]
+  let most = sc.most()
+  let at = sc.drawn_now()
+  debug_assert(most > 900.0, "40 messages overflow the window: most=\{most}")
+  debug_assert((at - most).abs() <= 1.0, "lands at its foot: at=\{at} most=\{most}")
+  debug_assert(!flashed, "no Back to bottom in any frame after the history arrived")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Chat open: the command palette's preview of a long Task opens at its newest message" {
+  let task = comma_app_state::TaskItem::{ id: "t-pv", title: "Download the video", state: comma_app_state::TaskState::Done, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let m = comma_app_state::AppModel::new(tasks=[task], threads=[])
+  let msgs = cof_messages(40)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PreviewThreads([("t-pv", msgs)]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([("t-pv", comma_app_state::TaskPreviewState::PreviewReady("Step 39"))]))))
+  let (t, made) = cof_tester(m)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK", mods="cmd"), 0.0, false))
+  t.run_for(800.0)
+  debug_assert(t.all(view::Role::Region, label="Download the video").length() == 1, "the Task previewed")
+  debug_assert(made.length() >= 1, "the preview's conversation scrolls on its own")
+  let sc = made[made.length() - 1]
+  debug_assert(sc.most() > 100.0 && (sc.drawn_now() - sc.most()).abs() <= 1.0, "the preview at its foot: at=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(ux_word_rect(t, "Step 39: the download goes on.") is Some(_), "its newest message in sight")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Chat open: the floating Router opens a long chat at its foot, no Back to bottom in any frame" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), tasks=[], chat=cof_messages(40))
+  let (t, made) = cof_tester(m)
+  t.run_for(600.0)
+  match t.query(view::Role::Button, label=fr_open_label()) {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+    }
+    None => debug_assert(false, "the Router's launcher")
+  }
+  let flashed = cof_frames_show_back(t, 800.0)
+  debug_assert(made.length() >= 1, "the Router chat's scroll made")
+  let sc = made[made.length() - 1]
+  debug_assert(sc.most() > 100.0 && (sc.drawn_now() - sc.most()).abs() <= 1.0, "the Router chat at its foot: at=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(!flashed, "no Back to bottom in any frame after opening")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Chat open: the floating Router reopened after its chat grew while closed lands at the new foot, no Back to bottom" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), tasks=[], chat=cof_messages(20))
+  let (t, made) = cof_tester(m)
+  t.run_for(600.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(false)))
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cof_messages(40)))
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  let flashed = cof_frames_show_back(t, 800.0)
+  let sc = made[made.length() - 1]
+  debug_assert(sc.most() > 100.0 && (sc.drawn_now() - sc.most()).abs() <= 1.0, "the Router chat at its new foot: at=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(!flashed, "no Back to bottom in any frame after reopening")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Chat open: a Task whose newest message grows after it opened (a file's card come in) stays at its foot" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-grow")))
+  let base = cof_messages(40, agent_only=true)
+  m.act(comma_app_state::AppAction::ChatLoaded("t-grow", base))
+  let (t, made) = cof_tester(m)
+  t.run_for(600.0)
+  let grown = base.copy()
+  let last = grown[grown.length() - 1]
+  let mut words = "Delivered:"
+  for i in 0..<12 {
+    words = words + "\n\nPart \{i}: the file's card, its preview and its details came in after the first layout."
+  }
+  grown[grown.length() - 1] = comma_app_state::Message::{ ..last, parts: [comma_app_state::Part::Markdown(words)] }
+  m.act(comma_app_state::AppAction::ChatLoaded("t-grow", grown))
+  let flashed = cof_frames_show_back(t, 800.0)
+  let sc = made[made.length() - 1]
+  debug_assert((sc.drawn_now() - sc.most()).abs() <= 1.0, "followed its grown foot: at=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(!flashed, "no Back to bottom in any frame while it grew")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}

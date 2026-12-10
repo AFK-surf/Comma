@@ -22,20 +22,22 @@ import "view"
 // (the picture to copy once its bytes are here: its key, "" none)
 let copying_picture : signals::Signal[String] = signals::signal("")
 
-// (a picture put on the clipboard as soon as it is read, said either way)
+// (a picture put on the clipboard as soon as it is read, said either way: as the system answers the write)
 fn copies_pictures(owner : view::View, m : comma_app_state::AppModel) -> Unit {
+  let said = fn(ok : Bool) {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg(if ok { "drive_preview_copied_title" } else { "task_panel_file_copy_failed" }), "", if ok { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed })))
+  }
   owner.reacts(fn() { let k = copying_picture.get(); if k == "" { None } else { m.media_of(k) } }, fn(st : Option[comma_app_state::MediaState]) {
-    let done = match st {
-      Some(comma_app_state::MediaState::MediaHere(b, _)) => Some(ui::clipboard_set_image(b))
-      Some(comma_app_state::MediaState::MediaRefused(_)) => Some(false)
-      _ => None
-    }
-    match done {
-      Some(ok) => {
+    match st {
+      Some(comma_app_state::MediaState::MediaHere(b, _)) => {
         copying_picture.set("")
-        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg(if ok { "drive_preview_copied_title" } else { "task_panel_file_copy_failed" }), "", if ok { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed })))
+        ui::clipboard_set_image_then(b, said)
       }
-      None => ()
+      Some(comma_app_state::MediaState::MediaRefused(_)) => {
+        copying_picture.set("")
+        said(false)
+      }
+      _ => ()
     }
   })
 }

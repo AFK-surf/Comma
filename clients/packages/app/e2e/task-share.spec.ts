@@ -24,7 +24,7 @@ test("a Task owner previews a Task, then creates, copies, and stops its public l
     taskAssistantReply: reply,
     taskStatus: "active",
   });
-  const shareUrl = `http://127.0.0.1:4173/s/${token}`;
+  const shareUrl = `https://comma.test/s/${token}`;
   const calls: string[] = [];
   let shared = false;
 
@@ -93,9 +93,9 @@ test("a Task owner previews a Task, then creates, copies, and stops its public l
     await expect(dialog.getByTestId("task-share-url")).toHaveValue(shareUrl);
     // Creating copies the new link, and the copy button takes the focus.
     const readClipboard = () => page.evaluate(() => navigator.clipboard.readText());
-    await expect.poll(readClipboard).toBe(shareUrl);
     const copied = dialog.getByRole("button", { name: "Link copied" });
     await expect(copied).toBeFocused();
+    expect(await readClipboard()).toBe(shareUrl);
     const toast = page
       .locator("[data-sonner-toast]")
       .filter({ hasText: "Link copied" });
@@ -104,8 +104,19 @@ test("a Task owner previews a Task, then creates, copies, and stops its public l
 
     // A later copy confirms again.
     await page.evaluate(() => navigator.clipboard.writeText(""));
+    const secondCopyDone = page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          const orig = navigator.clipboard.writeText.bind(navigator.clipboard);
+          navigator.clipboard.writeText = (text: string) => {
+            navigator.clipboard.writeText = orig;
+            return orig(text).finally(resolve);
+          };
+        })
+    );
     await copied.click();
-    await expect.poll(readClipboard).toBe(shareUrl);
+    await secondCopyDone;
+    expect(await readClipboard()).toBe(shareUrl);
     await expect(copied).toBeVisible();
     await expect(toast).toBeVisible();
 
@@ -117,20 +128,15 @@ test("a Task owner previews a Task, then creates, copies, and stops its public l
     // Safari denies the copy that follows the create request. The link is
     // still created and offered, with no failure toast.
     await page.evaluate(() => {
-      const denied = window as Window & { copyDenied?: boolean };
       navigator.clipboard.writeText = () => {
-        denied.copyDenied = true;
+        document.documentElement.dataset.copyDenied = "true";
         return Promise.reject(new DOMException("Denied", "NotAllowedError"));
       };
     });
     await create.click();
     await expect(dialog.getByTestId("task-share-url")).toHaveValue(shareUrl);
     await expect(dialog.getByRole("button", { name: "Copy link" })).toBeFocused();
-    await expect
-      .poll(() =>
-        page.evaluate(() => (window as Window & { copyDenied?: boolean }).copyDenied)
-      )
-      .toBe(true);
+    await expect(page.locator("html")).toHaveAttribute("data-copy-denied", "true");
     // A failure toast would render within a frame or two of the denial.
     await page.evaluate(
       () =>
@@ -160,7 +166,7 @@ const share = (id: string, title: string, files: number, sharedAt: number) => ({
     status: "completed",
     group_id: chatSmokeWorkspace.group_id,
   },
-  url: `http://127.0.0.1:4173/s/${id.padEnd(43, "T").slice(0, 43)}`,
+  url: `https://comma.test/s/${id.padEnd(43, "T").slice(0, 43)}`,
   created_at: sharedAt,
   shared_at: sharedAt,
   message_count: 3,

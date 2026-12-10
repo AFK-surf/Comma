@@ -1,11 +1,28 @@
-import type { UpcomingMeetingItem } from "@comma/core/contract";
+import type {
+  Collaboration,
+  TaskRequestContact,
+  UpcomingMeetingItem,
+} from "@comma/core/contract";
 import { CommaI18nProvider } from "@comma/i18n/react";
+import { shellOpenExternalInputSchema } from "@comma/native-bridge";
 import type { RecommendationEnvelope } from "@comma/recommendation-contract";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { TaskViewModel } from "../../tasks/useWorkspaceTasks";
 import { buildHomeDailyReminders, HomeDailyReminders } from "../HomeDailyReminders";
 import type { HomeReviewItem } from "../homeReviewModels";
+
+const pluginInstall = vi.hoisted(() => ({ install: vi.fn() }));
+vi.mock("../../plugins/pluginInstall", () => ({
+  usePluginInstall: () => pluginInstall,
+}));
+
+const platform = vi.hoisted(() => ({ openExternalUrl: vi.fn() }));
+vi.mock("../../../nativePlatformActions", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../nativePlatformActions")>()),
+  openNativePlatformExternalUrl: platform.openExternalUrl,
+}));
 
 function makeTask(overrides: Partial<TaskViewModel> = {}): TaskViewModel {
   return {
@@ -295,6 +312,93 @@ describe("HomeDailyReminders", () => {
 
     fireEvent.click(screen.getByTestId("fp-daily-connect-calendar"));
     expect(onConnectApps).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers the calendars at the connect button, and installs the one picked in the workspace", async () => {
+    pluginInstall.install.mockReset();
+    const user = userEvent.setup();
+    const onConnectApps = vi.fn();
+    const linear = {
+      appId: "linear",
+      appName: "Linear",
+      connectionId: "conn-linear",
+      enabled: true,
+      kind: "composio" as const,
+      label: "Linear",
+    };
+
+    render(
+      <CommaI18nProvider locale="en">
+        <HomeDailyReminders
+          envelope={makeEnvelope([linear])}
+          items={[makeReviewItem()]}
+          onConnectApps={onConnectApps}
+          tasks={[]}
+          workspaceId="wsp-1"
+        />
+      </CommaI18nProvider>
+    );
+
+    await user.click(screen.getByTestId("fp-daily-connect-calendar"));
+    const menu = screen.getByRole("menu", { name: "Connect calendar for meetings" });
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent)
+    ).toEqual(["Google Calendar", "Outlook", "Don't see your mailbox?"]);
+    await user.click(within(menu).getByRole("menuitem", { name: "Outlook" }));
+    await user.click(screen.getByTestId("fp-daily-connect-calendar"));
+    await user.click(screen.getByRole("menuitem", { name: "Google Calendar" }));
+
+    expect(pluginInstall.install.mock.calls).toEqual([
+      [{ pluginId: "outlook", workspaceId: "wsp-1" }],
+      [{ pluginId: "google", workspaceId: "wsp-1" }],
+    ]);
+    expect(onConnectApps).not.toHaveBeenCalled();
+  });
+
+  it("writes to support from the mail app, from a template, when the mailbox is not listed", async () => {
+    pluginInstall.install.mockReset();
+    platform.openExternalUrl.mockReset();
+    const user = userEvent.setup();
+
+    render(
+      <CommaI18nProvider locale="en">
+        <HomeDailyReminders
+          envelope={makeEnvelope([
+            {
+              appId: "linear",
+              appName: "Linear",
+              connectionId: "conn-linear",
+              enabled: true,
+              kind: "composio" as const,
+              label: "Linear",
+            },
+          ])}
+          items={[makeReviewItem()]}
+          onConnectApps={vi.fn()}
+          tasks={[]}
+          workspaceId="wsp-1"
+        />
+      </CommaI18nProvider>
+    );
+
+    await user.click(screen.getByTestId("fp-daily-connect-calendar"));
+    await user.click(screen.getByRole("menuitem", { name: "Don't see your mailbox?" }));
+
+    expect(platform.openExternalUrl).toHaveBeenCalledTimes(1);
+    const url = new URL(String(platform.openExternalUrl.mock.calls[0]?.[0]));
+    expect(url.protocol).toBe("mailto:");
+    expect(url.pathname).toBe("support@cue.surf");
+    expect(url.searchParams.get("subject")).toBe("Please support my mailbox in Comma");
+    expect(url.searchParams.get("body")).toContain("Mailbox or calendar I use");
+    // The desktop app opens only what its bridge admits.
+    expect(
+      shellOpenExternalInputSchema.safeParse({
+        url: platform.openExternalUrl.mock.calls[0]?.[0],
+      }).success
+    ).toBe(true);
+    expect(pluginInstall.install).not.toHaveBeenCalled();
   });
 
   it("hides the empty meetings section in a team workspace (no personal briefing or connect-apps CTA) while showing in-progress team tasks", () => {
@@ -879,5 +983,344 @@ describe("HomeDailyReminders", () => {
 
     fireEvent.click(logo!);
     expect(onConnectApps).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows hosted active collaborations and member/invited collaborations under Collaborations, disjoint from In progress", () => {
+    const onOpenTask = vi.fn();
+    const onOpenCollaboration = vi.fn();
+    const people: TaskRequestContact[] = [
+      {
+        avatar: null,
+        email: "alice@example.com",
+        id: "u-alice",
+        lastAt: null,
+        lastTitle: null,
+        name: "Alice",
+        receives: [],
+        sends: null,
+        waiting: null,
+      },
+      {
+        avatar: null,
+        email: "bob@example.com",
+        id: "u-bob",
+        lastAt: null,
+        lastTitle: null,
+        name: "Bob",
+        receives: [],
+        sends: null,
+        waiting: null,
+      },
+    ];
+    const regularRunning = makeTask({
+      conversationId: "t-regular",
+      id: "t-regular",
+      statusBucket: "in_progress",
+      title: "Regular solo task",
+      updatedAt: 500,
+    });
+    const hostedRunning = makeTask({
+      conversationId: "t-collab-run",
+      id: "t-collab-run",
+      latestAgentText: "Syncing slides",
+      statusBucket: "in_progress",
+      title: "Launch deck together",
+      together: ["u-me", "u-alice"],
+      updatedAt: 900,
+    });
+    const hostedReview = makeTask({
+      conversationId: "t-collab-review",
+      id: "t-collab-review",
+      statusBucket: "needs_review",
+      title: "Q4 pricing brainstorm",
+      together: ["u-bob"],
+      updatedAt: 700,
+    });
+    const hostedDone = makeTask({
+      conversationId: "t-collab-done",
+      id: "t-collab-done",
+      statusBucket: "done",
+      title: "Finished collab",
+      together: ["u-alice"],
+      updatedAt: 950,
+    });
+    const invitedCollab: Collaboration = {
+      host: { email: "bob@example.com", id: "u-bob", name: "Bob" },
+      id: "c-invited",
+      invited_at: 400,
+      members: [],
+      status: "invited",
+      task: { group_id: "g-bob", id: "t-invited", workspace_id: "w-bob" },
+      title: "Review onboarding copy",
+    };
+    const activeMemberCollab: Collaboration = {
+      host: { email: "alice@example.com", id: "u-alice", name: "Alice" },
+      id: "c-active",
+      invited_at: 800,
+      members: [
+        {
+          person: { email: "me@example.com", id: "u-me", name: "Me" },
+          status: "active",
+        },
+        {
+          person: { email: "bob@example.com", id: "u-bob", name: "Bob" },
+          status: "active",
+        },
+      ],
+      status: "active",
+      task: { group_id: "g-alice", id: "t-member-active", workspace_id: "w-alice" },
+      title: "Mobile release checklist",
+    };
+    const duplicateHostedCollab: Collaboration = {
+      host: { email: "me@example.com", id: "u-me", name: "Me" },
+      id: "c-dup",
+      invited_at: 850,
+      members: [],
+      status: "active",
+      task: { group_id: "grp-1", id: "t-collab-run", workspace_id: "wsp-1" },
+      title: "Launch deck together",
+    };
+
+    const model = buildHomeDailyReminders({
+      collaborations: [activeMemberCollab, invitedCollab, duplicateHostedCollab],
+      currentUserId: "u-me",
+      items: [],
+      locale: "en",
+      people,
+      tasks: [regularRunning, hostedRunning, hostedReview, hostedDone],
+    });
+
+    expect(model.todos.map((t) => t.title)).toEqual(["Regular solo task"]);
+    expect(model.collaborations.map((c) => [c.title, c.status, c.meta])).toEqual([
+      ["Review onboarding copy", "invited", "Bob invited you"],
+      ["Mobile release checklist", "active", "Alice, Bob"],
+      ["Launch deck together", "in_progress", "Alice"],
+      ["Q4 pricing brainstorm", "needs_review", "Bob"],
+    ]);
+
+    render(
+      <CommaI18nProvider locale="zh-CN">
+        <HomeDailyReminders
+          collaborations={[activeMemberCollab, invitedCollab]}
+          currentUserId="u-me"
+          items={[]}
+          onOpenCollaboration={onOpenCollaboration}
+          onOpenTask={onOpenTask}
+          people={people}
+          peopleEnabled
+          tasks={[regularRunning, hostedRunning, hostedReview, hostedDone]}
+        />
+      </CommaI18nProvider>
+    );
+
+    const section = screen.getByTestId("fp-daily-collabs");
+    expect(section).toHaveTextContent("协作");
+    expect(section).toHaveTextContent("4");
+    const rows = screen.getAllByTestId("fp-daily-collab-row");
+    expect(rows).toHaveLength(4);
+    expect(rows[0]).toHaveTextContent("Review onboarding copy");
+    expect(rows[0]).toHaveTextContent("Bob 邀请你加入");
+    expect(rows[1]).toHaveTextContent("Mobile release checklist");
+    expect(rows[1]).toHaveTextContent("Alice, Bob");
+    expect(rows[2]).toHaveTextContent("Launch deck together");
+    expect(rows[3]).toHaveTextContent("Q4 pricing brainstorm");
+
+    fireEvent.click(rows[0]!);
+    expect(onOpenCollaboration).toHaveBeenCalledWith(invitedCollab);
+    fireEvent.click(rows[2]!);
+    expect(onOpenTask).toHaveBeenCalledWith(hostedRunning);
+  });
+
+  it("shows empty Collaborations section only when peopleEnabled is true, and hides it when disabled and empty", () => {
+    const github = {
+      appId: "github",
+      appName: "GitHub",
+      connectionId: "conn-gh",
+      enabled: true,
+      kind: "composio" as const,
+      label: "GitHub",
+    };
+
+    const { rerender } = render(
+      <CommaI18nProvider locale="zh-CN">
+        <HomeDailyReminders
+          envelope={makeEnvelope([github])}
+          items={[]}
+          peopleEnabled={false}
+          tasks={[]}
+        />
+      </CommaI18nProvider>
+    );
+    expect(screen.queryByTestId("fp-daily-collabs")).not.toBeInTheDocument();
+
+    rerender(
+      <CommaI18nProvider locale="zh-CN">
+        <HomeDailyReminders
+          envelope={makeEnvelope([github])}
+          items={[]}
+          peopleEnabled
+          tasks={[]}
+        />
+      </CommaI18nProvider>
+    );
+    expect(screen.getByTestId("fp-daily-collabs")).toHaveTextContent("暂无协作任务");
+  });
+
+  it("offers Leave task in the ... menu for active member collaborations and hides them once confirmed", async () => {
+    const user = userEvent.setup();
+    let resolveLeave!: (ok: boolean) => void;
+    const onLeaveCollaboration = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveLeave = resolve;
+        })
+    );
+    const activeMemberCollab: Collaboration = {
+      host: { email: "lin@example.com", id: "u-lin", name: "Alex Lin" },
+      id: "c-member-1",
+      invited_at: 800,
+      members: [],
+      status: "active",
+      task: { group_id: "g-lin", id: "t-lin-1", workspace_id: "w-lin" },
+      title: "一起做一个 Linux",
+    };
+    const invitedCollab: Collaboration = {
+      host: { email: "bob@example.com", id: "u-bob", name: "Bob" },
+      id: "c-invited-1",
+      invited_at: 600,
+      members: [],
+      status: "invited",
+      task: { group_id: "g-bob", id: "t-bob-1", workspace_id: "w-bob" },
+      title: "Pending invite",
+    };
+    const hostedRunning = makeTask({
+      conversationId: "t-host-1",
+      id: "t-host-1",
+      statusBucket: "in_progress",
+      title: "Hosted by me",
+      together: ["u-me", "u-lin"],
+      updatedAt: 900,
+    });
+
+    render(
+      <CommaI18nProvider locale="zh-CN">
+        <HomeDailyReminders
+          collaborations={[activeMemberCollab, invitedCollab]}
+          currentUserId="u-me"
+          items={[]}
+          onLeaveCollaboration={onLeaveCollaboration}
+          onOpenCollaboration={vi.fn()}
+          onOpenTask={vi.fn()}
+          peopleEnabled
+          tasks={[hostedRunning]}
+        />
+      </CommaI18nProvider>
+    );
+
+    const section = screen.getByTestId("fp-daily-collabs");
+    expect(within(section).getAllByTestId("fp-daily-collab-row")).toHaveLength(3);
+
+    // Only the active member collaboration gets the ... menu button.
+    const actionButtons = within(section).getAllByTestId("fp-daily-collab-actions");
+    expect(actionButtons).toHaveLength(1);
+
+    await user.click(actionButtons[0]!);
+    await user.click(screen.getByRole("menuitem", { name: "退出任务" }));
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("退出这个任务？");
+
+    // Cancelling keeps the row intact.
+    await user.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(onLeaveCollaboration).not.toHaveBeenCalled();
+    expect(within(section).getByText("一起做一个 Linux")).toBeInTheDocument();
+
+    // Confirming calls onLeaveCollaboration and hides the row immediately.
+    await user.click(actionButtons[0]!);
+    await user.click(screen.getByRole("menuitem", { name: "退出任务" }));
+    const confirmDialog = screen.getByRole("dialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: "退出" }));
+
+    expect(onLeaveCollaboration).toHaveBeenCalledTimes(1);
+    expect(onLeaveCollaboration).toHaveBeenCalledWith(activeMemberCollab);
+    expect(within(section).queryByText("一起做一个 Linux")).not.toBeInTheDocument();
+
+    // If the leave call fails (returns false), the row is restored.
+    resolveLeave(false);
+    expect(await within(section).findByText("一起做一个 Linux")).toBeInTheDocument();
+  });
+
+  it("shows a collaboration again if re-invited with the same id after leaving on the same mounted page", async () => {
+    const user = userEvent.setup();
+    let resolveLeave!: (ok: boolean) => void;
+    const onLeaveCollaboration = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveLeave = resolve;
+        })
+    );
+    const activeCollab: Collaboration = {
+      host: { email: "lin@example.com", id: "u-lin", name: "Alex Lin" },
+      id: "tcb_reinvite_1",
+      invited_at: 800,
+      members: [],
+      status: "active",
+      task: { group_id: "g-lin", id: "t-lin-1", workspace_id: "w-lin" },
+      title: "一起做一个 Linux",
+    };
+    const invitedCollab: Collaboration = {
+      ...activeCollab,
+      status: "invited",
+    };
+
+    const renderView = (collaborations: Collaboration[]) => (
+      <CommaI18nProvider locale="zh-CN">
+        <HomeDailyReminders
+          collaborations={collaborations}
+          currentUserId="u-me"
+          items={[]}
+          onLeaveCollaboration={onLeaveCollaboration}
+          onOpenCollaboration={vi.fn()}
+          onOpenTask={vi.fn()}
+          peopleEnabled
+          tasks={[]}
+        />
+      </CommaI18nProvider>
+    );
+
+    const { rerender } = render(renderView([activeCollab]));
+    const section = screen.getByTestId("fp-daily-collabs");
+
+    await user.click(within(section).getByTestId("fp-daily-collab-actions"));
+    await user.click(screen.getByRole("menuitem", { name: "退出任务" }));
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "退出" })
+    );
+
+    // Hidden immediately while leaving is in flight.
+    expect(within(section).queryByText("一起做一个 Linux")).not.toBeInTheDocument();
+
+    // Server confirms leave and authoritative list drops the row.
+    await act(async () => {
+      resolveLeave(true);
+    });
+    rerender(renderView([]));
+    expect(screen.queryByText("一起做一个 Linux")).not.toBeInTheDocument();
+
+    // Host re-invites with the same collaborator row id: row must appear as invited.
+    rerender(renderView([invitedCollab]));
+    const invitedSection = screen.getByTestId("fp-daily-collabs");
+    expect(within(invitedSection).getByText("一起做一个 Linux")).toBeInTheDocument();
+    expect(
+      within(invitedSection).queryByTestId("fp-daily-collab-actions")
+    ).not.toBeInTheDocument();
+
+    // Member accepts and becomes active again with the same id: row and ... menu must appear.
+    rerender(renderView([activeCollab]));
+    const activeSection = screen.getByTestId("fp-daily-collabs");
+    expect(within(activeSection).getByText("一起做一个 Linux")).toBeInTheDocument();
+    expect(
+      within(activeSection).getByTestId("fp-daily-collab-actions")
+    ).toBeInTheDocument();
   });
 });

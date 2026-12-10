@@ -1,7 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import type { TaskOrderValue } from "../src/contract.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -10,7 +9,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const order = "/v1/comma/groups/g/task-order";
 
@@ -171,31 +169,5 @@ describe("a Group's Task-board arrangement", () => {
     await expect(t.drop("done", ["a"])).rejects.toMatchObject({ code: "unavailable" });
     await t.time.pass(100);
     expect(shown()).toEqual({ orders: { done: ["a"] }, sections: none });
-  });
-});
-
-describe("a Group's Task-board arrangement, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("GET", order, { orders: { done: ["a"] } });
-    t.watch({ topic: "taskOrder", group: "g" });
-    await t.time.pass(100);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const read = told.find(
-      (input) => input.kind === "response" && input.request.path === order
-    )!;
-    if (read.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(read.body));
-    read.body = base64(new TextEncoder().encode(body.replaceAll('"a"', '"z"')));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

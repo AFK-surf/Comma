@@ -16,6 +16,13 @@ if #available(macOS 14.0, *) {
         } else if StandaloneApplication.isNested(Bundle.main.bundleURL) {
             fputs("Run --prepare-app and open the returned application before using Computer Use.\n", stderr)
             exit(1)
+        } else if CommandLine.arguments.contains("--proactivity-sensor") {
+            // The light focus sensor of the proactive file card: its own process and runtime, never the daemon's.
+            startProactivitySensor()
+        } else if CommandLine.arguments.contains("--proactivity-accessibility-prompt") {
+            // Settings › Proactivity asks for Accessibility only: the system's own trust prompt for this helper, then
+            // the Accessibility pane. Never the Computer Use permission window, never Screen Recording.
+            promptProactivityAccessibility()
         } else if CommandLine.arguments.contains("--permissions-status") {
             do {
                 let response = CommaComputerUseResponse.success(permissions: commaPermissionInfo())

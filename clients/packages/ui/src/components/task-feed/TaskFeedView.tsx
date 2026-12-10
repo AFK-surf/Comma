@@ -10,7 +10,7 @@ import {
 } from "react";
 import { Button as AriaButton, type Selection } from "react-aria-components";
 import { spacing } from "../../tokens";
-import { Button } from "../Button";
+import { Button, SegmentedIndicator, useSegmentedIndicator } from "../Button";
 import {
   ArrowLeftIcon,
   ArrowUpIcon,
@@ -923,37 +923,15 @@ export function TaskFeedView({
               edgeEffect="mask"
               orientation="horizontal"
             >
-              <div
-                aria-label={messages.task_feed_region()}
-                className="flex items-center gap-xs"
-                role="tablist"
-              >
-                {effectiveColumns.map((col) => {
-                  const active = narrowColumn === col;
-                  const count = entriesByColumn[col].length;
-                  return (
-                    <button
-                      aria-selected={active}
-                      className={cx(
-                        "inline-flex shrink-0 cursor-pointer items-baseline gap-sm rounded-full border px-lg py-xs text-sm font-medium whitespace-nowrap transition-colors focus-visible:shadow-focus-gray focus-visible:outline-none",
-                        active
-                          ? "border-secondary bg-todo-kanban-bg-card-primary text-primary shadow-xs"
-                          : "border-transparent text-tertiary hover:bg-secondary-hover hover:text-primary"
-                      )}
-                      data-narrow-tab={col}
-                      key={col}
-                      onClick={() => setNarrowColumn(col)}
-                      role="tab"
-                      type="button"
-                    >
-                      <span>{columnLabel(col, messages)}</span>
-                      <span className="text-xs font-normal tabular-nums text-quaternary">
-                        {formatNumber(count, locale)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+              <TaskFeedNarrowTabs
+                ariaLabel={messages.task_feed_region()}
+                columns={effectiveColumns}
+                counts={entriesByColumn}
+                locale={locale}
+                messages={messages}
+                onSelect={setNarrowColumn}
+                selected={narrowColumn}
+              />
             </ScrollArea>
           )}
 
@@ -995,5 +973,68 @@ export function TaskFeedView({
         </div>
       )}
     </section>
+  );
+}
+
+function TaskFeedNarrowTabs({
+  ariaLabel,
+  columns,
+  counts,
+  locale,
+  messages,
+  onSelect,
+  selected,
+}: {
+  ariaLabel: string;
+  columns: readonly TaskFeedColumnId[];
+  counts: Record<TaskFeedColumnId, readonly TaskFeedEntry[]>;
+  locale: ReturnType<typeof useCommaLocale>;
+  messages: ReturnType<typeof useCommaMessages>;
+  onSelect: (col: TaskFeedColumnId) => void;
+  selected: TaskFeedColumnId;
+}) {
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLDivElement>(selected);
+
+  return (
+    <div
+      aria-label={ariaLabel}
+      className="comma-segmented-track flex items-center gap-xs"
+      data-segmented-ready={ready ? "true" : undefined}
+      ref={containerRef}
+      role="tablist"
+    >
+      <SegmentedIndicator
+        className="rounded-full border border-secondary bg-todo-kanban-bg-card-primary shadow-xs"
+        indicatorRef={indicatorRef}
+      />
+      {columns.map((col) => {
+        const active = selected === col;
+        const count = counts[col].length;
+        return (
+          <button
+            aria-selected={active}
+            className={cx(
+              "inline-flex shrink-0 cursor-pointer items-baseline gap-sm rounded-full border px-lg py-xs text-sm font-medium whitespace-nowrap transition-colors focus-visible:shadow-focus-gray focus-visible:outline-none",
+              active
+                ? ready
+                  ? "border-transparent bg-transparent text-primary"
+                  : "border-secondary bg-todo-kanban-bg-card-primary text-primary shadow-xs"
+                : "border-transparent text-tertiary hover:bg-secondary-hover hover:text-primary"
+            )}
+            data-narrow-tab={col}
+            key={col}
+            onClick={() => onSelect(col)}
+            role="tab"
+            type="button"
+          >
+            <span>{columnLabel(col, messages)}</span>
+            <span className="text-xs font-normal tabular-nums text-quaternary">
+              {formatNumber(count, locale)}
+            </span>
+          </button>
+        );
+      })}
+    </div>
   );
 }

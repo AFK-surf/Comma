@@ -94,15 +94,22 @@ defmodule SalixAgent.TaskPlace do
     do: write(tenant_id, group_id, fn _group, _current -> nil end)
 
   def put(tenant_id, group_id, place) do
-    with {:ok, value} <- normalize(place, group_id),
-         :ok <- cloud_place(value, group_id) do
+    with {:ok, value} <- normalize(place, group_id) do
       write(tenant_id, group_id, fn group, _current ->
         cond do
-          value == @cloud_vm and SalixAgent.Sandboxes.cloud_vm_retired?(group) ->
-            {:error, :cloud_vm_retired}
+          value == @cloud_vm ->
+            case SalixAgent.Sandboxes.cloud_vm_retired_status(group) do
+              {:ok, true} ->
+                {:error, :cloud_vm_retired}
 
-          value == @cloud_vm and not SalixAgent.CloudVM.available?(tenant_id, group_id) ->
-            {:error, :cloud_vm_disabled}
+              {:error, :unavailable} ->
+                {:error, :task_place_unavailable}
+
+              {:ok, false} ->
+                if SalixAgent.CloudVM.available?(tenant_id, group_id),
+                  do: value,
+                  else: {:error, :cloud_vm_disabled}
+            end
 
           value == @sandbox and not SalixAgent.Sandboxes.enabled?() ->
             {:error, :sandbox_unavailable}
@@ -113,16 +120,6 @@ defmodule SalixAgent.TaskPlace do
       end)
     end
   end
-
-  # A Team Workspace runs only in the cloud (`SalixAgent.TeamWorkspace`): its
-  # default place is Salix or a sandbox.
-  defp cloud_place(%{"kind" => kind}, group_id) when kind in ["station", "cloud_vm"] do
-    if SalixAgent.TeamWorkspace.cloud_only?(group_id),
-      do: {:error, :team_workspace_cloud_only},
-      else: :ok
-  end
-
-  defp cloud_place(_value, _group_id), do: :ok
 
   @doc """
   Store `value`, already a stored place, only while the Group has set none:
@@ -147,9 +144,11 @@ defmodule SalixAgent.TaskPlace do
             {:ok, %{"kind" => "station", "device_id" => device_id}}
 
           device_id == SalixStore.RuntimeIds.cloud_vm_device_id(group_id) ->
-            if SalixAgent.Sandboxes.cloud_vm_retired?(group_id),
-              do: {:error, :cloud_vm_retired},
-              else: {:error, :use_cloud_vm_kind}
+            case SalixAgent.Sandboxes.cloud_vm_retired_status(group_id) do
+              {:ok, true} -> {:error, :cloud_vm_retired}
+              {:ok, false} -> {:error, :use_cloud_vm_kind}
+              {:error, :unavailable} -> {:error, :task_place_unavailable}
+            end
 
           device_id_ok?(device_id) ->
             {:ok, %{"kind" => "station", "device_id" => device_id}}

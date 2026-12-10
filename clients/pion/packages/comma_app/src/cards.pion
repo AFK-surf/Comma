@@ -272,7 +272,7 @@ fn card_images(parent : view::View, m : comma_app_state::AppModel, id : String, 
       let name = first.name
       let status = fn() -> String {
         match item.get().status {
-          comma_app_state::AttachmentStatus::Uploaded(_) => "uploaded"
+          comma_app_state::AttachmentStatus::Uploaded(_) | comma_app_state::AttachmentStatus::LocalStaged => "uploaded"
           comma_app_state::AttachmentStatus::AttachFailed(_) => "failed"
           _ => "uploading"
         }
@@ -2269,7 +2269,7 @@ pub fn open_send_to(m : comma_app_state::AppModel, id : String) -> Unit {
   send_to_new.set(false)
   send_to_people.set([])
   comma_ui::cause(fn() { send_to_open.set(true) })
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardTargets)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardTargets(id))))
 }
 
 ///|

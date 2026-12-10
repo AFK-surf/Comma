@@ -79,9 +79,26 @@ test("file timestamps stay clear of reserved actions at wide and narrow list wid
       width: Math.round(page.viewportSize()!.width + width - listBox.width),
       height: 1000,
     });
-    await expect
-      .poll(async () => (await list.boundingBox())!.width)
-      .toBeCloseTo(width, 0);
+    expect(
+      await list.evaluate(
+        (element, expectedWidth) =>
+          new Promise<number>((done) => {
+            const check = () => {
+              const currentWidth = element.getBoundingClientRect().width;
+              if (Math.abs(currentWidth - expectedWidth) >= 0.5) return false;
+              observer.disconnect();
+              done(currentWidth);
+              return true;
+            };
+            const observer = new ResizeObserver(() => {
+              check();
+            });
+            observer.observe(element);
+            check();
+          }),
+        width
+      )
+    ).toBeCloseTo(width, 0);
     await page.mouse.move(0, 0);
     await expect(download).toHaveCSS("opacity", "0");
     const before = await modified.boundingBox();
@@ -203,9 +220,33 @@ test("a previewed file becomes a tab of the shell's one right sidebar", async ({
   const { download } = await expectCompactPreviewToolbar(preview, fileName);
   await expect(preview.getByTestId("drive-preview-copy")).toBeVisible();
   const image = preview.getByRole("img", { name: fileName, exact: true });
-  await expect
-    .poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth))
-    .toBeGreaterThan(0);
+  expect(
+    await image.evaluate(
+      (element: HTMLImageElement) =>
+        new Promise<number>((done, fail) => {
+          const check = () => {
+            if (!element.complete || element.naturalWidth <= 0) return false;
+            cleanup();
+            done(element.naturalWidth);
+            return true;
+          };
+          const cleanup = () => {
+            element.removeEventListener("load", onLoad);
+            element.removeEventListener("error", onError);
+          };
+          const onLoad = () => {
+            check();
+          };
+          const onError = () => {
+            cleanup();
+            fail(new Error(`Image failed to load: ${element.alt || element.src}`));
+          };
+          element.addEventListener("load", onLoad, { once: true });
+          element.addEventListener("error", onError, { once: true });
+          check();
+        })
+    )
+  ).toBeGreaterThan(0);
   const mediaBounds = (await preview
     .getByTestId("file-preview-content")
     .boundingBox())!;
@@ -270,7 +311,25 @@ test("a previewed file becomes a tab of the shell's one right sidebar", async ({
     "aria-expanded",
     "false"
   );
-  await expect.poll(async () => (await sidebar.boundingBox())?.width ?? 0).toBe(0);
+  expect(
+    await sidebar.evaluate(
+      (element) =>
+        new Promise<number>((done) => {
+          const check = () => {
+            const currentWidth = element.getBoundingClientRect().width;
+            if (currentWidth !== 0) return false;
+            observer.disconnect();
+            done(currentWidth);
+            return true;
+          };
+          const observer = new ResizeObserver(() => {
+            check();
+          });
+          observer.observe(element);
+          check();
+        })
+    )
+  ).toBe(0);
 
   // With the selection spent, a click opens the file again.
   await page.getByTestId("drive-clear-selection").click();
@@ -393,14 +452,43 @@ test("transfer panel shows empty states, and a download toasts once and lands in
     "Download 1/1"
   );
   // The body's animated height tracks its content after the tab swap.
-  const bodyHeightMatchesContent = () =>
-    page.getByTestId("drive-transfer-panel").evaluate((panelElement) => {
-      const wrapper = panelElement.querySelector<HTMLElement>("div.overflow-hidden");
-      const content = wrapper?.firstElementChild;
-      if (!wrapper || !content) return false;
-      return wrapper.style.height === `${content.getBoundingClientRect().height}px`;
-    });
-  await expect.poll(bodyHeightMatchesContent).toBe(true);
+  expect(
+    await page.getByTestId("drive-transfer-panel").evaluate(
+      (panelElement) =>
+        new Promise<boolean>((done) => {
+          const wrapper =
+            panelElement.querySelector<HTMLElement>("div.overflow-hidden");
+          const content = wrapper?.firstElementChild;
+          if (!wrapper || !content) {
+            done(false);
+            return;
+          }
+          const check = () => {
+            if (
+              wrapper.style.height !== `${content.getBoundingClientRect().height}px`
+            ) {
+              return false;
+            }
+            mutationObserver.disconnect();
+            resizeObserver.disconnect();
+            done(true);
+            return true;
+          };
+          const onEvent = () => {
+            check();
+          };
+          const mutationObserver = new MutationObserver(onEvent);
+          const resizeObserver = new ResizeObserver(onEvent);
+          mutationObserver.observe(wrapper, {
+            attributeFilter: ["style"],
+            attributes: true,
+          });
+          resizeObserver.observe(wrapper);
+          resizeObserver.observe(content);
+          check();
+        })
+    )
+  ).toBe(true);
 });
 
 test("a transfer list longer than the panel scrolls inside it", async ({ page }) => {
@@ -448,7 +536,25 @@ test("a transfer list longer than the panel scrolls inside it", async ({ page })
   const panelHeight = () =>
     panel.evaluate((node) => node.getBoundingClientRect().height);
   // The height animates, so settle on it before reading it as the baseline.
-  await expect.poll(panelHeight).toBeCloseTo(500, 3);
+  expect(
+    await panel.evaluate(
+      (node) =>
+        new Promise<number>((done) => {
+          const check = () => {
+            const current = node.getBoundingClientRect().height;
+            if (Math.abs(current - 500) >= 0.0005) return false;
+            observer.disconnect();
+            done(current);
+            return true;
+          };
+          const observer = new ResizeObserver(() => {
+            check();
+          });
+          observer.observe(node);
+          check();
+        })
+    )
+  ).toBeCloseTo(500, 3);
   await page.getByTestId("drive-transfer-tab-upload").click();
   await expect(page.getByTestId("drive-transfer-tab-upload")).toHaveText("Upload 0/0");
   expect(await panelHeight()).toBeCloseTo(500, 3);
@@ -677,13 +783,42 @@ test("dragging the right sidebar hides the folder rail only while the selection 
   expect(sample.contentWidth).toBeGreaterThan(railBox.width * 0.97);
   expect(sample.transform).not.toBe("none");
   await expect(bar).toContainText("3 selected");
-  await expect
-    .poll(async () => {
-      const pane = (await page.getByTestId("drive-file-pane").boundingBox())!;
-      const toolbar = (await bar.boundingBox())!;
-      return toolbar.x >= pane.x && toolbar.x + toolbar.width <= pane.x + pane.width;
-    })
-    .toBe(true);
+  expect(
+    await page.evaluate(
+      () =>
+        new Promise<boolean>((done) => {
+          const pane = document.querySelector<HTMLElement>(
+            '[data-testid="drive-file-pane"]'
+          );
+          const toolbar = document.querySelector<HTMLElement>(
+            '[data-testid="drive-selection-bar"]'
+          );
+          if (!pane || !toolbar) {
+            done(false);
+            return;
+          }
+          const check = () => {
+            const paneRect = pane.getBoundingClientRect();
+            const toolbarRect = toolbar.getBoundingClientRect();
+            if (
+              toolbarRect.x < paneRect.x ||
+              toolbarRect.x + toolbarRect.width > paneRect.x + paneRect.width
+            ) {
+              return false;
+            }
+            observer.disconnect();
+            done(true);
+            return true;
+          };
+          const observer = new ResizeObserver(() => {
+            check();
+          });
+          observer.observe(pane);
+          observer.observe(toolbar);
+          check();
+        })
+    )
+  ).toBe(true);
   // The recovered list width must not cause a hide/show feedback loop.
   expect(
     await page.evaluate(async () => {
@@ -813,15 +948,49 @@ test("Drive opens PDF, Markdown, HTML and media through the same file reader as 
   ).toBeUndefined();
   expect(attempts).toEqual([]);
   await select("shared-reader.mp3");
-  await expect
-    .poll(() =>
-      panel.locator("audio").evaluate((element: HTMLAudioElement) => element.readyState)
+  expect(
+    await panel.locator("audio").evaluate(
+      (element: HTMLAudioElement) =>
+        new Promise<number>((done) => {
+          const check = () => {
+            if (element.readyState <= 0) return false;
+            element.removeEventListener("loadedmetadata", onReady);
+            element.removeEventListener("loadeddata", onReady);
+            element.removeEventListener("canplay", onReady);
+            done(element.readyState);
+            return true;
+          };
+          const onReady = () => {
+            check();
+          };
+          element.addEventListener("loadedmetadata", onReady);
+          element.addEventListener("loadeddata", onReady);
+          element.addEventListener("canplay", onReady);
+          check();
+        })
     )
-    .toBeGreaterThan(0);
+  ).toBeGreaterThan(0);
   await select("shared-reader.mp4");
-  await expect
-    .poll(() =>
-      panel.locator("video").evaluate((element: HTMLVideoElement) => element.videoWidth)
+  expect(
+    await panel.locator("video").evaluate(
+      (element: HTMLVideoElement) =>
+        new Promise<number>((done) => {
+          const check = () => {
+            if (element.videoWidth <= 0) return false;
+            element.removeEventListener("loadedmetadata", onReady);
+            element.removeEventListener("loadeddata", onReady);
+            element.removeEventListener("resize", onReady);
+            done(element.videoWidth);
+            return true;
+          };
+          const onReady = () => {
+            check();
+          };
+          element.addEventListener("loadedmetadata", onReady);
+          element.addEventListener("loadeddata", onReady);
+          element.addEventListener("resize", onReady);
+          check();
+        })
     )
-    .toBeGreaterThan(0);
+  ).toBeGreaterThan(0);
 });

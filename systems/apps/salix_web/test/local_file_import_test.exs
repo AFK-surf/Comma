@@ -181,16 +181,16 @@ defmodule Salix.Bindings.LocalFileImportTest do
                timeout: 10_000
              )
 
-    assert_receive {:canonical_read, "grp1_exact", "cnv1_exact", "msg1_exact"}
-    assert_receive {:resolved, "grp1_exact", "cnv1_exact", message, @ref}
+    assert_received {:canonical_read, "grp1_exact", "cnv1_exact", "msg1_exact"}
+    assert_received {:resolved, "grp1_exact", "cnv1_exact", message, @ref}
     assert message == Process.get(:canonical_message)
 
-    assert_receive {:read_ref, "run_exact",
-                    %{
-                      "method" => "read_ref",
-                      "params" => params,
-                      "type" => "request"
-                    }, 10_000}
+    assert_received {:read_ref, "run_exact",
+                     %{
+                       "method" => "read_ref",
+                       "params" => params,
+                       "type" => "request"
+                     }, 10_000}
 
     assert params == %{
              "canonical_message_id" => "msg1_exact",
@@ -265,30 +265,30 @@ defmodule Salix.Bindings.LocalFileImportTest do
 
     assert String.starts_with?(path, "/attachments/local/msg1_exact/")
     refute String.contains?(path, @ref)
-    assert_receive {:prepared, "agt1_exact", ^path, "bytes", prepare_opts}
+    assert_received {:prepared, "agt1_exact", ^path, "bytes", prepare_opts}
     assert prepare_opts[:actor_type] == "user"
     assert prepare_opts[:entrypoint] == "local_file_import"
 
-    assert_receive {:committed, "agt1_exact", operation_id, result, event, commit_opts}
+    assert_received {:committed, "agt1_exact", operation_id, result, event, commit_opts}
     assert String.starts_with?(operation_id, "local-file-import:v1:")
     assert result["path"] == path
     assert result["source_message_id"] == "msg1_exact"
     assert result["size"] == 5
     assert event["prepared_blob_cleanup"] == true
     assert commit_opts[:actor_type] == "user"
-    assert_receive {:canonical_read, "grp1_exact", "cnv1_exact", "msg1_exact"}
-    assert_receive {:resolved, "grp1_exact", "cnv1_exact", _, @ref}
+    assert_received {:canonical_read, "grp1_exact", "cnv1_exact", "msg1_exact"}
+    assert_received {:resolved, "grp1_exact", "cnv1_exact", _, @ref}
 
-    assert_receive {:refenced, "grp1_exact", "cnv1_exact", _, @ref,
-                    %{
-                      "connection_generation" => 23,
-                      "connector_run_id" => "run_exact",
-                      "local_file_ref" => @ref,
-                      "owner_user_id" => "user_exact",
-                      "stable_device_id" => "dev_exact"
-                    }}
+    assert_received {:refenced, "grp1_exact", "cnv1_exact", _, @ref,
+                     %{
+                       "connection_generation" => 23,
+                       "connector_run_id" => "run_exact",
+                       "local_file_ref" => @ref,
+                       "owner_user_id" => "user_exact",
+                       "stable_device_id" => "dev_exact"
+                     }}
 
-    assert_receive {:read_ref, "run_exact", _, _}
+    assert_received {:read_ref, "run_exact", _, _}
 
     # An ambiguous delivery retry resolves the durable operation and neither
     # reads the host snapshot again nor creates another prepared blob.
@@ -338,17 +338,17 @@ defmodule Salix.Bindings.LocalFileImportTest do
                workspace: Workspace
              )
 
-    assert_receive {:ambiguous_commit_attempt, 1,
-                    {"agt1_exact", operation_id, result, event, commit_opts}}
+    assert_received {:ambiguous_commit_attempt, 1,
+                     {"agt1_exact", operation_id, result, event, commit_opts}}
 
     assert result["path"] == path
     assert event["path"] == path
     assert commit_opts[:entrypoint] == "local_file_import"
 
-    assert_receive {:ambiguous_commit_attempt, 2,
-                    {"agt1_exact", ^operation_id, ^result, ^event, ^commit_opts}}
+    assert_received {:ambiguous_commit_attempt, 2,
+                     {"agt1_exact", ^operation_id, ^result, ^event, ^commit_opts}}
 
-    assert_receive {:ambiguous_commit_reconciled, ^operation_id}
+    assert_received {:ambiguous_commit_reconciled, ^operation_id}
     assert Process.get({:cleanup_ownership, operation_id}) == :adopted
     refute_received {:discarded, _}
   end
@@ -366,11 +366,11 @@ defmodule Salix.Bindings.LocalFileImportTest do
                workspace: Workspace
              )
 
-    assert_receive {:ambiguous_commit_attempt, 1,
-                    {"agt1_exact", operation_id, result, event, commit_opts}}
+    assert_received {:ambiguous_commit_attempt, 1,
+                     {"agt1_exact", operation_id, result, event, commit_opts}}
 
-    assert_receive {:ambiguous_commit_attempt, 2,
-                    {"agt1_exact", ^operation_id, ^result, ^event, ^commit_opts}}
+    assert_received {:ambiguous_commit_attempt, 2,
+                     {"agt1_exact", ^operation_id, ^result, ^event, ^commit_opts}}
 
     assert Process.get({:cleanup_ownership, operation_id}) == :prepared
     refute_received {:discarded, _}
@@ -397,8 +397,8 @@ defmodule Salix.Bindings.LocalFileImportTest do
                workspace: Workspace
              )
 
-    assert_receive {:prepared, "agt1_exact", _path, "bytes", _opts}
-    assert_receive {:discarded, _event}
+    assert_received {:prepared, "agt1_exact", _path, "bytes", _opts}
+    assert_received {:discarded, _event}
     refute_received {:refenced, _, _, _, _, _}
     refute_received {:committed, _, _, _, _, _}
   end
@@ -417,11 +417,11 @@ defmodule Salix.Bindings.LocalFileImportTest do
                  workspace: Workspace
                )
 
-      assert_receive {:prepared, "agt1_exact", _path, "bytes", _opts}
-      assert_receive {:refenced, "grp1_exact", "cnv1_exact", _, @ref, admitted}
+      assert_received {:prepared, "agt1_exact", _path, "bytes", _opts}
+      assert_received {:refenced, "grp1_exact", "cnv1_exact", _, @ref, admitted}
       assert admitted["connector_run_id"] == "run_exact"
       assert admitted["connection_generation"] == 23
-      assert_receive {:discarded, _event}
+      assert_received {:discarded, _event}
       refute_received {:committed, _, _, _, _, _}
     end
   end

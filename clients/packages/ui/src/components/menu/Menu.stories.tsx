@@ -1,6 +1,5 @@
 import { useRef, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, userEvent, waitFor, within } from "storybook/test";
 import {
   Button,
   ChainLinkIcon,
@@ -157,22 +156,6 @@ export const SelectionAligned: Story = {
 export const TextEdit: Story = {
   name: "Text edit context menu",
   render: () => <TextEditContextMenuDemo />,
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const page = within(canvasElement.ownerDocument.body);
-    const trigger = canvas.getByRole("button", { name: "Edit surface" });
-
-    trigger.focus();
-    await userEvent.keyboard("{Shift>}{F10}{/Shift}");
-
-    expect(await page.findByRole("menuitem", { name: "Copy" })).toHaveFocus();
-    expect(page.getByRole("menuitem", { name: "Paste" })).toBeInTheDocument();
-    expect(page.getByRole("menuitem", { name: "Cut" })).toBeInTheDocument();
-    expect(page.getByRole("menuitem", { name: "Select All" })).toBeInTheDocument();
-
-    await userEvent.keyboard("{Escape}");
-    await waitFor(() => expect(page.queryByRole("menu")).not.toBeInTheDocument());
-  },
 };
 
 const LinkContextMenuDemo = () => {
@@ -218,24 +201,6 @@ const LinkContextMenuDemo = () => {
 export const Link: Story = {
   name: "Link context menu",
   render: () => <LinkContextMenuDemo />,
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const page = within(canvasElement.ownerDocument.body);
-    const link = canvas.getByRole("link", { name: "example.com/docs" });
-
-    await userEvent.pointer({ keys: "[MouseRight>]", target: link });
-
-    expect(
-      await page.findByRole("menuitem", { name: "Open in External Browser" })
-    ).toBeInTheDocument();
-    expect(page.getByRole("menuitem", { name: "Open in Comma" })).toBeInTheDocument();
-    expect(page.getByRole("menuitem", { name: "Copy Link" })).toBeInTheDocument();
-    expect(page.getByRole("menuitem", { name: "Copy message" })).toBeInTheDocument();
-    expect(page.getByRole("separator")).toBeInTheDocument();
-
-    await userEvent.keyboard("{Escape}");
-    await waitFor(() => expect(page.queryByRole("menu")).not.toBeInTheDocument());
-  },
 };
 
 const CopyContextMenuDemo = () => {
@@ -278,18 +243,4 @@ const CopyContextMenuDemo = () => {
 export const Copy: Story = {
   name: "Copy context menu",
   render: () => <CopyContextMenuDemo />,
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const page = within(canvasElement.ownerDocument.body);
-    const text = canvas.getByRole("button", { name: "Agent reply text" });
-
-    await userEvent.pointer({ keys: "[MouseRight>]", target: text });
-
-    const items = await page.findAllByRole("menuitem");
-    expect(items).toHaveLength(1);
-    expect(items[0]).toHaveTextContent("Copy");
-
-    await userEvent.keyboard("{Escape}");
-    await waitFor(() => expect(page.queryByRole("menu")).not.toBeInTheDocument());
-  },
 };

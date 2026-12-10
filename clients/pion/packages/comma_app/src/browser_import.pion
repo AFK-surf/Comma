@@ -180,7 +180,7 @@ pub fn browser_import_plural(name : String, count : Int) -> String {
 ///|
 /// Summary message for an import result (1:1 with BrowserImportDialog.tsx `resultMessage`, plus explicit truncation
 /// and unsupported-encryption reporting).
-pub fn browser_import_result_message(result : BrowserImportResult) -> String {
+pub fn browser_import_result_message(result : BrowserImportResult, mac~ : Bool = true) -> String {
   let base = match result.status {
     "imported" => {
       let outcome = if result.imported_sites > 0 {
@@ -199,8 +199,9 @@ pub fn browser_import_result_message(result : BrowserImportResult) -> String {
         outcome + sep + browser_import_plural("settings_browser_import_result_kept", result.kept_sites)
       }
     }
-    "keychain-denied" => msg("settings_browser_import_keychain_denied")
-    "permission-required" => msg("settings_browser_import_permission")
+    // (the keychain and System Settings are macOS's; elsewhere the browser's key and profile folder are the user's own)
+    "keychain-denied" => msg(if mac { "settings_browser_import_keychain_denied" } else { "settings_browser_import_keychain_denied_other" })
+    "permission-required" => msg(if mac { "settings_browser_import_permission" } else { "settings_browser_import_permission_other" })
     "not-found" => msg("settings_browser_import_not_found")
     "busy" => msg("settings_browser_import_busy")
     "unsupported-encryption" => en_zh("This browser uses an encryption format Comma cannot read yet.", "该浏览器使用了 Comma 暂不支持读取的加密格式。")
@@ -217,11 +218,11 @@ pub fn browser_import_result_message(result : BrowserImportResult) -> String {
 ///|
 /// Short per-profile outcome badge `(tone, label)` (1:1 with BrowserImportDialog.tsx `outcomeStatus`).
 /// `tone` is `"success"`, `"warning"`, or `"neutral"`.
-pub fn browser_import_outcome_status(outcome : BrowserImportProfileOutcome) -> (String, String) {
+pub fn browser_import_outcome_status(outcome : BrowserImportProfileOutcome, mac~ : Bool = true) -> (String, String) {
   if !outcome.read {
     let label = match outcome.status {
-      "keychain-denied" => msg("browser_import_row_keychain")
-      "permission-required" => msg("browser_import_needs_permission")
+      "keychain-denied" => msg(if mac { "browser_import_row_keychain" } else { "browser_import_row_keychain_other" })
+      "permission-required" => msg(if mac { "browser_import_needs_permission" } else { "browser_import_needs_permission_other" })
       "not-found" => msg("browser_import_row_not_found")
       "unsupported-encryption" => en_zh("Unsupported encryption", "加密暂不支持")
       _ => msg("browser_import_row_failed")
@@ -397,7 +398,7 @@ pub fn browser_import_dialog_node(
               selected.set(init_sel)
               match preview_result {
                 Some(res) => {
-                  message.set(browser_import_result_message(res))
+                  message.set(browser_import_result_message(res, mac=m.platform == comma_app_state::Platform::MacOS))
                   if res.status == "imported" {
                     let rows : Array[BrowserImportProfileOutcome] = []
                     for p in res.profiles {
@@ -461,7 +462,7 @@ pub fn browser_import_dialog_node(
         close_dialog()
         return
       }
-      message.set(browser_import_result_message(result))
+      message.set(browser_import_result_message(result, mac=m.platform == comma_app_state::Platform::MacOS))
       if result.status == "imported" {
         let rows : Array[BrowserImportProfileOutcome] = []
         for p in result.profiles {
@@ -500,7 +501,9 @@ pub fn browser_import_dialog_node(
     fn() { msg("browser_import_sign_ins") },
     description=fn() {
       let cur = message.get()
-      if cur != "" { cur } else { msg("browser_import_dialog_description") }
+      // (the keychain prompt is macOS's alone: elsewhere the browsers' keys are the user's own (DPAPI, the
+      // keyring), nothing asks)
+      if cur != "" { cur } else { msg(if m.platform == comma_app_state::Platform::MacOS { "browser_import_dialog_description" } else { "browser_import_dialog_description_other" }) }
     },
     body=fn(b : view::View) {
       b.switch_by(fn() {
@@ -532,7 +535,7 @@ pub fn browser_import_dialog_node(
             let subtitle = if ready {
               if prof.user_name != "" { prof.profile_name + " · " + prof.user_name } else { prof.profile_name }
             } else {
-              msg("browser_import_needs_permission")
+              msg(if m.platform == comma_app_state::Platform::MacOS { "browser_import_needs_permission" } else { "browser_import_needs_permission_other" })
             }
             let a11y_label = fn() { prof.app_name + " — " + subtitle }
             let _ = headless::toggle(
@@ -595,7 +598,7 @@ pub fn browser_import_dialog_node(
             let app_label = match matched { Some(p) => p.app_name; None => outcome.source }
             let prof_label = match matched { Some(p) => p.profile_name; None => outcome.profile_directory }
             let icon_bytes = match matched { Some(p) => p.icon_png; None => Bytes::new(0) }
-            let (tone, badge_text) = browser_import_outcome_status(outcome)
+            let (tone, badge_text) = browser_import_outcome_status(outcome, mac=m.platform == comma_app_state::Platform::MacOS)
             let _ = slot.box(fn(li : view::View) -> Unit {
               let _ = li
               .row(view::Live::Is(true))

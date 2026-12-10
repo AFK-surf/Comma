@@ -18,6 +18,7 @@ defmodule BridgeForTeams.Cmft do
   """
 
   import Ecto.Query
+  require Logger
 
   alias BridgeForTeams.Cmft.{L4ESClient, Subscriptions}
   alias BridgeForTeams.Repo
@@ -55,8 +56,16 @@ defmodule BridgeForTeams.Cmft do
   defdelegate delete_account(account_id), to: Subscriptions
   defdelegate assign_account(account_id, sandbox_id), to: Subscriptions
   defdelegate refresh_account(account_id), to: Subscriptions
-  defdelegate managed_profiles_frame(station_id), to: Subscriptions
-  defdelegate record_managed_profiles_status(station_id, payload), to: Subscriptions
+
+  defdelegate managed_profiles_frame(station_id, expected_enrolled_at_us \\ nil),
+    to: Subscriptions
+
+  defdelegate record_managed_profiles_status(
+                station_id,
+                payload,
+                expected_enrolled_at_us \\ nil
+              ),
+              to: Subscriptions
 
   # ── Projects Overview & Status ─────────────────────────────────────────
 
@@ -198,7 +207,8 @@ defmodule BridgeForTeams.Cmft do
           Repo.all(
             from(s in CmftSandbox,
               where:
-                s.project_id == ^project.id and s.state != "deleted" and not is_nil(s.station_id),
+                s.project_id == ^project.id and s.state not in ["deleting", "deleted"] and
+                  not is_nil(s.station_id),
               order_by: [asc: s.created_at, asc: s.id]
             )
           )
@@ -218,7 +228,7 @@ defmodule BridgeForTeams.Cmft do
           {:ok, enabled_counts} ->
             sandboxes
             |> Enum.filter(fn s ->
-              online?.(s.station_id) and Map.get(enabled_counts, s.id, 0) > 0
+              sandbox_dispatch_eligible?(s, Map.get(enabled_counts, s.id, 0), online?)
             end)
             |> Enum.map(& &1.station_id)
 
@@ -379,29 +389,34 @@ defmodule BridgeForTeams.Cmft do
               l4es_state = extract_l4es_state(resp) || "running"
               mapped_state = map_l4es_state(l4es_state, "running")
 
-              {:ok, updated} =
-                sandbox
-                |> CmftSandbox.changeset(%{
-                  state: mapped_state,
-                  last_l4es_state: l4es_state,
-                  last_error: nil,
-                  last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
-                })
-                |> Repo.update()
+              case update_live_sandbox_state(sandbox.id, %{
+                     state: mapped_state,
+                     last_l4es_state: l4es_state,
+                     last_error: nil,
+                     last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
+                   }) do
+                {:ok, updated} ->
+                  {:ok, serialize_sandbox(updated, 0, MapSet.new())}
 
-              {:ok, serialize_sandbox(updated, 0, MapSet.new())}
+                {:error, :not_found} ->
+                  _ = compensate_deleted_l4es_sandbox(sandbox)
+                  {:error, :not_found}
+
+                {:error, reason} ->
+                  {:error, reason}
+              end
 
             {:error, reason} ->
-              {:ok, errored} =
-                sandbox
-                |> CmftSandbox.changeset(%{
-                  state: "error",
-                  last_error: format_reason(reason),
-                  last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
-                })
-                |> Repo.update()
+              mark_sandbox_error(sandbox, reason)
 
-              {:error, {:l4es_error, reason, serialize_sandbox(errored, 0, MapSet.new())}}
+              case Repo.get(CmftSandbox, sandbox.id) do
+                %CmftSandbox{state: state} = errored when state not in ["deleting", "deleted"] ->
+                  {:error, {:l4es_error, reason, serialize_sandbox(errored, 0, MapSet.new())}}
+
+                _ ->
+                  _ = compensate_deleted_l4es_sandbox(sandbox)
+                  {:error, :not_found}
+              end
           end
 
         {:error, reason} ->
@@ -422,11 +437,17 @@ defmodule BridgeForTeams.Cmft do
     with {:ok, sandbox} <- fetch_sandbox(sandbox_id),
          {:ok, {sandbox, enroll_token_string}} <-
            Repo.transaction(fn ->
-             revoke_unconsumed_tokens_in_tx(sandbox.id)
+             case Repo.one(from(s in CmftSandbox, where: s.id == ^sandbox.id, lock: "FOR UPDATE")) do
+               %CmftSandbox{state: state} = locked when state not in ["deleting", "deleted"] ->
+                 revoke_unconsumed_tokens_in_tx(locked.id)
 
-             case issue_enroll_token_in_tx(sandbox, "cmft-restart") do
-               {:ok, updated_sandbox, token_str} -> {updated_sandbox, token_str}
-               {:error, reason} -> Repo.rollback(reason)
+                 case issue_enroll_token_in_tx(locked, "cmft-restart") do
+                   {:ok, updated_sandbox, token_str} -> {updated_sandbox, token_str}
+                   {:error, reason} -> Repo.rollback(reason)
+                 end
+
+               _ ->
+                 Repo.rollback(:not_found)
              end
            end) do
       l4es_opts =
@@ -440,22 +461,35 @@ defmodule BridgeForTeams.Cmft do
         {:ok, resp} ->
           l4es_state = extract_l4es_state(resp) || "running"
 
-          {:ok, updated} =
-            sandbox
-            |> CmftSandbox.changeset(%{
-              state: map_l4es_state(l4es_state, "running"),
-              desired_state: "running",
-              last_l4es_state: l4es_state,
-              last_error: nil,
-              last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
-            })
-            |> Repo.update()
+          case update_live_sandbox_state(sandbox.id, %{
+                 state: map_l4es_state(l4es_state, "running"),
+                 desired_state: "running",
+                 last_l4es_state: l4es_state,
+                 last_error: nil,
+                 last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
+               }) do
+            {:ok, updated} ->
+              {:ok, serialize_sandbox_with_counts(updated)}
 
-          {:ok, serialize_sandbox_with_counts(updated)}
+            {:error, :not_found} ->
+              _ = compensate_deleted_l4es_sandbox(sandbox)
+              {:error, :not_found}
+
+            {:error, reason} ->
+              {:error, reason}
+          end
 
         {:error, reason} ->
           mark_sandbox_error(sandbox, reason)
-          {:error, {:l4es_error, reason}}
+
+          case Repo.get(CmftSandbox, sandbox.id) do
+            %CmftSandbox{state: state} when state not in ["deleting", "deleted"] ->
+              {:error, {:l4es_error, reason}}
+
+            _ ->
+              _ = compensate_deleted_l4es_sandbox(sandbox)
+              {:error, :not_found}
+          end
       end
     end
   end
@@ -467,18 +501,16 @@ defmodule BridgeForTeams.Cmft do
           l4es_state =
             if(is_tuple(res), do: extract_l4es_state(elem(res, 1)), else: nil) || "stopped"
 
-          {:ok, updated} =
-            sandbox
-            |> CmftSandbox.changeset(%{
-              state: map_l4es_state(l4es_state, "stopped"),
-              desired_state: "stopped",
-              last_l4es_state: l4es_state,
-              last_error: nil,
-              last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
-            })
-            |> Repo.update()
-
-          {:ok, serialize_sandbox_with_counts(updated)}
+          with {:ok, updated} <-
+                 update_live_sandbox_state(sandbox.id, %{
+                   state: map_l4es_state(l4es_state, "stopped"),
+                   desired_state: "stopped",
+                   last_l4es_state: l4es_state,
+                   last_error: nil,
+                   last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
+                 }) do
+            {:ok, serialize_sandbox_with_counts(updated)}
+          end
 
         {:error, reason} ->
           mark_sandbox_error(sandbox, reason)
@@ -544,74 +576,14 @@ defmodule BridgeForTeams.Cmft do
         {:ok, resp} ->
           l4es_state = extract_l4es_state(resp) || sandbox.state
 
-          {:ok, updated} =
-            sandbox
-            |> CmftSandbox.changeset(%{
-              state: map_l4es_state(l4es_state, sandbox.state),
-              last_l4es_state: l4es_state,
-              last_error: nil,
-              last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
-            })
-            |> Repo.update()
-
-          {:ok, serialize_sandbox_with_counts(updated)}
-
-        {:error, reason} ->
-          mark_sandbox_error(sandbox, reason)
-          {:error, {:l4es_error, reason}}
-      end
-    end
-  end
-
-  @doc """
-  Deletes a CMFT sandbox in strict fail-closed order:
-  1. Remove its station from `SalixStore.Stations` Roster (if enrolled). If
-     roster removal fails, return the error and keep `station_id` intact so
-     the operator can safely retry.
-  2. Delete the L4ES sandbox (treating `:ok` or `{:error, :not_found}` as gone).
-  3. Unassign hosted subscription accounts in `SubscriptionStore`, revoke
-     enroll tokens, mark sandbox `deleted` / `station_id: nil`, and broadcast
-     `Events.station_removed` + `Events.roster_changed`.
-  """
-  def delete_sandbox(sandbox_id) when is_binary(sandbox_id) do
-    with {:ok, sandbox} <- fetch_sandbox(sandbox_id),
-         :ok <- remove_station_from_roster(sandbox) do
-      l4es_res = L4ESClient.impl().delete_sandbox(sandbox.salix_group_id, sandbox.sandbox_name)
-
-      case l4es_res do
-        res when res == :ok or elem(res, 0) == :ok or res == {:error, :not_found} ->
-          _ = Subscriptions.unassign_sandbox_accounts(sandbox.id)
-          now = SystemsClock.timestamp(:utc_datetime_usec)
-
-          Repo.transaction(fn ->
-            from(t in CmftEnrollToken,
-              where: t.sandbox_id == ^sandbox.id and is_nil(t.revoked_at)
-            )
-            |> Repo.update_all(set: [revoked_at: now])
-
-            {:ok, deleted} =
-              sandbox
-              |> CmftSandbox.changeset(%{
-                state: "deleted",
-                desired_state: "deleted",
-                station_id: nil,
-                last_error: nil,
-                last_synced_at: now
-              })
-              |> Repo.update()
-
-            deleted
-          end)
-          |> case do
-            {:ok, deleted} ->
-              if is_binary(sandbox.station_id) do
-                broadcast_station_removed(sandbox.station_id, sandbox.salix_group_id)
-              end
-
-              {:ok, serialize_sandbox(deleted, 0, MapSet.new())}
-
-            {:error, reason} ->
-              {:error, reason}
+          with {:ok, updated} <-
+                 update_live_sandbox_state(sandbox.id, %{
+                   state: map_l4es_state(l4es_state, sandbox.state),
+                   last_l4es_state: l4es_state,
+                   last_error: nil,
+                   last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
+                 }) do
+            {:ok, serialize_sandbox_with_counts(updated)}
           end
 
         {:error, reason} ->
@@ -621,12 +593,175 @@ defmodule BridgeForTeams.Cmft do
     end
   end
 
-  defp remove_station_from_roster(%CmftSandbox{station_id: nil}), do: :ok
+  @doc """
+  Deletes a CMFT sandbox in strict fail-closed order with a durable cutoff:
+  1. Atomically lock the sandbox row (`FOR UPDATE`), revoke all active enroll
+     tokens, and transition `state: "deleting"` / `desired_state: "deleted"`
+     (keeping `station_id` intact for retries). Concurrent enrollment attempts
+     (`consume_enroll_token` and `register_managed_station_with_rollback`) lock
+     the same row and reject `"deleting"` / `"deleted"`.
+  2. Remove the post-cutoff `station_id` from `SalixStore.Stations` Roster,
+     revoke its Connector credentials, and broadcast `Events.station_removed`
+     once. If roster removal fails, return the error while keeping `"deleting"`
+     and `station_id` intact so retry is safe and no new enroll can race in.
+  3. Delete the L4ES sandbox (treating `:ok` or `{:error, :not_found}` as gone).
+     On L4ES failure, record `last_error` while keeping `state: "deleting"`.
+  4. Unassign hosted subscription accounts, mark sandbox `deleted` /
+     `station_id: nil`, and broadcast `Events.roster_changed`.
+  """
+  def delete_sandbox(sandbox_id) when is_binary(sandbox_id) do
+    case claim_sandbox_for_delete(sandbox_id) do
+      {:ok, {:already_deleted, deleted}} ->
+        {:ok, serialize_sandbox(deleted, 0, MapSet.new())}
 
-  defp remove_station_from_roster(%CmftSandbox{
-         salix_tenant_id: tenant_id,
-         salix_group_id: group_id,
-         station_id: station_id
+      {:ok, {:deleting, sandbox, expected_enrolled_at_us, claimed_seq}} ->
+        with :ok <- remove_station_from_roster(sandbox, expected_enrolled_at_us),
+             {:ok, sandbox} <- clear_deleting_station_id(sandbox) do
+          l4es_res =
+            L4ESClient.impl().delete_sandbox(sandbox.salix_group_id, sandbox.sandbox_name)
+
+          case l4es_res do
+            res when res == :ok or elem(res, 0) == :ok or res == {:error, :not_found} ->
+              case Subscriptions.unassign_sandbox_accounts(sandbox.id) do
+                :ok ->
+                  finalize_sandbox_deleted(sandbox.id, claimed_seq)
+
+                {:error, reason} ->
+                  mark_sandbox_delete_error(sandbox, {:unassign_accounts_failed, reason})
+                  {:error, {:unassign_accounts_failed, reason}}
+              end
+
+            {:error, reason} ->
+              mark_sandbox_delete_error(sandbox, reason)
+              {:error, {:l4es_error, reason}}
+          end
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp finalize_sandbox_deleted(sandbox_id, claimed_seq) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+
+    Repo.transaction(fn ->
+      case Repo.one(from(s in CmftSandbox, where: s.id == ^sandbox_id, lock: "FOR UPDATE")) do
+        nil ->
+          Repo.rollback(:not_found)
+
+        %CmftSandbox{delete_attempt_seq: seq} when seq != claimed_seq ->
+          # A later L4ES compensating-delete failure or newer delete attempt
+          # superseded this claim: keep state "deleting" and preserve last_error
+          # so the next retry runs L4ES delete again.
+          Repo.rollback({:l4es_error, :compensating_delete_pending})
+
+        %CmftSandbox{} = locked ->
+          from(t in CmftEnrollToken,
+            where: t.sandbox_id == ^locked.id and is_nil(t.revoked_at)
+          )
+          |> Repo.update_all(set: [revoked_at: now])
+
+          {:ok, deleted} =
+            locked
+            |> CmftSandbox.changeset(%{
+              state: "deleted",
+              desired_state: "deleted",
+              station_id: nil,
+              bound_station_enrolled_at_us: nil,
+              last_error: nil,
+              last_synced_at: now
+            })
+            |> Repo.update()
+
+          deleted
+      end
+    end)
+    |> case do
+      {:ok, deleted} ->
+        {:ok, serialize_sandbox(deleted, 0, MapSet.new())}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp claim_sandbox_for_delete(sandbox_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(sandbox_id) do
+      now = SystemsClock.timestamp(:utc_datetime_usec)
+
+      Repo.transaction(fn ->
+        case Repo.one(from(s in CmftSandbox, where: s.id == ^uuid, lock: "FOR UPDATE")) do
+          nil ->
+            Repo.rollback(:not_found)
+
+          %CmftSandbox{state: "deleted"} = deleted ->
+            {:already_deleted, deleted}
+
+          %CmftSandbox{} = sandbox ->
+            expected_enrolled_at_us = current_station_enrolled_at_us(sandbox)
+            next_seq = (sandbox.delete_attempt_seq || 0) + 1
+
+            from(t in CmftEnrollToken,
+              where: t.sandbox_id == ^sandbox.id and is_nil(t.revoked_at)
+            )
+            |> Repo.update_all(set: [revoked_at: now])
+
+            {:ok, deleting} =
+              sandbox
+              |> CmftSandbox.changeset(%{
+                state: "deleting",
+                desired_state: "deleted",
+                delete_attempt_seq: next_seq,
+                last_synced_at: now
+              })
+              |> Repo.update()
+
+            {:deleting, deleting, expected_enrolled_at_us, next_seq}
+        end
+      end)
+    else
+      :error -> {:error, :not_found}
+    end
+  end
+
+  defp compensate_deleted_l4es_sandbox(%CmftSandbox{} = sandbox) do
+    case L4ESClient.impl().delete_sandbox(sandbox.salix_group_id, sandbox.sandbox_name) do
+      res when res == :ok or elem(res, 0) == :ok ->
+        :ok
+
+      {:error, :not_found} ->
+        :ok
+
+      {:error, {:http, 404, _}} ->
+        :ok
+
+      {:error, reason} ->
+        # Re-open "deleted" back to "deleting" AND bump `delete_attempt_seq` so
+        # neither a concurrent earlier `delete_sandbox/1` finalization nor a
+        # subsequent retry can short-circuit past this pending L4ES cleanup.
+        now = SystemsClock.timestamp(:utc_datetime_usec)
+
+        from(s in CmftSandbox, where: s.id == ^sandbox.id and s.state in ["deleting", "deleted"])
+        |> Repo.update_all(
+          inc: [delete_attempt_seq: 1],
+          set: [
+            state: "deleting",
+            desired_state: "deleted",
+            last_error: "compensating_l4es_delete_failed: #{format_reason(reason)}",
+            last_synced_at: now,
+            updated_at: now
+          ]
+        )
+
+        {:error, reason}
+    end
+  end
+
+  defp current_station_enrolled_at_us(%CmftSandbox{station_id: nil}), do: :already_gone
+
+  defp current_station_enrolled_at_us(%CmftSandbox{
+         bound_station_enrolled_at_us: bound_us
        }) do
     roster_mod =
       SystemsRuntime.get_env(
@@ -635,17 +770,58 @@ defmodule BridgeForTeams.Cmft do
         SalixStore.Stations
       )
 
-    case roster_mod.remove(tenant_id, group_id, station_id) do
-      :ok -> :ok
-      {:error, :not_found} -> :ok
-      {:error, :station_removed} -> :ok
-      {:error, reason} -> {:error, {:roster_remove_failed, reason}}
+    cond do
+      not (Code.ensure_loaded?(roster_mod) and
+               function_exported?(roster_mod, :remove_returning_enrolled_at, 4)) ->
+        :legacy_stub
+
+      is_integer(bound_us) and bound_us > 0 ->
+        {:generation, bound_us}
+
+      true ->
+        # Fail closed on pre-upgrade rows missing `bound_station_enrolled_at_us`:
+        # never delete the live roster blindly (risking a taken-over station) AND
+        # never mark the sandbox deleted while leaving an active legacy binding.
+        {:error, :bound_generation_missing}
     end
   end
 
-  defp broadcast_station_removed(station_id, group_id) do
+  defp clear_deleting_station_id(%CmftSandbox{station_id: nil} = sandbox) do
+    {:ok, sandbox}
+  end
+
+  defp clear_deleting_station_id(%CmftSandbox{} = sandbox) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+
+    from(s in CmftSandbox, where: s.id == ^sandbox.id and s.state == "deleting")
+    |> Repo.update_all(
+      set: [
+        station_id: nil,
+        bound_station_enrolled_at_us: nil,
+        last_synced_at: now,
+        updated_at: now
+      ]
+    )
+
+    broadcast_roster_changed(sandbox.salix_group_id)
+    {:ok, %{sandbox | station_id: nil, bound_station_enrolled_at_us: nil}}
+  end
+
+  defp mark_sandbox_delete_error(sandbox, reason) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+
+    from(s in CmftSandbox, where: s.id == ^sandbox.id and s.state == "deleting")
+    |> Repo.update_all(
+      set: [
+        last_error: format_reason(reason),
+        last_synced_at: now,
+        updated_at: now
+      ]
+    )
+  end
+
+  defp broadcast_roster_changed(group_id) do
     try do
-      Events.station_removed(station_id)
       Events.roster_changed(group_id)
     rescue
       _ -> :ok
@@ -654,131 +830,2496 @@ defmodule BridgeForTeams.Cmft do
     end
   end
 
+  defp remove_station_from_roster(%CmftSandbox{station_id: nil}, _expected_enrolled_at_us),
+    do: :ok
+
+  defp remove_station_from_roster(%CmftSandbox{}, :already_gone), do: :ok
+
+  defp remove_station_from_roster(%CmftSandbox{} = sandbox, {:error, reason}) do
+    mark_sandbox_delete_error(sandbox, {:roster_remove_failed, reason})
+    {:error, {:roster_remove_failed, reason}}
+  end
+
+  defp remove_station_from_roster(
+         %CmftSandbox{
+           salix_tenant_id: tenant_id,
+           salix_group_id: group_id,
+           station_id: station_id
+         } = sandbox,
+         expected_enrolled_at_us
+       ) do
+    roster_mod =
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :cmft_station_roster_mod,
+        SalixStore.Stations
+      )
+
+    remove_result =
+      case expected_enrolled_at_us do
+        {:generation, bound_us} ->
+          roster_mod.remove_returning_enrolled_at(
+            tenant_id,
+            group_id,
+            station_id,
+            bound_us
+          )
+
+        :legacy_stub ->
+          case roster_mod.remove(tenant_id, group_id, station_id) do
+            :ok -> {:ok, nil}
+            other -> other
+          end
+      end
+
+    case remove_result do
+      {:ok, max_enrolled_at_us} ->
+        _ = revoke_cmft_station_connectors(tenant_id, group_id, station_id, max_enrolled_at_us)
+
+        if Code.ensure_loaded?(SalixStore.Stations.Events) and
+             SystemsRuntime.Proc.whereis(SalixStore.Stations.Events.pubsub()) do
+          _ = SalixStore.Stations.Events.station_removed(station_id)
+        end
+
+        :ok
+
+      {:error, reason} when reason in [:not_found, :station_removed] ->
+        case expected_enrolled_at_us do
+          {:generation, bound_us} ->
+            # Station was already removed or taken over by a newer generation > bound_us.
+            # Revoke only credentials bound to <= bound_us and do NOT close the newer station socket.
+            _ = revoke_cmft_station_connectors(tenant_id, group_id, station_id, bound_us)
+
+          _ ->
+            :ok
+        end
+
+        :ok
+
+      {:error, reason} ->
+        mark_sandbox_delete_error(sandbox, {:roster_remove_failed, reason})
+        {:error, {:roster_remove_failed, reason}}
+    end
+  end
+
+  defp revoke_cmft_station_connectors(tenant_id, group_id, station_id, max_enrolled_at_us) do
+    if Code.ensure_loaded?(SalixEnv.ConnectorTokens) and
+         function_exported?(SalixEnv.ConnectorTokens, :revoke_station_devices, 4) do
+      _ =
+        SalixEnv.ConnectorTokens.revoke_station_devices(
+          tenant_id,
+          group_id,
+          station_id,
+          max_enrolled_at_us
+        )
+    end
+
+    if Code.ensure_loaded?(SalixStore.Stations.Events) and
+         function_exported?(SalixStore.Stations.Events, :group_authority_changed, 1) do
+      _ = SalixStore.Stations.Events.group_authority_changed(group_id)
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
   # ── Enrollment Token & Station Binding ─────────────────────────────────
 
+  @cmft_generation_gate_marker "group_ownership_markers_bft_v1"
+  @cmft_generation_protocol_marker "cmft_generation_protocol_v1"
+
+  @doc "Protocol version of generation-stamped CMFT station bindings supported by this node."
+  def cmft_generation_protocol_version, do: 1
+
+  @doc """
+  True ONLY when ALL THREE hold:
+  1. Real BFT data backfill (`group_ownership_markers_bft_v1`) completed cleanly
+     (never `skipped_not_deployed`),
+  2. Live protocol readiness (`cmft_generation_protocol_v1`) was explicitly
+     activated after verifying all serving Comma writers (and not deactivated by
+     a rollback), AND
+  3. No currently connected BEAM peer running `Comma.Stations` is a legacy
+     writer lacking `cmft_generation_protocol_version/0 == 1`.
+  """
+  def cmft_generation_gate_open? do
+    roster_mod =
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :cmft_station_roster_mod,
+        SalixStore.Stations
+      )
+
+    if roster_mod != SalixStore.Stations do
+      true
+    else
+      cutover_marker_completed_cleanly?(@cmft_generation_gate_marker) and
+        cutover_marker_completed_cleanly?(@cmft_generation_protocol_marker) and
+        all_connected_comma_writers_upgraded?()
+    end
+  rescue
+    _ -> false
+  end
+
+  defp cutover_marker_completed_cleanly?(marker_name) do
+    markers = Module.concat([SalixStore, CutoverMarkers])
+
+    cond do
+      Code.ensure_loaded?(markers) and
+        function_exported?(markers, :completed_cleanly?, 1) and
+          not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo)) ->
+        apply(markers, :completed_cleanly?, [marker_name])
+
+      peer = find_salix_store_peer() ->
+        try do
+          :erpc.call(peer, markers, :completed_cleanly?, [marker_name], 5_000) == true
+        rescue
+          _ -> false
+        catch
+          _, _ -> false
+        end
+
+      true ->
+        false
+    end
+  rescue
+    _ -> false
+  end
+
+  @doc false
+  def all_connected_comma_writers_upgraded? do
+    comma_stations = Module.concat([Comma, Stations])
+
+    local_ok? =
+      if Code.ensure_loaded?(comma_stations) do
+        function_exported?(comma_stations, :cmft_generation_protocol_version, 0) and
+          apply(comma_stations, :cmft_generation_protocol_version, []) == 1
+      else
+        true
+      end
+
+    peers_ok? =
+      case SystemsRuntime.get_env(:bridge_for_teams_core, :cmft_connected_peers_probe_fn, nil) do
+        fun when is_function(fun, 0) ->
+          fun.() == true
+
+        _ ->
+          Enum.all?(Node.list(:visible), fn peer ->
+            try do
+              if :erpc.call(peer, Code, :ensure_loaded?, [comma_stations], 1_500) == true do
+                :erpc.call(
+                  peer,
+                  :erlang,
+                  :function_exported,
+                  [comma_stations, :cmft_generation_protocol_version, 0],
+                  1_500
+                ) == true and
+                  :erpc.call(peer, comma_stations, :cmft_generation_protocol_version, [], 1_500) ==
+                    1
+              else
+                true
+              end
+            rescue
+              _ -> false
+            catch
+              _, _ -> false
+            end
+          end)
+      end
+
+    local_ok? and peers_ok?
+  end
+
+  # Legacy 4-arg entrypoint called by old `main` Comma writers BEFORE `Roster.admit`.
+  # On live `SalixStore.Stations`, fail closed BEFORE incrementing `uses_count` or
+  # letting old `main` Comma enter `Roster.admit` -> `register_managed_station/2` ->
+  # `Roster.remove` (which would destroy existing stations and Task/Stats indices).
   def consume_enroll_token(tenant_id, group_id, token_id, secret)
       when is_binary(tenant_id) and is_binary(group_id) and is_binary(token_id) and
              is_binary(secret) do
-    now = SystemsClock.timestamp(:utc_datetime_usec)
+    roster_mod =
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :cmft_station_roster_mod,
+        SalixStore.Stations
+      )
 
+    if roster_mod == SalixStore.Stations do
+      {:error, :comma_upgrade_required}
+    else
+      do_consume_enroll_token(tenant_id, group_id, token_id, secret)
+    end
+  end
+
+  @doc """
+  Read-only pre-admit validation for upgraded Comma writers: verifies the post-
+  rollout generation gate is open, the enroll token is valid and unused, the
+  target sandbox is live, and no `"deleting"` sandbox holds `station_id` —
+  WITHOUT incrementing `uses_count`. Actual consumption runs atomically inside
+  `register_managed_station_with_rollback/4`'s transaction so a concurrent
+  deleting conflict rolls back both the bind and `uses_count` with zero refund RPC.
+  """
+  def validate_enroll_token_v2(tenant_id, group_id, token_id, secret, station_id)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(token_id) and
+             is_binary(secret) and is_binary(station_id) do
+    cond do
+      not cmft_generation_gate_open?() ->
+        {:error, :cmft_rollout_pending}
+
+      station_deletion_in_progress?(station_id) ->
+        {:error, :station_deletion_in_progress}
+
+      true ->
+        with {:ok, uuid} <- Ecto.UUID.cast(token_id) do
+          now = SystemsClock.timestamp(:utc_datetime_usec)
+          secret_hash = :crypto.hash(:sha256, secret)
+
+          case Repo.get(CmftEnrollToken, uuid) do
+            nil ->
+              {:error, :token_expired_or_used}
+
+            %CmftEnrollToken{} = token ->
+              sandbox = Repo.get(CmftSandbox, token.sandbox_id)
+
+              case check_enroll_token_valid(
+                     token,
+                     sandbox,
+                     tenant_id,
+                     group_id,
+                     secret_hash,
+                     now
+                   ) do
+                :ok ->
+                  {:ok, enroll_grant_map(token)}
+
+                {:error, :token_expired_or_used} ->
+                  case aborted_enroll_reclaim_status(
+                         sandbox,
+                         token,
+                         station_id,
+                         tenant_id,
+                         group_id,
+                         secret_hash,
+                         now
+                       ) do
+                    :reclaimable ->
+                      {:ok, enroll_grant_map(token)}
+
+                    {:error, reason} ->
+                      {:error, reason}
+
+                    :not_reclaimable ->
+                      {:error, :token_expired_or_used}
+                  end
+
+                {:error, reason} ->
+                  {:error, reason}
+              end
+          end
+        else
+          _ -> {:error, :token_expired_or_used}
+        end
+    end
+  end
+
+  defp do_consume_enroll_token(tenant_id, group_id, token_id, secret) do
     with {:ok, uuid} <- Ecto.UUID.cast(token_id) do
+      now = SystemsClock.timestamp(:utc_datetime_usec)
+      secret_hash = :crypto.hash(:sha256, secret)
+
       Repo.transaction(fn ->
-        case Repo.one(
-               from(t in CmftEnrollToken,
-                 where: t.id == ^uuid,
-                 lock: "FOR UPDATE"
-               )
-             ) do
+        case Repo.one(from(t in CmftEnrollToken, where: t.id == ^uuid, lock: "FOR UPDATE")) do
           nil ->
             Repo.rollback(:token_expired_or_used)
 
           %CmftEnrollToken{} = token ->
-            secret_hash = :crypto.hash(:sha256, secret)
+            sandbox =
+              Repo.one(
+                from(s in CmftSandbox, where: s.id == ^token.sandbox_id, lock: "FOR UPDATE")
+              )
 
-            cond do
-              token.tenant_id != tenant_id or token.group_id != group_id ->
-                Repo.rollback(:token_expired_or_used)
-
-              not is_nil(token.revoked_at) ->
-                Repo.rollback(:token_expired_or_used)
-
-              DateTime.compare(token.expires_at, now) != :gt ->
-                Repo.rollback(:token_expired_or_used)
-
-              token.uses_count >= token.max_uses ->
-                Repo.rollback(:token_expired_or_used)
-
-              not :crypto.hash_equals(token.secret_hash, secret_hash) ->
-                Repo.rollback(:token_expired_or_used)
-
-              true ->
+            case check_enroll_token_valid(token, sandbox, tenant_id, group_id, secret_hash, now) do
+              :ok ->
                 {:ok, updated} =
                   token
                   |> CmftEnrollToken.changeset(%{uses_count: token.uses_count + 1})
                   |> Repo.update()
 
-                %{
-                  "tenant_id" => updated.tenant_id,
-                  "group_id" => updated.group_id,
-                  "user_id" => updated.enroller_user_id,
-                  "name" => updated.name,
-                  "sandbox_id" => updated.sandbox_id,
-                  "project_id" => updated.project_id,
-                  "org_id" => updated.org_id,
-                  "cmft" => true
-                }
+                enroll_grant_map(updated)
+
+              {:error, reason} ->
+                Repo.rollback(reason)
             end
         end
       end)
     else
-      :error -> {:error, :token_expired_or_used}
+      _ -> {:error, :token_expired_or_used}
     end
   end
+
+  defp check_enroll_token_valid(token, sandbox, tenant_id, group_id, secret_hash, now) do
+    cond do
+      token.tenant_id != tenant_id or token.group_id != group_id ->
+        {:error, :token_expired_or_used}
+
+      not :crypto.hash_equals(token.secret_hash, secret_hash) ->
+        {:error, :token_expired_or_used}
+
+      not is_nil(token.revoked_at) ->
+        {:error, :token_expired_or_used}
+
+      DateTime.compare(token.expires_at, now) != :gt ->
+        {:error, :token_expired_or_used}
+
+      token.uses_count >= token.max_uses ->
+        {:error, :token_expired_or_used}
+
+      true ->
+        case sandbox do
+          %CmftSandbox{state: state} when state not in ["deleting", "deleted"] ->
+            :ok
+
+          %CmftSandbox{state: state} when state in ["deleting", "deleted"] ->
+            {:error, :sandbox_deleted}
+
+          _ ->
+            {:error, :token_expired_or_used}
+        end
+    end
+  end
+
+  defp enroll_grant_map(%CmftEnrollToken{} = token) do
+    %{
+      "tenant_id" => token.tenant_id,
+      "group_id" => token.group_id,
+      "user_id" => token.enroller_user_id,
+      "name" => token.name,
+      "sandbox_id" => token.sandbox_id,
+      "project_id" => token.project_id,
+      "org_id" => token.org_id,
+      "cmft" => true
+    }
+  end
+
+  @doc """
+  True when a sandbox currently in `"deleting"` state still holds `station_id`
+  pending cleanup, so replacement CMFT enrollment must defer without burning a
+  single-use enroll token or violating `cmft_sandboxes_station_id_unique_idx`.
+  """
+  def station_deletion_in_progress?(station_id) when is_binary(station_id) do
+    Repo.exists?(
+      from(s in CmftSandbox,
+        where: s.station_id == ^station_id and s.state == "deleting"
+      )
+    )
+  end
+
+  def station_deletion_in_progress?(_station_id), do: false
 
   def register_managed_station(sandbox_id, station_id)
       when is_binary(sandbox_id) and is_binary(station_id) do
-    now = SystemsClock.timestamp(:utc_datetime_usec)
+    roster_mod =
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :cmft_station_roster_mod,
+        SalixStore.Stations
+      )
 
-    with {:ok, uuid} <- Ecto.UUID.cast(sandbox_id) do
-      Repo.transaction(fn ->
-        from(s in CmftSandbox,
-          where: s.station_id == ^station_id and s.id != ^uuid
-        )
-        |> Repo.update_all(set: [station_id: nil, updated_at: now])
-
-        case Repo.get(CmftSandbox, uuid) do
-          nil ->
-            Repo.rollback(:sandbox_not_found)
-
-          %CmftSandbox{state: "deleted"} ->
-            Repo.rollback(:sandbox_deleted)
-
-          %CmftSandbox{} = sandbox ->
-            {:ok, updated} =
-              sandbox
-              |> CmftSandbox.changeset(%{
-                station_id: station_id,
-                state: if(sandbox.state == "provisioning", do: "running", else: sandbox.state),
-                last_synced_at: now
-              })
-              |> Repo.update()
-
-            updated
-        end
-      end)
-      |> case do
-        {:ok, _updated} -> :ok
+    if roster_mod == SalixStore.Stations and not cmft_generation_gate_open?() do
+      register_legacy_in_flight_station(sandbox_id, station_id)
+    else
+      case register_managed_station_with_rollback(sandbox_id, station_id) do
+        {:ok, _snapshot} -> :ok
         {:error, reason} -> {:error, reason}
       end
-    else
-      :error -> {:error, :sandbox_not_found}
     end
   end
 
-  def unregister_managed_station(station_id) when is_binary(station_id) do
-    now = SystemsClock.timestamp(:utc_datetime_usec)
+  # Handles an in-flight legacy `main` Comma enrollment request whose step 1
+  # (`consume_enroll_token/4`) already succeeded on an old BFT pod and step 2
+  # (`Roster.admit`) already committed before BFT switched over. Returning ANY
+  # error here would cause old Comma's compensation block to call `Roster.remove`,
+  # deleting an existing station and its Task/Stats indexes. Instead, during the
+  # pre-cutover rollout window only (`not cmft_generation_gate_open?()`):
+  #   1. Never perform a cross-DB `salix_stations` read that could fail transiently
+  #      (old BFT never read `salix_stations` here, and post-rollout
+  #      `backfill_bft_release_page` validates and cleans all `nil`-gen rows);
+  #   2. If the target sandbox is missing/deleting/deleted or another deleting
+  #      sandbox holds `station_id`, leave `cmft_sandboxes` untouched and return
+  #      `:ok` so old Comma never executes `Roster.remove` while zero CMFT
+  #      privilege is granted;
+  #   3. Otherwise record the binding UNSTAMPED (`bound_station_enrolled_at_us: nil`)
+  #      and bump `profile_revision` atomically so new BFT grants zero CMFT
+  #      privilege until post-rollout backfill/claim/re-enroll completes.
+  defp register_legacy_in_flight_station(sandbox_id, station_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(sandbox_id) do
+      now = SystemsClock.timestamp(:utc_datetime_usec)
 
-    from(s in CmftSandbox, where: s.station_id == ^station_id)
-    |> Repo.update_all(set: [station_id: nil, updated_at: now])
+      case Repo.transaction(fn ->
+             deleting_holder =
+               from(s in CmftSandbox,
+                 where: s.station_id == ^station_id and s.id != ^uuid and s.state == "deleting",
+                 limit: 1,
+                 lock: "FOR UPDATE"
+               )
+               |> Repo.one()
+
+             target =
+               Repo.one(from(s in CmftSandbox, where: s.id == ^uuid, lock: "FOR UPDATE"))
+
+             cond do
+               not is_nil(deleting_holder) ->
+                 Logger.warning(
+                   "cmft_legacy_in_flight_enroll_skipped_deleting_holder sandbox_id=#{sandbox_id} station_id=#{station_id}"
+                 )
+
+                 # Pre-cutover legacy 2-arg callers (running pre-upgrade Comma)
+                 # call `Roster.remove/3` on ANY error returned here. Because
+                 # pre-upgrade `SalixStore.Stations.admit/4` does not bump
+                 # `enrolled_at`/`updated_at` on same-group same-version re-enroll,
+                 # we must never guess whether a station row is brand-new vs
+                 # existing; returning `:no_op` (`:ok`) without binding the
+                 # deleting/deleted sandbox preserves existing stations while
+                 # leaving any unbound station rejected by `verify_managed_station`.
+                 :no_op
+
+               is_nil(target) or target.state in ["deleting", "deleted"] ->
+                 Logger.warning(
+                   "cmft_legacy_in_flight_enroll_skipped_deleting_target sandbox_id=#{sandbox_id} station_id=#{station_id}"
+                 )
+
+                 :no_op
+
+               true ->
+                 cleared_rows =
+                   from(s in CmftSandbox,
+                     where:
+                       s.station_id == ^station_id and s.id != ^uuid and
+                         s.state not in ["deleting", "deleted"],
+                     order_by: [asc: s.id],
+                     lock: "FOR UPDATE"
+                   )
+                   |> Repo.all()
+
+                 if cleared_rows != [] do
+                   cleared_ids = Enum.map(cleared_rows, & &1.id)
+
+                   from(s in CmftSandbox, where: s.id in ^cleared_ids)
+                   |> Repo.update_all(
+                     set: [
+                       station_id: nil,
+                       bound_station_enrolled_at_us: nil,
+                       last_enroll_rollback: nil,
+                       updated_at: now
+                     ],
+                     inc: [binding_seq: 1]
+                   )
+                 end
+
+                 case target
+                      |> CmftSandbox.changeset(%{
+                        station_id: station_id,
+                        bound_station_enrolled_at_us: nil,
+                        binding_seq: (target.binding_seq || 0) + 1,
+                        last_enroll_rollback: nil,
+                        state:
+                          if(target.state == "provisioning",
+                            do: "running",
+                            else: target.state
+                          ),
+                        last_synced_at: now
+                      })
+                      |> Repo.update() do
+                   {:ok, _updated} ->
+                     :bound_unstamped
+
+                   {:error, _changeset} ->
+                     Repo.rollback(:no_op)
+                 end
+             end
+           end) do
+        {:ok, _} ->
+          :ok
+
+        {:error, :no_op} ->
+          :ok
+
+        {:error, reason} when reason in [:sandbox_deleted, :station_deletion_in_progress] ->
+          {:error, reason}
+
+        {:error, _reason} ->
+          :ok
+      end
+    else
+      :error -> :ok
+    end
+  end
+
+  @doc """
+  Atomically consumes an optional `:enroll_token` (when supplied by upgraded
+  Comma) and binds `station_id` + `enrolled_at_us` to `sandbox_id` inside one
+  Postgres transaction, returning a rollback snapshot so downstream enrollment
+  failures restore prior bindings intact and concurrent deleting conflicts
+  never burn single-use invite tokens.
+  """
+  def register_managed_station_with_rollback(
+        sandbox_id,
+        station_id,
+        enrolled_at_us \\ nil,
+        opts \\ []
+      )
+      when is_binary(sandbox_id) and is_binary(station_id) and is_list(opts) do
+    if not cmft_generation_gate_open?() do
+      {:error, :cmft_rollout_pending}
+    else
+      with {:ok, uuid} <- Ecto.UUID.cast(sandbox_id) do
+        now = SystemsClock.timestamp(:utc_datetime_usec)
+
+        Repo.transaction(fn ->
+          target_locked =
+            case Repo.one(from(s in CmftSandbox, where: s.id == ^uuid, lock: "FOR UPDATE")) do
+              nil ->
+                Repo.rollback(:sandbox_not_found)
+
+              %CmftSandbox{state: state} when state in ["deleting", "deleted"] ->
+                Repo.rollback(:sandbox_deleted)
+
+              %CmftSandbox{} = row ->
+                row
+            end
+
+          # Reconcile ANY unconfirmed prior enrollment or standard_unregister
+          # on `target_locked` BEFORE clearing other sandboxes or consuming the
+          # incoming token so a second invite (B) can never overwrite an
+          # uncommitted first invite (A)'s baseline or leak A's invite usage.
+          sandbox = reconcile_pending_enroll_in_tx!(target_locked, now)
+
+          deleting_holder =
+            from(s in CmftSandbox,
+              where: s.station_id == ^station_id and s.id != ^uuid and s.state == "deleting",
+              limit: 1,
+              lock: "FOR UPDATE"
+            )
+            |> Repo.one()
+
+          if not is_nil(deleting_holder) do
+            Repo.rollback(:station_deletion_in_progress)
+          end
+
+          initial_other_rows =
+            from(s in CmftSandbox,
+              where:
+                s.station_id == ^station_id and s.id != ^uuid and
+                  s.state not in ["deleting", "deleted"],
+              order_by: [asc: s.id],
+              lock: "FOR UPDATE"
+            )
+            |> Repo.all()
+
+          reconciled_other_rows =
+            Enum.map(initial_other_rows, &reconcile_pending_enroll_in_tx!(&1, now))
+
+          # If reconciling an aborted cross-sandbox move restored `station_id`
+          # back onto an earlier sandbox, lock and capture that true holder too
+          # (and reject if that earlier holder is now deleting).
+          if Enum.any?(reconciled_other_rows, &(&1.station_id != station_id)) do
+            if Repo.exists?(
+                 from(s in CmftSandbox,
+                   where: s.station_id == ^station_id and s.id != ^uuid and s.state == "deleting"
+                 )
+               ) do
+              Repo.rollback(:station_deletion_in_progress)
+            end
+          end
+
+          other_rows =
+            from(s in CmftSandbox,
+              where:
+                s.station_id == ^station_id and s.id != ^uuid and
+                  s.state not in ["deleting", "deleted"],
+              order_by: [asc: s.id],
+              lock: "FOR UPDATE"
+            )
+            |> Repo.all()
+
+          cleared_rows =
+            Enum.map(other_rows, fn row ->
+              %{
+                id: row.id,
+                station_id: row.station_id,
+                bound_station_enrolled_at_us: row.bound_station_enrolled_at_us,
+                delete_attempt_seq: row.delete_attempt_seq || 0,
+                cleared_binding_seq: (row.binding_seq || 0) + 1
+              }
+            end)
+
+          if cleared_rows != [] do
+            cleared_ids = Enum.map(cleared_rows, & &1.id)
+
+            from(s in CmftSandbox, where: s.id in ^cleared_ids)
+            |> Repo.update_all(
+              set: [
+                station_id: nil,
+                bound_station_enrolled_at_us: nil,
+                applied_profile_revision: nil,
+                profile_sync_error: nil,
+                last_enroll_rollback: nil,
+                updated_at: now
+              ],
+              inc: [binding_seq: 1]
+            )
+          end
+
+          resolved_enrolled_at_us =
+            case resolve_registration_enrolled_at_us(sandbox, station_id, enrolled_at_us) do
+              {:ok, us} -> us
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          consumed_token_id =
+            case Keyword.get(opts, :enroll_token) do
+              %{
+                tenant_id: tok_tid,
+                group_id: tok_gid,
+                token_id: tok_id,
+                secret: tok_secret
+              } ->
+                consume_enroll_token_in_tx!(
+                  sandbox,
+                  tok_tid,
+                  tok_gid,
+                  tok_id,
+                  tok_secret,
+                  now
+                )
+
+              _ ->
+                nil
+            end
+
+          target_prev = %{
+            id: sandbox.id,
+            station_id: sandbox.station_id,
+            bound_station_enrolled_at_us: sandbox.bound_station_enrolled_at_us,
+            state: sandbox.state,
+            last_synced_at: sandbox.last_synced_at,
+            delete_attempt_seq: sandbox.delete_attempt_seq || 0
+          }
+
+          next_binding_seq = (sandbox.binding_seq || 0) + 1
+          next_state = if(sandbox.state == "provisioning", do: "running", else: sandbox.state)
+
+          snapshot = %{
+            applied_station_id: station_id,
+            applied_enrolled_at_us: resolved_enrolled_at_us,
+            enroll_xid: Keyword.get(opts, :enroll_xid),
+            consumed_token_id: consumed_token_id,
+            cleared: cleared_rows,
+            target:
+              Map.merge(target_prev, %{
+                applied_binding_seq: next_binding_seq,
+                applied_state: next_state,
+                applied_last_synced_at: now
+              })
+          }
+
+          case sandbox
+               |> CmftSandbox.changeset(%{
+                 station_id: station_id,
+                 bound_station_enrolled_at_us: resolved_enrolled_at_us,
+                 binding_seq: next_binding_seq,
+                 applied_profile_revision: nil,
+                 profile_sync_error: nil,
+                 last_enroll_rollback: serialize_enroll_rollback(snapshot),
+                 state: next_state,
+                 last_synced_at: now
+               })
+               |> Repo.update() do
+            {:ok, updated} ->
+              put_in(snapshot, [:target, :applied_updated_at], updated.updated_at)
+
+            {:error, %Ecto.Changeset{errors: errors}} ->
+              if Keyword.has_key?(errors, :station_id) do
+                Repo.rollback(:station_deletion_in_progress)
+              else
+                Repo.rollback(:invalid_sandbox_update)
+              end
+          end
+        end)
+      else
+        :error -> {:error, :sandbox_not_found}
+      end
+    end
+  end
+
+  defp consume_enroll_token_in_tx!(sandbox, tenant_id, group_id, token_id, secret, now) do
+    case Ecto.UUID.cast(token_id) do
+      {:ok, tok_uuid} ->
+        secret_hash = :crypto.hash(:sha256, secret)
+
+        case Repo.one(from(t in CmftEnrollToken, where: t.id == ^tok_uuid, lock: "FOR UPDATE")) do
+          %CmftEnrollToken{sandbox_id: sbx_id} = token when sbx_id == sandbox.id ->
+            case check_enroll_token_valid(token, sandbox, tenant_id, group_id, secret_hash, now) do
+              :ok ->
+                {:ok, _} =
+                  token
+                  |> CmftEnrollToken.changeset(%{uses_count: token.uses_count + 1})
+                  |> Repo.update()
+
+                tok_uuid
+
+              {:error, reason} ->
+                Repo.rollback(reason)
+            end
+
+          _ ->
+            Repo.rollback(:token_expired_or_used)
+        end
+
+      :error ->
+        Repo.rollback(:token_expired_or_used)
+    end
+  end
+
+  # Require the explicit generation-stamped 3-arg contract on live rosters
+  # (`SalixStore.Stations`): legacy `main` Comma writers calling 2-arg
+  # `register_managed_station/2` neither advance `enrolled_at` nor unregister
+  # managed bindings on subsequent same-group ordinary re-enrollments, so
+  # allowing them to stamp a binding would let a later ordinary re-enrollment
+  # retain full CMFT access. Fail closed until the Comma writer is upgraded.
+  defp resolve_registration_enrolled_at_us(_sandbox, _station_id, enrolled_at_us)
+       when is_integer(enrolled_at_us) and enrolled_at_us > 0 do
+    {:ok, enrolled_at_us}
+  end
+
+  defp resolve_registration_enrolled_at_us(%CmftSandbox{} = _sandbox, _station_id, nil) do
+    roster_mod =
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :cmft_station_roster_mod,
+        SalixStore.Stations
+      )
+
+    if roster_mod == SalixStore.Stations do
+      {:error, :enrollment_generation_required}
+    else
+      # Unit-test stub roster without live `salix_stations` timestamps.
+      {:ok, nil}
+    end
+  end
+
+  defp resolve_registration_enrolled_at_us(_sandbox, _station_id, _other),
+    do: {:error, :invalid_request}
+
+  @doc """
+  Idempotent rollback by `(sandbox_id, station_id, enrolled_at_us)` for the
+  durable `last_enroll_rollback` snapshot saved inside the BFT registration
+  transaction. Used when the registration RPC response is lost or times out
+  after BFT already committed.
+  """
+  def rollback_managed_station_enrollment(sandbox_id, station_id, enrolled_at_us)
+      when is_binary(sandbox_id) and is_binary(station_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(sandbox_id) do
+      case Repo.get(CmftSandbox, uuid) do
+        %CmftSandbox{last_enroll_rollback: %{} = saved} ->
+          if saved["applied_station_id"] == station_id and
+               saved["applied_enrolled_at_us"] == enrolled_at_us do
+            case enroll_attempt_commit_status(station_id, enrolled_at_us, saved["enroll_xid"]) do
+              :uncommitted ->
+                restore_managed_station(deserialize_enroll_rollback(saved))
+
+              :in_flight ->
+                {:error, :enrollment_in_progress}
+
+              :unavailable ->
+                {:error, :station_roster_unavailable}
+
+              :committed ->
+                :ok
+            end
+          else
+            :ok
+          end
+
+        _ ->
+          :ok
+      end
+    else
+      :error -> :ok
+    end
+  end
+
+  def rollback_managed_station_enrollment(_sandbox_id, _station_id, _enrolled_at_us), do: :ok
+
+  @doc """
+  Clears the transient `last_enroll_rollback` metadata once Comma has committed
+  the roster row and minted the Connector credential. Best-effort: even if this
+  call is dropped, `salix_stations.enrolled_at` prevents invite reuse.
+  """
+  def confirm_managed_station_enrollment(sandbox_id, station_id, enrolled_at_us)
+      when is_binary(sandbox_id) and is_binary(station_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(sandbox_id) do
+      base =
+        from(s in CmftSandbox,
+          where:
+            s.id == ^uuid and s.station_id == ^station_id and not is_nil(s.last_enroll_rollback)
+        )
+
+      query =
+        if is_integer(enrolled_at_us),
+          do: from(s in base, where: s.bound_station_enrolled_at_us == ^enrolled_at_us),
+          else: base
+
+      Repo.update_all(query, set: [last_enroll_rollback: nil])
+      :ok
+    else
+      :error -> :ok
+    end
+  rescue
+    DBConnection.OwnershipError -> :ok
+  end
+
+  def confirm_managed_station_enrollment(_sandbox_id, _station_id, _enrolled_at_us), do: :ok
+
+  def restore_managed_station(%{cleared: cleared_rows, target: target_prev} = snapshot)
+      when is_list(cleared_rows) and is_map(target_prev) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    applied_station_id = Map.get(snapshot, :applied_station_id)
+    applied_enrolled_at_us = Map.get(snapshot, :applied_enrolled_at_us)
+    applied_binding_seq = Map.get(target_prev, :applied_binding_seq)
+    consumed_token_id = Map.get(snapshot, :consumed_token_id)
+
+    _ =
+      Repo.transaction(fn ->
+        case Repo.one(from(s in CmftSandbox, where: s.id == ^target_prev.id, lock: "FOR UPDATE")) do
+          %CmftSandbox{} = current ->
+            seq_matches? =
+              case Map.get(target_prev, :delete_attempt_seq) do
+                seq when is_integer(seq) -> (current.delete_attempt_seq || 0) == seq
+                _ -> true
+              end
+
+            binding_seq_matches? =
+              case applied_binding_seq do
+                seq when is_integer(seq) -> (current.binding_seq || 0) == seq
+                _ -> true
+              end
+
+            # Fence strictly on binding-owned fields (`station_id`,
+            # `bound_station_enrolled_at_us`, `binding_seq`, `state`, and
+            # `delete_attempt_seq`) — NEVER `last_synced_at` or `profile_revision` —
+            # so concurrent `sync_sandbox/1` OR admin profile edits cannot block
+            # rollback or invite refund, while retrying `restore_managed_station/1`
+            # stays idempotent because rollback itself bumps `binding_seq`.
+            same_applied_bind? =
+              current.state not in ["deleting", "deleted"] and seq_matches? and
+                binding_seq_matches? and
+                (is_nil(applied_station_id) or current.station_id == applied_station_id) and
+                (not Map.has_key?(snapshot, :applied_enrolled_at_us) or
+                   current.bound_station_enrolled_at_us == applied_enrolled_at_us)
+
+            {restored_station_id, restored_enrolled_us} =
+              if is_binary(target_prev.station_id) and
+                   station_bound_elsewhere?(target_prev.station_id, current.id) do
+                {nil, nil}
+              else
+                {target_prev.station_id, Map.get(target_prev, :bound_station_enrolled_at_us)}
+              end
+
+            set_fields =
+              []
+              |> then(fn acc ->
+                if same_applied_bind? do
+                  [
+                    {:station_id, restored_station_id},
+                    {:bound_station_enrolled_at_us, restored_enrolled_us},
+                    {:binding_seq, (current.binding_seq || 0) + 1},
+                    {:applied_profile_revision, nil},
+                    {:profile_sync_error, nil},
+                    {:last_enroll_rollback, nil}
+                    | acc
+                  ]
+                else
+                  acc
+                end
+              end)
+              |> then(fn acc ->
+                if same_applied_bind? and current.state == Map.get(target_prev, :applied_state),
+                  do: [{:state, target_prev.state} | acc],
+                  else: acc
+              end)
+              |> then(fn acc ->
+                if same_applied_bind? and
+                     current.last_synced_at == Map.get(target_prev, :applied_last_synced_at),
+                   do: [{:last_synced_at, target_prev.last_synced_at} | acc],
+                   else: acc
+              end)
+
+            if set_fields != [] do
+              from(s in CmftSandbox, where: s.id == ^current.id)
+              |> Repo.update_all(set: [{:updated_at, now} | set_fields])
+            end
+
+            if same_applied_bind? and is_binary(consumed_token_id) do
+              refund_enroll_token_in_tx(consumed_token_id)
+            end
+
+            same_applied_bind?
+
+          nil ->
+            false
+        end
+
+        restore_cleared_sandbox_rows(cleared_rows, now)
+      end)
 
     :ok
+  end
+
+  def restore_managed_station(%{cleared: cleared_rows} = snap) when is_list(cleared_rows) do
+    if Map.has_key?(snap, :enroll_xid) or Map.has_key?(snap, :target_enrolled_at_us) do
+      target_us = Map.get(snap, :target_enrolled_at_us)
+      enroll_xid = Map.get(snap, :enroll_xid)
+      opts = if is_binary(enroll_xid), do: [enroll_xid: enroll_xid], else: []
+
+      cleared_rows
+      |> Enum.map(& &1.station_id)
+      |> Enum.filter(&is_binary/1)
+      |> Enum.uniq()
+      |> Enum.reduce_while(:ok, fn station_id, :ok ->
+        case rollback_standard_unregister(station_id, target_us, opts) do
+          :ok -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+    else
+      now = SystemsClock.timestamp(:utc_datetime_usec)
+
+      Repo.transaction(fn ->
+        restore_cleared_sandbox_rows(cleared_rows, now)
+      end)
+
+      :ok
+    end
+  end
+
+  def restore_managed_station(_snapshot), do: :ok
+
+  defp refund_enroll_token_in_tx(token_id) when is_binary(token_id) do
+    case Repo.one(from(t in CmftEnrollToken, where: t.id == ^token_id, lock: "FOR UPDATE")) do
+      %CmftEnrollToken{uses_count: count} = token when is_integer(count) and count > 0 ->
+        _ =
+          token
+          |> CmftEnrollToken.changeset(%{uses_count: count - 1})
+          |> Repo.update()
+
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp aborted_enroll_reclaim_status(
+         %CmftSandbox{last_enroll_rollback: %{} = saved} = sandbox,
+         %CmftEnrollToken{} = token,
+         station_id,
+         tenant_id,
+         group_id,
+         secret_hash,
+         now
+       ) do
+    basic_valid? =
+      sandbox.state not in ["deleting", "deleted"] and
+        token.tenant_id == tenant_id and
+        token.group_id == group_id and
+        token.sandbox_id == sandbox.id and
+        Plug.Crypto.secure_compare(token.secret_hash, secret_hash) and
+        DateTime.compare(now, token.expires_at) == :lt
+
+    matches_saved? =
+      saved["applied_station_id"] == station_id and
+        saved["consumed_token_id"] == token.id and
+        (sandbox.binding_seq || 0) == saved["applied_binding_seq"] and
+        sandbox.station_id == station_id and
+        sandbox.bound_station_enrolled_at_us == saved["applied_enrolled_at_us"]
+
+    if basic_valid? and matches_saved? do
+      case enroll_attempt_commit_status(
+             station_id,
+             saved["applied_enrolled_at_us"],
+             saved["enroll_xid"]
+           ) do
+        :uncommitted -> :reclaimable
+        :in_flight -> {:error, :enrollment_in_progress}
+        :unavailable -> {:error, :station_roster_unavailable}
+        :committed -> :not_reclaimable
+      end
+    else
+      :not_reclaimable
+    end
+  end
+
+  defp aborted_enroll_reclaim_status(_, _, _, _, _, _, _), do: :not_reclaimable
+
+  # Determines whether an enrollment attempt at `applied_enrolled_at_us`
+  # committed in `salix_stations`. `salix_stations` soft-deletes on remove
+  # (`removed_at` set, `enrolled_at` preserved) and advances `enrolled_at`
+  # monotonically on re-enroll, so ANY persisted row (active OR soft-deleted)
+  # with `enrolled_at >= applied_enrolled_at_us` proves the attempt committed
+  # (or was superseded by a later commit) and MUST NEVER be refunded.
+  defp enroll_attempt_commit_status(station_id, applied_enrolled_at_us, enroll_xid)
+       when is_binary(station_id) and is_integer(applied_enrolled_at_us) do
+    roster_mod =
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :cmft_station_roster_mod,
+        SalixStore.Stations
+      )
+
+    case fetch_enroll_attempt_status(roster_mod, station_id, applied_enrolled_at_us, enroll_xid) do
+      {:ok, status} when status in [:in_flight, :committed, :uncommitted] ->
+        status
+
+      :not_supported ->
+        # Narrow unit-test stub that does not export `enroll_attempt_status/2,3`.
+        case fetch_persistent_roster_row(roster_mod, station_id) do
+          {:ok, %{enrolled_at: %DateTime{} = ea}} ->
+            if DateTime.to_unix(ea, :microsecond) >= applied_enrolled_at_us,
+              do: :committed,
+              else: :uncommitted
+
+          {:error, :not_found} ->
+            :uncommitted
+
+          {:error, :station_removed} ->
+            :committed
+
+          _ ->
+            :unavailable
+        end
+
+      # Fail CLOSED on any probe error, timeout, unreachable peer, or missing
+      # production export: never fall back to a plain committed roster read that
+      # cannot see an in-flight Salix transaction.
+      _ ->
+        :unavailable
+    end
+  end
+
+  defp enroll_attempt_commit_status(_station_id, _applied_enrolled_at_us, _enroll_xid),
+    do: :unavailable
+
+  defp fetch_enroll_attempt_status(
+         SalixStore.Stations,
+         station_id,
+         applied_enrolled_at_us,
+         enroll_xid
+       ) do
+    cond do
+      Code.ensure_loaded?(SalixStore.Stations) and
+        function_exported?(SalixStore.Stations, :enroll_attempt_status, 3) and
+          not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo)) ->
+        run_committed_salix_read(fn ->
+          SalixStore.Stations.enroll_attempt_status(
+            station_id,
+            applied_enrolled_at_us,
+            enroll_xid
+          )
+        end)
+
+      Code.ensure_loaded?(SalixStore.Stations) and
+        function_exported?(SalixStore.Stations, :enroll_attempt_status, 2) and
+          not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo)) ->
+        run_committed_salix_read(fn ->
+          SalixStore.Stations.enroll_attempt_status(station_id, applied_enrolled_at_us)
+        end)
+
+      peer = find_salix_store_peer() ->
+        cond do
+          :erpc.call(
+            peer,
+            :erlang,
+            :function_exported,
+            [SalixStore.Stations, :enroll_attempt_status, 3],
+            3_000
+          ) == true ->
+            :erpc.call(
+              peer,
+              SalixStore.Stations,
+              :enroll_attempt_status,
+              [station_id, applied_enrolled_at_us, enroll_xid],
+              5_000
+            )
+
+          is_nil(enroll_xid) and
+              :erpc.call(
+                peer,
+                :erlang,
+                :function_exported,
+                [SalixStore.Stations, :enroll_attempt_status, 2],
+                3_000
+              ) == true ->
+            :erpc.call(
+              peer,
+              SalixStore.Stations,
+              :enroll_attempt_status,
+              [station_id, applied_enrolled_at_us],
+              5_000
+            )
+
+          true ->
+            {:error, :unavailable}
+        end
+
+      true ->
+        {:error, :unavailable}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  catch
+    _, _ -> {:error, :unavailable}
+  end
+
+  defp fetch_enroll_attempt_status(roster_mod, station_id, applied_enrolled_at_us, enroll_xid) do
+    cond do
+      function_exported?(roster_mod, :enroll_attempt_status, 3) ->
+        case roster_mod.enroll_attempt_status(station_id, applied_enrolled_at_us, enroll_xid) do
+          {:ok, status} when status in [:in_flight, :committed, :uncommitted] -> {:ok, status}
+          _ -> {:error, :unavailable}
+        end
+
+      function_exported?(roster_mod, :enroll_attempt_status, 2) ->
+        case roster_mod.enroll_attempt_status(station_id, applied_enrolled_at_us) do
+          {:ok, status} when status in [:in_flight, :committed, :uncommitted] -> {:ok, status}
+          _ -> {:error, :unavailable}
+        end
+
+      true ->
+        :not_supported
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  catch
+    _, _ -> {:error, :unavailable}
+  end
+
+  defp station_bound_elsewhere?(station_id, exclude_sandbox_id) when is_binary(station_id) do
+    Repo.exists?(
+      from(s in CmftSandbox,
+        where: s.station_id == ^station_id and s.id != ^exclude_sandbox_id
+      )
+    )
+  end
+
+  defp station_bound_elsewhere?(_, _), do: false
+
+  defp reconcile_pending_enroll_in_tx!(%CmftSandbox{last_enroll_rollback: nil} = sandbox, _now),
+    do: sandbox
+
+  defp reconcile_pending_enroll_in_tx!(
+         %CmftSandbox{
+           last_enroll_rollback: %{"kind" => "standard_unregister"} = saved
+         } = sandbox,
+         now
+       ) do
+    still_matches? =
+      is_nil(sandbox.station_id) and
+        (sandbox.binding_seq || 0) == saved["cleared_binding_seq"] and
+        (sandbox.delete_attempt_seq || 0) == saved["delete_attempt_seq"]
+
+    cond do
+      not still_matches? ->
+        clear_last_enroll_rollback_in_tx!(sandbox, now)
+
+      is_integer(saved["target_enrolled_at_us"]) ->
+        case enroll_attempt_commit_status(
+               saved["station_id"],
+               saved["target_enrolled_at_us"],
+               saved["enroll_xid"]
+             ) do
+          :in_flight ->
+            Repo.rollback(:enrollment_in_progress)
+
+          :uncommitted ->
+            if station_bound_elsewhere?(saved["station_id"], sandbox.id) do
+              clear_last_enroll_rollback_in_tx!(sandbox, now)
+            else
+              next_seq = (sandbox.binding_seq || 0) + 1
+
+              {:ok, restored} =
+                sandbox
+                |> CmftSandbox.changeset(%{
+                  station_id: saved["station_id"],
+                  bound_station_enrolled_at_us: saved["bound_station_enrolled_at_us"],
+                  binding_seq: next_seq,
+                  applied_profile_revision: nil,
+                  profile_sync_error: nil,
+                  last_enroll_rollback: nil,
+                  updated_at: now
+                })
+                |> Repo.update()
+
+              restored
+            end
+
+          :committed ->
+            next_seq = (sandbox.binding_seq || 0) + 1
+
+            from(s in CmftSandbox, where: s.id == ^sandbox.id)
+            |> Repo.update_all(
+              set: [binding_seq: next_seq, last_enroll_rollback: nil, updated_at: now]
+            )
+
+            %{sandbox | binding_seq: next_seq, last_enroll_rollback: nil}
+
+          :unavailable ->
+            Repo.rollback(:station_roster_unavailable)
+        end
+
+      true ->
+        clear_last_enroll_rollback_in_tx!(sandbox, now)
+    end
+  end
+
+  defp reconcile_pending_enroll_in_tx!(
+         %CmftSandbox{last_enroll_rollback: %{"target" => _} = saved} = sandbox,
+         now
+       ) do
+    matches_saved? =
+      (sandbox.binding_seq || 0) == saved["applied_binding_seq"] and
+        sandbox.station_id == saved["applied_station_id"] and
+        sandbox.bound_station_enrolled_at_us == saved["applied_enrolled_at_us"]
+
+    if not matches_saved? do
+      clear_last_enroll_rollback_in_tx!(sandbox, now)
+    else
+      case enroll_attempt_commit_status(
+             saved["applied_station_id"],
+             saved["applied_enrolled_at_us"],
+             saved["enroll_xid"]
+           ) do
+        :in_flight ->
+          Repo.rollback(:enrollment_in_progress)
+
+        :uncommitted ->
+          deserialized = deserialize_enroll_rollback(saved)
+          target_prev = deserialized.target
+          next_seq = (sandbox.binding_seq || 0) + 1
+
+          next_state =
+            if sandbox.state == Map.get(target_prev, :applied_state),
+              do: target_prev.state,
+              else: sandbox.state
+
+          next_synced =
+            if sandbox.last_synced_at == Map.get(target_prev, :applied_last_synced_at),
+              do: target_prev.last_synced_at,
+              else: sandbox.last_synced_at
+
+          {restored_target_station_id, restored_target_enrolled_us} =
+            if is_binary(target_prev.station_id) and
+                 station_bound_elsewhere?(target_prev.station_id, sandbox.id) do
+              {nil, nil}
+            else
+              {target_prev.station_id, Map.get(target_prev, :bound_station_enrolled_at_us)}
+            end
+
+          # Release/restore the target row FIRST so `applied_station_id` is freed
+          # from `cmft_sandboxes_station_id_unique_idx` BEFORE restoring any prior
+          # sandbox in `deserialized.cleared` (cross-sandbox move rollback).
+          {:ok, restored} =
+            sandbox
+            |> CmftSandbox.changeset(%{
+              station_id: restored_target_station_id,
+              bound_station_enrolled_at_us: restored_target_enrolled_us,
+              binding_seq: next_seq,
+              applied_profile_revision: nil,
+              profile_sync_error: nil,
+              last_enroll_rollback: nil,
+              state: next_state,
+              last_synced_at: next_synced
+            })
+            |> Repo.update()
+
+          restore_cleared_sandbox_rows(deserialized.cleared, now)
+
+          if is_binary(deserialized.consumed_token_id) do
+            refund_enroll_token_in_tx(deserialized.consumed_token_id)
+          end
+
+          restored
+
+        :committed ->
+          clear_last_enroll_rollback_in_tx!(sandbox, now)
+
+        :unavailable ->
+          Repo.rollback(:station_roster_unavailable)
+      end
+    end
+  end
+
+  defp reconcile_pending_enroll_in_tx!(%CmftSandbox{} = sandbox, now),
+    do: clear_last_enroll_rollback_in_tx!(sandbox, now)
+
+  defp clear_last_enroll_rollback_in_tx!(%CmftSandbox{} = sandbox, now) do
+    from(s in CmftSandbox, where: s.id == ^sandbox.id)
+    |> Repo.update_all(set: [last_enroll_rollback: nil, updated_at: now])
+
+    %{sandbox | last_enroll_rollback: nil}
+  end
+
+  defp serialize_enroll_rollback(%{target: target, cleared: cleared} = snap) do
+    %{
+      "applied_station_id" => snap.applied_station_id,
+      "applied_enrolled_at_us" => snap.applied_enrolled_at_us,
+      "enroll_xid" => Map.get(snap, :enroll_xid),
+      "applied_binding_seq" => target.applied_binding_seq,
+      "consumed_token_id" => snap.consumed_token_id,
+      "target" => %{
+        "id" => target.id,
+        "station_id" => target.station_id,
+        "bound_station_enrolled_at_us" => target.bound_station_enrolled_at_us,
+        "state" => target.state,
+        "last_synced_at" => encode_optional_dt(target.last_synced_at),
+        "delete_attempt_seq" => target.delete_attempt_seq,
+        "applied_binding_seq" => target.applied_binding_seq,
+        "applied_state" => target.applied_state,
+        "applied_last_synced_at" => encode_optional_dt(target.applied_last_synced_at)
+      },
+      "cleared" =>
+        Enum.map(cleared, fn row ->
+          %{
+            "id" => row.id,
+            "station_id" => row.station_id,
+            "bound_station_enrolled_at_us" => row.bound_station_enrolled_at_us,
+            "delete_attempt_seq" => row.delete_attempt_seq,
+            "cleared_binding_seq" => row.cleared_binding_seq
+          }
+        end)
+    }
+  end
+
+  defp deserialize_enroll_rollback(%{"target" => t} = saved) do
+    %{
+      applied_station_id: saved["applied_station_id"],
+      applied_enrolled_at_us: saved["applied_enrolled_at_us"],
+      consumed_token_id: saved["consumed_token_id"],
+      target: %{
+        id: t["id"],
+        station_id: t["station_id"],
+        bound_station_enrolled_at_us: t["bound_station_enrolled_at_us"],
+        state: t["state"],
+        last_synced_at: decode_optional_dt(t["last_synced_at"]),
+        delete_attempt_seq: t["delete_attempt_seq"],
+        applied_binding_seq: t["applied_binding_seq"] || saved["applied_binding_seq"],
+        applied_state: t["applied_state"],
+        applied_last_synced_at: decode_optional_dt(t["applied_last_synced_at"])
+      },
+      cleared:
+        Enum.map(saved["cleared"] || [], fn row ->
+          %{
+            id: row["id"],
+            station_id: row["station_id"],
+            bound_station_enrolled_at_us: row["bound_station_enrolled_at_us"],
+            delete_attempt_seq: row["delete_attempt_seq"],
+            cleared_binding_seq: row["cleared_binding_seq"]
+          }
+        end)
+    }
+  end
+
+  defp encode_optional_dt(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
+  defp encode_optional_dt(_), do: nil
+
+  defp decode_optional_dt(iso) when is_binary(iso) do
+    case DateTime.from_iso8601(iso) do
+      {:ok, dt, _} -> dt
+      _ -> nil
+    end
+  end
+
+  defp decode_optional_dt(_), do: nil
+
+  defp restore_cleared_sandbox_rows(cleared_rows, now) do
+    Enum.each(cleared_rows, fn prev ->
+      # Guard restoration strictly on binding-owned fields (`station_id`,
+      # `bound_station_enrolled_at_us`, `binding_seq`, `state`, and
+      # `delete_attempt_seq`) rather than `profile_revision`/`last_synced_at`,
+      # and bump `binding_seq` on restore so the restored station's next status
+      # report is accepted monotonically.
+      base =
+        from(s in CmftSandbox,
+          where:
+            s.id == ^prev.id and is_nil(s.station_id) and is_nil(s.bound_station_enrolled_at_us) and
+              s.state not in ["deleting", "deleted"]
+        )
+
+      query =
+        base
+        |> then(fn q ->
+          case Map.get(prev, :delete_attempt_seq) do
+            seq when is_integer(seq) ->
+              from(s in q, where: s.delete_attempt_seq == ^seq)
+
+            _ ->
+              q
+          end
+        end)
+        |> then(fn q ->
+          case Map.get(prev, :cleared_binding_seq) do
+            seq when is_integer(seq) ->
+              from(s in q, where: s.binding_seq == ^seq)
+
+            _ ->
+              q
+          end
+        end)
+
+      if not station_bound_elsewhere?(prev.station_id, prev.id) do
+        Repo.update_all(query,
+          set: [
+            station_id: prev.station_id,
+            bound_station_enrolled_at_us: Map.get(prev, :bound_station_enrolled_at_us),
+            last_enroll_rollback: nil,
+            updated_at: now
+          ],
+          inc: [binding_seq: 1]
+        )
+      else
+        Repo.update_all(query,
+          set: [
+            last_enroll_rollback: nil,
+            updated_at: now
+          ]
+        )
+      end
+    end)
+  end
+
+  @doc """
+  Unregisters any live (non-deleting, non-deleted) CMFT sandbox binding for
+  `station_id` and returns a rollback snapshot capturing every cleared row so a
+  downstream connector-mint failure can restore the prior CMFT binding cleanly
+  without rotating S3 credentials first.
+
+  Sandboxes in `"deleting"` state retain their `station_id` reference so a
+  subsequent `delete_sandbox/1` retry still performs roster cleanup (or stays
+  fail-closed on unmarked legacy rows) regardless of whether ordinary re-enroll
+  fails or succeeds.
+  """
+  def unregister_managed_station_with_rollback(
+        station_id,
+        target_enrolled_at_us \\ nil,
+        opts \\ []
+      )
+
+  def unregister_managed_station_with_rollback(station_id, target_enrolled_at_us, opts)
+      when is_binary(station_id) and is_list(opts) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    enroll_xid = Keyword.get(opts, :enroll_xid)
+
+    Repo.transaction(fn ->
+      initial_rows =
+        from(s in CmftSandbox,
+          where: s.station_id == ^station_id and s.state not in ["deleting", "deleted"],
+          order_by: [asc: s.id],
+          lock: "FOR UPDATE"
+        )
+        |> Repo.all()
+
+      reconciled_rows =
+        Enum.map(initial_rows, &reconcile_pending_enroll_in_tx!(&1, now))
+
+      rows =
+        if Enum.any?(reconciled_rows, &(&1.station_id != station_id)) do
+          from(s in CmftSandbox,
+            where: s.station_id == ^station_id and s.state not in ["deleting", "deleted"],
+            order_by: [asc: s.id],
+            lock: "FOR UPDATE"
+          )
+          |> Repo.all()
+        else
+          Enum.filter(
+            reconciled_rows,
+            &(&1.station_id == station_id and &1.state not in ["deleting", "deleted"])
+          )
+        end
+
+      if rows == [] do
+        # Retry recovery: if an earlier ordinary-enroll unregister committed in
+        # Postgres but its reply was dropped (or rollback RPC failed), reconcile
+        # the persisted snapshot via Salix's authoritative attempt status:
+        #   - :in_flight   -> fail closed (:enrollment_in_progress), never race
+        #   - :committed   -> prior ordinary enroll succeeded; clear stale record
+        #   - :uncommitted -> prior ordinary enroll aborted; re-stamp with the new
+        #                     attempt's `target_enrolled_at_us` (e.g. 400 -> 500)
+        #                     and return the original baseline snapshot!
+        pending_rows =
+          from(s in CmftSandbox,
+            where:
+              is_nil(s.station_id) and s.state not in ["deleting", "deleted"] and
+                fragment(
+                  "?->>'kind' = 'standard_unregister' AND ?->>'station_id' = ?",
+                  s.last_enroll_rollback,
+                  s.last_enroll_rollback,
+                  ^station_id
+                ),
+            order_by: [asc: s.id],
+            lock: "FOR UPDATE"
+          )
+          |> Repo.all()
+
+        recovered =
+          Enum.flat_map(pending_rows, fn s ->
+            saved = s.last_enroll_rollback || %{}
+
+            still_matches? =
+              (s.binding_seq || 0) == saved["cleared_binding_seq"] and
+                (s.delete_attempt_seq || 0) == saved["delete_attempt_seq"]
+
+            if not still_matches? do
+              clear_last_enroll_rollback_in_tx!(s, now)
+              []
+            else
+              saved_target_us = saved["target_enrolled_at_us"]
+
+              status =
+                if is_integer(saved_target_us) do
+                  enroll_attempt_commit_status(station_id, saved_target_us, saved["enroll_xid"])
+                else
+                  :uncommitted
+                end
+
+              case status do
+                :in_flight ->
+                  Repo.rollback(:enrollment_in_progress)
+
+                :unavailable ->
+                  Repo.rollback(:station_roster_unavailable)
+
+                :committed ->
+                  clear_last_enroll_rollback_in_tx!(s, now)
+                  []
+
+                :uncommitted ->
+                  next_target_us =
+                    if is_integer(target_enrolled_at_us),
+                      do: target_enrolled_at_us,
+                      else: saved_target_us
+
+                  # Always bump `binding_seq` when a new attempt takes over an
+                  # aborted `standard_unregister` record so any delayed rollback
+                  # snapshot from the prior attempt (`cleared_binding_seq`) is
+                  # permanently fenced out!
+                  next_seq = (s.binding_seq || 0) + 1
+
+                  restamped =
+                    saved
+                    |> Map.put("target_enrolled_at_us", next_target_us)
+                    |> Map.put("enroll_xid", enroll_xid)
+                    |> Map.put("cleared_binding_seq", next_seq)
+
+                  from(x in CmftSandbox, where: x.id == ^s.id)
+                  |> Repo.update_all(
+                    set: [
+                      binding_seq: next_seq,
+                      last_enroll_rollback: restamped,
+                      updated_at: now
+                    ]
+                  )
+
+                  [
+                    %{
+                      id: s.id,
+                      station_id: saved["station_id"],
+                      bound_station_enrolled_at_us: saved["bound_station_enrolled_at_us"],
+                      delete_attempt_seq: saved["delete_attempt_seq"],
+                      cleared_binding_seq: next_seq
+                    }
+                  ]
+              end
+            end
+          end)
+
+        if recovered == [],
+          do: nil,
+          else: %{
+            cleared: recovered,
+            target_enrolled_at_us: target_enrolled_at_us,
+            enroll_xid: enroll_xid
+          }
+      else
+        cleared =
+          Enum.map(rows, fn row ->
+            next_seq = (row.binding_seq || 0) + 1
+
+            persisted = %{
+              "kind" => "standard_unregister",
+              "id" => row.id,
+              "station_id" => row.station_id,
+              "bound_station_enrolled_at_us" => row.bound_station_enrolled_at_us,
+              "delete_attempt_seq" => row.delete_attempt_seq || 0,
+              "cleared_binding_seq" => next_seq,
+              "target_enrolled_at_us" => target_enrolled_at_us,
+              "enroll_xid" => enroll_xid
+            }
+
+            from(s in CmftSandbox, where: s.id == ^row.id)
+            |> Repo.update_all(
+              set: [
+                station_id: nil,
+                bound_station_enrolled_at_us: nil,
+                applied_profile_revision: nil,
+                profile_sync_error: nil,
+                binding_seq: next_seq,
+                last_enroll_rollback: persisted,
+                updated_at: now
+              ]
+            )
+
+            %{
+              id: row.id,
+              station_id: row.station_id,
+              bound_station_enrolled_at_us: row.bound_station_enrolled_at_us,
+              delete_attempt_seq: row.delete_attempt_seq || 0,
+              cleared_binding_seq: next_seq
+            }
+          end)
+
+        %{
+          cleared: cleared,
+          target_enrolled_at_us: target_enrolled_at_us,
+          enroll_xid: enroll_xid
+        }
+      end
+    end)
+  rescue
+    DBConnection.OwnershipError -> {:ok, nil}
+  end
+
+  def unregister_managed_station_with_rollback(_station_id, _target_enrolled_at_us, _opts),
+    do: {:ok, nil}
+
+  @doc """
+  Restores any CMFT sandbox bindings cleared by an aborted ordinary enrollment
+  (`standard_unregister`) whose RPC reply was lost, fenced on `binding_seq`,
+  `delete_attempt_seq`, and Salix uncommitted status.
+  """
+  def rollback_standard_unregister(
+        station_id,
+        target_enrolled_at_us \\ nil,
+        opts \\ []
+      )
+
+  def rollback_standard_unregister(station_id, target_enrolled_at_us, opts)
+      when is_binary(station_id) and is_list(opts) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    expected_xid = Keyword.get(opts, :enroll_xid)
+
+    case Repo.transaction(fn ->
+           pending =
+             from(s in CmftSandbox,
+               where:
+                 is_nil(s.station_id) and s.state not in ["deleting", "deleted"] and
+                   fragment(
+                     "?->>'kind' = 'standard_unregister' AND ?->>'station_id' = ?",
+                     s.last_enroll_rollback,
+                     s.last_enroll_rollback,
+                     ^station_id
+                   ),
+               order_by: [asc: s.id],
+               lock: "FOR UPDATE"
+             )
+             |> Repo.all()
+
+           rows =
+             Enum.flat_map(pending, fn s ->
+               saved = s.last_enroll_rollback || %{}
+               saved_target_us = saved["target_enrolled_at_us"]
+               saved_xid = saved["enroll_xid"]
+
+               matches_op? =
+                 (s.binding_seq || 0) == saved["cleared_binding_seq"] and
+                   (s.delete_attempt_seq || 0) == saved["delete_attempt_seq"] and
+                   (is_nil(target_enrolled_at_us) or saved_target_us == target_enrolled_at_us) and
+                   (is_nil(expected_xid) or is_nil(saved_xid) or saved_xid == expected_xid)
+
+               if not matches_op? do
+                 []
+               else
+                 check_us = target_enrolled_at_us || saved_target_us
+                 check_xid = expected_xid || saved_xid
+
+                 status =
+                   if is_integer(check_us),
+                     do: enroll_attempt_commit_status(station_id, check_us, check_xid),
+                     else: :uncommitted
+
+                 case status do
+                   :uncommitted ->
+                     [
+                       %{
+                         id: s.id,
+                         station_id: saved["station_id"],
+                         bound_station_enrolled_at_us: saved["bound_station_enrolled_at_us"],
+                         delete_attempt_seq: saved["delete_attempt_seq"],
+                         cleared_binding_seq: saved["cleared_binding_seq"]
+                       }
+                     ]
+
+                   :committed ->
+                     clear_last_enroll_rollback_in_tx!(s, now)
+                     []
+
+                   :in_flight ->
+                     Repo.rollback(:enrollment_in_progress)
+
+                   :unavailable ->
+                     Repo.rollback(:station_roster_unavailable)
+                 end
+               end
+             end)
+
+           restore_cleared_sandbox_rows(rows, now)
+         end) do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    DBConnection.OwnershipError -> :ok
+  end
+
+  def rollback_standard_unregister(_station_id, _target_enrolled_at_us, _opts), do: :ok
+
+  @doc """
+  Clears the persisted `standard_unregister` rollback record once `Roster.admit`
+  has durably committed in `SalixStore.Repo`.
+  """
+  def confirm_standard_unregister(station_id, target_enrolled_at_us \\ nil)
+
+  def confirm_standard_unregister(station_id, target_enrolled_at_us)
+      when is_binary(station_id) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+
+    Repo.transaction(fn ->
+      from(s in CmftSandbox,
+        where:
+          fragment(
+            "?->>'kind' = 'standard_unregister' AND ?->>'station_id' = ?",
+            s.last_enroll_rollback,
+            s.last_enroll_rollback,
+            ^station_id
+          ),
+        lock: "FOR UPDATE"
+      )
+      |> Repo.all()
+      |> Enum.each(fn s ->
+        saved = s.last_enroll_rollback || %{}
+
+        if is_nil(target_enrolled_at_us) or
+             saved["target_enrolled_at_us"] == target_enrolled_at_us do
+          from(x in CmftSandbox, where: x.id == ^s.id)
+          |> Repo.update_all(
+            set: [last_enroll_rollback: nil, updated_at: now],
+            inc: [binding_seq: 1]
+          )
+        end
+      end)
+    end)
+
+    :ok
+  rescue
+    DBConnection.OwnershipError -> :ok
+  end
+
+  def confirm_standard_unregister(_station_id, _target_enrolled_at_us), do: :ok
+
+  def unregister_managed_station(station_id, expected_enrolled_at_us \\ nil)
+      when is_binary(station_id) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+
+    if is_integer(expected_enrolled_at_us) and expected_enrolled_at_us > 0 do
+      # Exact generation match: ONLY clear bindings whose persisted
+      # `bound_station_enrolled_at_us` matches the retired generation so neither
+      # a newer re-enrollment nor an unmarked row is ever cleared by a delayed remove.
+      from(s in CmftSandbox,
+        where:
+          s.station_id == ^station_id and
+            s.bound_station_enrolled_at_us == ^expected_enrolled_at_us and
+            s.state not in ["deleting", "deleted"]
+      )
+      |> Repo.update_all(
+        set: [
+          station_id: nil,
+          bound_station_enrolled_at_us: nil,
+          last_enroll_rollback: nil,
+          updated_at: now
+        ],
+        inc: [binding_seq: 1]
+      )
+    else
+      from(s in CmftSandbox,
+        where: s.station_id == ^station_id and s.state not in ["deleting", "deleted"]
+      )
+      |> Repo.update_all(
+        set: [
+          station_id: nil,
+          bound_station_enrolled_at_us: nil,
+          last_enroll_rollback: nil,
+          updated_at: now
+        ],
+        inc: [binding_seq: 1]
+      )
+    end
+
+    :ok
+  rescue
+    DBConnection.OwnershipError -> :ok
   end
 
   def unregister_managed_station_outside_group(station_id, group_id)
       when is_binary(station_id) and is_binary(group_id) do
     now = SystemsClock.timestamp(:utc_datetime_usec)
 
-    from(s in CmftSandbox, where: s.station_id == ^station_id and s.salix_group_id != ^group_id)
-    |> Repo.update_all(set: [station_id: nil, updated_at: now])
+    from(s in CmftSandbox,
+      where:
+        s.station_id == ^station_id and s.salix_group_id != ^group_id and
+          s.state not in ["deleting", "deleted"]
+    )
+    |> Repo.update_all(
+      set: [
+        station_id: nil,
+        bound_station_enrolled_at_us: nil,
+        last_enroll_rollback: nil,
+        updated_at: now
+      ],
+      inc: [binding_seq: 1]
+    )
 
     :ok
   end
 
+  @backfill_default_page_size 100
+
   @doc """
-  Verifies that `station_id` is currently active in `SalixStore.Stations` Roster
-  and still belongs to `(expected_tenant_id, expected_group_id)`.
+  Explicitly claims ownership of a pre-upgrade `cmft_sandboxes` row whose
+  `bound_station_enrolled_at_us` is still `nil`, once independent ownership
+  evidence identifies `(expected_station_id, expected_enrolled_at_us)`.
+
+  Verifies against the persistent `salix_stations` roster row (without failing
+  on temporarily deactivated projects) that `expected_station_id` is not removed,
+  belongs to the sandbox's `(salix_tenant_id, salix_group_id)`, and currently has
+  `enrolled_at == expected_enrolled_at_us`.
   """
-  def verify_station_roster_group(station_id, expected_tenant_id, expected_group_id)
+  @spec claim_legacy_station_binding(String.t(), String.t(), pos_integer()) ::
+          :ok | {:error, term()}
+  def claim_legacy_station_binding(sandbox_id, expected_station_id, expected_enrolled_at_us)
+      when is_binary(sandbox_id) and is_binary(expected_station_id) and
+             is_integer(expected_enrolled_at_us) and expected_enrolled_at_us > 0 do
+    if not cmft_generation_gate_open?() do
+      {:error, :cmft_rollout_pending}
+    else
+      roster_mod =
+        SystemsRuntime.get_env(
+          :bridge_for_teams_core,
+          :cmft_station_roster_mod,
+          SalixStore.Stations
+        )
+
+      with {:ok, uuid} <- Ecto.UUID.cast(sandbox_id) do
+        now = SystemsClock.timestamp(:utc_datetime_usec)
+
+        Repo.transaction(fn ->
+          case Repo.one(from(s in CmftSandbox, where: s.id == ^uuid, lock: "FOR UPDATE")) do
+            nil ->
+              Repo.rollback(:not_found)
+
+            %CmftSandbox{state: "deleted"} ->
+              Repo.rollback(:sandbox_deleted)
+
+            %CmftSandbox{station_id: sid} when sid != expected_station_id ->
+              Repo.rollback(:station_mismatch)
+
+            %CmftSandbox{bound_station_enrolled_at_us: ^expected_enrolled_at_us} ->
+              :ok
+
+            %CmftSandbox{bound_station_enrolled_at_us: other} when is_integer(other) ->
+              Repo.rollback(:station_generation_mismatch)
+
+            %CmftSandbox{} = sb ->
+              case fetch_persistent_roster_row(roster_mod, expected_station_id) do
+                {:ok,
+                 %{
+                   removed_at: nil,
+                   tenant_id: tid,
+                   group_id: gid,
+                   enrolled_at: %DateTime{} = enrolled_at
+                 }}
+                when tid == sb.salix_tenant_id and gid == sb.salix_group_id ->
+                  if DateTime.to_unix(enrolled_at, :microsecond) == expected_enrolled_at_us do
+                    from(s in CmftSandbox,
+                      where:
+                        s.id == ^sb.id and s.station_id == ^expected_station_id and
+                          is_nil(s.bound_station_enrolled_at_us)
+                    )
+                    |> Repo.update_all(
+                      set: [
+                        bound_station_enrolled_at_us: expected_enrolled_at_us,
+                        last_enroll_rollback: nil,
+                        updated_at: now
+                      ],
+                      inc: [binding_seq: 1]
+                    )
+
+                    :ok
+                  else
+                    Repo.rollback(:station_generation_mismatch)
+                  end
+
+                {:ok, %{removed_at: %DateTime{}}} ->
+                  Repo.rollback(:station_removed)
+
+                {:ok, _other_group_or_missing_ts} ->
+                  Repo.rollback(:station_group_mismatch)
+
+                {:error, :not_found} ->
+                  Repo.rollback(:station_removed)
+
+                {:error, reason} ->
+                  Repo.rollback(reason)
+              end
+          end
+        end)
+        |> case do
+          {:ok, :ok} -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+      else
+        :error -> {:error, :not_found}
+      end
+    end
+  end
+
+  def claim_legacy_station_binding(_sandbox_id, _station_id, _enrolled_at_us),
+    do: {:error, :invalid_request}
+
+  @doc """
+  Detaches an unverified pre-upgrade `station_id` (`bound_station_enrolled_at_us IS NULL`)
+  from a `cmft_sandboxes` row WITHOUT modifying `salix_stations` or revoking the
+  station's Connector credentials. Used when an old sandbox's `station_id` was
+  taken over in the same group before upgrade and must not be harmed while
+  deleting the old sandbox.
+  """
+  @spec release_legacy_station_binding(String.t(), String.t()) :: :ok | {:error, term()}
+  def release_legacy_station_binding(sandbox_id, expected_station_id)
+      when is_binary(sandbox_id) and is_binary(expected_station_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(sandbox_id) do
+      now = SystemsClock.timestamp(:utc_datetime_usec)
+
+      Repo.transaction(fn ->
+        case Repo.one(from(s in CmftSandbox, where: s.id == ^uuid, lock: "FOR UPDATE")) do
+          nil ->
+            Repo.rollback(:not_found)
+
+          %CmftSandbox{state: "deleted"} ->
+            :ok
+
+          %CmftSandbox{station_id: nil} ->
+            :ok
+
+          %CmftSandbox{station_id: sid} when sid != expected_station_id ->
+            Repo.rollback(:station_mismatch)
+
+          %CmftSandbox{bound_station_enrolled_at_us: bound_us} when is_integer(bound_us) ->
+            Repo.rollback(:binding_already_verified)
+
+          %CmftSandbox{} = sb ->
+            from(s in CmftSandbox,
+              where:
+                s.id == ^sb.id and s.station_id == ^expected_station_id and
+                  is_nil(s.bound_station_enrolled_at_us)
+            )
+            |> Repo.update_all(
+              set: [station_id: nil, last_enroll_rollback: nil, updated_at: now],
+              inc: [binding_seq: 1]
+            )
+
+            :ok
+        end
+      end)
+      |> case do
+        {:ok, :ok} -> :ok
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      :error -> {:error, :not_found}
+    end
+  end
+
+  def release_legacy_station_binding(_sandbox_id, _station_id),
+    do: {:error, :invalid_request}
+
+  @doc """
+  Delegates one keyset-paginated BFT project `"non_team"` group ownership marker
+  page to `BridgeForTeams.Projects.backfill_non_team_group_markers_page/2`.
+  """
+  def backfill_non_team_group_markers_page(after_id \\ nil, opts \\ []),
+    do: BridgeForTeams.Projects.backfill_non_team_group_markers_page(after_id, opts)
+
+  @doc """
+  Unified keyset-paginated BFT release handoff step driven by
+  `SalixStore.CutoverMarkers.page("group_ownership_markers_bft_v1", ...)`.
+
+  1. `"projects"`: backfills `"non_team"` group ownership markers for BFT projects
+     (preserving any `"team"` marker written in the Comma pass).
+  2. `"cmft_generations"`: reconciles pre-upgrade `cmft_sandboxes` bindings using
+     persistent `salix_stations` rows (`get_roster_row/1`), clearing only rows
+     whose station is genuinely removed or moved to another group and leaving
+     same-group rows (including temporarily deactivated projects) intact as
+     pending explicit claim.
+  """
+  @spec backfill_bft_release_page(map() | nil, keyword()) ::
+          {:ok, %{processed: non_neg_integer(), next: map() | nil}} | {:error, term()}
+  def backfill_bft_release_page(position \\ nil, opts \\ []) do
+    case position do
+      nil ->
+        run_bft_projects_release_page(nil, opts)
+
+      %{"sub" => "projects"} = pos ->
+        run_bft_projects_release_page(pos["after_id"], opts)
+
+      %{"sub" => "cmft_generations"} = pos ->
+        run_cmft_generations_release_page(pos["after_id"], opts)
+
+      _ ->
+        run_bft_projects_release_page(nil, opts)
+    end
+  end
+
+  defp run_bft_projects_release_page(after_id, opts) do
+    case BridgeForTeams.Projects.backfill_non_team_group_markers_page(after_id, opts) do
+      {:ok, %{processed: 0, next: nil}} ->
+        # Empty projects slice: advance straight into cmft_generations in the same RPC
+        # so empty deployments finish cleanly in a single round-trip.
+        run_cmft_generations_release_page(nil, opts)
+
+      {:ok, %{processed: n, next: nil}} ->
+        {:ok, %{processed: n, next: %{"sub" => "cmft_generations", "after_id" => nil}}}
+
+      {:ok, %{processed: n, next: next_id}} ->
+        {:ok, %{processed: n, next: %{"sub" => "projects", "after_id" => next_id}}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Lists all non-deleted `cmft_sandboxes` rows that still hold a pre-upgrade
+  `station_id` without a verified `bound_station_enrolled_at_us` generation and
+  therefore require explicit operator claim (`claim_legacy_station_binding/3`),
+  release (`release_legacy_station_binding/2`), or fresh CMFT re-registration.
+  """
+  @spec list_pending_legacy_station_bindings() :: [map()]
+  def list_pending_legacy_station_bindings do
+    Repo.all(
+      from(s in CmftSandbox,
+        where:
+          not is_nil(s.station_id) and is_nil(s.bound_station_enrolled_at_us) and
+            s.state != "deleted",
+        order_by: [asc: s.id],
+        select: %{
+          sandbox_id: s.id,
+          org_id: s.org_id,
+          project_id: s.project_id,
+          salix_tenant_id: s.salix_tenant_id,
+          salix_group_id: s.salix_group_id,
+          station_id: s.station_id,
+          state: s.state
+        }
+      )
+    )
+  end
+
+  defp run_cmft_generations_release_page(after_id, opts) do
+    case backfill_bound_station_generations_page(after_id, opts) do
+      {:ok,
+       %{
+         processed: n,
+         pending_claim: pc,
+         pending_claim_ids: pids,
+         durable_cleared_total: dct,
+         next: nil
+       }} ->
+        {:ok,
+         %{
+           processed: n,
+           pending_claim: pc,
+           pending_claim_ids: pids,
+           durable_cleared_total: dct,
+           next: nil
+         }}
+
+      {:ok,
+       %{
+         processed: n,
+         pending_claim: pc,
+         pending_claim_ids: pids,
+         durable_cleared_total: dct,
+         next: next_id
+       }} ->
+        {:ok,
+         %{
+           processed: n,
+           pending_claim: pc,
+           pending_claim_ids: pids,
+           durable_cleared_total: dct,
+           next: %{"sub" => "cmft_generations", "after_id" => next_id}
+         }}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Reconciles pre-upgrade `cmft_sandboxes` rows (`station_id IS NOT NULL` and
+  `bound_station_enrolled_at_us IS NULL`).
+
+  Reads persistent `salix_stations` rows (`get_roster_row/1`) so temporarily
+  deactivated projects/orgs are NEVER treated as removed stations:
+  - Genuinely removed (`removed_at != nil` or missing) or moved to another group:
+    clears `station_id: nil`.
+  - Still present in the sandbox's `(salix_tenant_id, salix_group_id)` with
+    `removed_at == nil`: NEVER auto-stamps `bound_station_enrolled_at_us` (because
+    pre-upgrade same-group ordinary re-enrollment did not clear `cmft_sandboxes`)
+    and NEVER clears `station_id`. Leaves the row pending explicit claim
+    (`claim_legacy_station_binding/3`) or fresh CMFT re-registration.
+  """
+  @spec backfill_bound_station_generations() :: {:ok, non_neg_integer()} | {:error, term()}
+  def backfill_bound_station_generations do
+    drain_bound_station_generation_pages(nil, 0)
+  end
+
+  defp drain_bound_station_generation_pages(after_id, total) do
+    case backfill_bound_station_generations_page(after_id) do
+      {:ok, %{processed: n, next: nil}} ->
+        {:ok, total + n}
+
+      {:ok, %{processed: n, next: next_id}} ->
+        drain_bound_station_generation_pages(next_id, total + n)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @spec backfill_bound_station_generations_page(String.t() | nil, keyword()) ::
+          {:ok,
+           %{
+             processed: non_neg_integer(),
+             cleared: non_neg_integer(),
+             pending_claim: non_neg_integer(),
+             next: String.t() | nil
+           }}
+          | {:error, term()}
+  def backfill_bound_station_generations_page(after_id \\ nil, opts \\ []) do
+    roster_mod =
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :cmft_station_roster_mod,
+        SalixStore.Stations
+      )
+
+    limit =
+      opts
+      |> Keyword.get(
+        :limit,
+        SystemsRuntime.get_env(
+          :comma,
+          :group_ownership_markers_page_size,
+          @backfill_default_page_size
+        )
+      )
+      |> max(1)
+
+    cond do
+      is_nil(SystemsRuntime.Proc.whereis(Repo)) ->
+        {:error, :bft_repo_unavailable}
+
+      not persistent_roster_available?(roster_mod) ->
+        {:error, :roster_unavailable}
+
+      true ->
+        base =
+          from(s in CmftSandbox,
+            where:
+              not is_nil(s.station_id) and is_nil(s.bound_station_enrolled_at_us) and
+                s.state != "deleted",
+            order_by: [asc: s.id],
+            limit: ^limit
+          )
+
+        query =
+          case after_id do
+            id when is_binary(id) and id != "" ->
+              case Ecto.UUID.cast(id) do
+                {:ok, uuid} -> from(s in base, where: s.id > ^uuid)
+                :error -> base
+              end
+
+            _ ->
+              base
+          end
+
+        rows = Repo.all(query)
+        now = SystemsClock.timestamp(:utc_datetime_usec)
+
+        # Phase 1 (read-only): classify every row on the page before writing any
+        # clear so a mid-page roster error leaves the database untouched and
+        # retrying the page never undercounts already-cleared rows.
+        with {:ok, %{to_clear: to_clear, pending_claim: pending, pending_claim_ids: pending_ids}} <-
+               Enum.reduce_while(
+                 rows,
+                 {:ok, %{to_clear: [], pending_claim: 0, pending_claim_ids: []}},
+                 fn sb, {:ok, acc} ->
+                   case fetch_persistent_roster_row(roster_mod, sb.station_id) do
+                     {:ok,
+                      %{
+                        removed_at: nil,
+                        tenant_id: tid,
+                        group_id: gid
+                      }}
+                     when tid == sb.salix_tenant_id and gid == sb.salix_group_id ->
+                       # Station still exists in the same (tenant, group) with removed_at == nil
+                       # (even if the project/org is temporarily deactivated). Because pre-upgrade
+                       # ordinary re-enrollment into the same group did not clear cmft_sandboxes,
+                       # we cannot prove ownership from (tenant, group, station_id) alone: leave
+                       # station_id intact and bound_station_enrolled_at_us nil (pending claim).
+                       {:cont,
+                        {:ok,
+                         acc
+                         |> Map.update!(:pending_claim, &(&1 + 1))
+                         |> Map.update!(:pending_claim_ids, &[sb.id | &1])}}
+
+                     {:ok, %{removed_at: nil}} ->
+                       {:cont, {:ok, Map.update!(acc, :to_clear, &[{sb.id, sb.station_id} | &1])}}
+
+                     {:ok, %{removed_at: %DateTime{}}} ->
+                       {:cont, {:ok, Map.update!(acc, :to_clear, &[{sb.id, sb.station_id} | &1])}}
+
+                     {:error, :not_found} ->
+                       {:cont, {:ok, Map.update!(acc, :to_clear, &[{sb.id, sb.station_id} | &1])}}
+
+                     {:error, reason} ->
+                       {:halt, {:error, reason}}
+                   end
+                 end
+               ),
+             # Phase 2 (atomic write): apply conditional clears inside one
+             # transaction and sum the exact affected row counts returned by
+             # Postgres so concurrent claims are never overcounted.
+             {:ok, {cleared, durable_cleared_total}} <-
+               (if to_clear == [] do
+                  with {:ok, total} <-
+                         read_cmft_release_counter("group_ownership_markers_bft_v1_cleared") do
+                    {:ok, {0, total}}
+                  end
+                else
+                  Repo.transaction(fn ->
+                    cleared_now =
+                      to_clear
+                      |> Enum.reverse()
+                      |> Enum.reduce(0, fn {sb_id, sb_station_id}, count ->
+                        {updated, _} =
+                          from(s in CmftSandbox,
+                            where:
+                              s.id == ^sb_id and s.station_id == ^sb_station_id and
+                                is_nil(s.bound_station_enrolled_at_us)
+                          )
+                          |> Repo.update_all(
+                            set: [
+                              station_id: nil,
+                              bound_station_enrolled_at_us: nil,
+                              last_enroll_rollback: nil,
+                              updated_at: now
+                            ],
+                            inc: [binding_seq: 1]
+                          )
+
+                        count + updated
+                      end)
+
+                    total =
+                      increment_cmft_release_counter(
+                        "group_ownership_markers_bft_v1_cleared",
+                        cleared_now,
+                        now
+                      )
+
+                    {cleared_now, total}
+                  end)
+                end) do
+          next = if length(rows) == limit, do: List.last(rows).id, else: nil
+
+          {:ok,
+           %{
+             processed: cleared,
+             cleared: cleared,
+             durable_cleared_total: durable_cleared_total,
+             pending_claim: pending,
+             pending_claim_ids: Enum.reverse(pending_ids),
+             next: next
+           }}
+        end
+    end
+  rescue
+    DBConnection.OwnershipError ->
+      {:ok, %{processed: 0, cleared: 0, pending_claim: 0, pending_claim_ids: [], next: nil}}
+
+    err ->
+      {:error, err}
+  catch
+    :exit, reason ->
+      {:error, reason}
+  end
+
+  defp persistent_roster_available?(SalixStore.Stations) do
+    (Code.ensure_loaded?(SalixStore.Stations) and
+       function_exported?(SalixStore.Stations, :get_roster_row, 1) and
+       not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo))) or
+      not is_nil(find_salix_store_peer())
+  end
+
+  defp persistent_roster_available?(roster_mod) do
+    Code.ensure_loaded?(roster_mod) and
+      (function_exported?(roster_mod, :get_roster_row, 1) or
+         function_exported?(roster_mod, :active_station, 1))
+  end
+
+  defp increment_cmft_release_counter(name, delta, now)
+       when is_binary(name) and is_integer(delta) and delta >= 0 do
+    %{rows: [[total]]} =
+      Repo.query!(
+        """
+        INSERT INTO cmft_release_counters (name, value, updated_at)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (name) DO UPDATE
+        SET value = cmft_release_counters.value + EXCLUDED.value,
+            updated_at = EXCLUDED.updated_at
+        RETURNING value
+        """,
+        [name, delta, now]
+      )
+
+    total
+  end
+
+  defp read_cmft_release_counter(name) when is_binary(name) do
+    case Repo.query("SELECT value FROM cmft_release_counters WHERE name = $1", [name]) do
+      {:ok, %{rows: [[total]]}} when is_integer(total) -> {:ok, total}
+      {:ok, %{rows: []}} -> {:ok, 0}
+      {:ok, _other} -> {:error, :invalid_counter_result}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp run_committed_salix_read(fun) when is_function(fun, 0) do
+    if Code.ensure_loaded?(SalixStore.Repo) and
+         function_exported?(SalixStore.Repo, :in_transaction?, 0) and
+         SalixStore.Repo.in_transaction?() do
+      parent = SystemsRuntime.Proc.self()
+      ref = SystemsRuntime.Proc.make_ref()
+
+      {_pid, mon} =
+        SystemsRuntime.Proc.spawn_monitor(fn ->
+          res =
+            try do
+              fun.()
+            rescue
+              err -> {:error, err}
+            catch
+              _, reason -> {:error, reason}
+            end
+
+          SystemsRuntime.Proc.send(parent, {ref, res})
+        end)
+
+      receive do
+        {^ref, res} ->
+          SystemsRuntime.Proc.demonitor(mon, [:flush])
+          res
+
+        {:DOWN, ^mon, :process, _pid, _reason} ->
+          {:error, :roster_unavailable}
+      end
+    else
+      fun.()
+    end
+  end
+
+  defp fetch_persistent_roster_row(SalixStore.Stations, station_id) do
+    cond do
+      Code.ensure_loaded?(SalixStore.Stations) and
+        function_exported?(SalixStore.Stations, :get_roster_row, 1) and
+          not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo)) ->
+        run_committed_salix_read(fn -> SalixStore.Stations.get_roster_row(station_id) end)
+
+      peer = find_salix_store_peer() ->
+        :erpc.call(peer, SalixStore.Stations, :get_roster_row, [station_id], 5_000)
+
+      true ->
+        {:error, :roster_unavailable}
+    end
+  rescue
+    err -> {:error, err}
+  catch
+    _, reason -> {:error, reason}
+  end
+
+  defp fetch_persistent_roster_row(roster_mod, station_id) do
+    cond do
+      function_exported?(roster_mod, :get_roster_row, 1) ->
+        roster_mod.get_roster_row(station_id)
+
+      function_exported?(roster_mod, :active_station, 1) ->
+        case roster_mod.active_station(station_id) do
+          {:ok, row} -> {:ok, Map.put_new(row, :removed_at, nil)}
+          {:error, :station_removed} -> {:error, :station_removed}
+          other -> other
+        end
+
+      true ->
+        {:error, :roster_unavailable}
+    end
+  end
+
+  defp find_salix_store_peer do
+    Enum.find(Node.list(:visible), fn node ->
+      try do
+        :erpc.call(node, Process, :whereis, [SalixStore.Repo], 1_500) != nil
+      rescue
+        _ -> false
+      catch
+        _, _ -> false
+      end
+    end)
+  end
+
+  @doc """
+  Verifies that `station_id` is currently active in `SalixStore.Stations` Roster,
+  still belongs to `(expected_tenant_id, expected_group_id)`, and matches the
+  sandbox's persisted `bound_station_enrolled_at_us` generation.
+  """
+  def verify_station_roster_group(
+        station_id,
+        expected_tenant_id,
+        expected_group_id,
+        %CmftSandbox{} = sandbox
+      )
       when is_binary(station_id) and is_binary(expected_tenant_id) and
              is_binary(expected_group_id) do
     roster_mod =
@@ -788,92 +3329,92 @@ defmodule BridgeForTeams.Cmft do
         SalixStore.Stations
       )
 
-    case roster_mod.active_station(station_id) do
-      {:ok, %{tenant_id: ^expected_tenant_id, group_id: ^expected_group_id}} ->
+    if roster_mod == SalixStore.Stations and not cmft_generation_gate_open?() do
+      {:error, :cmft_rollout_pending}
+    else
+      case roster_mod.active_station(station_id) do
+        {:ok, %{tenant_id: ^expected_tenant_id, group_id: ^expected_group_id} = active} ->
+          verify_sandbox_bound_generation(sandbox, active)
+
+        {:ok, _other_group} ->
+          {:error, :station_group_mismatch}
+
+        {:error, :station_removed} ->
+          {:error, :station_removed}
+
+        {:error, _} ->
+          {:error, :station_not_enrolled}
+      end
+    end
+  end
+
+  defp verify_sandbox_bound_generation(
+         %CmftSandbox{bound_station_enrolled_at_us: bound_us},
+         active
+       )
+       when is_integer(bound_us) and bound_us > 0 do
+    case Map.get(active, :enrolled_at) do
+      %DateTime{} = ea ->
+        if DateTime.to_unix(ea, :microsecond) == bound_us,
+          do: :ok,
+          else: {:error, :station_generation_mismatch}
+
+      _ ->
         :ok
-
-      {:ok, _other_group} ->
-        {:error, :station_group_mismatch}
-
-      {:error, :station_removed} ->
-        {:error, :station_removed}
-
-      {:error, _} ->
-        {:error, :station_not_enrolled}
     end
   end
 
-  def is_managed_station?(station_id) when is_binary(station_id) do
-    Repo.exists?(
-      from(s in CmftSandbox,
-        where: s.station_id == ^station_id and s.state != "deleted"
+  defp verify_sandbox_bound_generation(%CmftSandbox{bound_station_enrolled_at_us: nil}, active) do
+    case Map.get(active, :enrolled_at) do
+      %DateTime{} ->
+        # Live SalixStore.Stations row has an enrolled_at generation, while this
+        # pre-upgrade CmftSandbox has no proven bound_station_enrolled_at_us:
+        # fail closed until explicitly claimed or re-registered via CMFT.
+        {:error, :bound_generation_missing}
+
+      _ ->
+        # Unit-test stub roster without :enrolled_at timestamps.
+        :ok
+    end
+  end
+
+  @doc """
+  Verifies that `station_id` is currently bound to a live (non-deleting,
+  non-deleted) `CmftSandbox`, passes `verify_station_roster_group/4` (including
+  exact `bound_station_enrolled_at_us` verification on live rosters), matches
+  the socket's `expected_enrolled_at_us` generation when provided, and matches
+  any `project_id` / `group_id` scope carried on a task dispatch frame.
+  """
+  @spec verify_managed_station(String.t(), integer() | nil, keyword()) ::
+          :ok | {:error, atom()}
+  def verify_managed_station(station_id, expected_enrolled_at_us \\ nil, opts \\ [])
+      when is_binary(station_id) do
+    lookup_bound = fn ->
+      Repo.one(
+        from(s in CmftSandbox,
+          join: p in Project,
+          on: p.id == s.project_id,
+          join: o in Organization,
+          on: o.id == p.org_id,
+          where: s.station_id == ^station_id and s.state not in ["deleting", "deleted"],
+          select: {s, p, o},
+          limit: 1
+        )
       )
-    )
-  end
-
-  # ── Monoid v3 Primitive 2: `managed_mcp_servers` ───────────────────────
-
-  def managed_mcp_servers_frame(station_id, origin \\ nil) when is_binary(station_id) do
-    case Repo.one(
-           from(s in CmftSandbox,
-             join: p in Project,
-             on: p.id == s.project_id,
-             join: o in Organization,
-             on: o.id == p.org_id,
-             where: s.station_id == ^station_id and s.state != "deleted",
-             select: {s, p, o},
-             limit: 1
-           )
-         ) do
-      nil ->
-        :not_managed
-
-      {_sandbox, %Project{} = project, %Organization{} = org} ->
-        case verify_station_roster_group(station_id, org.salix_tenant_id, project.salix_group_id) do
-          :ok ->
-            resolved_origin = non_empty_string(origin) || default_cloud_origin()
-
-            servers =
-              if project.execution_mode == "cmft" and is_nil(project.archived_at) and
-                   project.status == "active" and org.status == "active" do
-                %{
-                  "cft" => %{
-                    "type" => "http",
-                    "url" =>
-                      String.trim_trailing(resolved_origin, "/") <> "/v1/comma/stations/mcp",
-                    "auth" => "station_ed25519",
-                    "authScope" => "comma-station-mcp-v1"
-                  }
-                }
-              else
-                %{}
-              end
-
-            {:ok,
-             %{
-               "type" => "managed_mcp_servers",
-               "revision" => project.mcp_revision || 1,
-               "servers" => servers
-             }}
-
-          {:error, _reason} ->
-            :not_managed
-        end
     end
-  end
 
-  def station_mcp_context(station_id) when is_binary(station_id) do
-    case Repo.one(
-           from(s in CmftSandbox,
-             join: p in Project,
-             on: p.id == s.project_id,
-             join: o in Organization,
-             on: o.id == p.org_id,
-             where: s.station_id == ^station_id and s.state != "deleted",
-             select: {s, p, o},
-             limit: 1
-           )
-         ) do
+    result =
+      case lookup_bound.() do
+        nil ->
+          if maybe_heal_aborted_standard_unregister(station_id),
+            do: lookup_bound.(),
+            else: nil
+
+        found ->
+          found
+      end
+
+    case result do
       nil ->
         {:error, :not_managed}
 
@@ -882,8 +3423,222 @@ defmodule BridgeForTeams.Cmft do
                verify_station_roster_group(
                  station_id,
                  org.salix_tenant_id,
-                 project.salix_group_id
-               ) do
+                 project.salix_group_id,
+                 sandbox
+               ),
+             :ok <- verify_socket_generation(sandbox, expected_enrolled_at_us),
+             :ok <- verify_dispatch_scope(sandbox, opts) do
+          :ok
+        end
+    end
+  end
+
+  defp maybe_heal_aborted_standard_unregister(station_id) when is_binary(station_id) do
+    has_pending? =
+      Repo.exists?(
+        from(s in CmftSandbox,
+          where:
+            is_nil(s.station_id) and s.state not in ["deleting", "deleted"] and
+              fragment(
+                "?->>'kind' = 'standard_unregister' AND ?->>'station_id' = ?",
+                s.last_enroll_rollback,
+                s.last_enroll_rollback,
+                ^station_id
+              )
+        )
+      )
+
+    if has_pending? do
+      rollback_standard_unregister(station_id, nil)
+      true
+    else
+      false
+    end
+  rescue
+    _ -> false
+  end
+
+  @doc false
+  def verify_socket_generation(_sandbox, nil) do
+    roster_mod =
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :cmft_station_roster_mod,
+        SalixStore.Stations
+      )
+
+    if roster_mod == SalixStore.Stations do
+      {:error, :station_generation_required}
+    else
+      :ok
+    end
+  end
+
+  def verify_socket_generation(
+        %CmftSandbox{bound_station_enrolled_at_us: bound_us},
+        expected_enrolled_at_us
+      )
+      when is_integer(expected_enrolled_at_us) do
+    if is_integer(bound_us) and bound_us > 0 and bound_us == expected_enrolled_at_us,
+      do: :ok,
+      else: {:error, :station_generation_mismatch}
+  end
+
+  def verify_socket_generation(_sandbox, _expected_enrolled_at_us),
+    do: {:error, :station_generation_mismatch}
+
+  defp verify_dispatch_scope(%CmftSandbox{} = sandbox, opts) when is_list(opts) do
+    expected_project_id = Keyword.get(opts, :project_id)
+    expected_group_id = Keyword.get(opts, :group_id)
+
+    cond do
+      is_binary(expected_project_id) and expected_project_id != "" and
+          sandbox.project_id != expected_project_id ->
+        {:error, :station_project_mismatch}
+
+      is_binary(expected_group_id) and expected_group_id != "" and
+          sandbox.salix_group_id != expected_group_id ->
+        {:error, :station_group_mismatch}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp verify_dispatch_scope(_sandbox, _opts), do: :ok
+
+  def is_managed_station?(station_id) when is_binary(station_id) do
+    exists_bound = fn ->
+      Repo.exists?(
+        from(s in CmftSandbox,
+          where: s.station_id == ^station_id and s.state != "deleted"
+        )
+      )
+    end
+
+    case exists_bound.() do
+      true ->
+        true
+
+      false ->
+        if maybe_heal_aborted_standard_unregister(station_id),
+          do: exists_bound.(),
+          else: false
+    end
+  end
+
+  # ── Monoid v3 Primitive 2: `managed_mcp_servers` ───────────────────────
+
+  def managed_mcp_servers_frame(station_id, origin \\ nil, expected_enrolled_at_us \\ nil)
+      when is_binary(station_id) do
+    lookup_bound = fn ->
+      Repo.one(
+        from(s in CmftSandbox,
+          join: p in Project,
+          on: p.id == s.project_id,
+          join: o in Organization,
+          on: o.id == p.org_id,
+          where: s.station_id == ^station_id and s.state not in ["deleting", "deleted"],
+          select: {s, p, o},
+          limit: 1
+        )
+      )
+    end
+
+    result =
+      case lookup_bound.() do
+        nil ->
+          if maybe_heal_aborted_standard_unregister(station_id),
+            do: lookup_bound.(),
+            else: nil
+
+        found ->
+          found
+      end
+
+    case result do
+      nil ->
+        :not_managed
+
+      {sandbox, %Project{} = project, %Organization{} = org} ->
+        with :ok <-
+               verify_station_roster_group(
+                 station_id,
+                 org.salix_tenant_id,
+                 project.salix_group_id,
+                 sandbox
+               ),
+             :ok <- verify_socket_generation(sandbox, expected_enrolled_at_us) do
+          resolved_origin = non_empty_string(origin) || default_cloud_origin()
+
+          servers =
+            if project.execution_mode == "cmft" and is_nil(project.archived_at) and
+                 project.status == "active" and org.status == "active" do
+              %{
+                "cft" => %{
+                  "type" => "http",
+                  "url" => String.trim_trailing(resolved_origin, "/") <> "/v1/comma/stations/mcp",
+                  "auth" => "station_ed25519",
+                  "authScope" => "comma-station-mcp-v1"
+                }
+              }
+            else
+              %{}
+            end
+
+          {:ok,
+           %{
+             "type" => "managed_mcp_servers",
+             "revision" => project.mcp_revision || 1,
+             "servers" => servers
+           }}
+        else
+          {:error, _reason} ->
+            :not_managed
+        end
+    end
+  end
+
+  def station_mcp_context(station_id, expected_enrolled_at_us \\ nil)
+      when is_binary(station_id) do
+    lookup_bound = fn ->
+      Repo.one(
+        from(s in CmftSandbox,
+          join: p in Project,
+          on: p.id == s.project_id,
+          join: o in Organization,
+          on: o.id == p.org_id,
+          where: s.station_id == ^station_id and s.state not in ["deleting", "deleted"],
+          select: {s, p, o},
+          limit: 1
+        )
+      )
+    end
+
+    result =
+      case lookup_bound.() do
+        nil ->
+          if maybe_heal_aborted_standard_unregister(station_id),
+            do: lookup_bound.(),
+            else: nil
+
+        found ->
+          found
+      end
+
+    case result do
+      nil ->
+        {:error, :not_managed}
+
+      {sandbox, %Project{} = project, %Organization{} = org} ->
+        with :ok <-
+               verify_station_roster_group(
+                 station_id,
+                 org.salix_tenant_id,
+                 project.salix_group_id,
+                 sandbox
+               ),
+             :ok <- verify_socket_generation(sandbox, expected_enrolled_at_us) do
           cond do
             project.execution_mode != "cmft" ->
               {:error, :cmft_mcp_not_enabled}
@@ -1074,9 +3829,9 @@ defmodule BridgeForTeams.Cmft do
     end
   end
 
-  def authorize_channel_outbound(station_id, thread_key)
+  def authorize_channel_outbound(station_id, thread_key, expected_enrolled_at_us \\ nil)
       when is_binary(station_id) and is_binary(thread_key) do
-    with {:ok, ctx} <- station_mcp_context(station_id) do
+    with {:ok, ctx} <- station_mcp_context(station_id, expected_enrolled_at_us) do
       case Repo.get(CmftChannelThread, thread_key) do
         nil ->
           {:error, :thread_not_found}
@@ -1219,7 +3974,9 @@ defmodule BridgeForTeams.Cmft do
   defp machine_of_project?(%Project{id: project_id}, machine) do
     Repo.exists?(
       from(s in CmftSandbox,
-        where: s.project_id == ^project_id and s.station_id == ^machine and s.state != "deleted"
+        where:
+          s.project_id == ^project_id and s.station_id == ^machine and
+            s.state not in ["deleting", "deleted"]
       )
     )
   end
@@ -1778,8 +4535,11 @@ defmodule BridgeForTeams.Cmft do
     case Ecto.UUID.cast(id) do
       {:ok, uuid} ->
         case Repo.get(CmftSandbox, uuid) do
-          %CmftSandbox{state: state} = sandbox when state != "deleted" -> {:ok, sandbox}
-          _ -> {:error, :not_found}
+          %CmftSandbox{state: state} = sandbox when state not in ["deleting", "deleted"] ->
+            {:ok, sandbox}
+
+          _ ->
+            {:error, :not_found}
         end
 
       :error ->
@@ -1803,7 +4563,8 @@ defmodule BridgeForTeams.Cmft do
       Repo.all(
         from(s in CmftSandbox,
           where:
-            s.project_id == ^project_id and s.state != "deleted" and not is_nil(s.station_id),
+            s.project_id == ^project_id and s.state not in ["deleting", "deleted"] and
+              not is_nil(s.station_id),
           select: s.station_id
         )
       )
@@ -1819,14 +4580,36 @@ defmodule BridgeForTeams.Cmft do
     end)
   end
 
+  defp update_live_sandbox_state(sandbox_id, attrs)
+       when is_binary(sandbox_id) and is_map(attrs) do
+    Repo.transaction(fn ->
+      case Repo.one(from(s in CmftSandbox, where: s.id == ^sandbox_id, lock: "FOR UPDATE")) do
+        %CmftSandbox{state: state} = current when state not in ["deleting", "deleted"] ->
+          case current |> CmftSandbox.changeset(attrs) |> Repo.update() do
+            {:ok, updated} -> updated
+            {:error, cs} -> Repo.rollback({:validation, format_errors(cs)})
+          end
+
+        _ ->
+          Repo.rollback(:not_found)
+      end
+    end)
+  end
+
   defp mark_sandbox_error(sandbox, reason) do
-    sandbox
-    |> CmftSandbox.changeset(%{
-      state: "error",
-      last_error: format_reason(reason),
-      last_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
-    })
-    |> Repo.update()
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+
+    from(s in CmftSandbox,
+      where: s.id == ^sandbox.id and s.state not in ["deleting", "deleted"]
+    )
+    |> Repo.update_all(
+      set: [
+        state: "error",
+        last_error: format_reason(reason),
+        last_synced_at: now,
+        updated_at: now
+      ]
+    )
   end
 
   defp resolve_online_set(group_id, online_by_group) when is_map(online_by_group) do
@@ -1871,14 +4654,28 @@ defmodule BridgeForTeams.Cmft do
     end
   end
 
+  defp sandbox_dispatch_eligible?(%CmftSandbox{} = s, enabled_accounts_count, online?) do
+    s.state not in ["deleting", "deleted"] and
+      is_binary(s.station_id) and
+      online?.(s.station_id) and
+      enabled_accounts_count > 0 and
+      verify_station_roster_group(s.station_id, s.salix_tenant_id, s.salix_group_id, s) == :ok
+  end
+
   defp serialize_project(project, org, sandboxes, enabled_counts, online_set) do
-    eligible =
-      sandboxes
-      |> Enum.filter(fn s ->
-        is_binary(s.station_id) and MapSet.member?(online_set, s.station_id) and
-          Map.get(enabled_counts, s.id, 0) > 0
+    online? = &MapSet.member?(online_set, &1)
+
+    serialized_sandboxes =
+      Enum.map(sandboxes, fn s ->
+        count = Map.get(enabled_counts, s.id, 0)
+        eligible? = sandbox_dispatch_eligible?(s, count, online?)
+        serialize_sandbox(s, count, online_set, eligible?)
       end)
-      |> Enum.map(& &1.station_id)
+
+    eligible =
+      serialized_sandboxes
+      |> Enum.filter(& &1["eligible"])
+      |> Enum.map(& &1["station_id"])
 
     workspace = workspace_status(project, org, [])
 
@@ -1897,20 +4694,26 @@ defmodule BridgeForTeams.Cmft do
       "eligible_station_ids" => eligible,
       "cmft_workspace" => workspace,
       "ready_for_cmft" => eligible != [] or (is_map(workspace) and workspace["ready"] == true),
-      "sandboxes" =>
-        Enum.map(sandboxes, fn s ->
-          serialize_sandbox(s, Map.get(enabled_counts, s.id, 0), online_set)
-        end)
+      "sandboxes" => serialized_sandboxes
     }
   end
 
   defp serialize_sandbox_with_counts(sandbox) do
     counts = Subscriptions.enabled_account_counts_by_sandbox([sandbox.id])
     online_set = online_station_ids_for_group(sandbox.salix_group_id)
-    serialize_sandbox(sandbox, Map.get(counts, sandbox.id, 0), online_set)
+    count = Map.get(counts, sandbox.id, 0)
+    eligible? = sandbox_dispatch_eligible?(sandbox, count, &MapSet.member?(online_set, &1))
+    serialize_sandbox(sandbox, count, online_set, eligible?)
   end
 
   defp serialize_sandbox(%CmftSandbox{} = s, enabled_accounts_count, online_set) do
+    eligible? =
+      sandbox_dispatch_eligible?(s, enabled_accounts_count, &MapSet.member?(online_set, &1))
+
+    serialize_sandbox(s, enabled_accounts_count, online_set, eligible?)
+  end
+
+  defp serialize_sandbox(%CmftSandbox{} = s, enabled_accounts_count, online_set, eligible?) do
     online = is_binary(s.station_id) and MapSet.member?(online_set, s.station_id)
 
     %{
@@ -1927,7 +4730,7 @@ defmodule BridgeForTeams.Cmft do
       "station_id" => s.station_id,
       "station_online" => online,
       "enabled_accounts_count" => enabled_accounts_count,
-      "eligible" => online and enabled_accounts_count > 0,
+      "eligible" => eligible?,
       "profile_revision" => s.profile_revision,
       "applied_profile_revision" => s.applied_profile_revision,
       "profile_sync_error" => s.profile_sync_error,

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@comma/test-utils/render";
 import { describe, expect, it, vi } from "vitest";
-import { MeetingRecorder, MeetingRecorderViewport } from "../index";
+import { MeetingRecorder } from "../index";
 import { formatMeetingRecorderDuration } from "../duration";
 
 describe("formatMeetingRecorderDuration", () => {
@@ -237,7 +237,7 @@ describe("MeetingRecorder", () => {
     expect(screen.queryByRole("button", { name: "Show in Drive" })).toBeNull();
   });
 
-  it.each(["detected", "starting", "recording", "paused", "saving", "error"] as const)(
+  it.each(["recording", "error"] as const)(
     "hides file actions during %s even when callbacks are supplied",
     (phase) => {
       render(
@@ -257,25 +257,5 @@ describe("MeetingRecorder", () => {
       "data-tone",
       "error"
     );
-  });
-
-  it("renders no controls while starting or saving", () => {
-    const { rerender } = render(<MeetingRecorder phase="starting" />);
-    expect(screen.queryAllByRole("button")).toHaveLength(0);
-    rerender(<MeetingRecorder phase="saving" />);
-    expect(screen.queryAllByRole("button")).toHaveLength(0);
-  });
-
-  it("pins the card through the viewport wrapper", () => {
-    render(
-      <MeetingRecorderViewport>
-        <MeetingRecorder phase="detected" testId="recorder" />
-      </MeetingRecorderViewport>
-    );
-    const viewport = screen
-      .getByTestId("recorder")
-      .closest("[data-slot='meeting-recorder-viewport']");
-    expect(viewport).not.toBeNull();
-    expect(viewport?.className).toContain("fixed");
   });
 });

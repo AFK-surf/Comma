@@ -1796,10 +1796,26 @@ defmodule SalixWeb.Router do
 
   post "/v1/runtime/agent-groups/:id/connector-tokens" do
     case ConnectorTokens.create_group_connector_token(id, tenant_id(conn), conn.body_params) do
-      {:ok, token} -> send_json(conn, 201, token)
-      {:error, {:bad_request, message}} -> send_json(conn, 400, %{error: message})
-      {:error, :not_found} -> send_json(conn, 404, %{error: "agent group not found"})
-      {:error, reason} -> send_json(conn, 500, %{error: inspect(reason)})
+      {:ok, token} ->
+        send_json(conn, 201, token)
+
+      {:error, {:bad_request, message}} ->
+        send_json(conn, 400, %{error: message})
+
+      {:error, :workspace_suspended} ->
+        send_json(conn, 403, %{error: "workspace_suspended"})
+
+      {:error, :unauthorized} ->
+        send_json(conn, 403, %{error: "unauthorized"})
+
+      {:error, :stale_binding_version} ->
+        send_json(conn, 409, %{error: "stale_binding_version"})
+
+      {:error, :not_found} ->
+        send_json(conn, 404, %{error: "agent group not found"})
+
+      {:error, reason} ->
+        send_json(conn, 500, %{error: inspect(reason)})
     end
   end
 

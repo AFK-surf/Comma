@@ -142,6 +142,15 @@ import {
   onboardingWindowChangedEvent,
   onboardingWindowStateLeaf,
   peersConnectCapability,
+  proactivityOpenAccessibilityPermissionCapability,
+  proactivityPickExcludedAppCapability,
+  proactivityPreviewFileCardCapability,
+  proactivityResetCooldownsCapability,
+  proactivitySetPausedCapability,
+  proactivityStateCapability,
+  proactivityStateChangedEvent,
+  proactivityStateLeaf,
+  proactivityUnmuteAppCapability,
   recommendationMediaLoadCapability,
   resumeHostMaintenanceCapability,
   sessionStateCapability,
@@ -331,6 +340,14 @@ export const generatedNativeCapabilityContracts = {
   audioCaptureOpenRecordingsFolder: audioCaptureOpenRecordingsFolderCapability.contract,
   meetingPresenceState: meetingPresenceStateCapability.contract,
   meetingPresenceIcon: meetingPresenceIconCapability.contract,
+  proactivityState: proactivityStateCapability.contract,
+  proactivityUnmuteApp: proactivityUnmuteAppCapability.contract,
+  proactivityResetCooldowns: proactivityResetCooldownsCapability.contract,
+  proactivityOpenAccessibilityPermission:
+    proactivityOpenAccessibilityPermissionCapability.contract,
+  proactivityPreviewFileCard: proactivityPreviewFileCardCapability.contract,
+  proactivityPickExcludedApp: proactivityPickExcludedAppCapability.contract,
+  proactivitySetPaused: proactivitySetPausedCapability.contract,
   meetingRecorderSetInteractive: meetingRecorderSetInteractiveCapability.contract,
   meetingRecorderLayoutWindow: meetingRecorderLayoutWindowCapability.contract,
   meetingRecorderDragWindow: meetingRecorderDragWindowCapability.contract,
@@ -496,6 +513,14 @@ export const generatedNativeWebFallbacks = {
     audioCaptureOpenRecordingsFolderCapability.webFallback,
   meetingPresenceState: meetingPresenceStateCapability.webFallback,
   meetingPresenceIcon: meetingPresenceIconCapability.webFallback,
+  proactivityState: proactivityStateCapability.webFallback,
+  proactivityUnmuteApp: proactivityUnmuteAppCapability.webFallback,
+  proactivityResetCooldowns: proactivityResetCooldownsCapability.webFallback,
+  proactivityOpenAccessibilityPermission:
+    proactivityOpenAccessibilityPermissionCapability.webFallback,
+  proactivityPreviewFileCard: proactivityPreviewFileCardCapability.webFallback,
+  proactivityPickExcludedApp: proactivityPickExcludedAppCapability.webFallback,
+  proactivitySetPaused: proactivitySetPausedCapability.webFallback,
   meetingRecorderSetInteractive: meetingRecorderSetInteractiveCapability.webFallback,
   meetingRecorderLayoutWindow: meetingRecorderLayoutWindowCapability.webFallback,
   meetingRecorderDragWindow: meetingRecorderDragWindowCapability.webFallback,
@@ -711,6 +736,16 @@ export const generatedNativePreloadBindings = {
     state: meetingPresenceStateCapability.contract,
     icon: meetingPresenceIconCapability.contract,
   },
+  proactivity: {
+    state: proactivityStateCapability.contract,
+    unmuteApp: proactivityUnmuteAppCapability.contract,
+    resetCooldowns: proactivityResetCooldownsCapability.contract,
+    openAccessibilityPermission:
+      proactivityOpenAccessibilityPermissionCapability.contract,
+    previewFileCard: proactivityPreviewFileCardCapability.contract,
+    pickExcludedApp: proactivityPickExcludedAppCapability.contract,
+    setPaused: proactivitySetPausedCapability.contract,
+  },
   meetingRecorder: {
     setInteractive: meetingRecorderSetInteractiveCapability.contract,
     layoutWindow: meetingRecorderLayoutWindowCapability.contract,
@@ -809,6 +844,9 @@ export const generatedNativePreloadEventBindings = {
   meetingPresence: {
     state: meetingPresenceStateChangedEvent,
   },
+  proactivity: {
+    state: proactivityStateChangedEvent,
+  },
   airDrop: {
     state: airDropStateChangedEvent,
   },
@@ -890,6 +928,12 @@ export const generatedNativeStateBindings = {
     state: {
       get: meetingPresenceStateCapability.contract,
       subscribe: meetingPresenceStateChangedEvent,
+    },
+  },
+  proactivity: {
+    state: {
+      get: proactivityStateCapability.contract,
+      subscribe: proactivityStateChangedEvent,
     },
   },
   airDrop: {
@@ -1897,6 +1941,66 @@ export const generatedNativeMainBindingsById = {
     provider: "meetingPresence",
     sessionAdmission: meetingPresenceIconCapability.sessionAdmission,
     sessionAdmissionRationale: meetingPresenceIconCapability.sessionAdmissionRationale,
+  },
+  "proactivity.state": {
+    contract: proactivityStateCapability.contract,
+    id: proactivityStateCapability.id,
+    method: "state",
+    provider: "proactivity",
+    sessionAdmission: proactivityStateCapability.sessionAdmission,
+    sessionAdmissionRationale: proactivityStateCapability.sessionAdmissionRationale,
+  },
+  "proactivity.unmuteApp": {
+    contract: proactivityUnmuteAppCapability.contract,
+    id: proactivityUnmuteAppCapability.id,
+    method: "unmuteApp",
+    provider: "proactivity",
+    sessionAdmission: proactivityUnmuteAppCapability.sessionAdmission,
+    sessionAdmissionRationale: proactivityUnmuteAppCapability.sessionAdmissionRationale,
+  },
+  "proactivity.resetCooldowns": {
+    contract: proactivityResetCooldownsCapability.contract,
+    id: proactivityResetCooldownsCapability.id,
+    method: "resetCooldowns",
+    provider: "proactivity",
+    sessionAdmission: proactivityResetCooldownsCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityResetCooldownsCapability.sessionAdmissionRationale,
+  },
+  "proactivity.openAccessibilityPermission": {
+    contract: proactivityOpenAccessibilityPermissionCapability.contract,
+    id: proactivityOpenAccessibilityPermissionCapability.id,
+    method: "openAccessibilityPermission",
+    provider: "proactivity",
+    sessionAdmission: proactivityOpenAccessibilityPermissionCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityOpenAccessibilityPermissionCapability.sessionAdmissionRationale,
+  },
+  "proactivity.previewFileCard": {
+    contract: proactivityPreviewFileCardCapability.contract,
+    id: proactivityPreviewFileCardCapability.id,
+    method: "previewFileCard",
+    provider: "proactivity",
+    sessionAdmission: proactivityPreviewFileCardCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityPreviewFileCardCapability.sessionAdmissionRationale,
+  },
+  "proactivity.pickExcludedApp": {
+    contract: proactivityPickExcludedAppCapability.contract,
+    id: proactivityPickExcludedAppCapability.id,
+    method: "pickExcludedApp",
+    provider: "proactivity",
+    sessionAdmission: proactivityPickExcludedAppCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityPickExcludedAppCapability.sessionAdmissionRationale,
+  },
+  "proactivity.setPaused": {
+    contract: proactivitySetPausedCapability.contract,
+    id: proactivitySetPausedCapability.id,
+    method: "setPaused",
+    provider: "proactivity",
+    sessionAdmission: proactivitySetPausedCapability.sessionAdmission,
+    sessionAdmissionRationale: proactivitySetPausedCapability.sessionAdmissionRationale,
   },
   "meetingRecorder.setInteractive": {
     contract: meetingRecorderSetInteractiveCapability.contract,
@@ -3407,6 +3511,80 @@ export const generatedNativeCapabilityManifest = [
     transport: meetingPresenceIconCapability.transport,
   },
   {
+    bridge: proactivityStateCapability.bridge,
+    channel: proactivityStateCapability.channel,
+    id: proactivityStateCapability.id,
+    payloadClass: proactivityStateCapability.payloadClass,
+    permission: proactivityStateCapability.permission,
+    sessionAdmission: proactivityStateCapability.sessionAdmission,
+    sessionAdmissionRationale: proactivityStateCapability.sessionAdmissionRationale,
+    transport: proactivityStateCapability.transport,
+  },
+  {
+    bridge: proactivityUnmuteAppCapability.bridge,
+    channel: proactivityUnmuteAppCapability.channel,
+    id: proactivityUnmuteAppCapability.id,
+    payloadClass: proactivityUnmuteAppCapability.payloadClass,
+    permission: proactivityUnmuteAppCapability.permission,
+    sessionAdmission: proactivityUnmuteAppCapability.sessionAdmission,
+    sessionAdmissionRationale: proactivityUnmuteAppCapability.sessionAdmissionRationale,
+    transport: proactivityUnmuteAppCapability.transport,
+  },
+  {
+    bridge: proactivityResetCooldownsCapability.bridge,
+    channel: proactivityResetCooldownsCapability.channel,
+    id: proactivityResetCooldownsCapability.id,
+    payloadClass: proactivityResetCooldownsCapability.payloadClass,
+    permission: proactivityResetCooldownsCapability.permission,
+    sessionAdmission: proactivityResetCooldownsCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityResetCooldownsCapability.sessionAdmissionRationale,
+    transport: proactivityResetCooldownsCapability.transport,
+  },
+  {
+    bridge: proactivityOpenAccessibilityPermissionCapability.bridge,
+    channel: proactivityOpenAccessibilityPermissionCapability.channel,
+    id: proactivityOpenAccessibilityPermissionCapability.id,
+    payloadClass: proactivityOpenAccessibilityPermissionCapability.payloadClass,
+    permission: proactivityOpenAccessibilityPermissionCapability.permission,
+    sessionAdmission: proactivityOpenAccessibilityPermissionCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityOpenAccessibilityPermissionCapability.sessionAdmissionRationale,
+    transport: proactivityOpenAccessibilityPermissionCapability.transport,
+  },
+  {
+    bridge: proactivityPreviewFileCardCapability.bridge,
+    channel: proactivityPreviewFileCardCapability.channel,
+    id: proactivityPreviewFileCardCapability.id,
+    payloadClass: proactivityPreviewFileCardCapability.payloadClass,
+    permission: proactivityPreviewFileCardCapability.permission,
+    sessionAdmission: proactivityPreviewFileCardCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityPreviewFileCardCapability.sessionAdmissionRationale,
+    transport: proactivityPreviewFileCardCapability.transport,
+  },
+  {
+    bridge: proactivityPickExcludedAppCapability.bridge,
+    channel: proactivityPickExcludedAppCapability.channel,
+    id: proactivityPickExcludedAppCapability.id,
+    payloadClass: proactivityPickExcludedAppCapability.payloadClass,
+    permission: proactivityPickExcludedAppCapability.permission,
+    sessionAdmission: proactivityPickExcludedAppCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityPickExcludedAppCapability.sessionAdmissionRationale,
+    transport: proactivityPickExcludedAppCapability.transport,
+  },
+  {
+    bridge: proactivitySetPausedCapability.bridge,
+    channel: proactivitySetPausedCapability.channel,
+    id: proactivitySetPausedCapability.id,
+    payloadClass: proactivitySetPausedCapability.payloadClass,
+    permission: proactivitySetPausedCapability.permission,
+    sessionAdmission: proactivitySetPausedCapability.sessionAdmission,
+    sessionAdmissionRationale: proactivitySetPausedCapability.sessionAdmissionRationale,
+    transport: proactivitySetPausedCapability.transport,
+  },
+  {
     bridge: meetingRecorderSetInteractiveCapability.bridge,
     channel: meetingRecorderSetInteractiveCapability.channel,
     id: meetingRecorderSetInteractiveCapability.id,
@@ -3878,6 +4056,12 @@ export const generatedNativeEventManifest = [
     target: meetingPresenceStateChangedEvent.target,
   },
   {
+    channel: proactivityStateChangedEvent.channel,
+    id: proactivityStateChangedEvent.id,
+    permission: proactivityStateChangedEvent.permission,
+    target: proactivityStateChangedEvent.target,
+  },
+  {
     channel: surfacesWindowResizeSettledEvent.channel,
     id: surfacesWindowResizeSettledEvent.id,
     permission: surfacesWindowResizeSettledEvent.permission,
@@ -4122,6 +4306,23 @@ export const generatedNativeStateManifest = [
       id: meetingPresenceStateLeaf.subscribe.id,
       permission: meetingPresenceStateLeaf.subscribe.permission,
       target: meetingPresenceStateLeaf.subscribe.target,
+    },
+  },
+  {
+    bridge: proactivityStateLeaf.bridge,
+    get: {
+      channel: proactivityStateLeaf.get.channel,
+      id: proactivityStateLeaf.get.id,
+      permission: proactivityStateLeaf.get.permission,
+      sessionAdmission: proactivityStateLeaf.get.sessionAdmission,
+      sessionAdmissionRationale: proactivityStateLeaf.get.sessionAdmissionRationale,
+    },
+    id: proactivityStateLeaf.id,
+    subscribe: {
+      channel: proactivityStateLeaf.subscribe.channel,
+      id: proactivityStateLeaf.subscribe.id,
+      permission: proactivityStateLeaf.subscribe.permission,
+      target: proactivityStateLeaf.subscribe.target,
     },
   },
   {
@@ -6620,6 +6821,153 @@ export const generatedNativeCapabilityIndex = {
     sessionAdmissionRationale: meetingPresenceIconCapability.sessionAdmissionRationale,
     transport: meetingPresenceIconCapability.transport,
   },
+  "proactivity.state": {
+    artifacts: {
+      contract: "proactivityStateContract",
+      handlerType: 'NativeCapabilityHandlerTypeMap["proactivity.state"]',
+      leaf: "proactivityStateCapability",
+      mainBinding: 'generatedNativeMainBindingsById["proactivity.state"]',
+      mock: "proactivityStateCapability.mock",
+      preloadBinding: "generatedNativePreloadBindings.proactivity.state",
+      webFallback: "generatedNativeWebFallbacks.proactivityState",
+    },
+    bridge: proactivityStateCapability.bridge,
+    channel: proactivityStateCapability.channel,
+    handler: proactivityStateCapability.handler,
+    id: proactivityStateCapability.id,
+    payloadClass: proactivityStateCapability.payloadClass,
+    permission: proactivityStateCapability.permission,
+    sessionAdmission: proactivityStateCapability.sessionAdmission,
+    sessionAdmissionRationale: proactivityStateCapability.sessionAdmissionRationale,
+    transport: proactivityStateCapability.transport,
+  },
+  "proactivity.unmuteApp": {
+    artifacts: {
+      contract: "proactivityUnmuteAppContract",
+      handlerType: 'NativeCapabilityHandlerTypeMap["proactivity.unmuteApp"]',
+      leaf: "proactivityUnmuteAppCapability",
+      mainBinding: 'generatedNativeMainBindingsById["proactivity.unmuteApp"]',
+      mock: "proactivityUnmuteAppCapability.mock",
+      preloadBinding: "generatedNativePreloadBindings.proactivity.unmuteApp",
+      webFallback: "generatedNativeWebFallbacks.proactivityUnmuteApp",
+    },
+    bridge: proactivityUnmuteAppCapability.bridge,
+    channel: proactivityUnmuteAppCapability.channel,
+    handler: proactivityUnmuteAppCapability.handler,
+    id: proactivityUnmuteAppCapability.id,
+    payloadClass: proactivityUnmuteAppCapability.payloadClass,
+    permission: proactivityUnmuteAppCapability.permission,
+    sessionAdmission: proactivityUnmuteAppCapability.sessionAdmission,
+    sessionAdmissionRationale: proactivityUnmuteAppCapability.sessionAdmissionRationale,
+    transport: proactivityUnmuteAppCapability.transport,
+  },
+  "proactivity.resetCooldowns": {
+    artifacts: {
+      contract: "proactivityResetCooldownsContract",
+      handlerType: 'NativeCapabilityHandlerTypeMap["proactivity.resetCooldowns"]',
+      leaf: "proactivityResetCooldownsCapability",
+      mainBinding: 'generatedNativeMainBindingsById["proactivity.resetCooldowns"]',
+      mock: "proactivityResetCooldownsCapability.mock",
+      preloadBinding: "generatedNativePreloadBindings.proactivity.resetCooldowns",
+      webFallback: "generatedNativeWebFallbacks.proactivityResetCooldowns",
+    },
+    bridge: proactivityResetCooldownsCapability.bridge,
+    channel: proactivityResetCooldownsCapability.channel,
+    handler: proactivityResetCooldownsCapability.handler,
+    id: proactivityResetCooldownsCapability.id,
+    payloadClass: proactivityResetCooldownsCapability.payloadClass,
+    permission: proactivityResetCooldownsCapability.permission,
+    sessionAdmission: proactivityResetCooldownsCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityResetCooldownsCapability.sessionAdmissionRationale,
+    transport: proactivityResetCooldownsCapability.transport,
+  },
+  "proactivity.openAccessibilityPermission": {
+    artifacts: {
+      contract: "proactivityOpenAccessibilityPermissionContract",
+      handlerType:
+        'NativeCapabilityHandlerTypeMap["proactivity.openAccessibilityPermission"]',
+      leaf: "proactivityOpenAccessibilityPermissionCapability",
+      mainBinding:
+        'generatedNativeMainBindingsById["proactivity.openAccessibilityPermission"]',
+      mock: "proactivityOpenAccessibilityPermissionCapability.mock",
+      preloadBinding:
+        "generatedNativePreloadBindings.proactivity.openAccessibilityPermission",
+      webFallback: "generatedNativeWebFallbacks.proactivityOpenAccessibilityPermission",
+    },
+    bridge: proactivityOpenAccessibilityPermissionCapability.bridge,
+    channel: proactivityOpenAccessibilityPermissionCapability.channel,
+    handler: proactivityOpenAccessibilityPermissionCapability.handler,
+    id: proactivityOpenAccessibilityPermissionCapability.id,
+    payloadClass: proactivityOpenAccessibilityPermissionCapability.payloadClass,
+    permission: proactivityOpenAccessibilityPermissionCapability.permission,
+    sessionAdmission: proactivityOpenAccessibilityPermissionCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityOpenAccessibilityPermissionCapability.sessionAdmissionRationale,
+    transport: proactivityOpenAccessibilityPermissionCapability.transport,
+  },
+  "proactivity.previewFileCard": {
+    artifacts: {
+      contract: "proactivityPreviewFileCardContract",
+      handlerType: 'NativeCapabilityHandlerTypeMap["proactivity.previewFileCard"]',
+      leaf: "proactivityPreviewFileCardCapability",
+      mainBinding: 'generatedNativeMainBindingsById["proactivity.previewFileCard"]',
+      mock: "proactivityPreviewFileCardCapability.mock",
+      preloadBinding: "generatedNativePreloadBindings.proactivity.previewFileCard",
+      webFallback: "generatedNativeWebFallbacks.proactivityPreviewFileCard",
+    },
+    bridge: proactivityPreviewFileCardCapability.bridge,
+    channel: proactivityPreviewFileCardCapability.channel,
+    handler: proactivityPreviewFileCardCapability.handler,
+    id: proactivityPreviewFileCardCapability.id,
+    payloadClass: proactivityPreviewFileCardCapability.payloadClass,
+    permission: proactivityPreviewFileCardCapability.permission,
+    sessionAdmission: proactivityPreviewFileCardCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityPreviewFileCardCapability.sessionAdmissionRationale,
+    transport: proactivityPreviewFileCardCapability.transport,
+  },
+  "proactivity.pickExcludedApp": {
+    artifacts: {
+      contract: "proactivityPickExcludedAppContract",
+      handlerType: 'NativeCapabilityHandlerTypeMap["proactivity.pickExcludedApp"]',
+      leaf: "proactivityPickExcludedAppCapability",
+      mainBinding: 'generatedNativeMainBindingsById["proactivity.pickExcludedApp"]',
+      mock: "proactivityPickExcludedAppCapability.mock",
+      preloadBinding: "generatedNativePreloadBindings.proactivity.pickExcludedApp",
+      webFallback: "generatedNativeWebFallbacks.proactivityPickExcludedApp",
+    },
+    bridge: proactivityPickExcludedAppCapability.bridge,
+    channel: proactivityPickExcludedAppCapability.channel,
+    handler: proactivityPickExcludedAppCapability.handler,
+    id: proactivityPickExcludedAppCapability.id,
+    payloadClass: proactivityPickExcludedAppCapability.payloadClass,
+    permission: proactivityPickExcludedAppCapability.permission,
+    sessionAdmission: proactivityPickExcludedAppCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      proactivityPickExcludedAppCapability.sessionAdmissionRationale,
+    transport: proactivityPickExcludedAppCapability.transport,
+  },
+  "proactivity.setPaused": {
+    artifacts: {
+      contract: "proactivitySetPausedContract",
+      handlerType: 'NativeCapabilityHandlerTypeMap["proactivity.setPaused"]',
+      leaf: "proactivitySetPausedCapability",
+      mainBinding: 'generatedNativeMainBindingsById["proactivity.setPaused"]',
+      mock: "proactivitySetPausedCapability.mock",
+      preloadBinding: "generatedNativePreloadBindings.proactivity.setPaused",
+      webFallback: "generatedNativeWebFallbacks.proactivitySetPaused",
+    },
+    bridge: proactivitySetPausedCapability.bridge,
+    channel: proactivitySetPausedCapability.channel,
+    handler: proactivitySetPausedCapability.handler,
+    id: proactivitySetPausedCapability.id,
+    payloadClass: proactivitySetPausedCapability.payloadClass,
+    permission: proactivitySetPausedCapability.permission,
+    sessionAdmission: proactivitySetPausedCapability.sessionAdmission,
+    sessionAdmissionRationale: proactivitySetPausedCapability.sessionAdmissionRationale,
+    transport: proactivitySetPausedCapability.transport,
+  },
   "meetingRecorder.setInteractive": {
     artifacts: {
       contract: "meetingRecorderSetInteractiveContract",
@@ -7499,6 +7847,16 @@ export const generatedNativeEventIndex = {
     permission: meetingPresenceStateChangedEvent.permission,
     target: meetingPresenceStateChangedEvent.target,
   },
+  "proactivity.state.changed": {
+    artifacts: {
+      leaf: "proactivityStateChangedEvent",
+      mock: "proactivityStateChangedEvent.mock",
+    },
+    channel: proactivityStateChangedEvent.channel,
+    id: proactivityStateChangedEvent.id,
+    permission: proactivityStateChangedEvent.permission,
+    target: proactivityStateChangedEvent.target,
+  },
   "surfaces.windowResizeSettled": {
     artifacts: {
       leaf: "surfacesWindowResizeSettledEvent",
@@ -7849,6 +8207,30 @@ export const generatedNativeStateIndex = {
       target: meetingPresenceStateLeaf.subscribe.target,
     },
   },
+  "proactivity.state": {
+    artifacts: {
+      get: "generatedNativeStateBindings.proactivity.state.get",
+      leaf: "proactivityStateLeaf",
+      mock: "proactivityStateLeaf.mock",
+      subscribe: "generatedNativeStateBindings.proactivity.state.subscribe",
+      webFallback: "proactivityStateLeaf.webFallback",
+    },
+    bridge: proactivityStateLeaf.bridge,
+    get: {
+      channel: proactivityStateLeaf.get.channel,
+      id: proactivityStateLeaf.get.id,
+      permission: proactivityStateLeaf.get.permission,
+      sessionAdmission: proactivityStateLeaf.get.sessionAdmission,
+      sessionAdmissionRationale: proactivityStateLeaf.get.sessionAdmissionRationale,
+    },
+    id: proactivityStateLeaf.id,
+    subscribe: {
+      channel: proactivityStateLeaf.subscribe.channel,
+      id: proactivityStateLeaf.subscribe.id,
+      permission: proactivityStateLeaf.subscribe.permission,
+      target: proactivityStateLeaf.subscribe.target,
+    },
+  },
   "airDrop.state": {
     artifacts: {
       get: "generatedNativeStateBindings.airDrop.state.get",
@@ -8111,6 +8493,20 @@ export const meetingPresenceStateContract =
   generatedNativeCapabilityContracts.meetingPresenceState;
 export const meetingPresenceIconContract =
   generatedNativeCapabilityContracts.meetingPresenceIcon;
+export const proactivityStateContract =
+  generatedNativeCapabilityContracts.proactivityState;
+export const proactivityUnmuteAppContract =
+  generatedNativeCapabilityContracts.proactivityUnmuteApp;
+export const proactivityResetCooldownsContract =
+  generatedNativeCapabilityContracts.proactivityResetCooldowns;
+export const proactivityOpenAccessibilityPermissionContract =
+  generatedNativeCapabilityContracts.proactivityOpenAccessibilityPermission;
+export const proactivityPreviewFileCardContract =
+  generatedNativeCapabilityContracts.proactivityPreviewFileCard;
+export const proactivityPickExcludedAppContract =
+  generatedNativeCapabilityContracts.proactivityPickExcludedApp;
+export const proactivitySetPausedContract =
+  generatedNativeCapabilityContracts.proactivitySetPaused;
 export const meetingRecorderSetInteractiveContract =
   generatedNativeCapabilityContracts.meetingRecorderSetInteractive;
 export const meetingRecorderLayoutWindowContract =
@@ -8289,6 +8685,13 @@ export type NativeCapabilityTypeMap = {
   "audioCapture.openRecordingsFolder": typeof audioCaptureOpenRecordingsFolderCapability;
   "meetingPresence.state": typeof meetingPresenceStateCapability;
   "meetingPresence.icon": typeof meetingPresenceIconCapability;
+  "proactivity.state": typeof proactivityStateCapability;
+  "proactivity.unmuteApp": typeof proactivityUnmuteAppCapability;
+  "proactivity.resetCooldowns": typeof proactivityResetCooldownsCapability;
+  "proactivity.openAccessibilityPermission": typeof proactivityOpenAccessibilityPermissionCapability;
+  "proactivity.previewFileCard": typeof proactivityPreviewFileCardCapability;
+  "proactivity.pickExcludedApp": typeof proactivityPickExcludedAppCapability;
+  "proactivity.setPaused": typeof proactivitySetPausedCapability;
   "meetingRecorder.setInteractive": typeof meetingRecorderSetInteractiveCapability;
   "meetingRecorder.layoutWindow": typeof meetingRecorderLayoutWindowCapability;
   "meetingRecorder.dragWindow": typeof meetingRecorderDragWindowCapability;
@@ -8346,6 +8749,7 @@ export type NativeEventTypeMap = {
   "audioCapture.transcriptionFailed": typeof audioCaptureTranscriptionFailedEvent;
   "voiceCall.audio": typeof voiceCallAudioEvent;
   "meetingPresence.state.changed": typeof meetingPresenceStateChangedEvent;
+  "proactivity.state.changed": typeof proactivityStateChangedEvent;
   "surfaces.windowResizeSettled": typeof surfacesWindowResizeSettledEvent;
   "airDrop.state.changed": typeof airDropStateChangedEvent;
   "nearby.state.changed": typeof nearbyStateChangedEvent;
@@ -8365,6 +8769,7 @@ export type NativeStateTypeMap = {
   "computeNode.state": typeof computeNodeStateLeaf;
   "audioCapture.state": typeof audioCaptureStateLeaf;
   "meetingPresence.state": typeof meetingPresenceStateLeaf;
+  "proactivity.state": typeof proactivityStateLeaf;
   "airDrop.state": typeof airDropStateLeaf;
   "nearby.state": typeof nearbyStateLeaf;
 };
@@ -8720,6 +9125,27 @@ export type GeneratedNativeBridge = {
   meetingPresence: {
     icon: GeneratedNativeCommandBridgeMethod<typeof meetingPresenceIconCapability>;
     state: GeneratedNativeStateBridgeMethod<typeof meetingPresenceStateLeaf>;
+  };
+  proactivity: {
+    unmuteApp: GeneratedNativeCommandBridgeMethod<
+      typeof proactivityUnmuteAppCapability
+    >;
+    resetCooldowns: GeneratedNativeCommandBridgeMethod<
+      typeof proactivityResetCooldownsCapability
+    >;
+    openAccessibilityPermission: GeneratedNativeCommandBridgeMethod<
+      typeof proactivityOpenAccessibilityPermissionCapability
+    >;
+    previewFileCard: GeneratedNativeCommandBridgeMethod<
+      typeof proactivityPreviewFileCardCapability
+    >;
+    pickExcludedApp: GeneratedNativeCommandBridgeMethod<
+      typeof proactivityPickExcludedAppCapability
+    >;
+    setPaused: GeneratedNativeCommandBridgeMethod<
+      typeof proactivitySetPausedCapability
+    >;
+    state: GeneratedNativeStateBridgeMethod<typeof proactivityStateLeaf>;
   };
   meetingRecorder: {
     setInteractive: GeneratedNativeCommandBridgeMethod<
@@ -9257,6 +9683,36 @@ export function createGeneratedNativePreloadBridge(
         subscribe: meetingPresenceStateChangedEvent,
       }),
     },
+    proactivity: {
+      unmuteApp: (
+        input: GeneratedNativeCommandInput<typeof proactivityUnmuteAppCapability>
+      ) => helpers.invoke(proactivityUnmuteAppCapability.contract, input),
+      resetCooldowns: (
+        input: GeneratedNativeCommandInput<typeof proactivityResetCooldownsCapability>
+      ) => helpers.invoke(proactivityResetCooldownsCapability.contract, input),
+      openAccessibilityPermission: (
+        input: GeneratedNativeCommandInput<
+          typeof proactivityOpenAccessibilityPermissionCapability
+        >
+      ) =>
+        helpers.invoke(
+          proactivityOpenAccessibilityPermissionCapability.contract,
+          input
+        ),
+      previewFileCard: (
+        input: GeneratedNativeCommandInput<typeof proactivityPreviewFileCardCapability>
+      ) => helpers.invoke(proactivityPreviewFileCardCapability.contract, input),
+      pickExcludedApp: (
+        input: GeneratedNativeCommandInput<typeof proactivityPickExcludedAppCapability>
+      ) => helpers.invoke(proactivityPickExcludedAppCapability.contract, input),
+      setPaused: (
+        input: GeneratedNativeCommandInput<typeof proactivitySetPausedCapability>
+      ) => helpers.invoke(proactivitySetPausedCapability.contract, input),
+      state: helpers.state({
+        get: proactivityStateCapability.contract,
+        subscribe: proactivityStateChangedEvent,
+      }),
+    },
     meetingRecorder: {
       setInteractive: (
         input: GeneratedNativeCommandInput<
@@ -9745,6 +10201,32 @@ export function createGeneratedNativeWebBridge(): GeneratedNativeBridge {
         GeneratedNativeStateSnapshot<typeof meetingPresenceStateLeaf>,
         GeneratedNativeStateGetInput<typeof meetingPresenceStateLeaf>
       >((_input) => meetingPresenceStateLeaf.webFallback),
+    },
+    proactivity: {
+      unmuteApp: async (
+        _input: GeneratedNativeCommandInput<typeof proactivityUnmuteAppCapability>
+      ) => proactivityUnmuteAppCapability.webFallback,
+      resetCooldowns: async (
+        _input: GeneratedNativeCommandInput<typeof proactivityResetCooldownsCapability>
+      ) => proactivityResetCooldownsCapability.webFallback,
+      openAccessibilityPermission: async (
+        _input: GeneratedNativeCommandInput<
+          typeof proactivityOpenAccessibilityPermissionCapability
+        >
+      ) => proactivityOpenAccessibilityPermissionCapability.webFallback,
+      previewFileCard: async (
+        _input: GeneratedNativeCommandInput<typeof proactivityPreviewFileCardCapability>
+      ) => proactivityPreviewFileCardCapability.webFallback,
+      pickExcludedApp: async (
+        _input: GeneratedNativeCommandInput<typeof proactivityPickExcludedAppCapability>
+      ) => proactivityPickExcludedAppCapability.webFallback,
+      setPaused: async (
+        _input: GeneratedNativeCommandInput<typeof proactivitySetPausedCapability>
+      ) => proactivitySetPausedCapability.webFallback,
+      state: createGeneratedWebStateBridge<
+        GeneratedNativeStateSnapshot<typeof proactivityStateLeaf>,
+        GeneratedNativeStateGetInput<typeof proactivityStateLeaf>
+      >((_input) => proactivityStateLeaf.webFallback),
     },
     meetingRecorder: {
       setInteractive: async (
@@ -10394,6 +10876,50 @@ export function createGeneratedNativeBridgeMock(
           meetingPresenceStateLeaf.mock
       ),
     },
+    proactivity: {
+      unmuteApp: helpers.command(
+        async (
+          _input: GeneratedNativeCommandInput<typeof proactivityUnmuteAppCapability>
+        ) => proactivityUnmuteAppCapability.mock
+      ),
+      resetCooldowns: helpers.command(
+        async (
+          _input: GeneratedNativeCommandInput<
+            typeof proactivityResetCooldownsCapability
+          >
+        ) => proactivityResetCooldownsCapability.mock
+      ),
+      openAccessibilityPermission: helpers.command(
+        async (
+          _input: GeneratedNativeCommandInput<
+            typeof proactivityOpenAccessibilityPermissionCapability
+          >
+        ) => proactivityOpenAccessibilityPermissionCapability.mock
+      ),
+      previewFileCard: helpers.command(
+        async (
+          _input: GeneratedNativeCommandInput<
+            typeof proactivityPreviewFileCardCapability
+          >
+        ) => proactivityPreviewFileCardCapability.mock
+      ),
+      pickExcludedApp: helpers.command(
+        async (
+          _input: GeneratedNativeCommandInput<
+            typeof proactivityPickExcludedAppCapability
+          >
+        ) => proactivityPickExcludedAppCapability.mock
+      ),
+      setPaused: helpers.command(
+        async (
+          _input: GeneratedNativeCommandInput<typeof proactivitySetPausedCapability>
+        ) => proactivitySetPausedCapability.mock
+      ),
+      state: helpers.state(
+        (_input: GeneratedNativeStateGetInput<typeof proactivityStateLeaf>) =>
+          proactivityStateLeaf.mock
+      ),
+    },
     meetingRecorder: {
       setInteractive: helpers.command(
         async (
@@ -10674,6 +11200,10 @@ export function mergeGeneratedNativeBridgeOverrides(
     meetingPresence: {
       ...bridge.meetingPresence,
       ...overrides.meetingPresence,
+    },
+    proactivity: {
+      ...bridge.proactivity,
+      ...overrides.proactivity,
     },
     meetingRecorder: {
       ...bridge.meetingRecorder,

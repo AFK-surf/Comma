@@ -269,7 +269,7 @@ defmodule SalixLlm.OpenAIResponsesRequestSeamTest do
     assert {:final, "ok"} =
              Provider.complete([%{role: "user", content: "hello"}], [], llm_opts)
 
-    assert_receive {:observed_body, observed_body}
+    assert_received {:observed_body, observed_body}
     assert [sent_body] = MockServer.raw_bodies(server)
     assert observed_body == sent_body
     assert %{"model" => "gpt-test", "input" => [_]} = Jason.decode!(observed_body)

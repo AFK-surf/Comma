@@ -2,10 +2,8 @@ import type { ChatDraftEntry } from "@comma/chat-contract";
 import type { CommaSkill } from "@comma/core/api-schemas";
 import {
   idleConversationChannelState,
-  messageTaskPresentations,
   type ChatConversationRef,
 } from "@comma/core/chat";
-import { useCall } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { uiClock } from "@comma/ui/clock";
 import { CommaLogoAnimation } from "@comma/ui/components/comma-mascot";
@@ -57,7 +55,12 @@ import { useWorkspaceSkills } from "../chat/useWorkspaceSkills";
 import { CommaProductMark } from "../CommaProductMark";
 import { finishHiddenSurfaceMotion } from "../commaSurfaceMotion";
 import { useSelectionAsideWhilePaused } from "../commaSurfacePause";
-import { isMailPreviewLink, isStillfailChatLink } from "../links/useLinkPreview";
+import {
+  isMailPreviewLink,
+  isStillfailChatLink,
+  parseSystemFileLink,
+} from "../links/useLinkPreview";
+import { useSyncRouterCreatedTasks } from "./useSyncRouterCreatedTasks";
 import { useOnboardingOpen } from "../onboarding/onboardingPresence";
 import { useOnboardingAhead } from "../onboarding/useOnboardingAhead";
 import type { RecommendationComposerPrompt } from "../recommendations/briefingShared";
@@ -186,7 +189,6 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
   const locale = useCommaLocale();
   const messages = useCommaMessages();
   const registry = useChatRegistry();
-  const call = useCall();
 
   const activeWorkspace = useActiveWorkspace(!routeWorkspaceId);
   const effectiveWorkspaceId = routeWorkspaceId ?? activeWorkspace?.workspace?.id;
@@ -382,6 +384,7 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
     getActiveHost,
     openBrowser,
     openChat,
+    openDrivePreview,
     openMailPreview,
     openStillfailPreview,
   } = useChatSidebarActions();
@@ -402,57 +405,12 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
     );
   }, [conversationId, conversationSummary, groupId, registry, workspaceId]);
 
-  // Keep Tasks / Inbox / Home daily to-dos updated in real time the instant the
-  // floating Router creates a new Task, complementing the workspace SSE stream.
-  const seenRouterTaskRefs = useRef<{
-    conversationId: string | undefined;
-    hydrated: boolean;
-    ids: Set<string>;
-  }>({
-    conversationId: undefined,
-    hydrated: false,
-    ids: new Set(),
-  });
-  useEffect(() => {
-    if (!workspaceId || !conversationId) return;
-    const tracker = seenRouterTaskRefs.current;
-    if (tracker.conversationId !== conversationId) {
-      tracker.conversationId = conversationId;
-      tracker.hydrated = false;
-      tracker.ids = new Set();
-    }
-    const presented = messageTaskPresentations(conversation.state.messages);
-    const currentIds = new Set<string>();
-    for (const entry of presented.values()) {
-      for (const task of entry.tasks) {
-        if (task.conversationId) currentIds.add(task.conversationId);
-      }
-    }
-    if (!tracker.hydrated) {
-      if (conversation.state.status !== "ready") return;
-      tracker.hydrated = true;
-      tracker.ids = currentIds;
-      return;
-    }
-    const newlyCreated: string[] = [];
-    for (const id of currentIds) {
-      if (!tracker.ids.has(id)) {
-        tracker.ids.add(id);
-        newlyCreated.push(id);
-      }
-    }
-    if (newlyCreated.length === 0) return;
-    void call("tasks.refresh", {
-      conversations: newlyCreated,
-      workspace: workspaceId,
-    }).catch(() => undefined);
-  }, [
-    call,
-    conversation.state.messages,
-    conversation.state.status,
+  useSyncRouterCreatedTasks({
     conversationId,
+    messages: conversation.state.messages,
+    status: conversation.state.status,
     workspaceId,
-  ]);
+  });
 
   const [composerDraftRequest, setComposerDraftRequest] =
     useState<ComposerDraftRequest>();
@@ -494,6 +452,11 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
     (url: string, options?: { sourceId?: string | undefined }) => {
       if (!conversationId || !groupId || !workspaceId) return;
       const host = getActiveHost() ?? { conversationId, groupId, workspaceId };
+      const systemFile = parseSystemFileLink(url);
+      if (systemFile) {
+        openDrivePreview(host, { id: systemFile.driveFileId, name: systemFile.name });
+        return;
+      }
       if (isStillfailChatLink(url)) {
         openStillfailPreview(host, {
           id: url.trim(),
@@ -518,6 +481,7 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
       getActiveHost,
       groupId,
       openBrowser,
+      openDrivePreview,
       openMailPreview,
       openStillfailPreview,
       workspaceId,
@@ -900,14 +864,6 @@ export const FloatingRouterChatHost = memo(function FloatingRouterChatHost({
       if (
         document.querySelector(
           '[role="dialog"], [role="alertdialog"], [data-slot="menu-popover"]:not([data-exiting]), [data-slot="dropdown-popover"]:not([data-exiting])'
-        )
-      ) {
-        return;
-      }
-      if (
-        event.target instanceof Element &&
-        event.target.closest(
-          '[data-testid="notifications-popover"][data-open="true"], [data-testid="notifications-bell"]'
         )
       ) {
         return;

@@ -17,6 +17,7 @@ defmodule SalixIM.LarkProviderTest do
 
   alias SalixIM.{Provider, ProviderConnects, ProviderHTTP}
   alias SalixIM.Provider.Lark.DirectorySnapshot
+  alias SalixIM.Provider.LarkSuite.Emojis
   alias SalixIM.TestSupport.BanditServer
   alias SalixStore.{CasRecord, Ids, Keys, S3}
 
@@ -1218,9 +1219,9 @@ defmodule SalixIM.LarkProviderTest do
       SystemsClock.sleep(100)
 
       assert Enum.sort(reactions()) == [
-               {"om_marked_follow", "OnIt"},
-               {"om_marked_mention", "OnIt"},
-               {"om_marked_private", "OnIt"}
+               {"om_marked_follow", Emojis.receipt("om_marked_follow")},
+               {"om_marked_mention", Emojis.receipt("om_marked_mention")},
+               {"om_marked_private", Emojis.receipt("om_marked_private")}
              ]
 
       # Cards answer requests only (one card per chat turn).

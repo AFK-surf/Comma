@@ -1082,13 +1082,6 @@ fn AppModel::work_ended(self : AppModel, e : WorkEnd) -> Array[Effect] {
               fx.push(x)
             }
           }
-          Route::Tasks(TasksView::Inbox, _, None) if signals::untracked(fn() { self.split.selected.get() }) == Some(e.task) => {
-            self.split.selected.set(None)
-            self.split.pending_created.set(None)
-            for x in self.sidebar_follow() {
-              fx.push(x)
-            }
-          }
           _ => ()
         }
         return fx
@@ -1159,7 +1152,7 @@ pub fn AppModel::previewed_file(self : AppModel, key : String) -> Option[ChatFil
     Some(f) => Some(f)
     None =>
       match self.task_file_row(key) {
-        Some(f) => Some(ChatFile::{ message: f.message, index: f.index, name: f.name, mime: f.mime, kind: if f.image { "image" } else { "file" }, path: "", size: f.size, local: false })
+        Some(f) => Some(ChatFile::{ message: f.message, index: f.index, name: f.name, mime: f.mime, kind: if f.image { "image" } else { "file" }, path: "", size: f.size, local: false, hosted: false })
         None => None
       }
   }

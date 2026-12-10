@@ -13,6 +13,7 @@ import {
 } from "../../../e2e/p0/chat-stub";
 import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
 import { closeElectronTestApp } from "./close-electron-test-app";
+import { waitForFileCondition } from "./e2e-wait-helpers";
 
 const picture = (element: Element) => {
   const v = element as HTMLVideoElement;
@@ -311,10 +312,59 @@ test(
               (window as unknown as { commaToastShown: Promise<void> }).commaToastShown
           );
       };
+      await app.evaluate(({ clipboard }) => {
+        const scope = globalThis as typeof globalThis & {
+          mediaClipboardProbe?: {
+            waitForImage(): Promise<boolean>;
+            restore(): void;
+          };
+        };
+        const { write } = clipboard;
+        const observers = new Set<() => void>();
+        const notify = () => {
+          for (const observe of observers) observe();
+        };
+        const probe = {
+          async waitForImage() {
+            if (await clipboard.has("image/png")) return true;
+            return new Promise<boolean>((done) => {
+              let settled = false;
+              const observe = () => {
+                void Promise.resolve(clipboard.has("image/png")).then((hasImage) => {
+                  if (settled || !hasImage) return;
+                  settled = true;
+                  observers.delete(observe);
+                  done(true);
+                });
+              };
+              observers.add(observe);
+              observe();
+            });
+          },
+          restore() {
+            observers.clear();
+            Reflect.deleteProperty(clipboard, "write");
+            if (clipboard.write !== write) clipboard.write = write;
+            delete scope.mediaClipboardProbe;
+          },
+        };
+        scope.mediaClipboardProbe = probe;
+        clipboard.write = (async (...args: Parameters<typeof clipboard.write>) => {
+          const result = await write.apply(clipboard, args);
+          notify();
+          return result;
+        }) as typeof clipboard.write;
+      });
       const waitForCopiedImage = async () => {
-        await expect
-          .poll(() => app.evaluate(({ clipboard }) => clipboard.has("image/png")))
-          .toBe(true);
+        expect(
+          await app.evaluate(() =>
+            (
+              globalThis as typeof globalThis & {
+                mediaClipboardProbe: { waitForImage(): Promise<boolean> };
+              }
+            ).mediaClipboardProbe.waitForImage()
+          )
+        ).toBe(true);
       };
       const act = async (media: Locator, action: string) => {
         if (action === "Copy" || action === "Copy image") {
@@ -378,7 +428,21 @@ test(
       ).toHaveAttribute("aria-expanded", "true");
       // Native test windows start inactive. Activate before opening a focus-owned menu.
       await page.bringToFront();
-      await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(true);
+      expect(
+        await page.evaluate(
+          () =>
+            document.hasFocus() ||
+            new Promise<boolean>((done) => {
+              const onFocus = () => {
+                if (!document.hasFocus()) return;
+                window.removeEventListener("focus", onFocus);
+                done(true);
+              };
+              window.addEventListener("focus", onFocus);
+              if (document.hasFocus()) onFocus();
+            })
+        )
+      ).toBe(true);
       // Wait for the displayed asset before its load can move the menu anchor.
       await group
         .getByRole("img", { name: "image-0.png" })
@@ -403,9 +467,14 @@ test(
       await act(group.getByRole("img", { name: "image-3.png" }), "Save image");
       // The save makes the file, then writes it: until then there is no
       // file, or a part of one.
-      await expect
-        .poll(() => readFile(join(downloads, "image-3.png")).catch(() => null))
-        .toEqual(images[3]);
+      const savedImagePath = join(downloads, "image-3.png");
+      expect(
+        await waitForFileCondition(
+          savedImagePath,
+          () => readFile(savedImagePath).catch(() => null),
+          (buf) => buf !== null && buf.equals(images[3]!)
+        )
+      ).toEqual(images[3]);
 
       for (const [position, file] of files.entries()) {
         const isVideo = file.contentType.startsWith("video/");
@@ -431,32 +500,68 @@ test(
             "title",
             file.name
           );
-          await expect
-            .poll(() =>
-              card.evaluate((element) => {
-                const actions = element.querySelector(".chat-panel-file-actions")!;
-                const buttons = Array.from(actions.querySelectorAll("button"));
-                const first = buttons[0]!.getBoundingClientRect();
-                const last = buttons.at(-1)!.getBoundingClientRect();
-                const name = element.querySelector<HTMLElement>(
-                  ".chat-panel-file-name"
-                )!;
-                return {
-                  sameRow: Math.abs(first.y - last.y) < 1,
-                  nameTruncated: name.scrollWidth > name.clientWidth,
-                  noOverlap:
-                    name.getBoundingClientRect().right <=
-                    actions.getBoundingClientRect().left,
-                  noOverflow: element.scrollWidth <= element.clientWidth,
-                };
-              })
+          expect(
+            await card.evaluate(
+              (element) =>
+                new Promise<{
+                  nameTruncated: boolean;
+                  noOverflow: boolean;
+                  noOverlap: boolean;
+                  sameRow: boolean;
+                }>((done) => {
+                  const read = () => {
+                    const actions = element.querySelector(".chat-panel-file-actions");
+                    const name = element.querySelector<HTMLElement>(
+                      ".chat-panel-file-name"
+                    );
+                    if (!actions || !name) return undefined;
+                    const buttons = Array.from(actions.querySelectorAll("button"));
+                    if (buttons.length === 0) return undefined;
+                    const first = buttons[0]!.getBoundingClientRect();
+                    const last = buttons.at(-1)!.getBoundingClientRect();
+                    return {
+                      sameRow: Math.abs(first.y - last.y) < 1,
+                      nameTruncated: name.scrollWidth > name.clientWidth,
+                      noOverlap:
+                        name.getBoundingClientRect().right <=
+                        actions.getBoundingClientRect().left,
+                      noOverflow: element.scrollWidth <= element.clientWidth,
+                    };
+                  };
+                  const check = () => {
+                    const value = read();
+                    if (
+                      value &&
+                      value.sameRow &&
+                      value.nameTruncated &&
+                      value.noOverlap &&
+                      value.noOverflow
+                    ) {
+                      cleanup();
+                      done(value);
+                    }
+                  };
+                  const resizeObserver = new ResizeObserver(check);
+                  const mutationObserver = new MutationObserver(check);
+                  const cleanup = () => {
+                    resizeObserver.disconnect();
+                    mutationObserver.disconnect();
+                  };
+                  resizeObserver.observe(element);
+                  mutationObserver.observe(element, {
+                    attributes: true,
+                    childList: true,
+                    subtree: true,
+                  });
+                  check();
+                })
             )
-            .toEqual({
-              sameRow: true,
-              nameTruncated: true,
-              noOverlap: true,
-              noOverflow: true,
-            });
+          ).toEqual({
+            sameRow: true,
+            nameTruncated: true,
+            noOverlap: true,
+            noOverflow: true,
+          });
           await card.screenshot({ path: testInfo.outputPath("file-card-narrow.png") });
         }
         await media.click({ button: "right" });
@@ -483,13 +588,39 @@ test(
         expect(stub.uploads).toEqual([]);
         if (isVideo) {
           // A streamed player (`preload="metadata"`) has its metadata; the rest may wait until it plays.
-          await expect
-            .poll(() => media.evaluate((v) => (v as HTMLVideoElement).readyState))
-            .toBeGreaterThan(0);
+          expect(
+            await media.evaluate((v) => {
+              const video = v as HTMLVideoElement;
+              if (video.readyState > 0) return video.readyState;
+              return new Promise<number>((done) => {
+                const onLoaded = () => {
+                  if (video.readyState <= 0) return;
+                  video.removeEventListener("loadedmetadata", onLoaded);
+                  video.removeEventListener("loadeddata", onLoaded);
+                  done(video.readyState);
+                };
+                video.addEventListener("loadedmetadata", onLoaded);
+                video.addEventListener("loadeddata", onLoaded);
+                if (video.readyState > 0) onLoaded();
+              });
+            })
+          ).toBeGreaterThan(0);
           await panel.getByRole("button", { name: "Play video", exact: true }).click();
-          await expect
-            .poll(() => media.evaluate((v) => (v as HTMLVideoElement).currentTime))
-            .toBeGreaterThan(0.5);
+          expect(
+            await media.evaluate((v) => {
+              const video = v as HTMLVideoElement;
+              if (video.currentTime > 0.5) return video.currentTime;
+              return new Promise<number>((done) => {
+                const onTime = () => {
+                  if (video.currentTime <= 0.5) return;
+                  video.removeEventListener("timeupdate", onTime);
+                  done(video.currentTime);
+                };
+                video.addEventListener("timeupdate", onTime);
+                if (video.currentTime > 0.5) onTime();
+              });
+            })
+          ).toBeGreaterThan(0.5);
           await panel.getByRole("button", { name: "Pause video", exact: true }).click();
           const paused = await media.evaluate(picture);
           await media.click({ button: "right" });
@@ -568,17 +699,32 @@ test(
         await act(media, isVideo ? "Save" : "Save image");
         await downloaded();
         // The one new file, once it has its whole content.
-        await expect
-          .poll(async () => {
-            const saved = (await readdir(downloads)).filter(
-              (name) => !before.includes(name)
-            );
-            return saved.length === 1 ? readFile(join(downloads, saved[0]!)) : saved;
-          })
-          .toEqual(file.bytes);
+        expect(
+          await waitForFileCondition(
+            join(downloads, file.name),
+            async () => {
+              const saved = (await readdir(downloads)).filter(
+                (name) => !before.includes(name)
+              );
+              return saved.length === 1
+                ? readFile(join(downloads, saved[0]!)).catch(() => null)
+                : null;
+            },
+            (buf) => buf !== null && buf.equals(file.bytes)
+          )
+        ).toEqual(file.bytes);
         await hold();
       }
     } finally {
+      await app
+        .evaluate(() =>
+          (
+            globalThis as typeof globalThis & {
+              mediaClipboardProbe?: { restore(): void };
+            }
+          ).mediaClipboardProbe?.restore()
+        )
+        .catch(() => {});
       await closeElectronTestApp(app);
       if (videoRecording)
         await videoRecording.saveAs(testInfo.outputPath("media-context-menu.webm"));

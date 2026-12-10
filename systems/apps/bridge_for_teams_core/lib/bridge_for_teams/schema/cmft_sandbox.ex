@@ -30,6 +30,10 @@ defmodule BridgeForTeams.Schema.CmftSandbox do
     field :state, :string, default: "provisioning"
     field :desired_state, :string, default: "running"
     field :station_id, :string
+    field :bound_station_enrolled_at_us, :integer
+    field :delete_attempt_seq, :integer, default: 0
+    field :binding_seq, :integer, default: 0
+    field :last_enroll_rollback, :map
     field :enroll_token_id, :binary_id
     field :profile_revision, :integer, default: 1
     field :applied_profile_revision, :integer
@@ -57,6 +61,10 @@ defmodule BridgeForTeams.Schema.CmftSandbox do
       :state,
       :desired_state,
       :station_id,
+      :bound_station_enrolled_at_us,
+      :delete_attempt_seq,
+      :binding_seq,
+      :last_enroll_rollback,
       :enroll_token_id,
       :profile_revision,
       :applied_profile_revision,

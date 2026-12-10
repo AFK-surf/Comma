@@ -110,7 +110,7 @@ defmodule SalixAgent.AgentModelsTest do
       key(tenant, "custom", "sk-custom-0123456789", %{
         "base_url" => "https://llm.example.test/v1",
         "protocol" => "chat_completions",
-        "models" => ["team-model"]
+        "models" => ["gpt-4o", "team-model"]
       })
 
     assert {:ok, %{"models" => models, "truncated" => false}} =
@@ -125,7 +125,7 @@ defmodule SalixAgent.AgentModelsTest do
              "requires_allow_paid" => false,
              "family" => family,
              "efforts" => efforts
-           } = by_id["gpt-5.6-sol"]
+           } = by_id["gpt-6.1-sol"]
 
     assert is_binary(family) and "high" in efforts
 
@@ -134,9 +134,14 @@ defmodule SalixAgent.AgentModelsTest do
              "served_by" => "api_key",
              "api_key_sources" => [%{"id" => "anthropic", "name" => anthropic}],
              "requires_allow_paid" => true
-           } = by_id["claude-haiku-4-5"]
+           } = by_id["claude-haiku-5-5"]
 
     assert is_binary(anthropic)
+
+    # Models older than 3 months are hidden from agent.models even when a Profile or Custom endpoint lists them.
+    refute Map.has_key?(by_id, "gpt-5.6-sol")
+    refute Map.has_key?(by_id, "gpt-4o")
+    refute Map.has_key?(by_id, "claude-haiku-4-5")
 
     assert %{"served_by" => "api_key", "vendor" => nil, "efforts" => []} = by_id["team-model"]
 
@@ -154,12 +159,27 @@ defmodule SalixAgent.AgentModelsTest do
              AgentManagement.run(:models, %{"query" => "haiku"}, c.ctx)
 
     assert haiku != [] and Enum.all?(haiku, &(&1["id"] =~ "haiku"))
+    refute Enum.any?(haiku, &(&1["id"] == "claude-haiku-4-5"))
+
+    # Broad vendor queries and older model queries stay within the 3-month window;
+    # private custom endpoint ids remain discoverable.
+    assert {:ok, %{"models" => openai}} =
+             AgentManagement.run(:models, %{"query" => "openai", "limit" => 100}, c.ctx)
+
+    assert Enum.any?(openai, &(&1["id"] == "gpt-6.1-sol"))
+    refute Enum.any?(openai, &(&1["id"] in ["gpt-5.6-sol", "gpt-4o"]))
+
+    assert {:ok, %{"models" => []}} =
+             AgentManagement.run(:models, %{"query" => "gpt-5.6-sol"}, c.ctx)
+
+    assert {:ok, %{"models" => [%{"id" => "team-model"}]}} =
+             AgentManagement.run(:models, %{"query" => "team-model"}, c.ctx)
   end
 
   defmodule OneModelPorts do
     @moduledoc false
     def model_filter(_scope),
-      do: {:ok, &Enum.filter(&1, fn model -> model["id"] == "gpt-5.6-sol" end)}
+      do: {:ok, &Enum.filter(&1, fn model -> model["id"] == "gpt-6.1-sol" end)}
 
     def user_context(_scope), do: {:ok, %{"locale" => nil, "timezone" => nil}}
   end
@@ -168,7 +188,7 @@ defmodule SalixAgent.AgentModelsTest do
     subscription(tenant, "codex", "ok")
     SystemsRuntime.put_env(:salix_agent, :agent_management_ports, OneModelPorts)
 
-    assert {:ok, %{"models" => [%{"id" => "gpt-5.6-sol"}], "truncated" => false}} =
+    assert {:ok, %{"models" => [%{"id" => "gpt-6.1-sol"}], "truncated" => false}} =
              AgentManagement.run(:models, %{"limit" => 1}, c.ctx)
   end
 

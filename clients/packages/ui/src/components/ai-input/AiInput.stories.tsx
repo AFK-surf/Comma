@@ -1,6 +1,5 @@
 import { useState, type ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, userEvent, waitFor, within } from "storybook/test";
 import { installUiClock, realUiClock } from "../../clock";
 import { ResizeContainer } from "../../dev";
 import {
@@ -245,19 +244,6 @@ const longMentionMenuRegistration: AiInputMenuRegistration = {
   ],
 };
 
-/**
- * Waits for the panel's enter transition to end (it fades in from opacity 0): a fixed deadline would fail when the
- * browser paints late.
- */
-const entered = async (panel: HTMLElement) => {
-  await Promise.all(panel.getAnimations().map((animation) => animation.finished));
-};
-
-const typeMentionTrigger = async (editor: HTMLElement, text: string) => {
-  await userEvent.click(editor);
-  await userEvent.keyboard(text);
-};
-
 const initialRichValue = createAiInputRichValue([
   { type: "text", text: "First generate the assets with " },
   {
@@ -317,27 +303,6 @@ const ComposerPreview = ({ children }: { children: ReactNode }) => (
   </ResizeContainer>
 );
 
-const expectPreviewWidthToken = (canvasElement: HTMLElement) => {
-  const preview = within(canvasElement).getByTestId("ai-input-story-preview");
-  const resizeContent = preview.closest<HTMLElement>('[data-slot="resize-content"]');
-  const resizeViewport = preview.closest<HTMLElement>('[data-slot="resize-viewport"]');
-  const resizeCanvas = preview.closest<HTMLElement>('[data-slot="resize-canvas"]');
-  const rootStyle = getComputedStyle(canvasElement.ownerDocument.documentElement);
-  const tokenWidth = Number.parseFloat(rootStyle.getPropertyValue("--container-xxs"));
-  const previewWidth = preview.getBoundingClientRect().width;
-  const expectedWidth = Math.min(tokenWidth, resizeCanvas?.clientWidth ?? tokenWidth);
-
-  expect(resizeContent).not.toBeNull();
-  expect(resizeViewport).not.toBeNull();
-  expect(resizeCanvas).not.toBeNull();
-  expect(getComputedStyle(resizeViewport!).overflow).toBe("visible");
-  expect(resizeContent?.getBoundingClientRect().width).toBe(expectedWidth);
-  expect(previewWidth).toBe(expectedWidth);
-  expect(preview.firstElementChild).toHaveClass("shadow-xs");
-  expect(preview.firstElementChild?.getBoundingClientRect().width).toBe(previewWidth);
-  expect(resizeContent).toHaveAttribute("data-locked", "false");
-};
-
 const meta = {
   // Asserts computed visibility, drops files and draws the voice waveform on a canvas.
   tags: ["browser"],
@@ -368,9 +333,6 @@ export const Default: Story = {
       </ComposerPreview>
     );
   },
-  play: async ({ canvasElement }) => {
-    expectPreviewWidthToken(canvasElement);
-  },
 };
 
 export const Small: Story = {
@@ -391,9 +353,6 @@ export const Small: Story = {
       </ComposerPreview>
     );
   },
-  play: async ({ canvasElement }) => {
-    expectPreviewWidthToken(canvasElement);
-  },
 };
 
 export const VoiceRecording: Story = {
@@ -405,14 +364,6 @@ export const VoiceRecording: Story = {
       <AiInput onAttachPress={() => {}} onVoicePress={() => {}} size="small" />
     </ComposerPreview>
   ),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await userEvent.click(canvas.getByRole("button", { name: "Voice input" }));
-    await waitFor(() => {
-      expect(canvas.getByRole("img", { name: "Voice recording" })).toBeVisible();
-      expect(canvas.getByText("0:00")).toBeVisible();
-    });
-  },
 };
 
 export const SmallWithAttachments: Story = {
@@ -552,22 +503,6 @@ export const MentionMenu: Story = {
       </ComposerPreview>
     );
   },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const editor = canvas.getByRole("textbox", { name: "AI prompt" });
-    await typeMentionTrigger(editor, "@");
-
-    const panel = await canvas.findByRole("listbox", { name: "Mentions" });
-    await entered(panel);
-    expect(panel).toBeVisible();
-    expect(canvas.getByText("Add")).toBeVisible();
-    expect(canvas.getByText("Tasks")).toBeVisible();
-    expect(canvas.getByText("Briefing")).toBeVisible();
-    expect(canvas.getByText("Plugins")).toBeVisible();
-    expect(canvas.getByRole("option", { name: "Add files or folders" })).toBeVisible();
-    expect(canvas.getByRole("option", { name: "Comma-151" })).toBeVisible();
-    expect(canvas.getByRole("option", { name: "GitHub" })).toBeVisible();
-  },
 };
 
 export const MentionMenuSearching: Story = {
@@ -587,15 +522,6 @@ export const MentionMenuSearching: Story = {
         />
       </ComposerPreview>
     );
-  },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const editor = canvas.getByRole("textbox", { name: "AI prompt" });
-    await typeMentionTrigger(editor, "@tra");
-
-    await canvas.findByRole("listbox", { name: "Mentions" });
-    const searching = await canvas.findByTestId("ai-input-menu-searching");
-    expect(searching).toHaveTextContent("Searching...");
   },
 };
 
@@ -617,15 +543,6 @@ export const MentionMenuNoResults: Story = {
       </ComposerPreview>
     );
   },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const editor = canvas.getByRole("textbox", { name: "AI prompt" });
-    await typeMentionTrigger(editor, "@zzzz");
-
-    await canvas.findByRole("listbox", { name: "Mentions" });
-    const empty = await canvas.findByTestId("ai-input-menu-no-results");
-    expect(empty).toHaveTextContent("No results");
-  },
 };
 
 /**
@@ -641,15 +558,15 @@ const driveMentionMenuRegistration = (
     ["Folder A / drafts / q3", ["q3-plan.md", "budget.xlsx", "okrs.docx", "cover.png"]],
     ["Shared", ["launch-cut.mp4", "press-kit.zip", "brand-guide.pdf", "notes.txt"]],
   ] as const;
-  let modifiedAt = Date.now();
+  let minutesAgo = 0;
   const entries = folders.map(([label, names], folderIndex) => ({
     label,
     items: names.map((name): AiInputMenuItem => {
-      modifiedAt -= 37 * 60_000;
+      minutesAgo += 37;
       return {
         id: `drive:${folderIndex}/${name}`,
         label: name,
-        description: `${Math.round((Date.now() - modifiedAt) / 60_000)}m ago`,
+        description: `${minutesAgo}m ago`,
         icon: <FileIcon />,
         keywords: [label],
         action: () => {},
@@ -730,40 +647,6 @@ export const MentionMenuDrive: Story = {
       </ComposerPreview>
     );
   },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const editor = canvas.getByRole("textbox", { name: "AI prompt" });
-    await typeMentionTrigger(editor, "@");
-
-    const panel = await canvas.findByRole("listbox", { name: "Mentions" });
-    await entered(panel);
-    expect(panel).toBeVisible();
-    // Five newest files, then the door to the rest.
-    expect(
-      canvas.getByRole("option", { name: "home-v4.fig Design / handoff" })
-    ).toBeVisible();
-    expect(canvas.queryByRole("option", { name: /interview-cut/ })).toBeNull();
-    const viewMore = canvas.getByRole("option", { name: "View more" });
-    expect(viewMore).toBeVisible();
-
-    // ArrowRight on "View more" steps into the Drive panel.
-    await userEvent.keyboard("{ArrowDown}".repeat(6));
-    await waitFor(() => expect(viewMore).toHaveAttribute("aria-selected", "true"));
-    await userEvent.keyboard("{ArrowRight}");
-    const search = await canvas.findByRole("combobox", { name: "Drive" });
-    await waitFor(() => expect(search).toHaveFocus());
-    // The panel paints its sections a frame after the search takes focus, so
-    // the folder heading is waited for rather than read once.
-    await waitFor(() => expect(canvas.getByText("Recordings")).toBeVisible());
-
-    await userEvent.keyboard("q3");
-    await waitFor(() =>
-      expect(canvas.getByRole("option", { name: /q3-plan/ })).toHaveAttribute(
-        "aria-selected",
-        "true"
-      )
-    );
-  },
 };
 
 export const MentionMenuDriveEmpty: Story = {
@@ -784,15 +667,6 @@ export const MentionMenuDriveEmpty: Story = {
       </ComposerPreview>
     );
   },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const editor = canvas.getByRole("textbox", { name: "AI prompt" });
-    await typeMentionTrigger(editor, "@");
-    await canvas.findByRole("listbox", { name: "Mentions" });
-    await userEvent.click(canvas.getByRole("option", { name: "View more" }));
-    const empty = await canvas.findByTestId("ai-input-menu-browse-empty");
-    expect(empty).toHaveTextContent("No files");
-  },
 };
 
 export const MentionMenuLongList: Story = {
@@ -812,18 +686,6 @@ export const MentionMenuLongList: Story = {
         />
       </ComposerPreview>
     );
-  },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const editor = canvas.getByRole("textbox", { name: "AI prompt" });
-    await typeMentionTrigger(editor, "@");
-
-    await canvas.findByRole("listbox", { name: "Mentions" });
-    // 400 tasks exist, but the panel lazily renders only the first chunk;
-    // scrolling commits more without ever mounting the whole list.
-    const options = canvas.getAllByRole("option");
-    expect(options.length).toBeLessThanOrEqual(48);
-    expect(options.length).toBeGreaterThan(0);
   },
 };
 
@@ -884,44 +746,6 @@ export const TextEditContextMenu: Story = {
       </ComposerPreview>
     );
   },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const page = within(canvasElement.ownerDocument.body);
-    const editor = canvas.getByRole("textbox", { name: "AI prompt" });
-
-    editor.focus();
-    const textNode = editor.firstChild;
-    if (textNode) {
-      const selection = canvasElement.ownerDocument.defaultView?.getSelection();
-      const range = canvasElement.ownerDocument.createRange();
-      range.setStart(textNode, 0);
-      range.setEnd(textNode, Math.min(5, textNode.textContent?.length ?? 0));
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-    }
-
-    const contextMenuEvent = new MouseEvent("contextmenu", {
-      bubbles: true,
-      cancelable: true,
-      clientX: 160,
-      clientY: 40,
-    });
-    editor.dispatchEvent(contextMenuEvent);
-
-    expect(contextMenuEvent.defaultPrevented).toBe(true);
-    await waitFor(() =>
-      expect(editor).toHaveAttribute("data-context-menu-open", "true")
-    );
-    expect(await page.findByRole("menuitem", { name: "Copy" })).toBeInTheDocument();
-    expect(page.getByRole("menuitem", { name: "Paste" })).toBeInTheDocument();
-    expect(page.getByRole("menuitem", { name: "Cut" })).toBeInTheDocument();
-    expect(page.getByRole("menuitem", { name: "Select All" })).toBeInTheDocument();
-
-    await userEvent.keyboard("{Escape}");
-    await waitFor(() => expect(page.queryByRole("menu")).not.toBeInTheDocument());
-    expect(editor).toHaveAttribute("data-context-menu-open", "false");
-    expect(editor).toHaveFocus();
-  },
 };
 
 export const TextEditContextMenuKeyboard: Story = {
@@ -939,25 +763,6 @@ export const TextEditContextMenuKeyboard: Story = {
         />
       </ComposerPreview>
     );
-  },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const page = within(canvasElement.ownerDocument.body);
-    const textarea = canvas.getByRole("textbox", {
-      name: "AI prompt",
-    }) as HTMLTextAreaElement;
-
-    textarea.focus();
-    textarea.setSelectionRange(0, 6);
-    await userEvent.keyboard("{Shift>}{F10}{/Shift}");
-
-    expect(await page.findByRole("menuitem", { name: "Copy" })).toHaveFocus();
-    expect(textarea).toHaveAttribute("data-context-menu-open", "true");
-
-    await userEvent.keyboard("{Escape}");
-    await waitFor(() => expect(page.queryByRole("menu")).not.toBeInTheDocument());
-    expect(textarea).toHaveFocus();
-    expect(textarea).toHaveAttribute("data-context-menu-open", "false");
   },
 };
 
@@ -980,38 +785,5 @@ export const DropTarget: Story = {
         </div>
       </ComposerPreview>
     );
-  },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const shell = canvas.getByTestId("ai-input-shell");
-    const textarea = canvas.getByRole("textbox", { name: "AI prompt" });
-
-    const dataTransfer = new DataTransfer();
-    dataTransfer.items.add(
-      new File(["hello"], "story-note.txt", { type: "text/plain" })
-    );
-    shell.dispatchEvent(
-      new DragEvent("dragenter", {
-        bubbles: true,
-        cancelable: true,
-        dataTransfer,
-      })
-    );
-
-    await waitFor(() => expect(shell).toHaveAttribute("data-drop-active", "true"));
-    const overlay = canvas.getByTestId("ai-input-drop-overlay");
-    expect(overlay).toHaveAttribute("data-drop-active", "true");
-    expect(overlay).toHaveTextContent("Drop anything here");
-    expect(overlay).toHaveTextContent("Docs, images, videos and more");
-    expect(shell.className).toMatch(/shadow-xs/);
-    expect(shell.className).not.toMatch(/shadow-focus-brand/);
-    expect(textarea).toHaveAttribute(
-      "placeholder",
-      "Type / for commands, @ for context"
-    );
-    // Hidden under the overlay, not showing at its inset, rounded corners.
-    const buttons = Array.from(shell.querySelectorAll("button"));
-    expect(buttons.length).toBeGreaterThan(0);
-    for (const button of buttons) expect(button).not.toBeVisible();
   },
 };

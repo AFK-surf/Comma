@@ -2,7 +2,6 @@
 // (memory-mesh.ts): a request answered by the other's remote tasks; its refusal a Refused; who may call only the
 // roster's stations, while the roster is current.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { Refused } from "../src/jobs/remote.ts";
 import { PEER_ALPN, member, peerAddr, peerCall, servePeer } from "../src/mesh/peer.ts";
@@ -17,7 +16,8 @@ const cloudOf = (station: string, peers: string[]): any => ({
 
 test("a peer's request is answered by the other station's remote tasks", async () => {
   const mesh = memoryMesh();
-  const bind = () => mesh.bind({ secretKey: randomBytes(32), alpns: [PEER_ALPN], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
+  let keySeq = 0;
+  const bind = () => mesh.bind({ secretKey: Buffer.alloc(32, ++keySeq), alpns: [PEER_ALPN], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
   const [source, target] = await Promise.all([bind(), bind()]);
   const sourceCloud = cloudOf(source.id(), [target.id()]);
   const targetCloud = cloudOf(target.id(), [source.id()]);

@@ -312,6 +312,7 @@ export const Motion: Story = {
 const SlowMotionDemo = () => {
   const [slow, setSlow] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const slowIdRef = useRef(0);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -346,7 +347,8 @@ const SlowMotionDemo = () => {
       <Button
         hierarchy="secondary-gray"
         onPress={() => {
-          const id = `slow-${Date.now()}`;
+          slowIdRef.current += 1;
+          const id = `slow-${slowIdRef.current}`;
           toast.info("Slow enter and exit", {
             description: "Both phases stretched 6× for inspection.",
             duration: slow ? 2400 : 1200,

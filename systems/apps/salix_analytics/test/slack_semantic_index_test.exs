@@ -593,14 +593,14 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     media =
       if path = System.get_env("SALIX_SEMANTIC_GPU_MEDIA") do
         SystemsRuntime.Task.async(fn ->
-          started = System.monotonic_time(:millisecond)
+          started = SystemsClock.monotonic_time(:millisecond)
 
           case SlackSemanticIndex.media(path, "audio/mp4") do
             {:ok, units} ->
               %{
                 ok: true,
                 units: length(units),
-                elapsed_ms: System.monotonic_time(:millisecond) - started
+                elapsed_ms: SystemsClock.monotonic_time(:millisecond) - started
               }
 
             _ ->
@@ -609,19 +609,19 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
         end)
       end
 
-    started = System.monotonic_time(:millisecond)
+    started = SystemsClock.monotonic_time(:millisecond)
 
     samples =
       for number <- 1..60 do
         target = started + (number - 1) * 2000
-        SystemsRuntime.Proc.sleep(max(target - System.monotonic_time(:millisecond), 0))
+        SystemsRuntime.Proc.sleep(max(target - SystemsClock.monotonic_time(:millisecond), 0))
         assert history_pending.()
         timestamp = SystemsClock.system_time(:microsecond)
 
         text =
           "Live semantic acceptance sample #{number}: the violet launch checklist is ready for review."
 
-        begin = System.monotonic_time(:millisecond)
+        begin = SystemsClock.monotonic_time(:millisecond)
         live_message!(timestamp, text)
 
         SystemsRuntime.Task.async(fn ->
@@ -640,7 +640,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
               ExUnit.AssertionError -> false
             end
 
-          indexed_ms = System.monotonic_time(:millisecond) - begin
+          indexed_ms = SystemsClock.monotonic_time(:millisecond) - begin
 
           found =
             Agent.get(
@@ -670,7 +670,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
             concurrent_media_active: not is_nil(media) and SystemsRuntime.Proc.alive?(media.pid),
             chars: String.length(text),
             mirror_write_to_index_ms: indexed_ms,
-            mirror_write_to_hit_ms: System.monotonic_time(:millisecond) - begin
+            mirror_write_to_hit_ms: SystemsClock.monotonic_time(:millisecond) - begin
           }
         end)
       end
@@ -691,7 +691,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
       interval_ms: 2000,
       history_seed_messages: 200,
       history_pending_at_end: history_pending.(),
-      elapsed_ms: System.monotonic_time(:millisecond) - started,
+      elapsed_ms: SystemsClock.monotonic_time(:millisecond) - started,
       history_completed_messages:
         String.trim(
           sql!(
@@ -1138,7 +1138,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     assert_receive :gpu_started
 
     for number <- 1..4 do
-      started = System.monotonic_time(:millisecond)
+      started = SystemsClock.monotonic_time(:millisecond)
       live_message!(ts + 500 + number, "fresh #{number}")
 
       # The indexer writes the component, then publishes its build: search
@@ -1165,7 +1165,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
                )
              ) == "1"
 
-      assert System.monotonic_time(:millisecond) - started < 5000
+      assert SystemsClock.monotonic_time(:millisecond) - started < 5000
 
       count =
         sql!(
@@ -1363,7 +1363,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     assert_receive {:file_path, path}
     assert_receive :media_started
     assert File.exists?(path)
-    started = System.monotonic_time(:millisecond)
+    started = SystemsClock.monotonic_time(:millisecond)
     live_message!(ts + 1, "preempt historical attachment")
     assert_receive {:held_live_encode, encoder}
 
@@ -1371,7 +1371,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
       eventually(fn -> refute File.exists?(path) end, 300)
       # The original stream runs for three seconds. Cleanup must occur while
       # live work is held, before normal termination can make this test pass.
-      assert System.monotonic_time(:millisecond) - started < 2000
+      assert SystemsClock.monotonic_time(:millisecond) - started < 2000
     after
       SystemsRuntime.Proc.send(encoder, :release)
     end
@@ -1977,7 +1977,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
                file_source: SalixIM.SlackSemanticFiles
              )
 
-    assert_receive {:file_download, ["Bearer test-token"]}
+    assert_received {:file_download, ["Bearer test-token"]}
     assert {:ok, %{"messages" => [%{"file_id" => "F123"}]}} = tool()
     calls = Agent.get(ctx.state, & &1.calls)
     assert {"/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "source bytes"} in calls

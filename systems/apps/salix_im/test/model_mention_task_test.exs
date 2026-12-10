@@ -118,6 +118,26 @@ defmodule SalixIM.ModelMentionTaskTest do
     assert attrs2["session_model"] == runtime_model
   end
 
+  test "start_from_window binds a cloud Task to the person's chosen computer", ctx do
+    device = %{"device_id" => "dev_mac_1", "name" => "Studio Mac"}
+
+    assert {:ok, _created} =
+             ModelMentionTask.start_from_window(
+               ctx.group_id,
+               ctx.router_id,
+               "usr_1",
+               "req_work_device",
+               %{text: "Open my report folder", work_device: device}
+             )
+
+    assert_received {:created_task, _group_id, _router_id, _worker_id, attrs}
+    # It still runs in Comma's cloud; the computer is where its Worker works.
+    refute Map.has_key?(attrs, "session_model")
+    assert attrs["runs_on"] in [nil, %{"kind" => "salix"}]
+    assert attrs["source_refs"]["work_device"] == device
+    assert attrs["source_refs"]["origin_agent_id"] == ctx.router_id
+  end
+
   test "start_from_window refuses unsupported model or offline station with human-readable refusal_message",
        ctx do
     assert {:error, {:runs_on, :device_offline, :requested} = offline_err} =

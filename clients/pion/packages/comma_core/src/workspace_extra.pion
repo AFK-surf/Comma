@@ -30,8 +30,11 @@ import "json"
 /// What Settings and People ask of the core.
 pub enum ExtraCmd {
   // An area shown (read again each time): privacy, profile, usage, models, labels, briefing, voice, archived, shared,
-  // people, general.
+  // people, general, router (the Router's name alone).
   Open(String)
+  // An area no longer shown: what it alone keeps and reads stops (briefing: the proactive switch's topic, its value
+  // let go and its reads in flight coming back to nothing).
+  Close(String)
   RevokeSession(String)
   RevokeOtherSessions
   RequestDeletionCode
@@ -85,11 +88,17 @@ pub enum ExtraCmd {
   // (`review_version`, else `updated_at`): the Task is done once the server took it, and the list is read again.
   // Its key `accept:<id>` is busy meanwhile and `failed` names it when refused.
   AcceptTask(String)
+  // Send the personal meeting bot to an upcoming meeting (`personalMeetings.join`: meet_url, title).
+  JoinPersonalMeeting(String, String)
+  // Ask the personal meeting bot to leave an active meeting (`personalMeetings.leave`: meeting_id).
+  LeavePersonalMeeting(String)
   MoreArchived
   StopSharing(String)
   MoreShared
   // A briefing setting: member, schedule, auto_sources, time (`HH:MM`), source:<connection> ("true" or "false").
   SetBriefing(String, String)
+  // The owner's automatic proactive messages turned on or off (recommendations.ts `proactive.set`).
+  SetProactive(Bool)
   RemoveVoiceNumber(String)
   VoiceVerifyStart(String, String)
   VoiceVerifyCheck(String, String, String)
@@ -145,6 +154,12 @@ pub enum ExtraCmd {
   EnterInvite(String)
   AcceptEntered
   ClearInvite
+  // An invite someone nearby sent this computer (NearbyInvites.tsx): read in a workspace (token, workspace: whose it
+  // is, the workspace accepting it gives them back), accepted into one (token, the preview's `back` workspace or ""),
+  // or put away. Apart from the pasted link's, so the connect card and Enter invite never share a read.
+  NearbyRead(String, String)
+  NearbyAccept(String, String)
+  NearbyForget
   Unlink(String)
   SetOwnAuto(Bool)
   UnlinkCft(String)
@@ -196,6 +211,9 @@ enum ExtraReq {
   StopSharing(String, String)
   Briefing(String)
   BriefingSave(String)
+  // (group, the scope it runs in): the owner's proactive messages read; (group) put
+  Proactive(String, String)
+  ProactiveSave(String)
   VoiceLine(String)
   VoiceKeys(String)
   VoiceChange(String, String)
@@ -236,6 +254,9 @@ enum ExtraReq {
   LinkPreview(String)
   InviteAccepted(String, String)
   LinkAccepted(String)
+  // (the nearby invite's token read; the workspace it was accepted in and its token)
+  NearbyPreview(String)
+  NearbyAccepted(String, String)
   ProviderLinks
   LinkRemoved(String)
   Own(String)
@@ -247,6 +268,21 @@ enum ExtraReq {
   Condensed(String)
   CondensedChange(String, String)
   EnrollDevice(String, Int)
+  EnablePersonalMeetingThenJoin(String, String, String, String, Bool)
+  RefreshPersonalMeetingThenJoin(String, String, String, String)
+  JoinPersonalMeeting(String, String, String)
+  LeavePersonalMeeting(String)
+}
+
+///|
+/// Active personal meeting bot session in the current workspace.
+#derive(Eq, Debug)
+pub struct PersonalMeetingSession {
+  pub meeting_id : String
+  pub status : String
+  pub meet_url : String
+  pub meet_code : String
+  pub conversation_id : String
 }
 
 ///|
@@ -263,6 +299,18 @@ pub struct ProfileResult {
 
 ///|
 /// Settings' areas and People as the core holds them.
+///|
+/// A nearby invite read and answered for the connect card: its token, whose it is once read (or that the read failed),
+/// and once accepted whether the inviter may send back (`reciprocal`), or that accepting failed.
+#derive(Eq, Debug)
+pub struct NearbyInvite {
+  pub token : String
+  pub preview : Option[comma_protocol::InvitePreview]
+  pub unreadable : Bool
+  pub accepted : Option[Bool]
+  pub accept_failed : Bool
+}
+
 pub struct ExtraView {
   pub workspace : String
   pub sessions : Option[Array[comma_protocol::AccountSession]]
@@ -329,6 +377,10 @@ pub struct ExtraView {
   pub shared_error : Option[String]
   pub briefing : Option[comma_protocol::BriefingSettings]
   pub briefing_error : Option[String]
+  // The owner's automatic proactive messages (None until read), and why they are not shown: `owner_only` (another
+  // person's workspace: the row is hidden), else the read's refusal.
+  pub proactive : Option[Bool]
+  pub proactive_error : Option[String]
   pub voice_line : Option[comma_protocol::VoiceLine]
   pub voice_keys : Option[Array[comma_protocol::VoiceKey]]
   pub voice_error : Bool
@@ -368,6 +420,8 @@ pub struct ExtraView {
   pub entered : Option[(String, String, Bool)]
   pub invite_preview : Option[comma_protocol::InvitePreview]
   pub link_preview : Option[(String, String)]
+  // A nearby invite as the connect card reads it (None: none asked).
+  pub nearby : Option[NearbyInvite]
   pub provider_links : Option[Array[comma_protocol::ProviderLink]]
   pub own_auto : Option[Bool]
   pub cft_links : Option[Array[comma_protocol::CftPersonalLink]]
@@ -384,6 +438,13 @@ pub struct ExtraView {
   pub page : Option[(Int, String)]
   // This device's preferences.
   pub prefs : Array[(String, String)]
+}
+
+// (recommendations.ts `ProactiveValue`: none yet is `loading`)
+enum ProactiveValue {
+  Ready(Bool)
+  OwnerOnly
+  Failed(String)
 }
 
 struct ExtraState {
@@ -436,6 +497,10 @@ struct ExtraState {
   mut shared_error : Option[String]
   mut briefing : Option[comma_protocol::BriefingSettings]
   mut briefing_error : Option[String]
+  // (recommendations.ts `#proactive` and `#proactiveLive`, by the workspace's group: what each shows, and the reads
+  // each started runs (a scope its stop closes: a read of a scope gone comes back to nothing))
+  proactive : Map[String, ProactiveValue]
+  proactive_live : Map[String, String]
   mut voice_line : Option[comma_protocol::VoiceLine]
   mut voice_keys : Option[Array[comma_protocol::VoiceKey]]
   mut voice_error : Bool
@@ -468,6 +533,7 @@ struct ExtraState {
   mut entered : Option[(String, String, Bool)]
   mut invite_preview : Option[comma_protocol::InvitePreview]
   mut link_preview : Option[(String, String)]
+  mut nearby : Option[NearbyInvite]
   mut provider_links : Option[Array[comma_protocol::ProviderLink]]
   mut own_auto : Option[Bool]
   mut cft_links : Option[Array[comma_protocol::CftPersonalLink]]
@@ -482,6 +548,15 @@ struct ExtraState {
   mut pages : Int
   mut page : Option[(Int, String)]
   prefs : Map[String, String]
+  mut personal_meeting_group : String
+  mut personal_meeting_loaded : Bool
+  mut personal_meeting_enabled : Bool
+  mut personal_meeting_revision : Int
+  mut personal_meeting_sessions : Array[PersonalMeetingSession]
+  mut personal_meeting_leaving_ids : Array[String]
+  mut personal_meeting_bot_name : String
+  mut personal_meeting_joined : Option[(Int, String, String, String, String, String)]
+  mut personal_meeting_joined_seq : Int
   mut ver : Int
 }
 
@@ -535,6 +610,8 @@ fn new_extra_state() -> ExtraState {
     shared_error: None,
     briefing: None,
     briefing_error: None,
+    proactive: Map::new(),
+    proactive_live: Map::new(),
     voice_line: None,
     voice_keys: None,
     voice_error: false,
@@ -565,6 +642,7 @@ fn new_extra_state() -> ExtraState {
     entered: None,
     invite_preview: None,
     link_preview: None,
+    nearby: None,
     provider_links: None,
     own_auto: None,
     cft_links: None,
@@ -577,6 +655,15 @@ fn new_extra_state() -> ExtraState {
     pages: 0,
     page: None,
     prefs: Map::new(),
+    personal_meeting_group: "",
+    personal_meeting_loaded: false,
+    personal_meeting_enabled: false,
+    personal_meeting_revision: 0,
+    personal_meeting_sessions: [],
+    personal_meeting_leaving_ids: [],
+    personal_meeting_bot_name: "",
+    personal_meeting_joined: None,
+    personal_meeting_joined_seq: 0,
     ver: 0,
   }
 }
@@ -713,6 +800,8 @@ pub fn Core::extra(self : Core) -> ExtraView {
     shared_error: x.shared_error,
     briefing: x.briefing,
     briefing_error: x.briefing_error,
+    proactive: match x.proactive.get(x.group) { Some(ProactiveValue::Ready(on)) => Some(on); _ => None },
+    proactive_error: match x.proactive.get(x.group) { Some(ProactiveValue::OwnerOnly) => Some("owner_only"); Some(ProactiveValue::Failed(e)) => Some(e); _ => None },
     voice_line: x.voice_line,
     voice_keys: x.voice_keys,
     voice_error: x.voice_error,
@@ -723,8 +812,8 @@ pub fn Core::extra(self : Core) -> ExtraView {
       (None, None) => None
       // (the grants not read: People says so and offers it again, never a list of the targets alone,
       // PeopleRoute.tsx:230)
-      (None, _) => if x.people_error is Some(_) { None } else { Some(comma_protocol::contacts_of([], x.targets.unwrap_or([]), x.blocked)) }
-      (g, t) => Some(comma_protocol::contacts_of(g.unwrap_or([]), t.unwrap_or([]), x.blocked))
+      (None, _) => if x.people_error is Some(_) { None } else { Some(comma_protocol::contacts_of(x.workspace, [], x.targets.unwrap_or([]), x.blocked)) }
+      (g, t) => Some(comma_protocol::contacts_of(x.workspace, g.unwrap_or([]), t.unwrap_or([]), x.blocked))
     },
     people_error: x.people_error,
     targets: x.targets.unwrap_or([]),
@@ -778,6 +867,7 @@ pub fn Core::extra(self : Core) -> ExtraView {
     entered: x.entered,
     invite_preview: x.invite_preview,
     link_preview: x.link_preview,
+    nearby: x.nearby,
     provider_links: x.provider_links,
     own_auto: x.own_auto,
     cft_links: x.cft_links,
@@ -989,8 +1079,24 @@ fn Core::extra_ws(self : Core) -> Option[(String, String)] {
         // the dismissals, which are per billing account, stay; the poll moves to this one)
         let watchers = self.extra.credit_watchers
         let dismissed = self.extra.credit_dismissed
+        let pm_group = self.extra.personal_meeting_group
+        let pm_loaded = self.extra.personal_meeting_loaded
+        let pm_enabled = self.extra.personal_meeting_enabled
+        let pm_rev = self.extra.personal_meeting_revision
+        let pm_sessions = self.extra.personal_meeting_sessions
+        let pm_leaving = self.extra.personal_meeting_leaving_ids
+        let pm_joined_seq = self.extra.personal_meeting_joined_seq
         match self.extra.credit_poll_timer { Some(id) => self.cancel_timer(id); None => () }
         self.extra = new_extra_state()
+        self.extra.personal_meeting_joined_seq = pm_joined_seq
+        if pm_group != "" && pm_group == ws.group_id {
+          self.extra.personal_meeting_group = pm_group
+          self.extra.personal_meeting_loaded = pm_loaded
+          self.extra.personal_meeting_enabled = pm_enabled
+          self.extra.personal_meeting_revision = pm_rev
+          self.extra.personal_meeting_sessions = pm_sessions
+          self.extra.personal_meeting_leaving_ids = pm_leaving
+        }
         for k in dismissed.keys() { match dismissed.get(k) { Some(v) => self.extra.credit_dismissed.set(k, v); None => () } }
         self.extra.credit_watchers = watchers
         for k in prefs.keys() {
@@ -1042,6 +1148,14 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
   }
   match cmd {
     ExtraCmd::Open(area) => self.open_extra(area)
+    ExtraCmd::Close(area) =>
+      // (recommendations.ts `proactive` stop: `#proactiveLive.stop`, `#proactive.delete`)
+      if area == "briefing" {
+        let g = self.extra.group
+        self.extra.proactive_live.remove(g)
+        self.extra.proactive.remove(g)
+        self.bump_extra()
+      }
     ExtraCmd::RevokeSession(id) => {
       // (gone from the list at once; the list is read again either way)
       match self.extra.sessions {
@@ -1289,23 +1403,77 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       }
     ExtraCmd::Archive(id) => {
       let mut asked = false
-      for t in self.tasks.items {
-        if t.id == id {
-          match t.updated_at {
-            Some(v) => {
-              self.extra_change("archive:" + id, "POST", comma_protocol::archive_path(group, id), Some(comma_protocol::unarchive_body(v)), ExtraReq::Archive(group, id))
-              asked = true
+      let mut refused_reason = ""
+      if comma_protocol::is_station_hosted_task_id(id) {
+        // Station-hosted tasks are archived over the P2P station connection (`POST /threads/:id/archive`),
+        // not Salix. Until device mesh (`comma/mesh/1`) lands, enforce status gating locally and refuse honestly
+        // without issuing a bogus Salix request.
+        for t in self.tasks.station_items {
+          if t.id == id {
+            let (allowed, reason) = comma_protocol::station_task_archive_availability(t.status)
+            if !allowed {
+              refused_reason = reason
             }
-            None => ()
+            break
           }
-          break
+        }
+      } else {
+        for t in self.tasks.items {
+          if t.id == id {
+            match t.updated_at {
+              Some(v) => {
+                self.extra_change("archive:" + id, "POST", comma_protocol::archive_path(group, id), Some(comma_protocol::unarchive_body(v)), ExtraReq::Archive(group, id))
+                asked = true
+              }
+              None => ()
+            }
+            break
+          }
         }
       }
       // (a Task not in the list, or without the version the server checks, cannot be archived: said as a failed change,
       // never dropped (useTaskArchive.ts `tasks_archive_unavailable`))
       if !asked {
-        self.extra.failed = Some(("archive:" + id, "unavailable"))
+        self.extra.failed = Some(("archive:" + id, if refused_reason != "" { refused_reason } else { "unavailable" }))
         self.bump_extra()
+      }
+    }
+    ExtraCmd::JoinPersonalMeeting(meet_url, title) => {
+      // Personal meeting bot is only supported on personal (non-team) workspaces (`usePersonalMeetings.ts:45`, `personal_meetings.ex:262`).
+      let is_team = match self.current_ws() { Some(w) => self.workspace_kind(w.id) == "team"; None => false }
+      let clean_url = meet_url.trim(" ").to_string()
+      if !is_team && clean_url != "" {
+        if self.extra.personal_meeting_enabled {
+          self.extra_change(
+            "meeting_bot:" + clean_url,
+            "POST",
+            comma_protocol::personal_meetings_join_path(group),
+            Some(comma_protocol::personal_meetings_join_body(clean_url, title)),
+            ExtraReq::JoinPersonalMeeting(ws, group, clean_url),
+          )
+        } else {
+          self.extra_change(
+            "meeting_bot_enable:" + clean_url,
+            "PUT",
+            comma_protocol::personal_meetings_settings_path(group),
+            Some(comma_protocol::personal_meetings_enable_body(self.extra.personal_meeting_revision)),
+            ExtraReq::EnablePersonalMeetingThenJoin(ws, group, clean_url, title, false),
+          )
+        }
+      }
+    }
+    ExtraCmd::LeavePersonalMeeting(meeting_id) => {
+      let clean_id = meeting_id.trim(" ").to_string()
+      if clean_id != "" && !self.extra.personal_meeting_leaving_ids.contains(clean_id) {
+        self.extra.personal_meeting_leaving_ids.push(clean_id)
+        self.bump_extra()
+        self.extra_change(
+          "meeting_bot_leave:" + clean_id,
+          "POST",
+          comma_protocol::personal_meetings_leave_path(group, clean_id),
+          None,
+          ExtraReq::LeavePersonalMeeting(clean_id),
+        )
       }
     }
     ExtraCmd::AcceptTask(id) => {
@@ -1359,6 +1527,14 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       let patch = briefing_patch(after, what, value == "true", self.info.timezone.unwrap_or(""))
       self.extra_change("briefing:" + what, "PATCH", comma_protocol::recommendation_settings_path(ws), Some(patch), ExtraReq::BriefingSave(ws))
     }
+    ExtraCmd::SetProactive(on) =>
+      // (recommendations.ts `proactive.set`: only while it shows `ready`; the shown value stays until the server
+      // answers)
+      match self.extra.proactive.get(group) {
+        Some(ProactiveValue::Ready(_)) =>
+          self.extra_change("proactive", "PUT", comma_protocol::proactive_path(group), Some(comma_protocol::proactive_body(on, self.uuid_v4())), ExtraReq::ProactiveSave(group))
+        _ => ()
+      }
     ExtraCmd::RemoveVoiceNumber(e164) =>
       self.extra_change("voice:" + e164, "DELETE", comma_protocol::voice_number_path(ws, e164), None, ExtraReq::VoiceChange(ws, "voice:" + e164))
     ExtraCmd::VoiceVerifyStart(e164, line) => {
@@ -1670,6 +1846,26 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
           self.extra_change("invite:accept", "POST", comma_protocol::provider_link_accept_path(t), Some(comma_protocol::jobj([])), ExtraReq::LinkAccepted(t))
         _ => ()
       }
+    ExtraCmd::NearbyRead(token, in_ws) =>
+      if token != "" {
+        self.nearby_set(Some(NearbyInvite::{ token, preview: None, unreadable: false, accepted: None, accept_failed: false }))
+        if !self.extra_request("GET", comma_protocol::task_request_invite_path(token, in_ws), None, ExtraReq::NearbyPreview(token)) {
+          self.nearby_set(Some(NearbyInvite::{ token, preview: None, unreadable: true, accepted: None, accept_failed: false }))
+        }
+      }
+    ExtraCmd::NearbyAccept(token, back) =>
+      match self.extra.nearby {
+        Some(n) if n.token == token && n.accepted is None => {
+          self.extra.nearby = Some(NearbyInvite::{ ..n, accept_failed: false })
+          self.extra_change("invite:nearby", "POST", comma_protocol::task_request_invite_accept_path(token), Some(comma_protocol::invite_accept_body(back)), ExtraReq::NearbyAccepted(back, token))
+          // (not sent, or one already under way: the card hears it failed rather than wait)
+          if !self.extra.busy.contains("invite:nearby") {
+            self.nearby_set(Some(NearbyInvite::{ ..n, accept_failed: true }))
+          }
+        }
+        _ => ()
+      }
+    ExtraCmd::NearbyForget => self.nearby_set(None)
     ExtraCmd::ClearInvite => {
       self.extra.invite = None
       self.extra.entered = None
@@ -1781,6 +1977,10 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
     self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
     self.extra_read("catalog", comma_protocol::MODEL_CATALOG_PATH, ExtraReq::Catalog(ws))
+  } else if area == "router" {
+    // (the Router's name, read once per workspace the window shows (RouterIdentityProvider.tsx `topic: "router"`):
+    // only the agent models, which name it)
+    self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
   } else if area == "profiles" {
     // Tray open refresh (`status-tray-usage.ts` `models.refresh({ only: "profiles" })`): read profiles only, never POST /quota.
     self.extra.models_error = None
@@ -1794,6 +1994,21 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("labels", comma_protocol::labels_path(group), ExtraReq::Labels(group))
   } else if area == "briefing" {
     self.extra_read("briefing", comma_protocol::recommendations_path(ws), ExtraReq::Briefing(ws))
+    // (recommendations.ts `proactive` start: the value kept for this workspace shown `ready` at once, then read in
+    // the topic's scope)
+    match self.kept_json("proactive:" + group) {
+      Some(json::Json::Bool(on)) => self.extra.proactive.set(group, ProactiveValue::Ready(on))
+      _ => ()
+    }
+    let live = match self.extra.proactive_live.get(group) {
+      Some(sc) => sc
+      None => {
+        let sc = self.uuid_v4()
+        self.extra.proactive_live.set(group, sc)
+        sc
+      }
+    }
+    self.extra_read("proactive:" + live, comma_protocol::proactive_path(group), ExtraReq::Proactive(group, live))
   } else if area == "voice" {
     self.extra.voice_error = false
     self.extra_read("voice_line", comma_protocol::voice_line_path(ws), ExtraReq::VoiceLine(ws))
@@ -1921,11 +2136,16 @@ fn Core::on_extra_http(self : Core, gen : Int, req : ExtraReq, r : HttpResult, t
         self.extra.email_pending_at = match body { Some(b) => b.get_str("deletion_scheduled_at").unwrap_or(""); None => "" }
       _ => ()
     }
-    // (a 404 of a share or a session already gone is what was asked; 422 on profile key writes reports key_rejected)
+    // (a 404 of a share or a session already gone is what was asked; 422 on profile key writes reports key_rejected;
+    // 429 on personal meeting join reports personal_meeting_concurrency_limit)
     match (req, e.status) {
       (ExtraReq::RevokeSession(_), Some(404)) => done(Ok(json::Json::Null))
       (ExtraReq::ModelChange(_, "model:profile"), Some(422)) | (ExtraReq::ProfileSaved(_, _), Some(422)) =>
         done(Err(if e.code == "" || e.code == "http_422" || e.code == "unprocessable_entity" { if e.message != "" { e.message } else { "key_rejected" } } else { e.code }))
+      // (recommendations.ts `#readProactive`: a 403 is another person's workspace, the owner's alone)
+      (ExtraReq::Proactive(_, _), Some(403)) => done(Err("owner_only"))
+      (ExtraReq::JoinPersonalMeeting(_, _, _), Some(429)) =>
+        done(Err(if e.code == "" || e.code == "http_429" || e.code == "too_many_requests" { "personal_meeting_concurrency_limit" } else { e.code }))
       _ => done(Err(e.code))
     }
   })
@@ -2227,6 +2447,127 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
         Err(e) => self.extra_settled("archive:" + id, Some(e))
       }
+    ExtraReq::EnablePersonalMeetingThenJoin(ws_id, group, meet_url, title, retried) =>
+      match r {
+        Ok(j) => {
+          let _ = self.accept_cloud_bot_settings(group, j, bump_gen=true, default_enabled=true)
+          self.ensure_cloud_bot_poll_timer()
+          self.extra_settled("meeting_bot_enable:" + meet_url, None)
+          self.extra_change(
+            "meeting_bot:" + meet_url,
+            "POST",
+            comma_protocol::personal_meetings_join_path(group),
+            Some(comma_protocol::personal_meetings_join_body(meet_url, title)),
+            ExtraReq::JoinPersonalMeeting(ws_id, group, meet_url),
+          )
+        }
+        Err(e) => {
+          self.extra_settled("meeting_bot_enable:" + meet_url, if !retried && e == "conflict" { None } else { Some(e) })
+          if !retried && e == "conflict" {
+            self.extra_read(
+              "meeting_bot_refresh:" + meet_url,
+              comma_protocol::personal_meetings_settings_path(group),
+              ExtraReq::RefreshPersonalMeetingThenJoin(ws_id, group, meet_url, title),
+            )
+          }
+        }
+      }
+    ExtraReq::RefreshPersonalMeetingThenJoin(ws_id, group, meet_url, title) => {
+      self.extra_done("meeting_bot_refresh:" + meet_url)
+      match r {
+        Ok(j) => {
+          let _ = self.accept_cloud_bot_settings(group, j, bump_gen=true)
+          self.ensure_cloud_bot_poll_timer()
+          if self.extra.personal_meeting_enabled {
+            self.extra_change(
+              "meeting_bot:" + meet_url,
+              "POST",
+              comma_protocol::personal_meetings_join_path(group),
+              Some(comma_protocol::personal_meetings_join_body(meet_url, title)),
+              ExtraReq::JoinPersonalMeeting(ws_id, group, meet_url),
+            )
+          } else {
+            self.extra_change(
+              "meeting_bot_enable:" + meet_url,
+              "PUT",
+              comma_protocol::personal_meetings_settings_path(group),
+              Some(comma_protocol::personal_meetings_enable_body(self.extra.personal_meeting_revision)),
+              ExtraReq::EnablePersonalMeetingThenJoin(ws_id, group, meet_url, title, true),
+            )
+          }
+        }
+        Err(e) => self.extra_settled("meeting_bot_enable:" + meet_url, Some(e))
+      }
+    }
+    ExtraReq::JoinPersonalMeeting(ws_id, group, meet_url) =>
+      match r {
+        Ok(j) => {
+          let mid = j.get_str("meeting_id").unwrap_or("")
+          let raw_status = j.get_str("status").unwrap_or("joining")
+          let already = raw_status == "already_in_meeting" || raw_status == "already_active"
+          let status = normalize_cloud_bot_status(raw_status)
+          let url = j.get_str("meet_url").unwrap_or(meet_url)
+          let code = j.get_str("meet_code").unwrap_or("")
+          let conv = session_conversation_id(j)
+          let raw_bot_name = j.get_str("bot_name").unwrap_or(self.extra.personal_meeting_bot_name)
+          let bot_name = if raw_bot_name != "" { raw_bot_name } else { "Comma" }
+          if mid != "" {
+            self.upsert_personal_meeting_session(PersonalMeetingSession::{
+              meeting_id: mid,
+              status,
+              meet_url: url,
+              meet_code: code,
+              conversation_id: conv,
+            })
+            self.extra.personal_meeting_joined_seq = self.extra.personal_meeting_joined_seq + 1
+            self.extra.personal_meeting_joined = Some((self.extra.personal_meeting_joined_seq, mid, bot_name, ws_id, group, conv))
+            self.sync_cloud_bot_suppression_from_sessions()
+            // Invalidate any earlier in-flight list GET so an older empty list cannot overwrite this confirmed join.
+            self.meeting.cloud_bot_list_gen = self.meeting.cloud_bot_list_gen + 1
+          }
+          if already && self.meeting_cloud_bot_has_subscribers() {
+            // Match `personal-meetings.ts:329`: unconditionally issue a fresh-generation list GET only while subscribers remain active.
+            self.meeting_sync_cloud_bot(false, force_list=true)
+          } else {
+            self.ensure_cloud_bot_poll_timer()
+          }
+          self.extra_settled("meeting_bot:" + meet_url, None)
+        }
+        Err(e) => {
+          if e == "personal_meeting_bot_disabled" {
+            self.extra.personal_meeting_enabled = false
+          }
+          self.extra_settled("meeting_bot:" + meet_url, Some(e))
+        }
+      }
+    ExtraReq::LeavePersonalMeeting(meeting_id) => {
+      self.extra.personal_meeting_leaving_ids = keep(self.extra.personal_meeting_leaving_ids, fn(id : String) { id != meeting_id })
+      match r {
+        Ok(j) => {
+          let status = normalize_cloud_bot_status(j.get_str("status").unwrap_or("leaving"))
+          if status == "ended" || status == "left" || status == "failed" {
+            self.extra.personal_meeting_sessions = keep(self.extra.personal_meeting_sessions, fn(s : PersonalMeetingSession) { s.meeting_id != meeting_id })
+          } else {
+            // Keep active session in `leaving` state (matches `personal-meetings.ts:350`) until server reports terminal state or list drops it.
+            let next : Array[PersonalMeetingSession] = []
+            for s in self.extra.personal_meeting_sessions {
+              if s.meeting_id == meeting_id {
+                next.push(PersonalMeetingSession::{ ..s, status })
+              } else {
+                next.push(s)
+              }
+            }
+            self.extra.personal_meeting_sessions = next
+          }
+          // Invalidate any earlier in-flight list GET so an older `in_meeting` snapshot cannot overwrite `leaving`.
+          self.sync_cloud_bot_suppression_from_sessions()
+          self.meeting.cloud_bot_list_gen = self.meeting.cloud_bot_list_gen + 1
+          self.ensure_cloud_bot_poll_timer()
+          self.extra_settled("meeting_bot_leave:" + meeting_id, None)
+        }
+        Err(e) => self.extra_settled("meeting_bot_leave:" + meeting_id, Some(e))
+      }
+    }
     ExtraReq::Accept(_group, id) =>
       match r {
         Ok(_) => {
@@ -2315,6 +2656,32 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
       }
     }
+    ExtraReq::Proactive(group, live) => {
+      self.extra_done("proactive:" + live)
+      // (`#readProactive`, in its topic's scope: one its stop closed comes back to nothing; else what it read is shown,
+      // `ready` kept for the workspace, 403 the owner's alone, anything else failed)
+      if x.proactive_live.get(group) != Some(live) {
+        return
+      }
+      match then(r, comma_protocol::decode_proactive) {
+        Ok(on) => {
+          x.proactive.set(group, ProactiveValue::Ready(on))
+          self.put_kept("proactive:" + group, json::Json::Bool(on))
+        }
+        Err("owner_only") => x.proactive.set(group, ProactiveValue::OwnerOnly)
+        Err(e) => x.proactive.set(group, ProactiveValue::Failed(e))
+      }
+    }
+    ExtraReq::ProactiveSave(group) =>
+      // (`proactive.set`'s answer: kept for the workspace and shown `ready`)
+      match then(r, comma_protocol::decode_proactive) {
+        Ok(on) => {
+          self.put_kept("proactive:" + group, json::Json::Bool(on))
+          x.proactive.set(group, ProactiveValue::Ready(on))
+          self.extra_settled("proactive", None)
+        }
+        Err(e) => self.extra_settled("proactive", Some(e))
+      }
     ExtraReq::VoiceLine(ws) => {
       self.extra_done("voice_line")
       if ws != x.workspace {
@@ -2889,6 +3256,31 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         self.extra_read("grants", comma_protocol::task_request_grants_path(ws), ExtraReq::Grants(ws))
       }
     }
+    ExtraReq::NearbyPreview(t) =>
+      match x.nearby {
+        Some(n) if n.token == t =>
+          x.nearby = Some(match then(r, comma_protocol::decode_invite_preview) {
+            Ok(p) => NearbyInvite::{ ..n, preview: Some(p) }
+            Err(_) => NearbyInvite::{ ..n, unreadable: true }
+          })
+        _ => ()
+      }
+    ExtraReq::NearbyAccepted(ws, t) => {
+      let failed = err_of(r)
+      match x.nearby {
+        Some(n) if n.token == t =>
+          x.nearby = Some(match then(r, comma_protocol::decode_invite_accepted) {
+            Ok(back) if failed is None => NearbyInvite::{ ..n, accepted: Some(back) }
+            _ => NearbyInvite::{ ..n, accept_failed: true }
+          })
+        _ => ()
+      }
+      self.extra_settled("invite:nearby", failed)
+      if ws == x.workspace {
+        self.extra_read("targets", comma_protocol::task_request_targets_path(ws), ExtraReq::Targets(ws))
+        self.extra_read("grants", comma_protocol::task_request_grants_path(ws), ExtraReq::Grants(ws))
+      }
+    }
     ExtraReq::LinkAccepted(t) => {
       let failed = err_of(r)
       match (failed, x.entered) {
@@ -3115,6 +3507,96 @@ fn Core::stop_sign_in_poll(self : Core) -> Unit {
   }
 }
 
+fn session_conversation_id(j : json::Json) -> String {
+  let cid = j.get_str("conversation_id").unwrap_or("")
+  if cid != "" { cid } else { j.get_str("task_id").unwrap_or("") }
+}
+
+pub fn Core::personal_meeting_sessions(self : Core) -> Array[PersonalMeetingSession] {
+  if self.extra.personal_meeting_leaving_ids.length() == 0 {
+    return self.extra.personal_meeting_sessions
+  }
+  let out : Array[PersonalMeetingSession] = []
+  for s in self.extra.personal_meeting_sessions {
+    if self.extra.personal_meeting_leaving_ids.contains(s.meeting_id) {
+      out.push(PersonalMeetingSession::{ ..s, status: "leaving" })
+    } else {
+      out.push(s)
+    }
+  }
+  out
+}
+
+pub fn Core::personal_meeting_joined(self : Core) -> Option[(Int, String, String, String, String, String)] {
+  self.extra.personal_meeting_joined
+}
+
+pub fn Core::personal_meeting_joining_urls(self : Core) -> Array[String] {
+  let out : Array[String] = []
+  let add = fn(k : String) {
+    let url = if k.starts_with("meeting_bot:") {
+      k.slice(12, k.length())
+    } else if k.starts_with("meeting_bot_enable:") {
+      k.slice(19, k.length())
+    } else if k.starts_with("meeting_bot_refresh:") {
+      k.slice(20, k.length())
+    } else {
+      ""
+    }
+    if url != "" && !out.contains(url) {
+      out.push(url)
+    }
+  }
+  for k in self.extra.busy {
+    add(k)
+  }
+  for k in self.extra.reading.keys() {
+    add(k)
+  }
+  out
+}
+
+fn Core::sync_cloud_bot_suppression_from_sessions(self : Core) -> Unit {
+  let mut sup = false
+  let mut any = false
+  for s in self.extra.personal_meeting_sessions {
+    if cloud_bot_suppressing_status(s.status) {
+      sup = true
+    }
+    if cloud_bot_active_status(s.status) {
+      any = true
+    }
+  }
+  let changed = sup != self.meeting.cloud_bot_suppressing || any != self.meeting.cloud_bot_any_active
+  self.meeting.cloud_bot_suppressing = sup
+  self.meeting.cloud_bot_any_active = any
+  if sup {
+    self.meeting.cloud_bot_list_loaded = true
+    self.meeting.cloud_bot_list_ok = true
+    self.meeting.cloud_bot_list_at = self.now
+  }
+  if changed {
+    self.meeting_bump()
+  }
+}
+
+fn Core::upsert_personal_meeting_session(self : Core, s : PersonalMeetingSession) -> Unit {
+  let next : Array[PersonalMeetingSession] = []
+  let mut replaced = false
+  for cur in self.extra.personal_meeting_sessions {
+    if cur.meeting_id == s.meeting_id {
+      next.push(s)
+      replaced = true
+    } else {
+      next.push(cur)
+    }
+  }
+  if !replaced {
+    next.push(s)
+  }
+  self.extra.personal_meeting_sessions = next
+}
+
 fn Core::schedule_sign_in_poll(self : Core, attempt_id : String, interval_sec : Int) -> Unit {
   self.stop_sign_in_poll()
   let sec = if interval_sec > 0 { interval_sec } else { 5 }
@@ -3142,4 +3624,10 @@ fn Core::on_sign_in_poll(self : Core, epoch : Int, gen : Int, attempt_id : Strin
     x.sign_in_error = "offline"
     self.bump_extra()
   }
+}
+
+// (the nearby invite set, told)
+fn Core::nearby_set(self : Core, n : Option[NearbyInvite]) -> Unit {
+  self.extra.nearby = n
+  self.bump_extra()
 }

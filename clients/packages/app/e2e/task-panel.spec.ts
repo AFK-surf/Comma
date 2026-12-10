@@ -222,10 +222,16 @@ test("Telegram Mini App reopens after its short session expires", async ({ page 
         json: matches ? projection() : { error: "session_changed" },
       });
     });
+    const telegramAuth = page.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" &&
+        new URL(res.url()).pathname === "/v1/comma/auth/telegram-miniapp"
+    );
     await page.goto(`/task-panel.html?${target}&source=telegram`, {
       waitUntil: "commit",
     });
-    await expect.poll(() => requests).toContain("POST /v1/comma/auth/telegram-miniapp");
+    await telegramAuth;
+    expect(requests).toContain("POST /v1/comma/auth/telegram-miniapp");
     expect(requests).not.toContain(`GET ${previewPath}`);
     releaseStyles();
     await expect(
@@ -311,6 +317,24 @@ test("an ended Telegram panel session asks to reopen before offering Comma sign-
         },
       });
     }, stub.baseUrl);
+    const initialReads = Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === "GET" &&
+          new URL(res.url()).pathname === previewPath
+      ),
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === "GET" &&
+          new URL(res.url()).pathname === "/v1/comma/groups/grp_panel/task-labels"
+      ),
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === "GET" &&
+          new URL(res.url()).pathname ===
+            "/v1/comma/groups/grp_panel/conversations/cnv_panel"
+      ),
+    ]);
     await page.goto(
       `/task-panel.html?${target}&workspace_id=wsp_panel&source=telegram`
     );
@@ -323,15 +347,14 @@ test("an ended Telegram panel session asks to reopen before offering Comma sign-
     await expect(
       page.getByRole("complementary", { name: "Task details" }).getByText("No label")
     ).toBeVisible();
-    await expect
-      .poll(() => reads)
-      .toEqual(
-        expect.arrayContaining([
-          `GET ${previewPath}`,
-          "GET /v1/comma/groups/grp_panel/task-labels",
-          "GET /v1/comma/groups/grp_panel/conversations/cnv_panel",
-        ])
-      );
+    await initialReads;
+    expect(reads).toEqual(
+      expect.arrayContaining([
+        `GET ${previewPath}`,
+        "GET /v1/comma/groups/grp_panel/task-labels",
+        "GET /v1/comma/groups/grp_panel/conversations/cnv_panel",
+      ])
+    );
 
     // The session ends while the panel stays open; the next read finds it gone.
     ended = true;
@@ -805,11 +828,25 @@ test("Task startup paints before the full stylesheet arrives", async ({ page }) 
   await page.goto(`/task-panel.html?${target}&source=telegram`, {
     waitUntil: "commit",
   });
-  await expect
-    .poll(() =>
-      page.evaluate(() => performance.getEntriesByName("first-contentful-paint").length)
-    )
-    .toBeGreaterThan(0);
+  const fcpCount = await page.evaluate(
+    () =>
+      new Promise<number>((resolve) => {
+        const existing = performance.getEntriesByName("first-contentful-paint");
+        if (existing.length > 0) {
+          resolve(existing.length);
+          return;
+        }
+        const observer = new PerformanceObserver((list) => {
+          const entries = list.getEntriesByName("first-contentful-paint");
+          if (entries.length > 0) {
+            observer.disconnect();
+            resolve(entries.length);
+          }
+        });
+        observer.observe({ type: "paint", buffered: true });
+      })
+  );
+  expect(fcpCount).toBeGreaterThan(0);
   await expect(page.getByRole("status")).toContainText("Opening Task panel");
 });
 
@@ -935,7 +972,17 @@ test("Telegram's dark scheme and back button drive the Task panel chrome", async
             isVersionAtLeast: () => true,
             onEvent: () => {},
             setBackgroundColor: (color: string) => calls.push(`background ${color}`),
-            setHeaderColor: (color: string) => calls.push(`header ${color}`),
+            setHeaderColor: (color: string) => {
+              calls.push(`header ${color}`);
+              if (color.startsWith("#") && color.length >= 7) {
+                const maxChannel = Math.max(
+                  ...[1, 3, 5].map((at) => parseInt(color.slice(at, at + 2), 16))
+                );
+                document.documentElement.dataset.telegramHeaderDark = String(
+                  maxChannel < 64
+                );
+              }
+            },
             HapticFeedback: { selectionChanged: () => calls.push("haptic selection") },
             close: () => calls.push("close"),
             BackButton: {
@@ -961,14 +1008,16 @@ test("Telegram's dark scheme and back button drive the Task panel chrome", async
     );
     await expect(page.locator("html")).toHaveAttribute("data-theme", "Dark mode");
     // Telegram's header takes the panel's dark background, not a light default.
-    await expect
-      .poll(async () => {
-        const header = (await calls()).findLast((call) => call.startsWith("header "));
-        if (!header) return 255;
-        const hex = header.slice("header #".length);
-        return Math.max(...[0, 2, 4].map((at) => parseInt(hex.slice(at, at + 2), 16)));
-      })
-      .toBeLessThan(64);
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-telegram-header-dark",
+      "true"
+    );
+    const header = (await calls()).findLast((call) => call.startsWith("header "));
+    expect(header).toBeDefined();
+    const hex = header!.slice("header #".length);
+    expect(
+      Math.max(...[0, 2, 4].map((at) => parseInt(hex.slice(at, at + 2), 16)))
+    ).toBeLessThan(64);
 
     // Changing the status filter gives the device's selection tick.
     await page.getByRole("button", { name: "Needs Review" }).click();

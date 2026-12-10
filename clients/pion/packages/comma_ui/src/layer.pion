@@ -13,12 +13,14 @@ import "view"
 /// The layer floating parts are drawn in.
 pub struct Layer {
   at : signals::Ref[Option[view::View]]
+  // (its first part, under every other: what floats low (`Layer::low_holder`))
+  low : signals::Ref[Option[view::View]]
 }
 
 ///|
 /// A layer not made yet (`layer_node` makes it).
 pub fn Layer::new() -> Layer {
-  Layer::{ at: signals::ref_new(None) }
+  Layer::{ at: signals::ref_new(None), low: signals::ref_new(None) }
 }
 
 // (where the layer is among what the window's root holds: over all of it but the toasts, which are over all else
@@ -31,6 +33,7 @@ pub fn layer_node(parent : view::View, layer : Layer) -> Unit {
   let _ = parent.box(fn(l : view::View) -> Unit {
     let _ = l.over(view::Live::Is(true)).stacked(view::Live::Is(layer_stack))
     layer.at.v = Some(l)
+    layer.low.v = Some(l.box(fn(b : view::View) -> Unit { let _ = b.over(view::Live::Is(true)).points(view::Live::Is(false)) }))
   })
 }
 
@@ -71,6 +74,22 @@ pub fn Layer::holder(self : Layer, owner : view::View) -> view::View {
         _ => l
       }
       host.box(fn(h : view::View) -> Unit { let _ = h.over(view::Live::Is(true)) }).lives_with(owner)
+    }
+    None => halt::saying("comma_ui: a floating part made before its layer (layer_node)")
+  }
+}
+
+///|
+/// A holder for one floating part of `owner` under every other part of the layer, whenever it is made (a page's panel
+/// at a low `z-index`, as DriveTransferPanel's `z-[9]` under the floating Router's `30` and every popover): over all of
+/// the layer's room, living with `owner`, shown while `here` holds (the page's own surface scope does not reach it).
+pub fn Layer::low_holder(self : Layer, owner : view::View, here : () -> Bool) -> view::View {
+  match self.low.v {
+    // (`lives_with` binds where the outer box is laid itself (as `scope_surface`'s): `here` the inner one's, so
+    // neither undoes the other)
+    Some(l) => {
+      let outer = l.box(fn(o : view::View) -> Unit { let _ = o.over(view::Live::Is(true)) }).lives_with(owner)
+      outer.box(fn(h : view::View) -> Unit { let _ = h.over(view::Live::Is(true)).laid_nowhere(view::Live::By(fn() { !here() })).quiet_cycles(view::Live::By(fn() { !here() })) })
     }
     None => halt::saying("comma_ui: a floating part made before its layer (layer_node)")
   }
@@ -134,6 +153,42 @@ pub fn closes_outside(h : view::View, close : () -> Unit, label : String) -> Uni
   let _ = headless::button(h, fn() { label }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
     let _ = c.over(view::Live::Is(true))
   })
+}
+
+///|
+/// A press going down anywhere in the window outside `keeps` (its trigger, its panel and the panels it opened) closes
+/// what floats, while `h` lives; the press goes on to what it went down on, so one click on a neighbouring trigger
+/// closes this and opens that (React Aria's non-modal popover dismissed by `useInteractOutside`:
+/// TaskWorkspaceToolbarActions.tsx `useDismissableNonModalPopover`). A press already down as it opened is none of these.
+pub fn closes_outside_through(h : view::View, close : () -> Unit, keeps : () -> Array[view::View]) -> Unit {
+  let was : signals::Ref[Option[Int]] = signals::ref_new(None)
+  h.reacts(fn() { h.window_downs() }, fn(now : Int) {
+    let before = was.v
+    was.v = Some(now)
+    if before is None || before == Some(now) {
+      return
+    }
+    let (x, y) = h.window_down_point()
+    for k in signals::untracked(keeps) {
+      if press_lands_on(k, x, y) {
+        return
+      }
+    }
+    close()
+  })
+}
+
+// (whether a press at (`x`, `y`) in the window lands on `k`: on what it holds, or within where it is drawn)
+fn press_lands_on(k : view::View, x : Double, y : Double) -> Bool {
+  if !k.alive() || k.leaving() {
+    return false
+  }
+  let held = match k.tree.target_at(x, y) {
+    view::Target::Pressed(id) | view::Target::Dragged(id) | view::Target::Hosted(id) => k.tree.holds(k.id(), id)
+    _ => false
+  }
+  let (kx, ky, kw, kh) = k.placed_window_now()
+  held || (kw > 0.0 && kh > 0.0 && x >= kx && x <= kx + kw && y >= ky && y <= ky + kh)
 }
 
 ///|

@@ -1,0 +1,152 @@
+// The Inbox laid out as Linear's notifications (InboxItem.tsx, #7028) with the people's real pictures: a request's
+// sender, a sent request's recipient, a Task together's host by People's avatar; the invitation's Decline and Join half
+// the card each; the filter's sections only the React app's; a station's Task says where it runs. Made-up people.
+
+import "comma_app_state"
+import "comma_tokens"
+import "ui"
+import "view"
+
+fn rf_here(m : comma_app_state::AppModel, key : String) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(sample_png(), "image/png")))))
+}
+
+fn rf_incoming(id : String, sender : String, title : String, avatar : String) -> comma_app_state::IncomingRequestRow {
+  comma_app_state::IncomingRequestRow::{
+    avatar,
+    id,
+    sender_id: "u-" + id,
+    task: "",
+    sender,
+    email: "",
+    title,
+    content: "Please look",
+    status: "pending",
+    task_status: "",
+    created_ms: comma_app_state::fixture_now_ms - 60000L,
+    decline_reason: "",
+    cft: None,
+  }
+}
+
+fn rf_sent(id : String, to : String, title : String, avatar : String, status : String) -> comma_app_state::SentRequestRow {
+  comma_app_state::SentRequestRow::{
+    avatar,
+    id,
+    to_id: "u-" + id,
+    to,
+    email: "",
+    title,
+    content: "Please look",
+    status,
+    sender_status: "",
+    decline_reason: "",
+    task_status: "",
+    reply: "",
+    updated_ms: comma_app_state::fixture_now_ms - 120000L,
+  }
+}
+
+test "request faces: a received request shows its sender's picture and who sent it; a sent one its recipient's and to whom" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::fixture_now_ms)
+  let fx = effects_of(m)
+  let sender_key = sender_avatar_key("ws_1", "rq_1", "r1")
+  let recipient_key = recipient_avatar_key("sr_1", "r2", "ws_1")
+  let sf = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    incoming_requests: Some([rf_incoming("rq_1", "Ann Lee", "Check the deploy", sender_key)]),
+    sent_requests: Some([rf_sent("sr_1", "Bo Chen", "Review the copy", recipient_key, "pending")]),
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sf)))
+  let t = page(m)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(sender_key))) && fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(recipient_key))), "both pictures asked")
+  debug_assert(shows(t, msg("task_requests_arrived", args=[("name", "Ann Lee")])), "who sent it, under its title")
+  debug_assert(shows(t, msg("task_request_chip_to", args=[("name", "Bo Chen")]) + " · " + msg("task_requests_status_pending")), "to whom, and where it stands")
+  rf_here(m, sender_key)
+  rf_here(m, recipient_key)
+  t.run_for(300.0)
+  let incoming = t.get(view::Role::Button, label="Check the deploy").rect
+  let sent = t.get(view::Role::Button, label="Review the copy").rect
+  debug_assert(wf_picture(t, incoming, sender_key, 32.0), "the sender's picture, 32 across")
+  debug_assert(wf_picture(t, sent, recipient_key, 32.0), "the recipient's picture, 32 across")
+  t.dispose()
+}
+
+test "request faces: an invitation's host by People's picture; Decline and Join share the card's width half and half" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::fixture_now_ms)
+  let host_key = person_avatar_key("u-host", "h1")
+  let inv = comma_app_state::CollabRow::{
+    id: "col-1",
+    invited: true,
+    title: "Launch checklist",
+    task: "t-c",
+    group: "g-c",
+    workspace: "ws-host",
+    host: "u-host",
+    host_name: "Maya Lin",
+    host_avatar: "h1",
+    members: [],
+    member_people: [],
+    at_ms: comma_app_state::fixture_now_ms - 60000L,
+  }
+  let maya = comma_app_state::PersonRow::{ id: "u-host", name: "Maya Lin", email: "", sends: None, receives: "", blocked: false, avatar: host_key }
+  let sf = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, collabs: Some([inv]), people: Some([maya]) }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sf)))
+  rf_here(m, host_key)
+  let t = page(m)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  debug_assert(wf_picture(t, t.get(view::Role::Button, label="Launch checklist").rect, host_key, 32.0), "the host's picture on the row")
+  debug_assert(shows(t, msg("people_invited_by", args=[("name", "Maya Lin")])), "who invited, under its title")
+  t.click(view::Role::Button, label="Launch checklist")
+  t.run_for(400.0)
+  let dec = t.get(view::Role::Button, label=msg("people_decline")).rect
+  let join = t.get(view::Role::Button, label=msg("people_join")).rect
+  debug_assert((dec.2 - join.2).abs() <= 1.0 && dec.2 > 150.0, "two equal columns: \{dec.2} and \{join.2}")
+  debug_assert((join.0 - (dec.0 + dec.2) - comma_tokens::space_sm).abs() <= 1.0, "`gap-sm` between them: \{dec.0} \{dec.2} \{join.0}")
+  t.dispose()
+}
+
+test "request faces: the Inbox's filter offers only the React app's sections, never Unread only" {
+  let rows = [comma_app_state::TaskItem::{ id: "a", title: "Ship", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" }]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::fixture_now_ms)
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread: [], has_more: false, loading_more: false, more_error: "" }))
+  let t = page(m)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("inbox_filters_actions"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_filter_task_status")) is Some(_) && t.query(view::Role::MenuItem, label=msg("tasks_filter_platform")) is Some(_), "Task status and Platform")
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label="Unread only") is None && !shows(t, "Unread only"), "no Unread only")
+  t.dispose()
+}
+
+test "request faces: a station's Task says where it runs, as its host chip does" {
+  debug_assert(task_host_words("Studio", Some(true), "gpt-5") == msg("station_task_on", args=[("where", "Studio · gpt-5")]), "on its machine, with its model")
+  debug_assert(task_host_words("Studio", Some(false), "") == msg("station_task_on", args=[("where", "Studio")]) + " · " + msg("station_task_offline"), "its machine offline")
+  debug_assert(task_host_words("", None, "gpt-5") == msg("station_task_hosted") + " · gpt-5", "a machine this device does not know: never as the place")
+}
+
+test "request faces: an invitation open in the Inbox takes its host's People photo that comes after it opened" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::fixture_now_ms)
+  let inv = comma_app_state::CollabRow::{ id: "col-9", invited: true, title: "Plan the offsite", task: "t-o", group: "g-o", workspace: "ws-h", host: "u-host", host_name: "Maya Lin", host_avatar: "", members: [], member_people: [], at_ms: comma_app_state::fixture_now_ms - 60000L }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, collabs: Some([inv]), people: Some([]) })))
+  let t = page(m)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Plan the offsite")
+  t.run_for(400.0)
+  // (the middle of the pane, above the answer's card at its foot)
+  let middle = (0.0, 0.0, 1440.0, 700.0)
+  let key = person_avatar_key("u-host", "h2")
+  debug_assert(!wf_picture(t, middle, key, 32.0), "no picture before People has one")
+  // (People read again: Maya now with a photo, its bytes here)
+  let maya = comma_app_state::PersonRow::{ id: "u-host", name: "Maya Lin", email: "", sends: None, receives: "", blocked: false, avatar: key }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, collabs: Some([inv]), people: Some([maya]) })))
+  rf_here(m, key)
+  t.run_for(400.0)
+  debug_assert(wf_picture(t, middle, key, 32.0), "the face over the preview turns to the photo")
+  t.dispose()
+}

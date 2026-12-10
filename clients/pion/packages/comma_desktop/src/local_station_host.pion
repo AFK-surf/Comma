@@ -1,0 +1,570 @@
+// Render-thread controller and two background workers wiring `LocalStation`, `LocalStationAdmin`,
+// `WorkspaceConnectorRuntime`, and `LocalFileSnapshotStore` into `comma_desktop` (`main.pion`).
+//
+// The station worker keeps the station process, the per-workspace Connector runtime and the local-file snapshots
+// (copy, registration and their states in one order). The auxiliary worker does only the station's admin IPC for
+// local model servers (3 s, up to 20 s while a server is checked), which shares nothing with the others, so a
+// workspace's request never waits behind it. Such a call is no longer ordered after the station process's start: one
+// made before it fails as one made while the started process was not yet listening did. A snapshot copy still runs
+// on the station worker, so a request can wait behind one. The render thread only dispatches commands and applies
+// events.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "hostapi"
+import "signals"
+import "ui"
+
+pub enum StationCmd {
+  Start
+  Tick
+  AdmitWorkspace(String, Bool)
+  TokenCreated(String, Result[comma_protocol::ConnectorToken, (Int, String)])
+  SetScope(String, String)
+  // (req_id, ws, conv, text, owner_user_id, [(source_path, display_name, media_type)])
+  SnapshotLocalFiles(Int, String, String, String, String, ImmArray[(String, String, String)])
+  // (req_id, ref_id, status, err_code)
+  LocalFileRefResult(Int, String, Int, String)
+  SignOut
+  Shutdown
+}
+
+///|
+/// What the auxiliary worker does: the station's admin IPC for local model servers.
+pub enum StationAuxCmd {
+  RefreshLocalModels(String)
+  // (ws, runtime, base_url, api_key)
+  SetLocalModelEndpoint(String, String, String, String)
+  DisableLocalModel(String, String)
+}
+
+pub enum StationEv {
+  // Ask Core to mint a connector token: (ws, device_name, ttl_s, stable_device_id)
+  NeedMintToken(String, String, Int64, Option[String])
+  // Ask Core to revoke a connector token best-effort: (ws, token, timeout_ms)
+  NeedRevokeToken(String, String, Int64)
+  // Resolved local device id for `ws`
+  LocalDeviceUpdated(String, String)
+  // Local-file snapshot channel readiness for `ws` (true iff `.status.json` acks `connected` + `local_file_index_version == 2`)
+  LocalFilesReadinessChanged(String, Bool)
+  // Async result for `P1-098` offline local computer scope switch
+  ScopeDone(String, String, Result[Unit, String])
+  // Async result for `P1-118` Settings › Models › Local model servers
+  LocalModelsLoaded(comma_app_state::LocalModelsFeed, Bool)
+  // Ask Core to register a snapshotted local file ref: (req_id, ws, run_id, ref_id, device_id)
+  NeedRegisterLocalFile(Int, String, String, String, String)
+  // All snapshots registered; ready to send chat message: (req_id, conv, text, [(ref_id, display_name, media_type, size)])
+  LocalFilesReadyToSend(Int, String, String, ImmArray[(String, String, String, Int64)])
+  LocalFilesFailed(Int, String, String)
+}
+
+pub struct PendingSnapshotBatch {
+  pub ws : String
+  pub conv : String
+  pub text : String
+  pub entries : Array[LocalFileSnapshotEntry]
+  pub mut next_idx : Int
+  pub mut attempts : Int
+  pub mut recycled_once : Bool
+  pub mut last_run_id : String
+  pub mut stale_run_id : String
+  pub mut waiting_reconfigure : Bool
+  pub mut reconfigure_deadline_ms : Int64
+}
+
+pub struct StationWorkerState {
+  pub station : LocalStation
+  pub connector : WorkspaceConnectorRuntime
+  pub snapshots : LocalFileSnapshotStore
+  pub batches : Map[Int, PendingSnapshotBatch]
+  pub local_files_ready : Map[String, Bool]
+}
+
+pub fn StationWorkerState::new(
+  app_dir : String,
+  data_dir : String,
+  os : DesktopOs,
+  bin_override~ : String = "",
+  computer_use_helper_app~ : String = "",
+) -> StationWorkerState {
+  let station_data = data_dir + "/station"
+  let cu_helper = if computer_use_helper_app != "" {
+    computer_use_helper_app
+  } else {
+    resolve_bundled_computer_use_helper(app_dir, os, ls_fs_exists)
+  }
+  StationWorkerState::{
+    station: LocalStation::new(app_dir, station_data, os, bin_override~),
+    connector: WorkspaceConnectorRuntime::new(data_dir, station_data, app_dir, data_dir, computer_use_helper_app=cu_helper),
+    snapshots: LocalFileSnapshotStore::new(data_dir),
+    batches: Map::new(),
+    local_files_ready: Map::new(),
+  }
+}
+
+///|
+/// The auxiliary worker's own: the station's admin IPC.
+pub struct StationAuxState {
+  pub admin : LocalStationAdmin
+}
+
+pub fn StationAuxState::new(data_dir : String) -> StationAuxState {
+  StationAuxState::{ admin: LocalStationAdmin::new(data_dir + "/station") }
+}
+
+fn StationWorkerState::sync_local_files_readiness(self : StationWorkerState, emit : (StationEv) -> Unit) -> Unit {
+  let seen : Map[String, Bool] = Map::new()
+  for ws in self.connector.slots.keys() {
+    let ready = match self.connector.read_status(ws) {
+      Some(st) => st.state == "connected" && st.local_file_index_version == comma_protocol::LOCAL_FILE_INDEX_VERSION && st.connector_run_id != "" && st.device_id != ""
+      None => false
+    }
+    seen.set(ws, ready)
+    if self.local_files_ready.get(ws).unwrap_or(false) != ready {
+      self.local_files_ready.set(ws, ready)
+      emit(StationEv::LocalFilesReadinessChanged(ws, ready))
+    }
+  }
+  let gone : Array[String] = []
+  for ws in self.local_files_ready.keys() {
+    if !seen.contains(ws) {
+      gone.push(ws)
+    }
+  }
+  for ws in gone {
+    let was = self.local_files_ready.get(ws).unwrap_or(false)
+    self.local_files_ready.remove(ws)
+    if was {
+      emit(StationEv::LocalFilesReadinessChanged(ws, false))
+    }
+  }
+}
+
+fn StationWorkerState::request_mint(self : StationWorkerState, ws : String, emit : (StationEv) -> Unit) -> Unit {
+  let stable = match self.connector.slots.get(ws) {
+    Some(s) if s.stable_device_id != "" => Some(s.stable_device_id)
+    _ => None
+  }
+  emit(StationEv::NeedMintToken(ws, self.connector.device_name, CONNECTOR_TOKEN_TTL_SECONDS, stable))
+}
+
+fn StationWorkerState::dispatch_next_register(
+  self : StationWorkerState,
+  req_id : Int,
+  emit : (StationEv) -> Unit,
+) -> Unit {
+  let batch = match self.batches.get(req_id) {
+    Some(b) => b
+    None => return
+  }
+  if batch.next_idx >= batch.entries.length() {
+    let blocks : Array[(String, String, String, Int64)] = []
+    for e in batch.entries {
+      let _ = self.snapshots.mark_state(e.local_file_ref, "bound")
+      blocks.push((e.local_file_ref, e.display_name, e.media_type, e.size))
+    }
+    self.batches.remove(req_id)
+    emit(StationEv::LocalFilesReadyToSend(req_id, batch.conv, batch.text, blocks.to_imm()))
+    return
+  }
+  let st = match self.connector.read_status(batch.ws) {
+    Some(s) if s.state == "connected" && s.local_file_index_version == comma_protocol::LOCAL_FILE_INDEX_VERSION && s.connector_run_id != "" && s.device_id != "" => s
+    _ => {
+      self.batches.remove(req_id)
+      emit(StationEv::LocalFilesFailed(req_id, batch.conv, "connector_not_ready"))
+      return
+    }
+  }
+  batch.last_run_id = st.connector_run_id
+  let entry = batch.entries[batch.next_idx]
+  emit(StationEv::NeedRegisterLocalFile(req_id, batch.ws, st.connector_run_id, entry.local_file_ref, st.device_id))
+}
+
+fn StationWorkerState::resume_reconfiguring_batches(self : StationWorkerState, now : Int64, emit : (StationEv) -> Unit) -> Unit {
+  let ids : Array[Int] = []
+  for id in self.batches.keys() {
+    ids.push(id)
+  }
+  for id in ids {
+    match self.batches.get(id) {
+      Some(batch) if batch.waiting_reconfigure =>
+        match self.connector.read_status(batch.ws) {
+          Some(st) if st.state == "connected" && st.local_file_index_version == comma_protocol::LOCAL_FILE_INDEX_VERSION && st.connector_run_id != "" && st.connector_run_id != batch.stale_run_id && st.device_id != "" => {
+            batch.waiting_reconfigure = false
+            batch.stale_run_id = ""
+            batch.reconfigure_deadline_ms = 0L
+            self.dispatch_next_register(id, emit)
+          }
+          _ =>
+            if batch.reconfigure_deadline_ms > 0L && now >= batch.reconfigure_deadline_ms {
+              for e in batch.entries {
+                let _ = self.snapshots.mark_state(e.local_file_ref, "revoked")
+              }
+              self.batches.remove(id)
+              emit(StationEv::LocalFilesFailed(id, batch.conv, "connector_reconfigure_timeout"))
+            }
+        }
+      _ => ()
+    }
+  }
+}
+
+pub fn station_step(w : World, state : StationWorkerState, cmd : StationCmd, emit : (StationEv) -> Unit) -> Unit {
+  station_step_at(clock_now_ms(w), augmented_station_path(w, state.station.os), state, cmd, emit)
+}
+
+pub fn station_step_at(now : Int64, path_env : String, state : StationWorkerState, cmd : StationCmd, emit : (StationEv) -> Unit) -> Unit {
+  match cmd {
+    StationCmd::Start => {
+      for pair in state.connector.retire_leftovers() {
+        emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
+      }
+      let _ = state.station.start(now, path_env=path_env)
+    }
+    StationCmd::Tick => {
+      let _ = state.station.poll_and_supervise(now, path_env=path_env)
+      for pair in state.connector.drain_expired_retiring(now) {
+        emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
+      }
+      for ws in state.connector.due_mints(now) {
+        state.request_mint(ws, emit)
+      }
+      state.sync_local_files_readiness(emit)
+      state.resume_reconfiguring_batches(now, emit)
+    }
+    StationCmd::AdmitWorkspace(ws, is_team) => {
+      match state.connector.admit_workspace(ws, is_team, now) {
+        Ok(evicted) => {
+          for pair in evicted {
+            emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
+          }
+          let need_mint = match state.connector.slots.get(ws) {
+            Some(s) => s.token.is_none()
+            None => false
+          }
+          if need_mint {
+            state.request_mint(ws, emit)
+          }
+          state.sync_local_files_readiness(emit)
+        }
+        Err(_) => ()
+      }
+    }
+    StationCmd::TokenCreated(ws, res) =>
+      match res {
+        Ok(tok) =>
+          match state.connector.apply_token(ws, tok, now) {
+            Ok(_) => {
+              match tok.device_id {
+                Some(did) if did != "" => emit(StationEv::LocalDeviceUpdated(ws, did))
+                _ => ()
+              }
+              state.sync_local_files_readiness(emit)
+              state.resume_reconfiguring_batches(now, emit)
+            }
+            Err(_) => ()
+          }
+        Err((status, code)) =>
+          if state.connector.on_mint_error(ws, status, code, now) {
+            state.request_mint(ws, emit)
+          }
+      }
+    StationCmd::SetScope(ws, access_scope) => {
+      let res = state.connector.set_scope(ws, access_scope)
+      emit(StationEv::ScopeDone(ws, access_scope, res))
+    }
+    StationCmd::SnapshotLocalFiles(req_id, ws, conv, text, owner_user_id, files) => {
+      let entries : Array[LocalFileSnapshotEntry] = []
+      for f in files.to_array() {
+        match state.snapshots.snapshot_file(f.0, f.1, f.2, owner_user_id, now) {
+          Ok(entry) => entries.push(entry)
+          Err(err) => {
+            emit(StationEv::LocalFilesFailed(req_id, conv, err))
+            return
+          }
+        }
+      }
+      state.batches.set(req_id, PendingSnapshotBatch::{
+        ws,
+        conv,
+        text,
+        entries,
+        next_idx: 0,
+        attempts: 0,
+        recycled_once: false,
+        last_run_id: "",
+        stale_run_id: "",
+        waiting_reconfigure: false,
+        reconfigure_deadline_ms: 0L,
+      })
+      state.dispatch_next_register(req_id, emit)
+    }
+    StationCmd::LocalFileRefResult(req_id, ref_id, status, code) => {
+      let batch = match state.batches.get(req_id) {
+        Some(b) => b
+        None => return
+      }
+      if status == 0 && code == "" {
+        let _ = state.snapshots.mark_state(ref_id, "registered")
+        batch.next_idx = batch.next_idx + 1
+        batch.attempts = 0
+        state.dispatch_next_register(req_id, emit)
+        return
+      }
+      if status == 409 && code.contains("connector_reconfiguration_required") && !batch.recycled_once {
+        batch.recycled_once = true
+        batch.attempts = batch.attempts + 1
+        batch.stale_run_id = batch.last_run_id
+        batch.waiting_reconfigure = true
+        batch.reconfigure_deadline_ms = now + CONNECTOR_READY_TIMEOUT_MS
+        state.request_mint(batch.ws, emit)
+        return
+      }
+      batch.attempts = batch.attempts + 1
+      if batch.attempts < LOCAL_FILE_SNAPSHOT_MAX_REGISTER_ATTEMPTS {
+        state.dispatch_next_register(req_id, emit)
+      } else {
+        for e in batch.entries {
+          let _ = state.snapshots.mark_state(e.local_file_ref, "revoked")
+        }
+        state.batches.remove(req_id)
+        emit(StationEv::LocalFilesFailed(req_id, batch.conv, if code != "" { code } else { "register_failed" }))
+      }
+    }
+    StationCmd::SignOut => {
+      for pair in state.connector.shutdown_all() {
+        emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
+      }
+      state.sync_local_files_readiness(emit)
+      state.batches.clear()
+    }
+    StationCmd::Shutdown => {
+      for pair in state.connector.shutdown_all() {
+        emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
+      }
+      state.sync_local_files_readiness(emit)
+      state.batches.clear()
+      state.station.stop()
+    }
+  }
+}
+
+pub fn station_aux_step(state : StationAuxState, cmd : StationAuxCmd, emit : (StationEv) -> Unit) -> Unit {
+  match cmd {
+    StationAuxCmd::RefreshLocalModels(ws) =>
+      match state.admin.get_accounts() {
+        Ok(workspaces) => emit(StationEv::LocalModelsLoaded(local_models_feed_for_workspace(workspaces, ws), false))
+        Err(err) =>
+          emit(StationEv::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{
+            available: true,
+            loading: false,
+            saving: false,
+            error: err,
+            action_error: "",
+            runtimes: [].to_imm(),
+          }, false))
+      }
+    StationAuxCmd::SetLocalModelEndpoint(ws, runtime, base_url, api_key) =>
+      match state.admin.set_account_source(ws, runtime, "endpoint", endpoint=Some((base_url, api_key))) {
+        Ok(workspaces) => emit(StationEv::LocalModelsLoaded(local_models_feed_for_workspace(workspaces, ws), true))
+        Err(err) =>
+          match state.admin.get_accounts() {
+            Ok(workspaces) => {
+              let f = local_models_feed_for_workspace(workspaces, ws)
+              emit(StationEv::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..f, saving: false, action_error: err }, false))
+            }
+            Err(_) =>
+              emit(StationEv::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{
+                available: true,
+                loading: false,
+                saving: false,
+                error: "",
+                action_error: err,
+                runtimes: [].to_imm(),
+              }, false))
+          }
+      }
+    StationAuxCmd::DisableLocalModel(ws, runtime) =>
+      match state.admin.set_account_source(ws, runtime, "none") {
+        Ok(workspaces) => emit(StationEv::LocalModelsLoaded(local_models_feed_for_workspace(workspaces, ws), true))
+        Err(err) =>
+          emit(StationEv::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{
+            available: true,
+            loading: false,
+            saving: false,
+            error: "",
+            action_error: err,
+            runtimes: [].to_imm(),
+          }, false))
+      }
+  }
+}
+
+///|
+/// Render-thread handle connecting `comma_bridge::Bridge` to the background station and auxiliary workers.
+pub struct LocalStationHost {
+  bridge : comma_bridge::Bridge
+  worker : ui::Worker[StationCmd, StationEv]
+  aux : ui::Worker[StationAuxCmd, StationEv]
+  mut next_rpc_id : Int
+  mint_reqs : Map[Int, String]
+  reg_reqs : Map[Int, (Int, String)]
+  ready_workspaces : Map[String, Bool]
+  mut last_session : String
+  mut last_ws : String
+}
+
+pub fn LocalStationHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[StationCmd, StationEv], aux : ui::Worker[StationAuxCmd, StationEv]) -> LocalStationHost {
+  let h = LocalStationHost::{
+    bridge,
+    worker,
+    aux,
+    next_rpc_id: 1,
+    mint_reqs: Map::new(),
+    reg_reqs: Map::new(),
+    ready_workspaces: Map::new(),
+    last_session: "",
+    last_ws: "",
+  }
+  bridge.set_local_models_available(true)
+  bridge.on_local_connector_scope_async(fn(ws : String, sc : String) {
+    let _ = h.worker.send(StationCmd::SetScope(ws, sc))
+  })
+  bridge.on_local_models_refresh(fn(ws : String) {
+    let _ = h.aux.send(StationAuxCmd::RefreshLocalModels(ws))
+  })
+  bridge.on_local_models_set_endpoint(fn(ws : String, rt : String, url : String, key : String) {
+    let _ = h.aux.send(StationAuxCmd::SetLocalModelEndpoint(ws, rt, url, key))
+  })
+  bridge.on_local_models_disable(fn(ws : String, rt : String) {
+    let _ = h.aux.send(StationAuxCmd::DisableLocalModel(ws, rt))
+  })
+  bridge.on_local_files_send(
+    fn(ws : String) -> Bool { h.ready_workspaces.get(ws).unwrap_or(false) },
+    fn(req_id : Int, ws : String, conv : String, text : String, files : Array[(String, String, String)]) {
+      h.snapshot_and_send(req_id, ws, conv, text, files)
+    },
+  )
+  bridge.on_host_rpc(fn(r : comma_core::HostRpcResult) { h.on_rpc_result(r) })
+  worker.bind(fn(ev : StationEv) { h.on_event(ev) })
+  aux.bind(fn(ev : StationEv) { h.on_event(ev) })
+  let _ = worker.send(StationCmd::Start)
+  h
+}
+
+fn LocalStationHost::fresh_id(self : LocalStationHost) -> Int {
+  let id = self.next_rpc_id
+  self.next_rpc_id = self.next_rpc_id + 1
+  id
+}
+
+///|
+/// Follows active session & workspace changes on the render thread: starts/admits connector on sign-in and
+/// workspace switch, and shuts down connectors on sign-out.
+pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
+  let sid = self.bridge.session_id()
+  let ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+  if sid == "" {
+    if self.last_session != "" {
+      self.last_session = ""
+      self.last_ws = ""
+      self.ready_workspaces.clear()
+      let _ = self.worker.send(StationCmd::SignOut)
+    }
+    return
+  }
+  if sid != self.last_session {
+    self.last_session = sid
+    self.last_ws = ""
+  }
+  if ws != "" && ws != self.last_ws {
+    self.last_ws = ws
+    let is_team = self.bridge.is_team_workspace(ws)
+    let _ = self.worker.send(StationCmd::AdmitWorkspace(ws, is_team))
+  }
+}
+
+///|
+/// Snapshots local files on disk, registers their `lfi1_` refs with Core, and sends them in `conv`.
+pub fn LocalStationHost::snapshot_and_send(
+  self : LocalStationHost,
+  req_id : Int,
+  ws : String,
+  conv : String,
+  text : String,
+  files : Array[(String, String, String)],
+) -> Unit {
+  let uid = self.bridge.session_user_id()
+  if uid == "" || ws == "" || conv == "" || files.length() == 0 {
+    self.bridge.local_files_failed(req_id, conv, "not_ready")
+    return
+  }
+  let _ = self.worker.send(StationCmd::SnapshotLocalFiles(req_id, ws, conv, text, uid, files.to_imm()))
+}
+
+pub fn LocalStationHost::shutdown(self : LocalStationHost) -> Unit {
+  let _ = self.worker.send(StationCmd::Shutdown)
+}
+
+fn LocalStationHost::on_rpc_result(self : LocalStationHost, r : comma_core::HostRpcResult) -> Unit {
+  match r {
+    comma_core::HostRpcResult::ConnectorTokenCreated(id, res) =>
+      match self.mint_reqs.get(id) {
+        Some(ws) => {
+          self.mint_reqs.remove(id)
+          let _ = self.worker.send(StationCmd::TokenCreated(ws, res))
+        }
+        None => ()
+      }
+    comma_core::HostRpcResult::ConnectorTokenRevoked(_, _) => ()
+    comma_core::HostRpcResult::LocalFileRefRegistered(id, res) =>
+      match self.reg_reqs.get(id) {
+        Some((batch_id, ref_id)) => {
+          self.reg_reqs.remove(id)
+          match res {
+            Ok(_) => { let _ = self.worker.send(StationCmd::LocalFileRefResult(batch_id, ref_id, 0, "")) }
+            Err((st, code)) => { let _ = self.worker.send(StationCmd::LocalFileRefResult(batch_id, ref_id, st, code)) }
+          }
+        }
+        None => ()
+      }
+  }
+}
+
+fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
+  match ev {
+    StationEv::NeedMintToken(ws, name, ttl, stable_id) => {
+      let id = self.fresh_id()
+      self.mint_reqs.set(id, ws)
+      self.bridge.dispatch_host_rpc(comma_core::HostRpcCmd::CreateConnectorToken(id, ws, Some(name), Some(ttl), stable_id))
+    }
+    StationEv::NeedRevokeToken(ws, token, timeout_ms) => {
+      let id = self.fresh_id()
+      self.bridge.dispatch_host_rpc(comma_core::HostRpcCmd::RevokeConnectorToken(id, ws, token, timeout_ms))
+    }
+    StationEv::LocalDeviceUpdated(_ws, device_id) => self.bridge.set_local_device(device_id)
+    StationEv::LocalFilesReadinessChanged(ws, ready) =>
+      if ws != "" {
+        self.ready_workspaces.set(ws, ready)
+      }
+    StationEv::ScopeDone(ws, sc, res) => self.bridge.local_connector_scope_done(ws, sc, res)
+    StationEv::LocalModelsLoaded(feed, close_dialog) => {
+      self.bridge.local_models_loaded(feed)
+      if close_dialog && feed.action_error == "" {
+        self.bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+      }
+    }
+    StationEv::NeedRegisterLocalFile(batch_id, ws, run_id, ref_id, device_id) => {
+      let id = self.fresh_id()
+      self.reg_reqs.set(id, (batch_id, ref_id))
+      self.bridge.dispatch_host_rpc(comma_core::HostRpcCmd::RegisterLocalFileRef(id, ws, run_id, ref_id, device_id))
+    }
+    StationEv::LocalFilesReadyToSend(req_id, conv, text, blocks) => self.bridge.send_local_files(req_id, conv, text, blocks.to_array())
+    StationEv::LocalFilesFailed(req_id, conv, reason) => {
+      hostapi::log("local_files: snapshot/register failed: " + reason)
+      self.bridge.local_files_failed(req_id, conv, reason)
+    }
+  }
+}

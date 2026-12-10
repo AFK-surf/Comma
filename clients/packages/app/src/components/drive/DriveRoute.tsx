@@ -87,6 +87,7 @@ export function DriveRoute() {
   // whose node is off such as a Team Workspace), Drive is read-only without local sync.
   const node = driveNodeAvailable();
   const nodeActive = node && snapshot.node.status !== "off";
+  const nodeReady = node && snapshot.node.status === "ready";
   const revealSearch = useSearch({ strict: false });
   const routeRef = useRef<HTMLElement>(null);
   // The reader may widen the space rail up to half the window; its divider resets it.
@@ -825,6 +826,7 @@ export function DriveRoute() {
             className="-mr-xs flex-1"
             device={nodeActive}
             devices={snapshot.devices}
+            localSyncAvailable={nodeReady}
             localSyncEnabled={snapshot.localSyncEnabled}
             localSyncRoot={snapshot.localSyncRoot}
             onLocalSyncEnabledChange={onLocalSyncEnabledChange}

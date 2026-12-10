@@ -248,7 +248,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
     assert :ok =
              IMessageIntegration.handle_event(event("1", "bridgebot connect #{claim["code"]}"))
 
-    assert_receive {:relay, "POST", "/v1/messages/text", confirmation}
+    assert_received {:relay, "POST", "/v1/messages/text", confirmation}
     assert Jason.decode!(confirmation)["text"] =~ "connected"
 
     state = api(session, :get, path) |> json(200)
@@ -278,7 +278,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
       put_in(event("3", "not the bound chat"), ["message", "chat_guid"], "different-chat")
 
     assert :ok = IMessageIntegration.handle_event(foreign_chat)
-    assert_receive {:relay, "POST", "/v1/messages/text", repair}
+    assert_received {:relay, "POST", "/v1/messages/text", repair}
     assert Jason.decode!(repair)["text"] =~ "Reconnect"
     refute_receive {:router_input, _, _, _}
     assert :ok = IMessageIntegration.handle_event(event("2", "hello Comma"))
@@ -290,7 +290,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
                "params" => %{"chat_id" => "chat-alice", "text" => "Hello Alice"}
              })
 
-    assert_receive {:relay, "POST", "/v1/messages/text", body}
+    assert_received {:relay, "POST", "/v1/messages/text", body}
 
     assert Jason.decode!(body) == %{
              "sender_handle" => "alice@example.test",
@@ -306,7 +306,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
                "params" => %{"chat_id" => "chat-alice", "text" => "late reply"}
              })
 
-    refute_receive {:relay, "POST", "/v1/messages/text", _}
+    refute_received {:relay, "POST", "/v1/messages/text", _}
 
     assert {:error, :not_found} =
              ProviderConnects.activate_managed_imessage_im_connect(
@@ -325,7 +325,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
     assert :ok =
              IMessageIntegration.handle_event(event("1", "bridgebot connect #{claim["code"]}"))
 
-    assert_receive {:relay, "POST", "/v1/messages/text", _}
+    assert_received {:relay, "POST", "/v1/messages/text", _}
     state = api(session, :get, path(workspace)) |> json(200)
 
     # The relay has received the send before returning an error or losing its
@@ -349,8 +349,8 @@ defmodule CommaWeb.IMessageIntegrationTest do
                })
 
       refute Map.has_key?(error, "message_id")
-      assert_receive {:relay, "POST", ^endpoint, _}
-      refute_receive {:relay, "POST", _, _}, 100
+      assert_received {:relay, "POST", ^endpoint, _}
+      refute_received {:relay, "POST", _, _}
     end
 
     # The relay client's 15s bound and the stalled relay run on a clock this
@@ -361,12 +361,12 @@ defmodule CommaWeb.IMessageIntegrationTest do
     assert {:error, %{"code" => "imessage_delivery_unknown", "retryable" => false}} =
              IMessageRelay.send_text("alice@example.test", "chat-alice", "delayed reply")
 
-    assert_receive {:relay, "POST", "/v1/messages/text", _}
-    refute_receive {:relay, "POST", _, _}, 100
+    assert_received {:relay, "POST", "/v1/messages/text", _}
+    refute_received {:relay, "POST", _, _}
 
     SystemsRuntime.put_env(:salix_im, :imessage, enabled: false)
     assert {:error, :imessage_unavailable} = IMessageRelay.send_text("alice", "chat", "hello")
-    refute_receive {:relay, "POST", _, _}, 100
+    refute_received {:relay, "POST", _, _}
   end
 
   test "expired claims and another account cannot publish or read a binding", %{
@@ -402,7 +402,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
     assert :ok =
              IMessageIntegration.handle_event(event("1", "bridgebot connect #{claim["code"]}"))
 
-    assert_receive {:relay, _, _, _}
+    assert_received {:relay, _, _, _}
     link = IMessageLinks.get_link(workspace["id"])
 
     {:ok, connect} =
@@ -437,7 +437,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
                "text" => "private"
              })
 
-    refute_receive {:relay, _, _, _}
+    refute_received {:relay, _, _, _}
   end
 
   test "HTTP receiver seeds tail, resumes, and stops before a failed admission", %{
@@ -451,8 +451,8 @@ defmodule CommaWeb.IMessageIntegrationTest do
     ])
 
     assert :ok = CommaWeb.IMessageRuntime.run_once()
-    assert_receive {:relay, "GET", "/v1/events/tail", _}
-    assert_receive {:stream_query, "after_event_id="}
+    assert_received {:relay, "GET", "/v1/events/tail", _}
+    assert_received {:stream_query, "after_event_id="}
     assert IMessageLinks.get_link(workspace["id"])
 
     SystemsRuntime.put_env(:comma_web, :imessage_test_events, [
@@ -462,13 +462,13 @@ defmodule CommaWeb.IMessageIntegrationTest do
 
     unblock_router_log = block_router_log(workspace)
     assert {:error, _} = CommaWeb.IMessageRuntime.run_once()
-    assert_receive {:stream_query, "after_event_id=1"}
+    assert_received {:stream_query, "after_event_id=1"}
     refute_receive {:router_input, _, _, _}
     assert cursor() == "1"
 
     :ok = unblock_router_log.()
     assert :ok = CommaWeb.IMessageRuntime.run_once()
-    assert_receive {:stream_query, "after_event_id=1"}
+    assert_received {:stream_query, "after_event_id=1"}
     assert cursor() == "3"
     assert CommaWeb.IMessageRuntime.online?()
   end
@@ -493,7 +493,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
       ])
 
     assert :ok = IMessageIntegration.handle_event(image_event)
-    assert_receive {:published, agent, path, ref}
+    assert_received {:published, agent, path, ref}
     assert agent == workspace["router_agent_id"]
     assert path =~ "/imessage/attachments/"
     assert path =~ "photo.png"
@@ -514,7 +514,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
                }
              })
 
-    assert_receive {:relay, "POST", "/v1/messages/image", body}
+    assert_received {:relay, "POST", "/v1/messages/image", body}
     assert body =~ "alice@example.test"
     assert body =~ "chat-alice"
     assert body =~ "result image bytes"
@@ -547,7 +547,7 @@ defmodule CommaWeb.IMessageIntegrationTest do
                filename: "large.png"
              })
 
-    refute_receive {:relay, "POST", "/v1/messages/image", _}
+    refute_received {:relay, "POST", "/v1/messages/image", _}
   end
 
   defp block_router_log(workspace) do

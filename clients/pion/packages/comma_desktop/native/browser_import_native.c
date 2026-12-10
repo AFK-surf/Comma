@@ -10,6 +10,9 @@
  * - macOS installed `.app` bundle icon PNG extraction via CoreFoundation / CoreGraphics / ImageIO.
  * - SQLite test fixture writers (including open uncheckpointed WAL handles) for cross-platform regression tests. */
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -83,6 +86,7 @@ extern int sqlite3_backup_finish(sqlite3_backup *p);
 #define BI_SQLITE_OPEN_FULLMUTEX 0x00010000
 
 #define BI_MAX_FILE_BYTES (64 * 1024 * 1024)
+#define COMMA_MAX_SNAPSHOT_BYTES (512LL * 1024LL * 1024LL)
 #define BI_MAX_ROWS 100000
 #define BI_MAX_STREAM_BYTES (32 * 1024 * 1024)
 
@@ -486,6 +490,79 @@ int32_t comma_browser_create_exclusive_file(const char *path) {
 #endif
 }
 
+/* Single-handle atomic exclusive create + write (`O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX;
+ * `CREATE_NEW|FILE_FLAG_OPEN_REPARSE_POINT` on Windows).
+ * Returns:
+ *   0 = created exclusively and wrote all `len` bytes
+ *   1 = target already exists (regular file, directory, or symlink) -> caller may try `name (N)`
+ *  -1 = invalid arguments
+ *  -2 = open/create failed for another OS reason
+ *  -3 = write/close failed (partial file unlinked before returning) */
+int32_t comma_fs_write_exclusive_file(const char *path, const uint8_t *data, int64_t len) {
+  if (!path || !*path || len < 0 || (len > 0 && !data)) return -1;
+#ifdef _WIN32
+  wchar_t *wp = bi_wide(path);
+  if (!wp) return -1;
+  HANDLE h = CreateFileW(
+      wp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    DWORD e = GetLastError();
+    free(wp);
+    if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) return 1;
+    return -2;
+  }
+  int64_t off = 0;
+  while (off < len) {
+    int64_t rem = len - off;
+    DWORD chunk = rem > (int64_t)0x40000000 ? (DWORD)0x40000000 : (DWORD)rem;
+    DWORD wrote = 0;
+    if (!WriteFile(h, data + off, chunk, &wrote, NULL) || wrote == 0) {
+      CloseHandle(h);
+      DeleteFileW(wp);
+      free(wp);
+      return -3;
+    }
+    off += (int64_t)wrote;
+  }
+  BOOL closed = CloseHandle(h);
+  if (!closed) {
+    DeleteFileW(wp);
+    free(wp);
+    return -3;
+  }
+  free(wp);
+  return 0;
+#else
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+  if (fd < 0) {
+    if (errno == EEXIST || errno == EISDIR) return 1;
+    return -2;
+  }
+  int64_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, data + off, (size_t)(len - off));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      unlink(path);
+      return -3;
+    }
+    if (n == 0) {
+      close(fd);
+      unlink(path);
+      return -3;
+    }
+    off += (int64_t)n;
+  }
+  if (close(fd) != 0) {
+    unlink(path);
+    return -3;
+  }
+  return 0;
+#endif
+}
+
 /* Ensures a parent directory exists for test fixtures (`mkdir -p` single step). */
 int32_t comma_browser_mkdir_private(const char *path) {
   if (!path || !*path) return -1;
@@ -509,9 +586,9 @@ int32_t comma_browser_mkdir_private(const char *path) {
 #endif
 }
 
-/* Writes a file with owner-only permissions (used by test fixtures). */
+/* Writes a file with owner-only permissions (supports up to 512 MiB for local-file snapshots). */
 int32_t comma_browser_write_private(const char *path, const uint8_t *data, int64_t len) {
-  if (!path || !*path || len < 0 || len > BI_MAX_FILE_BYTES) return -1;
+  if (!path || !*path || len < 0 || len > COMMA_MAX_SNAPSHOT_BYTES) return -1;
 #ifdef _WIN32
   wchar_t *wp = bi_wide(path);
   if (!wp) return -1;
@@ -527,34 +604,39 @@ int32_t comma_browser_write_private(const char *path, const uint8_t *data, int64
   if (sd) LocalFree(sd);
   free(wp);
   if (h == INVALID_HANDLE_VALUE) return -2;
-  DWORD off = 0;
-  DWORD total = (DWORD)len;
+  int64_t off = 0;
   int32_t rc = 0;
-  while (off < total) {
+  while (off < len) {
+    DWORD chunk = (len - off) > (16LL * 1024LL * 1024LL) ? (DWORD)(16U * 1024U * 1024U) : (DWORD)(len - off);
     DWORD w = 0;
-    if (!WriteFile(h, data + off, total - off, &w, NULL)) {
+    if (!WriteFile(h, data + off, chunk, &w, NULL) || w == 0) {
       rc = -3;
       break;
     }
-    off += w;
+    off += (int64_t)w;
   }
   CloseHandle(h);
   return rc;
 #else
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) return -2;
-  size_t off = 0;
-  size_t total = (size_t)len;
+  int64_t off = 0;
   int32_t rc = 0;
-  while (off < total) {
-    ssize_t w = write(fd, data + off, total - off);
+  while (off < len) {
+    size_t chunk = (len - off) > (16LL * 1024LL * 1024LL) ? (16U * 1024U * 1024U) : (size_t)(len - off);
+    ssize_t w = write(fd, data + off, chunk);
     if (w < 0) {
       if (errno == EINTR) continue;
       rc = -3;
       break;
     }
-    off += (size_t)w;
+    if (w == 0) {
+      rc = -3;
+      break;
+    }
+    off += (int64_t)w;
   }
+  (void)fchmod(fd, 0600);
   close(fd);
   return rc;
 #endif
@@ -664,10 +746,16 @@ int32_t comma_browser_snapshot_sqlite(const char *root, const char *rel_path, co
     break;
   }
   int fin_rc = sqlite3_backup_finish(bk);
+  int jm_rc = BI_SQLITE_OK;
+  if (step_rc == BI_SQLITE_DONE && fin_rc == BI_SQLITE_OK) {
+    /* Convert the private snapshot out of WAL header mode (bytes 18-19 = 2,2 copied from a live WAL source)
+     * so opening it with SQLITE_OPEN_READONLY works on macOS libsqlite3 without needing a writable -shm sidecar. */
+    jm_rc = sqlite3_exec(dst, "PRAGMA journal_mode=DELETE;", NULL, NULL, NULL);
+  }
   sqlite3_close_v2(dst);
   sqlite3_close_v2(src);
 
-  if (step_rc != BI_SQLITE_DONE || fin_rc != BI_SQLITE_OK) {
+  if (step_rc != BI_SQLITE_DONE || fin_rc != BI_SQLITE_OK || jm_rc != BI_SQLITE_OK) {
     (void)comma_browser_unlink(dst_db_path);
     return (fin_rc == BI_SQLITE_PERM || step_rc == BI_SQLITE_PERM) ? 2 : 3;
   }
@@ -1408,3 +1496,814 @@ int32_t comma_browser_test_pipe_cloexec_unrelated_child(void) {
 }
 
 void comma_browser_free(void *p) { free(p); }
+
+/* --- Cross-platform child process lifecycle & private atomic filesystem helpers (LocalStation / Connector / Snapshots) --- */
+
+#define COMMA_PROC_MAX 64
+
+#ifdef _WIN32
+static HANDLE comma_proc_slots[COMMA_PROC_MAX + 1];
+static INIT_ONCE comma_proc_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION comma_proc_cs;
+
+static BOOL CALLBACK comma_proc_cs_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+  (void)once; (void)param; (void)ctx;
+  InitializeCriticalSection(&comma_proc_cs);
+  return TRUE;
+}
+
+static void comma_proc_lock(void) {
+  InitOnceExecuteOnce(&comma_proc_once, comma_proc_cs_init, NULL, NULL);
+  EnterCriticalSection(&comma_proc_cs);
+}
+
+static void comma_proc_unlock(void) { LeaveCriticalSection(&comma_proc_cs); }
+
+int32_t comma_proc_pid(void) { return (int32_t)GetCurrentProcessId(); }
+
+static void comma_win_append_quoted(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *arg) {
+  size_t alen = wcslen(arg);
+  int need_quote = (alen == 0);
+  for (size_t i = 0; i < alen; i++) {
+    if (arg[i] == L' ' || arg[i] == L'\t' || arg[i] == L'"') {
+      need_quote = 1;
+      break;
+    }
+  }
+  size_t need = *len + alen * 2 + 8;
+  if (need > *cap) {
+    size_t ncap = *cap ? *cap : 256;
+    while (ncap < need) ncap *= 2;
+    wchar_t *nb = (wchar_t *)realloc(*buf, ncap * sizeof(wchar_t));
+    if (!nb) return;
+    *buf = nb;
+    *cap = ncap;
+  }
+  if (*len > 0) (*buf)[(*len)++] = L' ';
+  if (need_quote) (*buf)[(*len)++] = L'"';
+  size_t bs = 0;
+  for (size_t i = 0; i < alen; i++) {
+    if (arg[i] == L'\\') {
+      bs++;
+    } else if (arg[i] == L'"') {
+      for (size_t j = 0; j < bs * 2 + 1; j++) (*buf)[(*len)++] = L'\\';
+      (*buf)[(*len)++] = L'"';
+      bs = 0;
+    } else {
+      for (size_t j = 0; j < bs; j++) (*buf)[(*len)++] = L'\\';
+      bs = 0;
+      (*buf)[(*len)++] = arg[i];
+    }
+  }
+  for (size_t j = 0; j < bs * (need_quote ? 2 : 1); j++) (*buf)[(*len)++] = L'\\';
+  if (need_quote) (*buf)[(*len)++] = L'"';
+  (*buf)[*len] = L'\0';
+}
+
+int32_t comma_proc_spawn(
+    const char *exe, const char *argv_nul, int32_t argc, const char *env_nul, int32_t envc, const char *cwd) {
+  if (!exe || !*exe || argc < 0 || envc < 0) return -1;
+  wchar_t *wexe = bi_wide(exe);
+  if (!wexe) return -1;
+  wchar_t *cmdline = NULL;
+  size_t clen = 0, ccap = 0;
+  comma_win_append_quoted(&cmdline, &clen, &ccap, wexe);
+  const char *p = argv_nul;
+  for (int32_t i = 0; i < argc && p; i++) {
+    wchar_t *wa = bi_wide(p);
+    if (wa) {
+      comma_win_append_quoted(&cmdline, &clen, &ccap, wa);
+      free(wa);
+    }
+    p += strlen(p) + 1;
+  }
+  wchar_t *wcwd = (cwd && *cwd) ? bi_wide(cwd) : NULL;
+
+  /* Build merged Unicode environment block if overrides are provided. */
+  wchar_t *env_block = NULL;
+  if (envc > 0 && env_nul) {
+    LPWCH cur = GetEnvironmentStringsW();
+    size_t ecap = 4096, elen = 0;
+    env_block = (wchar_t *)malloc(ecap * sizeof(wchar_t));
+    if (env_block) {
+      /* Collect override keys for dedup. */
+      const char **ov_ptrs = (const char **)calloc((size_t)envc, sizeof(const char *));
+      const char *ep = env_nul;
+      for (int32_t i = 0; i < envc; i++) {
+        ov_ptrs[i] = ep;
+        ep += strlen(ep) + 1;
+      }
+      if (cur) {
+        for (const wchar_t *q = cur; *q; q += wcslen(q) + 1) {
+          const wchar_t *eq = wcschr(q, L'=');
+          int skip = 0;
+          if (eq && eq > q) {
+            for (int32_t i = 0; i < envc; i++) {
+              const char *oeq = strchr(ov_ptrs[i], '=');
+              if (!oeq) continue;
+              wchar_t *wov = bi_wide(ov_ptrs[i]);
+              if (wov) {
+                wchar_t *woeq = wcschr(wov, L'=');
+                if (woeq && (size_t)(eq - q) == (size_t)(woeq - wov) &&
+                    _wcsnicmp(q, wov, (size_t)(eq - q)) == 0) {
+                  skip = 1;
+                }
+                free(wov);
+              }
+              if (skip) break;
+            }
+          }
+          if (!skip) {
+            size_t sl = wcslen(q) + 1;
+            if (elen + sl + 2 > ecap) {
+              ecap = (elen + sl + 2) * 2;
+              wchar_t *nb = (wchar_t *)realloc(env_block, ecap * sizeof(wchar_t));
+              if (!nb) break;
+              env_block = nb;
+            }
+            memcpy(env_block + elen, q, sl * sizeof(wchar_t));
+            elen += sl;
+          }
+        }
+        FreeEnvironmentStringsW(cur);
+      }
+      for (int32_t i = 0; i < envc; i++) {
+        wchar_t *wov = bi_wide(ov_ptrs[i]);
+        if (!wov) continue;
+        size_t sl = wcslen(wov) + 1;
+        if (elen + sl + 2 > ecap) {
+          ecap = (elen + sl + 2) * 2;
+          wchar_t *nb = (wchar_t *)realloc(env_block, ecap * sizeof(wchar_t));
+          if (!nb) {
+            free(wov);
+            break;
+          }
+          env_block = nb;
+        }
+        memcpy(env_block + elen, wov, sl * sizeof(wchar_t));
+        elen += sl;
+        free(wov);
+      }
+      free(ov_ptrs);
+      env_block[elen++] = L'\0';
+    }
+  }
+
+  STARTUPINFOW si;
+  PROCESS_INFORMATION pi;
+  memset(&si, 0, sizeof si);
+  si.cb = sizeof si;
+  memset(&pi, 0, sizeof pi);
+  DWORD flags = CREATE_NO_WINDOW | (env_block ? CREATE_UNICODE_ENVIRONMENT : 0);
+  BOOL ok = CreateProcessW(wexe, cmdline, NULL, NULL, FALSE, flags, env_block, wcwd, &si, &pi);
+  free(wexe);
+  free(cmdline);
+  free(wcwd);
+  free(env_block);
+  if (!ok) return -1;
+  CloseHandle(pi.hThread);
+  comma_proc_lock();
+  int32_t h = -1;
+  for (int32_t i = 1; i <= COMMA_PROC_MAX; i++) {
+    if (!comma_proc_slots[i]) {
+      comma_proc_slots[i] = pi.hProcess;
+      h = i;
+      break;
+    }
+  }
+  comma_proc_unlock();
+  if (h < 0) {
+    TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess);
+  }
+  return h;
+}
+
+int32_t comma_proc_poll(int32_t h, int32_t *out_exit_code) {
+  if (h <= 0 || h > COMMA_PROC_MAX) return -1;
+  comma_proc_lock();
+  HANDLE hp = comma_proc_slots[h];
+  comma_proc_unlock();
+  if (!hp) return -1;
+  DWORD w = WaitForSingleObject(hp, 0);
+  if (w == WAIT_TIMEOUT) return 0;
+  if (w == WAIT_OBJECT_0) {
+    DWORD code = 0;
+    GetExitCodeProcess(hp, &code);
+    if (out_exit_code) *out_exit_code = (int32_t)code;
+    return 1;
+  }
+  return -1;
+}
+
+int32_t comma_proc_signal(int32_t h, int32_t force) {
+  (void)force;
+  if (h <= 0 || h > COMMA_PROC_MAX) return -1;
+  comma_proc_lock();
+  HANDLE hp = comma_proc_slots[h];
+  comma_proc_unlock();
+  if (!hp) return -1;
+  return TerminateProcess(hp, 1) ? 0 : -1;
+}
+
+void comma_proc_close(int32_t h) {
+  if (h <= 0 || h > COMMA_PROC_MAX) return;
+  comma_proc_lock();
+  HANDLE hp = comma_proc_slots[h];
+  comma_proc_slots[h] = NULL;
+  comma_proc_unlock();
+  if (hp) CloseHandle(hp);
+}
+
+int32_t comma_fs_mkdir_private(const char *path) {
+  if (!path || !*path) return -1;
+  size_t n = strlen(path);
+  char *buf = (char *)malloc(n + 1);
+  if (!buf) return -1;
+  memcpy(buf, path, n + 1);
+  for (size_t i = 1; i <= n; i++) {
+    if (buf[i] == '/' || buf[i] == '\\' || buf[i] == '\0') {
+      char saved = buf[i];
+      buf[i] = '\0';
+      if (i > 0 && buf[i - 1] != ':') {
+        wchar_t *w = bi_wide(buf);
+        if (w) {
+          CreateDirectoryW(w, NULL);
+          free(w);
+        }
+      }
+      buf[i] = saved;
+    }
+  }
+  free(buf);
+  return 0;
+}
+
+int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len, int32_t mode_0600) {
+  if (!path || !*path || len < 0) return -1;
+  static volatile LONG tmp_seq = 0;
+  LONG seq = InterlockedIncrement(&tmp_seq);
+  size_t plen = strlen(path);
+  char *tmp = (char *)malloc(plen + 48);
+  if (!tmp) return -1;
+  snprintf(tmp, plen + 48, "%s.tmp.%lu.%ld", path, (unsigned long)GetCurrentProcessId(), (long)seq);
+  wchar_t *wtmp = bi_wide(tmp);
+  wchar_t *wdst = bi_wide(path);
+  free(tmp);
+  if (!wtmp || !wdst) {
+    free(wtmp);
+    free(wdst);
+    return -1;
+  }
+  PSECURITY_DESCRIPTOR sd = NULL;
+  SECURITY_ATTRIBUTES sa;
+  SECURITY_ATTRIBUTES *psa = NULL;
+  if (mode_0600 && bi_win_owner_sd(&sd)) {
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    psa = &sa;
+  }
+  HANDLE hf = CreateFileW(
+      wtmp, GENERIC_WRITE, 0, psa, CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (sd) LocalFree(sd);
+  if (hf == INVALID_HANDLE_VALUE) {
+    free(wtmp);
+    free(wdst);
+    return -1;
+  }
+  int ok = 1;
+  DWORD off = 0;
+  while (off < (DWORD)len) {
+    DWORD wr = 0;
+    if (!WriteFile(hf, data + off, (DWORD)len - off, &wr, NULL) || wr == 0) {
+      ok = 0;
+      break;
+    }
+    off += wr;
+  }
+  CloseHandle(hf);
+  if (!ok || !MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(wtmp);
+    free(wtmp);
+    free(wdst);
+    return -1;
+  }
+  free(wtmp);
+  free(wdst);
+  return 0;
+}
+#else
+#include <pthread.h>
+extern char **environ;
+
+typedef struct {
+  pid_t pid;
+  int exited;
+  int exit_code;
+} comma_proc_t;
+
+static pthread_mutex_t comma_proc_mu = PTHREAD_MUTEX_INITIALIZER;
+static comma_proc_t *comma_proc_slots[COMMA_PROC_MAX + 1];
+
+int32_t comma_proc_pid(void) { return (int32_t)getpid(); }
+
+int32_t comma_proc_spawn(
+    const char *exe, const char *argv_nul, int32_t argc, const char *env_nul, int32_t envc, const char *cwd) {
+  if (!exe || !*exe || argc < 0 || envc < 0) return -1;
+  char **argv = (char **)calloc((size_t)argc + 2, sizeof(char *));
+  if (!argv) return -1;
+  argv[0] = (char *)exe;
+  const char *p = argv_nul;
+  for (int32_t i = 0; i < argc && p; i++) {
+    argv[i + 1] = (char *)p;
+    p += strlen(p) + 1;
+  }
+  argv[argc + 1] = NULL;
+
+  /* Build merged envp in parent before fork() for async-signal safety. */
+  size_t base_count = 0;
+  if (environ) {
+    while (environ[base_count]) base_count++;
+  }
+  const char **ov_ptrs = (envc > 0 && env_nul) ? (const char **)calloc((size_t)envc, sizeof(const char *)) : NULL;
+  if (ov_ptrs) {
+    const char *ep = env_nul;
+    for (int32_t i = 0; i < envc; i++) {
+      ov_ptrs[i] = ep;
+      ep += strlen(ep) + 1;
+    }
+  }
+  char **envp = (char **)calloc(base_count + (size_t)envc + 2, sizeof(char *));
+  if (!envp) {
+    free(ov_ptrs);
+    free(argv);
+    return -1;
+  }
+  size_t out_n = 0;
+  for (size_t i = 0; i < base_count; i++) {
+    const char *entry = environ[i];
+    const char *eq = strchr(entry, '=');
+    int replaced = 0;
+    if (eq && ov_ptrs) {
+      size_t klen = (size_t)(eq - entry);
+      for (int32_t j = 0; j < envc; j++) {
+        const char *oeq = strchr(ov_ptrs[j], '=');
+        if (oeq && (size_t)(oeq - ov_ptrs[j]) == klen && memcmp(entry, ov_ptrs[j], klen) == 0) {
+          replaced = 1;
+          break;
+        }
+      }
+    }
+    if (!replaced) envp[out_n++] = (char *)entry;
+  }
+  if (ov_ptrs) {
+    for (int32_t j = 0; j < envc; j++) {
+      envp[out_n++] = (char *)ov_ptrs[j];
+    }
+  }
+  envp[out_n] = NULL;
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    free(envp);
+    free(ov_ptrs);
+    free(argv);
+    return -1;
+  }
+  if (pid == 0) {
+    int dn = open("/dev/null", O_RDWR);
+    if (dn >= 0) {
+      (void)dup2(dn, STDIN_FILENO);
+      (void)dup2(dn, STDOUT_FILENO);
+      (void)dup2(dn, STDERR_FILENO);
+      if (dn > 2) close(dn);
+    }
+    if (cwd && *cwd) {
+      (void)chdir(cwd);
+    }
+    execve(exe, argv, envp);
+    _exit(127);
+  }
+  free(envp);
+  free(ov_ptrs);
+  free(argv);
+
+  comma_proc_t *pr = (comma_proc_t *)calloc(1, sizeof *pr);
+  if (!pr) {
+    (void)kill(pid, SIGKILL);
+    return -1;
+  }
+  pr->pid = pid;
+  pthread_mutex_lock(&comma_proc_mu);
+  int32_t h = -1;
+  for (int32_t i = 1; i <= COMMA_PROC_MAX; i++) {
+    if (!comma_proc_slots[i]) {
+      comma_proc_slots[i] = pr;
+      h = i;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&comma_proc_mu);
+  if (h < 0) {
+    (void)kill(pid, SIGKILL);
+    free(pr);
+  }
+  return h;
+}
+
+int32_t comma_proc_poll(int32_t h, int32_t *out_exit_code) {
+  if (h <= 0 || h > COMMA_PROC_MAX) return -1;
+  pthread_mutex_lock(&comma_proc_mu);
+  comma_proc_t *pr = comma_proc_slots[h];
+  if (!pr) {
+    pthread_mutex_unlock(&comma_proc_mu);
+    return -1;
+  }
+  if (pr->exited) {
+    if (out_exit_code) *out_exit_code = pr->exit_code;
+    pthread_mutex_unlock(&comma_proc_mu);
+    return 1;
+  }
+  int st = 0;
+  pid_t r = waitpid(pr->pid, &st, WNOHANG);
+  if (r == 0) {
+    pthread_mutex_unlock(&comma_proc_mu);
+    return 0;
+  }
+  if (r > 0) {
+    pr->exited = 1;
+    pr->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? (128 + WTERMSIG(st)) : 1);
+    if (out_exit_code) *out_exit_code = pr->exit_code;
+    pthread_mutex_unlock(&comma_proc_mu);
+    return 1;
+  }
+  pthread_mutex_unlock(&comma_proc_mu);
+  return -1;
+}
+
+int32_t comma_proc_signal(int32_t h, int32_t force) {
+  if (h <= 0 || h > COMMA_PROC_MAX) return -1;
+  pthread_mutex_lock(&comma_proc_mu);
+  comma_proc_t *pr = comma_proc_slots[h];
+  pid_t pid = (pr && !pr->exited) ? pr->pid : -1;
+  pthread_mutex_unlock(&comma_proc_mu);
+  if (pid <= 0) return 0;
+  int rc = kill(pid, force ? SIGKILL : SIGTERM);
+  return (rc == 0 || errno == ESRCH) ? 0 : -1;
+}
+
+void comma_proc_close(int32_t h) {
+  if (h <= 0 || h > COMMA_PROC_MAX) return;
+  pthread_mutex_lock(&comma_proc_mu);
+  comma_proc_t *pr = comma_proc_slots[h];
+  comma_proc_slots[h] = NULL;
+  pthread_mutex_unlock(&comma_proc_mu);
+  if (pr) {
+    if (!pr->exited) {
+      int st = 0;
+      (void)waitpid(pr->pid, &st, WNOHANG);
+    }
+    free(pr);
+  }
+}
+
+int32_t comma_fs_mkdir_private(const char *path) {
+  if (!path || !*path) return -1;
+  size_t n = strlen(path);
+  char *buf = (char *)malloc(n + 1);
+  if (!buf) return -1;
+  memcpy(buf, path, n + 1);
+  for (size_t i = 1; i <= n; i++) {
+    if (buf[i] == '/' || buf[i] == '\0') {
+      char saved = buf[i];
+      buf[i] = '\0';
+      if (buf[0] != '\0') {
+        (void)mkdir(buf, 0700);
+      }
+      buf[i] = saved;
+    }
+  }
+  (void)chmod(path, 0700);
+  free(buf);
+  return 0;
+}
+
+int32_t comma_fs_write_atomic(const char *path, const uint8_t *data, int32_t len, int32_t mode_0600) {
+  if (!path || !*path || len < 0) return -1;
+  static uint64_t tmp_seq = 0;
+  uint64_t seq = __sync_add_and_fetch(&tmp_seq, 1);
+  size_t plen = strlen(path);
+  char *tmp = (char *)malloc(plen + 64);
+  if (!tmp) return -1;
+  snprintf(tmp, plen + 64, "%s.tmp.%ld.%llu", path, (long)getpid(), (unsigned long long)seq);
+  mode_t mode = mode_0600 ? 0600 : 0644;
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+  if (fd < 0) {
+    free(tmp);
+    return -1;
+  }
+  int32_t off = 0;
+  int ok = 1;
+  while (off < len) {
+    ssize_t wr = write(fd, data + off, (size_t)(len - off));
+    if (wr < 0 && errno == EINTR) continue;
+    if (wr <= 0) {
+      ok = 0;
+      break;
+    }
+    off += (int32_t)wr;
+  }
+  if (ok && mode_0600) (void)fchmod(fd, 0600);
+  close(fd);
+  if (!ok || rename(tmp, path) != 0) {
+    (void)unlink(tmp);
+    free(tmp);
+    return -1;
+  }
+  free(tmp);
+  return 0;
+}
+#endif
+
+/* --- Cross-platform local-station filesystem & clock helpers --- */
+#ifndef _WIN32
+#include <dirent.h>
+#include <time.h>
+#endif
+
+int32_t comma_fs_exists(const char *path) {
+  if (!path || !*path) return 0;
+#ifdef _WIN32
+  wchar_t *wpath = bi_wide(path);
+  if (!wpath) return 0;
+  DWORD attrs = GetFileAttributesW(wpath);
+  free(wpath);
+  return attrs != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+#else
+  struct stat st;
+  return stat(path, &st) == 0 ? 1 : 0;
+#endif
+}
+
+int64_t comma_fs_size(const char *path) {
+  if (!path || !*path) return -1;
+#ifdef _WIN32
+  wchar_t *wpath = bi_wide(path);
+  if (!wpath) return -1;
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  BOOL ok = GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad);
+  free(wpath);
+  if (!ok) return -1;
+  return ((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow;
+#else
+  struct stat st;
+  if (stat(path, &st) != 0) return -1;
+  return (int64_t)st.st_size;
+#endif
+}
+
+// What the program was packed as, as NAME=VALUE lines (src/release.pion `packed_identity`): on Windows its own settings,
+// RCDATA "MBUI_ENV", which Invar's host takes its AppUserModelID, single run and shader folder from (win_life.h
+// own_env_load); on macOS its bundle's identifier as MBUI_APP_ID (what the system knows the app by), when it runs from
+// an `.app`; nothing elsewhere. Malloc'd, *out_len its length.
+uint8_t *comma_packed_identity(int64_t *out_len) {
+  *out_len = 0;
+#if defined(_WIN32)
+  HRSRC r = FindResourceW(NULL, L"MBUI_ENV", MAKEINTRESOURCEW(10));  // RT_RCDATA
+  HGLOBAL g = r ? LoadResource(NULL, r) : NULL;
+  const char *p = g ? (const char *)LockResource(g) : NULL;
+  DWORD n = r ? SizeofResource(NULL, r) : 0;
+  uint8_t *out = (uint8_t *)malloc((size_t)n + 1);
+  if (!out) return NULL;
+  if (p && n > 0) memcpy(out, p, n);
+  else n = 0;
+  *out_len = (int64_t)n;
+  return out;
+#elif defined(__APPLE__)
+  char id[512] = {0};
+  CFBundleRef b = CFBundleGetMainBundle();
+  CFURLRef url = b ? CFBundleCopyBundleURL(b) : NULL;
+  CFStringRef ext = url ? CFURLCopyPathExtension(url) : NULL;
+  CFStringRef bid = b ? CFBundleGetIdentifier(b) : NULL;
+  if (ext && CFStringCompare(ext, CFSTR("app"), 0) == kCFCompareEqualTo && bid)
+    CFStringGetCString(bid, id, sizeof id, kCFStringEncodingUTF8);
+  if (ext) CFRelease(ext);
+  if (url) CFRelease(url);
+  size_t n = id[0] ? strlen("MBUI_APP_ID=") + strlen(id) + 1 : 0;
+  uint8_t *out = (uint8_t *)malloc(n + 1);
+  if (!out) return NULL;
+  if (n) snprintf((char *)out, n + 1, "MBUI_APP_ID=%s\n", id);
+  *out_len = (int64_t)n;
+  return out;
+#else
+  uint8_t *out = (uint8_t *)malloc(1);
+  return out;
+#endif
+}
+
+uint8_t *comma_fs_read_file(const char *path, int64_t *out_len) {
+  if (out_len) *out_len = -1;
+  if (!path || !*path) return NULL;
+#ifdef _WIN32
+  wchar_t *wpath = bi_wide(path);
+  if (!wpath) return NULL;
+  HANDLE h = CreateFileW(
+      wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  free(wpath);
+  if (h == INVALID_HANDLE_VALUE) return NULL;
+  BY_HANDLE_FILE_INFORMATION fi;
+  if (!GetFileInformationByHandle(h, &fi) ||
+      (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+    CloseHandle(h);
+    return NULL;
+  }
+  LARGE_INTEGER sz;
+  if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > COMMA_MAX_SNAPSHOT_BYTES) {
+    CloseHandle(h);
+    return NULL;
+  }
+  size_t total = (size_t)sz.QuadPart;
+  uint8_t *buf = (uint8_t *)malloc(total + 1);
+  if (!buf) {
+    CloseHandle(h);
+    return NULL;
+  }
+  size_t off = 0;
+  while (off < total) {
+    DWORD chunk = (total - off) > (1U << 24) ? (1U << 24) : (DWORD)(total - off);
+    DWORD got = 0;
+    if (!ReadFile(h, buf + off, chunk, &got, NULL) || got == 0) {
+      free(buf);
+      CloseHandle(h);
+      return NULL;
+    }
+    off += got;
+  }
+  CloseHandle(h);
+  buf[total] = 0;
+  if (out_len) *out_len = (int64_t)total;
+  return buf;
+#else
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return NULL;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (int64_t)st.st_size > COMMA_MAX_SNAPSHOT_BYTES) {
+    close(fd);
+    return NULL;
+  }
+  size_t total = (size_t)st.st_size;
+  uint8_t *buf = (uint8_t *)malloc(total + 1);
+  if (!buf) {
+    close(fd);
+    return NULL;
+  }
+  size_t off = 0;
+  while (off < total) {
+    ssize_t r = read(fd, buf + off, total - off);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      free(buf);
+      close(fd);
+      return NULL;
+    }
+    off += (size_t)r;
+  }
+  close(fd);
+  buf[total] = 0;
+  if (out_len) *out_len = (int64_t)total;
+  return buf;
+#endif
+}
+
+int32_t comma_fs_rename(const char *src, const char *dst) {
+  if (!src || !*src || !dst || !*dst) return -1;
+#ifdef _WIN32
+  wchar_t *wsrc = bi_wide(src);
+  wchar_t *wdst = bi_wide(dst);
+  if (!wsrc || !wdst) {
+    free(wsrc);
+    free(wdst);
+    return -1;
+  }
+  BOOL ok = MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING);
+  free(wsrc);
+  free(wdst);
+  return ok ? 0 : -1;
+#else
+  return rename(src, dst) == 0 ? 0 : -1;
+#endif
+}
+
+char *comma_fs_list_dir(const char *dir, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!dir || !*dir) return NULL;
+  size_t cap = 4096;
+  size_t len = 0;
+  char *buf = (char *)malloc(cap);
+  if (!buf) return NULL;
+#ifdef _WIN32
+  size_t dlen = strlen(dir);
+  char *pat = (char *)malloc(dlen + 4);
+  if (!pat) {
+    free(buf);
+    return NULL;
+  }
+  memcpy(pat, dir, dlen);
+  pat[dlen] = '\\';
+  pat[dlen + 1] = '*';
+  pat[dlen + 2] = '\0';
+  wchar_t *wpat = bi_wide(pat);
+  free(pat);
+  if (!wpat) {
+    free(buf);
+    return NULL;
+  }
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(wpat, &fd);
+  free(wpat);
+  if (h == INVALID_HANDLE_VALUE) {
+    free(buf);
+    return NULL;
+  }
+  do {
+    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+    int need = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) continue;
+    if (len + (size_t)need + 2 > cap) {
+      size_t ncap = (cap * 2) + (size_t)need + 64;
+      char *nb = (char *)realloc(buf, ncap);
+      if (!nb) break;
+      buf = nb;
+      cap = ncap;
+    }
+    WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, buf + len, need, NULL, NULL);
+    len += (size_t)(need - 1);
+    buf[len++] = '\n';
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+#else
+  DIR *dp = opendir(dir);
+  if (!dp) {
+    free(buf);
+    return NULL;
+  }
+  struct dirent *de;
+  while ((de = readdir(dp)) != NULL) {
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    size_t nlen = strlen(de->d_name);
+    if (len + nlen + 2 > cap) {
+      size_t ncap = (cap * 2) + nlen + 64;
+      char *nb = (char *)realloc(buf, ncap);
+      if (!nb) break;
+      buf = nb;
+      cap = ncap;
+    }
+    memcpy(buf + len, de->d_name, nlen);
+    len += nlen;
+    buf[len++] = '\n';
+  }
+  closedir(dp);
+#endif
+  buf[len] = '\0';
+  if (out_len) *out_len = (int64_t)len;
+  return buf;
+}
+
+int32_t comma_fs_chmod_exec(const char *path) {
+  if (!path || !*path) return -1;
+#ifdef _WIN32
+  return 0;
+#else
+  return chmod(path, 0700) == 0 ? 0 : -1;
+#endif
+}
+
+int64_t comma_clock_now_ms(void) {
+#ifdef _WIN32
+  FILETIME ft;
+  GetSystemTimeAsFileTime(&ft);
+  ULARGE_INTEGER ui;
+  ui.LowPart = ft.dwLowDateTime;
+  ui.HighPart = ft.dwHighDateTime;
+  return (int64_t)((ui.QuadPart - 116444736000000000ULL) / 10000ULL);
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+#endif
+}
+
+void comma_sleep_ms(int32_t ms) {
+  if (ms <= 0) return;
+#ifdef _WIN32
+  Sleep((DWORD)ms);
+#else
+  struct timespec req;
+  req.tv_sec = ms / 1000;
+  req.tv_nsec = (long)(ms % 1000) * 1000000L;
+  while (nanosleep(&req, &req) != 0 && errno == EINTR) {}
+#endif
+}

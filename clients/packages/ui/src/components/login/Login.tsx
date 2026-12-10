@@ -83,6 +83,8 @@ export type LoginEmailProps = LoginCommonProps & {
   onEmailChange?: (email: string) => void;
   onContinueWithEmail?: (email: string) => void;
   continueDisabled?: boolean;
+  /** An address fixed outside the form (an invite's masked address): shown read-only instead of an editable email input, so Continue sends straight to it. */
+  fixedEmail?: string;
   googlePending?: boolean;
   googleErrorMessage?: string;
   onContinueWithGoogle?: () => void;
@@ -215,6 +217,7 @@ const EmailLogin = ({
   onEmailChange,
   onContinueWithEmail,
   continueDisabled = false,
+  fixedEmail,
   googlePending = false,
   googleErrorMessage,
   onContinueWithGoogle,
@@ -227,6 +230,7 @@ const EmailLogin = ({
   const [hasValidationError, setHasValidationError] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const email = controlledEmail ?? uncontrolledEmail;
+  const lockedEmail = fixedEmail?.trim() || undefined;
 
   const handleEmailChange = (event: ChangeEvent<HTMLInputElement>) => {
     const nextEmail = event.target.value;
@@ -241,8 +245,15 @@ const EmailLogin = ({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (disabled || continueDisabled) {
+      return;
+    }
+    if (lockedEmail) {
+      onContinueWithEmail?.(lockedEmail);
+      return;
+    }
     const trimmedEmail = email.trim();
-    if (disabled || continueDisabled || !trimmedEmail) {
+    if (!trimmedEmail) {
       return;
     }
     if (!EMAIL_PATTERN.test(trimmedEmail)) {
@@ -320,23 +331,41 @@ const EmailLogin = ({
         noValidate
         onSubmit={handleSubmit}
       >
-        <InputField
-          className="w-full"
-          label={copy.email.label}
-          type="email"
-          autoComplete="email"
-          placeholder={copy.email.placeholder}
-          suppressFocusRing
-          value={email}
-          disabled={disabled}
-          {...(hasValidationError ? { errorMessage: copy.email.invalidError } : {})}
-          onChange={handleEmailChange}
-        />
+        {lockedEmail ? (
+          <div
+            className="flex w-full items-center justify-between gap-md rounded-md bg-tertiary px-lg py-md"
+            data-testid="login-fixed-email"
+          >
+            <Text size="textSm" weight="regular" className="shrink-0 text-tertiary">
+              {copy.email.label}
+            </Text>
+            <Text
+              size="textSm"
+              weight="medium"
+              className="min-w-0 truncate text-primary"
+            >
+              {lockedEmail}
+            </Text>
+          </div>
+        ) : (
+          <InputField
+            className="w-full"
+            label={copy.email.label}
+            type="email"
+            autoComplete="email"
+            placeholder={copy.email.placeholder}
+            suppressFocusRing
+            value={email}
+            disabled={disabled}
+            {...(hasValidationError ? { errorMessage: copy.email.invalidError } : {})}
+            onChange={handleEmailChange}
+          />
+        )}
         {fields}
         <Button
           type="submit"
           className="w-full"
-          disabled={disabled || continueDisabled || !email.trim()}
+          disabled={disabled || continueDisabled || (!lockedEmail && !email.trim())}
         >
           {copy.email.continueAction}
         </Button>
@@ -476,15 +505,17 @@ const VerificationLogin = ({
         </Text>
       )}
 
-      <Button
-        hierarchy="link-gray"
-        size="sm"
-        className="font-regular text-primary"
-        disabled={disabled}
-        {...(onUseDifferentEmail ? { onPress: onUseDifferentEmail } : {})}
-      >
-        {copy.verification.differentEmailAction}
-      </Button>
+      {onUseDifferentEmail && (
+        <Button
+          hierarchy="link-gray"
+          size="sm"
+          className="font-regular text-primary"
+          disabled={disabled}
+          onPress={onUseDifferentEmail}
+        >
+          {copy.verification.differentEmailAction}
+        </Button>
+      )}
     </div>
   );
 };

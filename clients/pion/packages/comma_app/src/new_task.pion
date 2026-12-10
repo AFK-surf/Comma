@@ -418,8 +418,9 @@ fn stillfail_model_brand(model : String, provider : String) -> (String, String) 
 }
 
 // (the disabled "Model" chip with 0 icons when no models/runs are available: NewStationTaskDialog.tsx:2347, shared
-// with Inbox request acceptance in `inbox.pion`)
-fn disabled_model_chip(slot : view::View) -> Unit {
+// with Inbox request acceptance in `inbox.pion`; while the models are read (`loading`, NewStationTaskDialog.tsx:2541)
+// PropertyChip's `iconLeading` is `<LoadingCircleIcon className="animate-spin" />` before its words)
+fn disabled_model_chip(slot : view::View, loading~ : () -> Bool = fn() { false }) -> Unit {
   let _ = plain_button(slot, fn() { msg("station_task_model") }, fn() { () }, fn(b : view::View) {
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
     comma_ui::face(
@@ -428,6 +429,10 @@ fn disabled_model_chip(slot : view::View) -> Unit {
       fn() { comma_ui::colors().bg_disabled },
       edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_disabled) },
     )
+    b.show(loading, fn(g : view::View) -> Unit {
+      // (Button `disabled:text-disabled`: the icon takes `currentColor`)
+      spins(comma_ui::icon_node(g, ic("LoadingCircleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_disabled }))
+    })
     let _ = words_node(b, fn() { msg("station_task_model") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_disabled }, weight=comma_tokens::weight_medium, max_lines=1)
   }, disabled=fn() { true })
 }
@@ -540,7 +545,7 @@ fn cloud_model_menu_rows(models : Array[comma_app_state::NewTaskModel], now_id :
 // session's run chosen (its model's name, else its runtime's); a `still.fail` workspace's model (`Monoid default` when
 // no explicit models); reads the same single source of truth as submission)
 fn task_model_words(m : comma_app_state::AppModel) -> String {
-  match target_now(m) {
+  match model_target(m) {
     comma_app_state::NewTaskTarget::TargetCloud =>
       match m.new_task_model_now() {
         Some(x) => if x.id == "" { msg("station_task_builtin_model") } else { x.name }
@@ -561,7 +566,25 @@ fn task_model_words(m : comma_app_state::AppModel) -> String {
         catalog_model_display_name(m, mid)
       }
     }
-    comma_app_state::NewTaskTarget::TargetComputer(_) => msg("station_task_model")
+    comma_app_state::NewTaskTarget::TargetComputer(station) =>
+      match m.new_task_computer_run_now(station) {
+        Some(r) => computer_run_words(r)
+        None => msg("station_task_model")
+      }
+  }
+}
+
+// (a computer's run's words: its model, else its profile's default model, `r.model ?? station_task_default_model`)
+fn computer_run_words(r : comma_app_state::NewTaskComputerRun) -> String {
+  if r.model != "" { r.model } else { msg("station_task_default_model") }
+}
+
+// (whose models the model chip offers: a Team Workspace's computer runs its Task in the cloud, on the cloud's models,
+// `inCloud = chosen === SALIX || onComputer`, #7034)
+fn model_target(m : comma_app_state::AppModel) -> comma_app_state::NewTaskTarget {
+  match target_now(m) {
+    comma_app_state::NewTaskTarget::TargetComputer(_) if m.workspace_team.get() => comma_app_state::NewTaskTarget::TargetCloud
+    t => t
   }
 }
 
@@ -581,7 +604,7 @@ fn run_words(r : NewTaskRun) -> String {
 // (the Task model's vendor key for `model_vendor_icon_node` (or `"stillfail"` for `StillfailProviderLogo`): follows the
 // active cloud model, coding runtime, or still.fail workspace model from the same single source of truth as submission)
 fn task_model_vendor(m : comma_app_state::AppModel) -> String {
-  match target_now(m) {
+  match model_target(m) {
     comma_app_state::NewTaskTarget::TargetCloud =>
       match m.new_task_model_now() {
         Some(x) => if x.id == "" { "comma" } else if x.vendor != "" { x.vendor } else { comma_icons::worker_vendor("", x.id) }
@@ -603,7 +626,14 @@ fn task_model_vendor(m : comma_app_state::AppModel) -> String {
         stillfail_model_brand(mid, provider).1
       }
     }
-    comma_app_state::NewTaskTarget::TargetComputer(_) => "comma"
+    comma_app_state::NewTaskTarget::TargetComputer(station) =>
+      match m.new_task_computer_run_now(station) {
+        Some(r) => {
+          let rv = comma_icons::runtime_vendor(r.runtime)
+          if rv != "" { rv } else { "comma" }
+        }
+        None => "comma"
+      }
   }
 }
 
@@ -617,29 +647,35 @@ fn model_chip_glyph(g : view::View, vendor : String, ink~ : () -> Int64 = fn() {
 
 // (the model chip (raised), its leading mark: in the cloud its family-grouped menu of `cloudTaskModels`, the
 // Workspace's default first, the one chosen ticked; a coding session's menu of what can run it; a `still.fail`
-// workspace's `Monoid default` or reported runtime models grouped by model brand; when no models/runs are
-// available — including `TargetComputer` until Comma Station mesh lands — disabled "Model" with 0 icons,
-// matching NewStationTaskDialog.tsx:2347)
+// workspace's `Monoid default` or reported runtime models grouped by model brand; one of the account's computers its
+// station's runs (`runsOf`: each profile's models, the profile named where there is more than one); when no
+// models/runs are available disabled "Model" with 0 icons, matching NewStationTaskDialog.tsx:2347)
 fn model_chip(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
   let menus = fn() {
-    match target_now(m) {
+    match model_target(m) {
       comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => run_now() is Some(_)
       comma_app_state::NewTaskTarget::TargetCloud => m.new_task_model_now() is Some(_)
       comma_app_state::NewTaskTarget::TargetStation(_, _) => true
-      comma_app_state::NewTaskTarget::TargetComputer(_) => false
+      comma_app_state::NewTaskTarget::TargetComputer(station) => m.new_task_computer_run_now(station) is Some(_)
     }
   }
   let _ = parent.box(fn(holder : view::View) -> Unit {
     let _ = holder.shrink(view::Live::Is(0.0))
     holder.switch_by(menus, fn(slot : view::View, has_models : Bool) -> Unit {
       if !has_models {
-        disabled_model_chip(slot)
+        // (the cloud and a coding session read the catalog: `loading={!shownModels?.catalog && !shownModels?.error}`)
+        disabled_model_chip(slot, loading=fn() {
+          match target_now(m) {
+            comma_app_state::NewTaskTarget::TargetCloud | comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => m.new_task_models_loading.get()
+            _ => false
+          }
+        })
         return
       }
       let chip_note = fn() {
-        match target_now(m) {
+        match model_target(m) {
           comma_app_state::NewTaskTarget::TargetCloud => m.new_task_effort_now()
           _ => ""
         }
@@ -656,7 +692,7 @@ fn model_chip(parent : view::View, f : Frame) -> Unit {
       })
       chip_menu(f.layer, chip, open, fn() {
         let rows : Array[comma_ui::MenuRow] = []
-        match target_now(m) {
+        match model_target(m) {
           comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => {
             let (runs, _) = nt_runs()
             let now = match run_now() { Some(r) => r.key; None => "" }
@@ -760,7 +796,23 @@ fn model_chip(parent : view::View, f : Frame) -> Unit {
             }
             return rows
           }
-          comma_app_state::NewTaskTarget::TargetComputer(_) => return rows
+          comma_app_state::NewTaskTarget::TargetComputer(station) => {
+            let c = m.new_task_computer.get()
+            let now = match m.new_task_computer_run_now(station) { Some(r) => r.key; None => "" }
+            let profiles : Array[String] = []
+            for r in c.runs {
+              if !profiles.contains(r.profile) {
+                profiles.push(r.profile)
+              }
+            }
+            for r in c.runs {
+              let key = r.key
+              let rv = comma_icons::runtime_vendor(r.runtime)
+              let vend = if rv != "" { rv } else { "openai" }
+              rows.push(comma_ui::menu_item(computer_run_words(r), fn() { m.act(comma_app_state::AppAction::NewTaskComputerRun(key)) }, checked=key == now, leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, vend, side=comma_tokens::space_xl) }, note=if profiles.length() > 1 { r.profile_name } else { "" }))
+            }
+            return rows
+          }
           comma_app_state::NewTaskTarget::TargetCloud => {
             let now_id = match m.new_task_model_now() { Some(x) => x.id; None => "-" }
             let now_eff = m.new_task_effort_now()
@@ -1047,7 +1099,13 @@ fn place_rows(m : comma_app_state::AppModel) -> Array[PlaceItem] {
     if same > 0 {
       notes.push(short_device_id(d.device_id))
     }
-    notes.push(if d.outdated { msg("station_task_device_outdated") } else { msg("station_task_device_needs_station") })
+    // (a Team Workspace's Task runs in its cloud and only works on the computer: it needs no station there, #7034)
+    if m.workspace_team.get() && !d.needs_access {
+      let id = comma_app_state::work_device_prefix + d.device_id
+      out.push(PlaceItem::{ key: "station:" + id, section: mine, label: d.name, chip: d.name, note: join_notes(notes), icon: "MacbookIcon", disabled: false, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetComputer(id)) })
+      continue
+    }
+    notes.push(if d.needs_access { msg("station_task_device_needs_access") } else if d.outdated { msg("station_task_device_outdated") } else { msg("station_task_device_needs_station") })
     out.push(PlaceItem::{ key: "install-station:" + d.device_id, section: mine, label: d.name, chip: d.name, note: join_notes(notes), icon: "MacbookIcon", disabled: false, checked: false, target: None })
   }
   for dv in m.new_task_devices.get() {
@@ -1073,8 +1131,9 @@ fn join_notes(xs : Array[String]) -> String {
   s
 }
 
-// (`deviceShortId`: `ID ` and the last four of a device's id, a lowercase prefix and `_` left out)
-fn short_device_id(id : String) -> String {
+///|
+/// (`deviceShortId`: `ID ` and the last four of a device's id, a lowercase prefix and `_` left out)
+pub fn short_device_id(id : String) -> String {
   let mut start = 0
   let mut i = 0
   while i < id.length() && id.code_unit_at(i) >= 0x61 && id.code_unit_at(i) <= 0x7A {
@@ -1179,28 +1238,29 @@ fn place_menu(layer : comma_ui::Layer, anchor : view::View, open : signals::Sign
   })
 }
 
-// (the draft's place now — falls back to Tasks Split inline composer target when dialog is closed)
+// (the draft's place now)
 fn target_now(m : comma_app_state::AppModel) -> comma_app_state::NewTaskTarget {
   match m.new_task.get() {
     Some(d) => d.target
-    None => m.split.inline_target.get()
+    None => comma_app_state::NewTaskTarget::TargetCloud
   }
 }
 
 // (whether the draft's place can take a Task: Comma's cloud once a cloud model is available (`chosenCloudModel`);
-// a coding session once its repository is named and something can run it (`ready`); a Comma Station never from this
-// app; a connected still.fail workspace always)
+// a coding session once its repository is named and something can run it (`ready`); one of the account's computers
+// once its station said what runs a Task there (`chosenRun`); a connected still.fail workspace always)
 fn place_ready(m : comma_app_state::AppModel) -> Bool {
   match target_now(m) {
     comma_app_state::NewTaskTarget::TargetCloud => m.new_task_model_now() is Some(_)
     comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != "" && run_now() is Some(_)
-    comma_app_state::NewTaskTarget::TargetComputer(_) => false
+    comma_app_state::NewTaskTarget::TargetComputer(id) if m.workspace_team.get() => m.new_task_model_now() is Some(_) && m.new_task_work_device(id) is Some(_)
+    comma_app_state::NewTaskTarget::TargetComputer(station) => m.new_task_computer_run_now(station) is Some(_)
     comma_app_state::NewTaskTarget::TargetStation(_, _) => true
   }
 }
 
 // (what holds the draft's place back, said under the field ("" nothing): nothing here can run a sandbox, GitHub not
-// connected or the repositories not read (their words), a Comma Station this app cannot reach)
+// connected or the repositories not read (their words), a computer whose station could not be reached (`profilesFailed`))
 fn place_problem(m : comma_app_state::AppModel) -> String {
   match target_now(m) {
     comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => {
@@ -1217,7 +1277,17 @@ fn place_problem(m : comma_app_state::AppModel) -> String {
         ""
       }
     }
-    comma_app_state::NewTaskTarget::TargetComputer(_) => msg("compute_workload_problem_host_unreachable")
+    comma_app_state::NewTaskTarget::TargetComputer(_) if m.workspace_team.get() => ""
+    comma_app_state::NewTaskTarget::TargetComputer(station) => {
+      let c = m.new_task_computer.get()
+      if c.station != station || c.failed == "" {
+        ""
+      } else if c.failed == "machine_offline" || c.failed == "unavailable" || c.failed == "timeout" {
+        msg("compute_workload_problem_host_unreachable")
+      } else {
+        c.failed
+      }
+    }
     _ => ""
   }
 }
@@ -1555,6 +1625,7 @@ pub struct NewTaskInstall {
   pub device_id : String
   pub name : String
   pub outdated : Bool
+  pub needs_access : Bool
 }
 
 ///|
@@ -1612,6 +1683,57 @@ fn nt_branches(owner : String, name : String) -> Option[Array[String]] {
   match new_task_source.v {
     Some(s) => (s.branches)(owner, name)
     None => Some([])
+  }
+}
+
+///|
+/// The account's machines and computers needing a station from the active `NewTaskSource`.
+pub fn new_task_machines() -> (Bool, Array[NewTaskMachine], Array[NewTaskInstall]) {
+  nt_machines()
+}
+
+pub fn new_task_repos() -> NewTaskRepos {
+  nt_repos()
+}
+
+pub fn new_task_default_repo() -> Option[(String, String, String)] {
+  match nt_repos().list {
+    Some(list) if list.length() > 0 => Some((list[0].owner, list[0].name, list[0].default_branch))
+    _ => None
+  }
+}
+
+pub fn new_task_place_ready(m : comma_app_state::AppModel) -> Bool {
+  place_ready(m)
+}
+
+pub fn new_task_place_problem(m : comma_app_state::AppModel) -> String {
+  place_problem(m)
+}
+
+pub fn new_task_branches(owner : String, name : String) -> Option[Array[String]] {
+  nt_branches(owner, name)
+}
+
+pub fn new_task_runs() -> Array[(String, String)] {
+  let (runs, _) = nt_runs()
+  let out : Array[(String, String)] = []
+  for r in runs {
+    let model_lbl = if r.model_name != "" { r.model_name } else if r.model != "" { r.model } else { r.runtime }
+    let label = if r.account_name != "" { r.account_name + " · " + model_lbl } else { model_lbl }
+    out.push((r.key, label))
+  }
+  out
+}
+
+pub fn new_task_choose_run(key : String) -> Unit {
+  choose_run(key)
+}
+
+pub fn new_task_run_chosen() -> String {
+  match new_task_source.v {
+    Some(s) => (s.run_chosen)()
+    None => ""
   }
 }
 

@@ -1466,8 +1466,11 @@ fn r13_fitted_post(early : Bool) -> String {
   let w = held_worker()
   let h = install_files(b, w.worker)
   let file_ep = "/v1/comma/groups/g_1/files"
-  let bmp = pixels::png(4800, 1200, picture(4800, 1200, false))
-  take_files_for(b, "r_1", [("screenshot.png", bmp)], fn(_a : Bool, _r : Array[Refusal]) { () })
+  // (a JPEG one pixel past IMAGE_EDGE_MAX: fit_image scales it and encodes it again, which renames it .jpg; the
+  // bounds themselves are attachments_test.pion's, so a tiny picture is enough here)
+  let jpg = pixels::jpeg(IMAGE_EDGE_MAX + 1, 2, FixedArray::make((IMAGE_EDGE_MAX + 1) * 2 * 4, 200.to_byte()), quality=85)
+  debug_assert(wants_fitting("screenshot.jpeg", jpg), "the picture is past the bounds")
+  take_files_for(b, "r_1", [("screenshot.jpeg", jpg)], fn(_a : Bool, _r : Array[Refusal]) { () })
   debug_assert(w.held.length() == 1, "image submitted to worker")
   field.focus()
   frames(t, 2)
@@ -1500,6 +1503,9 @@ fn r13_draft_after_discard(worker_pending : Bool) -> String {
   let field = ui::Field::new()
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = root.fill()
+    // (the app's own wiring, as render_app has it: a person's act is a cause the composer moves for; without it this
+    // test passed only where a test before it in the same run had rendered the whole app)
+    comma_app::follow_device_prefs(root, b.model)
     let _ = comma_app::compact_composer(root, field, fn(s : String) {
       b.act(comma_app_state::AppAction::SendTo("r_1", s))
     }, model=b.model, thread="r_1")

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { SegmentedIndicator, useSegmentedIndicator } from "../Button";
 import { ChevronDownSmallIcon, CodeIcon, EyeIcon, FolderIcon } from "../icons";
 import { codeTokenStyle } from "../markdown-stream/MarkdownStream";
 import {
@@ -171,6 +172,8 @@ export const SkillFileBrowser = ({
     { icon: <EyeIcon />, id: "rendered", label: renderedLabel },
     { icon: <CodeIcon />, id: "source", label: sourceLabel },
   ] as const;
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(view, { enabled: canRender });
 
   return (
     <div
@@ -199,8 +202,14 @@ export const SkillFileBrowser = ({
           {canRender ? (
             <fieldset
               aria-label={viewLabel}
-              className="m-0 flex min-w-0 shrink-0 items-center gap-xxs rounded-md border-0 bg-secondary p-xxs"
+              className="comma-segmented-track m-0 flex min-w-0 shrink-0 items-center gap-xxs rounded-md border-0 bg-secondary p-xxs"
+              data-segmented-ready={ready ? "true" : undefined}
+              ref={containerRef}
             >
+              <SegmentedIndicator
+                className="rounded-sm bg-primary shadow-xs"
+                indicatorRef={indicatorRef}
+              />
               {views.map((option) => {
                 const pressed = option.id === view;
                 return (
@@ -210,7 +219,9 @@ export const SkillFileBrowser = ({
                     className={cx(
                       "inline-flex size-6 items-center justify-center rounded-sm border-0 outline-none transition-colors focus-visible:shadow-focus-gray [&_svg]:size-4",
                       pressed
-                        ? "bg-primary text-primary shadow-xs"
+                        ? ready
+                          ? "bg-transparent text-primary"
+                          : "bg-primary text-primary shadow-xs"
                         : "bg-transparent text-fg-tertiary hover:text-primary"
                     )}
                     key={option.id}

@@ -185,7 +185,11 @@ defmodule SalixWeb.Connect do
              credential_generation: meta["credential_generation"],
              scope: meta["scope"],
              token_expires_at: Map.get(scope, :token_expires_at),
+             token_created_at: Map.get(scope, :token_created_at),
+             token_pinned_name: Map.get(scope, :token_pinned_name),
+             token_registration_expires_at: Map.get(scope, :token_registration_expires_at),
              token_hash: Map.get(scope, :token_hash),
+             credential_meta: meta,
              process_instance_id: record["process_instance_id"],
              binary_streams: get_req_header(conn, @stream_frames_header) == ["binary"]
            ],
@@ -273,6 +277,9 @@ defmodule SalixWeb.Connect do
              name: name,
              alias: alias_name,
              token_expires_at: token["expires_at"],
+             token_created_at: token["created_at"],
+             token_pinned_name: token["pinned_name"],
+             token_registration_expires_at: token["registration_expires_at"],
              token_hash: token["token_hash"],
              credential_generation: token["credential_generation"],
              meta:

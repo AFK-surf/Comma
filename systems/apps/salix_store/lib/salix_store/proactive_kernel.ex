@@ -35,7 +35,7 @@ defmodule SalixStore.ProactiveKernel do
       {"notion", ~r<notion\.so/(?:[\w.-]+/)*[\w-]*?([0-9a-f]{32})>},
       {"drive", ~r<docs\.google\.com/\w+/d/([\w-]{20,})>},
       {"drive", ~r<drive\.google\.com/file/d/([\w-]{20,})>},
-      {"slack", ~r<archives/(C[A-Z0-9]+)/p\d+\?thread_ts=([\d.]+)>},
+      {"slack", ~r<archives/([CDG][A-Z0-9]+)/p\d+\?thread_ts=([\d.]+)>},
       {"email", ~r<[\w.+-]+@[\w-]+(?:\.[\w-]+)+>}
     ]
   end
@@ -68,7 +68,7 @@ defmodule SalixStore.ProactiveKernel do
 
   defp slack_root_keys(text) do
     for [whole, channel, digits] <-
-          Regex.scan(~r<archives/(C[A-Z0-9]+)/p(\d+)(?!\?thread_ts=)>, text),
+          Regex.scan(~r<archives/([CDG][A-Z0-9]+)/p(\d+)(?!\?thread_ts=)>, text),
         not String.contains?(whole, "thread_ts="),
         byte_size(digits) > 6,
         {seconds, micros} = String.split_at(digits, -6),
@@ -102,6 +102,27 @@ defmodule SalixStore.ProactiveKernel do
 
     indexed = Enum.with_index(items)
 
+    # Partition by trust tier so untrusted/junk arrivals can never merge into,
+    # taint, or hijack the lead of a trusted matter via shared URLs or emails.
+    {untrusted_indexed, trusted_indexed} =
+      Enum.split_with(indexed, fn {item, _idx} -> untrusted_candidate?(item) end)
+
+    grouped =
+      group_partition(trusted_indexed, shared_limit, related_limit, related_bytes) ++
+        group_partition(untrusted_indexed, shared_limit, related_limit, related_bytes)
+
+    grouped
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  defp untrusted_candidate?(%{"relationship" => "in_your_junk_folder"}), do: true
+  defp untrusted_candidate?(%{"facts" => %{"trust" => "untrusted"}}), do: true
+  defp untrusted_candidate?(_item), do: false
+
+  defp group_partition([], _shared_limit, _related_limit, _related_bytes), do: []
+
+  defp group_partition(indexed, shared_limit, related_limit, related_bytes) do
     keyed =
       Enum.map(indexed, fn {item, index} ->
         all = keys(item)
@@ -184,9 +205,8 @@ defmodule SalixStore.ProactiveKernel do
 
     indexed
     |> Enum.group_by(fn {_item, index} -> root(parents, index) end)
-    |> Enum.sort_by(fn {root_idx, _members} -> root_idx end)
-    |> Enum.map(fn {_root_idx, members} ->
-      build_matter(Enum.map(members, &elem(&1, 0)), related_limit, related_bytes)
+    |> Enum.map(fn {root_idx, members} ->
+      {root_idx, build_matter(Enum.map(members, &elem(&1, 0)), related_limit, related_bytes)}
     end)
   end
 
@@ -383,14 +403,36 @@ defmodule SalixStore.ProactiveKernel do
     |> Map.put("related", Enum.take(related, related_limit))
   end
 
-  defp item_ts(%{"facts" => %{"ts" => ts}}) when is_binary(ts) do
-    case Float.parse(ts) do
-      {value, _} -> value
-      :error -> 0.0
+  defp item_ts(%{"facts" => %{} = facts}) do
+    cond do
+      is_binary(facts["ts"]) ->
+        case Float.parse(facts["ts"]) do
+          {value, _} -> value
+          :error -> parse_iso_unix(facts)
+        end
+
+      true ->
+        parse_iso_unix(facts)
     end
   end
 
   defp item_ts(_item), do: 0.0
+
+  defp parse_iso_unix(facts) do
+    ~w(occurredAt messageTimestamp updated_at updatedAt modifiedTime start)
+    |> Enum.find_value(0.0, fn key ->
+      case facts[key] do
+        iso when is_binary(iso) ->
+          case DateTime.from_iso8601(iso) do
+            {:ok, dt, _} -> DateTime.to_unix(dt, :microsecond) / 1_000_000
+            _ -> nil
+          end
+
+        _ ->
+          nil
+      end
+    end)
+  end
 
   defp root(parents, index) do
     case parents[index] do

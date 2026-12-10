@@ -212,6 +212,16 @@ defmodule SalixIM.ConversationSource do
 
   def frontier(_, _), do: {:error, :invalid_conversation_source_progress}
 
+  # A Task switched to run inside Salix gives its Worker a new Session that
+  # reads the Task from its start (`SalixIM.TaskRun`). Messages up to the
+  # switch are context for that Session; the switch notice after them wakes it.
+  defp switch_context?(binding, message) do
+    case get_in(binding.participant, ["payload", "context_through_seq"]) do
+      through when is_integer(through) -> message["seq"] <= through
+      _ -> false
+    end
+  end
+
   def entry(binding, message) do
     source = %{
       "conversation_id" => binding.conversation["conversation_id"],
@@ -252,7 +262,7 @@ defmodule SalixIM.ConversationSource do
         payload =
           payload
           |> Map.put(:delivered_at_ms, SystemsClock.system_time(:millisecond))
-          |> Map.put(:no_wake, opts[:no_wake] == true)
+          |> Map.put(:no_wake, opts[:no_wake] == true or switch_context?(binding, message))
 
         {:ok,
          %{

@@ -13,7 +13,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { Button } from "../Button";
+import { Button, SegmentedIndicator, useSegmentedIndicator } from "../Button";
 import { Badge, type BadgeColor } from "../Badge";
 import { Collapse, CollapseContent } from "../collapse";
 import { Dropdown, type DropdownItem } from "../dropdown";
@@ -677,31 +677,12 @@ export const SettingsControlView = ({
   }
 
   if (control.type === "segmented") {
-    const selected = control.value ?? control.defaultValue ?? control.items[0]?.id;
     return (
-      <fieldset
-        aria-label={label}
-        className="m-0 flex items-center gap-xs border-0 p-0"
-      >
-        {control.items.map((item) => (
-          <Button
-            aria-pressed={item.id === selected}
-            className={cx(
-              buttonClassName === settingsCompactButtonClassName
-                ? settingsCompactButtonClassName
-                : "min-h-9 px-lg",
-              item.id === selected && "bg-sidebar-bg-item"
-            )}
-            hierarchy="tertiary-gray"
-            key={item.id}
-            onPress={() => control.onChange?.(item.id)}
-            size="sm"
-            {...definedProps({ disabled: item.disabled })}
-          >
-            {item.label}
-          </Button>
-        ))}
-      </fieldset>
+      <SettingsSegmentedControl
+        buttonClassName={buttonClassName}
+        control={control}
+        label={label}
+      />
     );
   }
 
@@ -1369,3 +1350,56 @@ export const SettingsPanel = ({
     </div>
   );
 };
+
+function SettingsSegmentedControl({
+  buttonClassName,
+  control,
+  label,
+}: {
+  buttonClassName: string;
+  control: Extract<SettingsControl, { type: "segmented" }>;
+  label: string;
+}) {
+  const selected = control.value ?? control.defaultValue ?? control.items[0]?.id;
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(selected);
+
+  return (
+    <fieldset
+      aria-label={label}
+      className="comma-segmented-track m-0 flex items-center gap-xs border-0 p-0"
+      data-segmented-ready={ready ? "true" : undefined}
+      ref={containerRef}
+    >
+      <SegmentedIndicator
+        className="rounded-md bg-sidebar-bg-item"
+        indicatorRef={indicatorRef}
+      />
+      {control.items.map((item) => {
+        const isCurrent = item.id === selected;
+        return (
+          <Button
+            aria-pressed={isCurrent}
+            className={cx(
+              buttonClassName === settingsCompactButtonClassName
+                ? settingsCompactButtonClassName
+                : "min-h-9 px-lg",
+              isCurrent
+                ? ready
+                  ? "bg-transparent [--comma-button-hover-bg:transparent]"
+                  : "bg-sidebar-bg-item"
+                : undefined
+            )}
+            hierarchy="tertiary-gray"
+            key={item.id}
+            onPress={() => control.onChange?.(item.id)}
+            size="sm"
+            {...definedProps({ disabled: item.disabled })}
+          >
+            {item.label}
+          </Button>
+        );
+      })}
+    </fieldset>
+  );
+}

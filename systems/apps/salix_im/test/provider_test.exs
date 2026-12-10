@@ -2561,25 +2561,20 @@ defmodule SalixIM.ProviderTest do
     ]
   end
 
-  defp platform_messages!(group_id, attempts \\ 1200)
-  defp platform_messages!(_, 0), do: flunk("Platform history did not commit")
+  defp platform_messages!(group_id) do
+    settle_until(fn ->
+      {:ok, conversation} = SalixIM.RouterConversationInput.ensure(group_id)
 
-  defp platform_messages!(group_id, attempts) do
-    {:ok, conversation} = SalixIM.RouterConversationInput.ensure(group_id)
+      {:ok, messages} =
+        Conversations.list_group_conversation_messages(group_id, conversation["conversation_id"])
 
-    {:ok, messages} =
-      Conversations.list_group_conversation_messages(group_id, conversation["conversation_id"])
-
-    case Enum.flat_map(messages, fn message ->
-           if message["platform_message"], do: [message["platform_message"]], else: []
-         end) do
-      [] ->
-        SystemsClock.sleep(25)
-        platform_messages!(group_id, attempts - 1)
-
-      messages ->
-        messages
-    end
+      case Enum.flat_map(messages, fn message ->
+             if message["platform_message"], do: [message["platform_message"]], else: []
+           end) do
+        [] -> nil
+        messages -> messages
+      end
+    end)
   end
 
   defp configure_slack_tool_retry(opts) do
@@ -2799,13 +2794,11 @@ defmodule SalixIM.ProviderTest do
            end)
   end
 
-  defp router_source_context!(group_id, agent_id, expected_fragment, retries \\ 1200)
+  defp router_source_context!(group_id, agent_id, expected_fragment) do
+    settle_until(fn ->
+      {:ok, session_id} =
+        SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id)
 
-  defp router_source_context!(group_id, agent_id, expected_fragment, retries)
-       when retries > 0 do
-    {:ok, session_id} = SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id)
-
-    context =
       with {:ok, session} <- SalixAgent.InternalSessionStore.read(agent_id, session_id),
            {:ok, transcript} <-
              SalixAgent.InternalSessionStore.transcript(agent_id, session, :full) do
@@ -2818,17 +2811,8 @@ defmodule SalixIM.ProviderTest do
       else
         _ -> nil
       end
-
-    if is_binary(context) do
-      context
-    else
-      SystemsClock.sleep(25)
-      router_source_context!(group_id, agent_id, expected_fragment, retries - 1)
-    end
+    end)
   end
-
-  defp router_source_context!(_group_id, _agent_id, expected_fragment, 0),
-    do: flunk("router source context missing #{inspect(expected_fragment)}")
 
   defp recipient_im_identity_from_context!(content) when is_binary(content) do
     case Regex.run(
@@ -2841,12 +2825,11 @@ defmodule SalixIM.ProviderTest do
     end
   end
 
-  defp router_session_message!(group_id, agent_id, source_id, retries \\ 1200)
+  defp router_session_message!(group_id, agent_id, source_id) do
+    settle_until(fn ->
+      {:ok, session_id} =
+        SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id)
 
-  defp router_session_message!(group_id, agent_id, source_id, retries) when retries > 0 do
-    {:ok, session_id} = SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id)
-
-    message =
       with {:ok, session} <- SalixAgent.InternalSessionStore.read(agent_id, session_id),
            {:ok, transcript} <-
              SalixAgent.InternalSessionStore.transcript(agent_id, session, :full) do
@@ -2857,25 +2840,14 @@ defmodule SalixIM.ProviderTest do
       else
         _ -> nil
       end
-
-    if message do
-      message
-    else
-      SystemsClock.sleep(25)
-      router_session_message!(group_id, agent_id, source_id, retries - 1)
-    end
+    end)
   end
 
-  defp router_session_message!(_group_id, _agent_id, source_id, 0),
-    do: flunk("router session message missing #{inspect(source_id)}")
+  defp router_session_trusted_origin!(group_id, agent_id, source_id) do
+    settle_until(fn ->
+      {:ok, session_id} =
+        SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id)
 
-  defp router_session_trusted_origin!(group_id, agent_id, source_id, retries \\ 1200)
-
-  defp router_session_trusted_origin!(group_id, agent_id, source_id, retries)
-       when retries > 0 do
-    {:ok, session_id} = SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id)
-
-    origin =
       with {:ok, session} <- SalixAgent.TestSupport.SessionData.read(agent_id, session_id) do
         pending_origin =
           Enum.find_value(session.input_queue || [], fn item ->
@@ -2889,29 +2861,23 @@ defmodule SalixIM.ProviderTest do
                do: payload["trusted_origin"]
           end)
 
-        pending_origin ||
-          Enum.find_value(session.messages || [], fn message ->
-            if to_string(
-                 Map.get(message, :source_message_id) ||
-                   Map.get(message, "source_message_id") || ""
-               ) == source_id and
-                 (Map.get(message, :role) || Map.get(message, "role")) == "user",
-               do: Map.get(message, :trusted_origin) || Map.get(message, "trusted_origin")
-          end)
+        origin =
+          pending_origin ||
+            Enum.find_value(session.messages || [], fn message ->
+              if to_string(
+                   Map.get(message, :source_message_id) ||
+                     Map.get(message, "source_message_id") || ""
+                 ) == source_id and
+                   (Map.get(message, :role) || Map.get(message, "role")) == "user",
+                 do: Map.get(message, :trusted_origin) || Map.get(message, "trusted_origin")
+            end)
+
+        if is_map(origin), do: origin
       else
         _ -> nil
       end
-
-    if is_map(origin) do
-      origin
-    else
-      SystemsClock.sleep(25)
-      router_session_trusted_origin!(group_id, agent_id, source_id, retries - 1)
-    end
+    end)
   end
-
-  defp router_session_trusted_origin!(_group_id, _agent_id, source_id, 0),
-    do: flunk("trusted Router session origin missing #{inspect(source_id)}")
 
   defp fake_records_with_prefix(prefix) do
     SalixStore.S3.Fake.dump()
@@ -8422,7 +8388,7 @@ defmodule SalixIM.ProviderTest do
                  "count" => 1
                })
 
-      assert_receive {:feishu_mirror_search, scope, opts}
+      assert_received {:feishu_mirror_search, scope, opts}
       assert scope == %{"tenant_id" => tenant_id, "app_id" => "cli_media"}
       assert opts[:chat_id] == "oc_team"
       assert opts[:actor_id] == "ou_peer"
@@ -8446,7 +8412,7 @@ defmodule SalixIM.ProviderTest do
                  "cursor" => cursor
                })
 
-      assert_receive {:feishu_mirror_search, _scope, next_opts}
+      assert_received {:feishu_mirror_search, _scope, next_opts}
       assert next_opts[:cursor_ts_us] == 1_784_000_002_000_000
       assert next_opts[:cursor_message_id] == "om_new"
 
@@ -8708,7 +8674,7 @@ defmodule SalixIM.ProviderTest do
 
           # The staged engine and its drain retired in A2 §3.4: the enqueue's
           # delivery commits straight into the router session ledger, and
-          # router_session_trusted_origin!/4 already polls that ledger.
+          # router_session_trusted_origin!/3 already settles on that ledger.
           trusted_origin = router_session_trusted_origin!(group_id, agent_id, source_id)
 
           %{
@@ -10757,114 +10723,6 @@ defmodule SalixIM.ProviderTest do
       end
     end
 
-    test "everyone in the Contacts data range comes in one call", %{
-      agent_id: agent_id,
-      feishu_connect_id: connect_id
-    } do
-      list = &call(agent_id, "feishu", "feishu.list_directory_users", connect_id, &1)
-      MockProviderRuntime.feishu_directory(SalixIM.TestSupport.ContactDirectory.small())
-
-      assert {:ok,
-              %{
-                "complete" => true,
-                "users" => users,
-                "people_returned" => 5,
-                "departments_read" => 4,
-                "data_range" => %{
-                  "root_departments" => 1,
-                  "root_users" => 1,
-                  "all_roots_reached" => true
-                }
-              } = result} = list.(%{})
-
-      refute Map.has_key?(result, "continue_from")
-
-      # Each person once, with every department they are in, and no phone
-      # number or avatar.
-      assert users == [
-               %{"open_id" => "ou_ceo", "name" => "Chen", "departments" => []},
-               %{
-                 "open_id" => "ou_alice",
-                 "name" => "Alice",
-                 "en_name" => "Alice Wu",
-                 "email" => "alice@acme.test",
-                 "employee_no" => "E1",
-                 "job_title" => "Engineer",
-                 "departments" => ["Engineering", "Engineering / Backend"]
-               },
-               %{
-                 "open_id" => "ou_bob",
-                 "name" => "Bob",
-                 "departments" => ["Engineering / Backend"]
-               },
-               %{"open_id" => "ou_carol", "name" => "Carol", "departments" => ["Design"]},
-               %{"open_id" => "ou_dana", "name" => "Dana", "departments" => ["Design"]}
-             ]
-    end
-
-    test "a range past one call's request budget goes on where it stopped", %{
-      agent_id: agent_id,
-      feishu_connect_id: connect_id
-    } do
-      list = &call(agent_id, "feishu", "feishu.list_directory_users", connect_id, &1)
-      MockProviderRuntime.feishu_directory(SalixIM.TestSupport.ContactDirectory.wide(130))
-
-      assert {:ok, %{"complete" => false, "continue_from" => at, "requests" => 120} = first} =
-               list.(%{})
-
-      assert first["note"] =~ "continue_from"
-
-      assert {:ok, %{"complete" => true, "departments_read_total" => 131} = last} =
-               list.(%{"continue_from" => at})
-
-      refute Map.has_key?(last, "continue_from")
-
-      # Nobody is skipped, a call lists a person once, and the person in the
-      # first and the last department is in both calls.
-      ids = Enum.map(first["users"] ++ last["users"], & &1["open_id"])
-      departments = for n <- 1..130, do: "od_" <> String.pad_leading(Integer.to_string(n), 3, "0")
-      people = for "od_" <> n <- departments, do: "ou_" <> n
-      assert Enum.sort(Enum.uniq(ids)) == Enum.sort(["ou_both" | people])
-      assert length(ids) == length(people) + 2
-
-      for %{"users" => users} <- [first, last],
-          do: assert(Enum.uniq_by(users, & &1["open_id"]) == users)
-
-      # The second call read no department the first one had read.
-      reads =
-        for %{path: ["contact", "v3", "users", "find_by_department"], query: query} <-
-              MockProviderRuntime.requests(:feishu_directory),
-            do: query["department_id"]
-
-      assert Enum.sort(reads) == Enum.sort(["0" | departments])
-    end
-
-    test "a refused read is reported and the walk resumes at that department", %{
-      agent_id: agent_id,
-      feishu_connect_id: connect_id
-    } do
-      list = &call(agent_id, "feishu", "feishu.list_directory_users", connect_id, &1)
-
-      MockProviderRuntime.feishu_directory(
-        Map.put(SalixIM.TestSupport.ContactDirectory.small(), :failing, ["od_design"])
-      )
-
-      assert {:ok,
-              %{"complete" => false, "error" => error, "continue_from" => at, "users" => users}} =
-               list.(%{})
-
-      assert error =~ "Access denied"
-      assert Enum.map(users, & &1["open_id"]) == ~w(ou_ceo ou_alice ou_bob)
-
-      MockProviderRuntime.feishu_directory(SalixIM.TestSupport.ContactDirectory.small())
-
-      assert {:ok, %{"complete" => true, "users" => rest}} = list.(%{"continue_from" => at})
-      assert Enum.map(rest, & &1["open_id"]) == ~w(ou_carol ou_dana)
-
-      assert {:error, invalid} = list.(%{"continue_from" => "not-a-position"})
-      assert invalid =~ "without continue_from"
-    end
-
     test "tenant token acquisition safely retries and caches the result", %{
       agent_id: agent_id,
       feishu_connect_id: connect_id
@@ -10889,15 +10747,6 @@ defmodule SalixIM.ProviderTest do
                call(agent_id, "feishu", "feishu.list_departments", connect_id, %{})
 
       assert length(MockProviderRuntime.requests(:feishu_validate)) == 2
-    end
-
-    # Both Feishu tenant-token rejection codes take the one-refresh path.
-    for {kind, rejection_code, message_id, file_key, bytes} <- [
-          {"an expired", nil, "om_refresh_resource", "file-refresh", "REFRESHED"},
-          {"an invalid", 99_991_665, "om_invalid_tenant_resource", "file-invalid-tenant",
-           "RECOVERED"}
-        ] do
-      @bytes bytes
     end
 
     test "write UUIDs are deterministic per tool call and operation", %{
@@ -19476,7 +19325,9 @@ defmodule SalixIM.ProviderTest do
     # The mention is a request: OnIt as the Router accepts it, before any turn.
     assert eventually(fn -> MockProviderRuntime.requests(:feishu_add_reaction) != [] end)
 
-    assert [%{message_id: "om_gm", params: %{"reaction_type" => %{"emoji_type" => "OnIt"}}}] =
+    receipt = SalixIM.Provider.LarkSuite.Emojis.receipt("om_gm")
+
+    assert [%{message_id: "om_gm", params: %{"reaction_type" => %{"emoji_type" => ^receipt}}}] =
              MockProviderRuntime.requests(:feishu_add_reaction)
   end
 

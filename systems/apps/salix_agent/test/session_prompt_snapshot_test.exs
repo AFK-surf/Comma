@@ -5,6 +5,7 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
   Activation records the current configuration prompt without replacing history.
   """
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
 
   alias SalixAgent.{Fleet, InternalSessionStore}
 
@@ -65,7 +66,7 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
       # the per-session actor is still committing the response. Let that work
       # finish before restoring global LLM config; otherwise the actor can
       # retry against the next test's `SalixAgent.LLM.Mock` script.
-      wait_for_agent_sessions_to_settle(agent, 200)
+      settle_until(fn -> agent_sessions_settled?(agent) end)
       SalixAgent.TestSupport.stop_all_agents()
       SystemsRuntime.PersistentTerm.erase({CaptureLLM, :agent_pid})
       SystemsRuntime.PersistentTerm.erase({CaptureLLM, :test_pid})
@@ -94,8 +95,8 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
         source_message_id: "u1"
       )
 
-    assert_receive {:llm_request, first_messages, _tools}
     assert_agent_sessions_settled!(agent)
+    assert_received {:llm_request, first_messages, _tools}
 
     first_prompt = prompt_from(first_messages)
     assert first_prompt =~ "first prompt"
@@ -113,8 +114,8 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
         source_message_id: "u2"
       )
 
-    assert_receive {:llm_request, second_messages, _tools}
     assert_agent_sessions_settled!(agent)
+    assert_received {:llm_request, second_messages, _tools}
 
     second_prompt = prompt_from(second_messages)
     refute second_prompt == first_prompt
@@ -192,18 +193,19 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
         source_message_id: "date-request-1"
       )
 
-    assert_receive {:llm_request, first, _}
     assert_agent_sessions_settled!(agent)
+    assert_received {:llm_request, first, _}
     migrated = prompt_from(first)
     assert migrated =~ "Current configured instructions."
     refute migrated =~ "Keep the stored custom instructions."
     refute migrated =~ "Send first, then finish separately."
     refute migrated =~ "obsolete runtime rule"
     assert Enum.any?(first, &(&1[:content] == "previous response"))
+    today = DateTime.to_date(SystemsClock.utc_now())
     time = Enum.find(first, &(&1[:type] == "time_context"))
-    assert time.content =~ Date.to_iso8601(Date.utc_today())
+    assert time.content =~ Date.to_iso8601(today)
     input = Enum.find(first, &(&1[:source_message_id] == "date-request-1"))
-    assert input.input_time["received_at"] =~ Date.to_iso8601(Date.utc_today())
+    assert input.input_time["received_at"] =~ Date.to_iso8601(today)
 
     for {module, function} <- [
           {SalixLlm.Convert, :to_anthropic},
@@ -228,8 +230,8 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
         source_message_id: "date-request-2"
       )
 
-    assert_receive {:llm_request, second, _}
     assert_agent_sessions_settled!(agent)
+    assert_received {:llm_request, second, _}
     # The migration happened once: the second request replays the same prompt.
     assert prompt_from(second) == migrated
     assert read_session!(agent, @session_id).system_prompt == migrated
@@ -264,11 +266,7 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
   end
 
   defp assert_agent_sessions_settled!(agent) do
-    assert wait_for_agent_sessions_to_settle(agent, 200)
-  end
-
-  defp wait_for_agent_sessions_to_settle(agent, retries) do
-    eventually(fn -> agent_sessions_settled?(agent) end, retries)
+    assert settle_until(fn -> agent_sessions_settled?(agent) end)
   end
 
   defp agent_sessions_settled?(agent) do
@@ -284,14 +282,6 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
 
       {:error, _} ->
         false
-    end
-  end
-
-  defp eventually(fun, retries) do
-    cond do
-      fun.() -> true
-      retries == 0 -> false
-      true -> SystemsRuntime.Proc.sleep(10) && eventually(fun, retries - 1)
     end
   end
 

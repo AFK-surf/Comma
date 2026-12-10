@@ -1128,7 +1128,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "parameters" => %{
         "message_id" => "Target message ID.",
         "emoji_type" =>
-          "Feishu emoji type such as THUMBSUP, OK, DONE, SMILE, or an org custom emoji_type observed via feishu.list_reactions."
+          "Case-sensitive Feishu emoji type from the official list, such as THUMBSUP, OK, DONE, SMILE, Fire, LGTM, or an org custom emoji_type observed via feishu.list_reactions."
       }
     },
     %{

@@ -310,7 +310,7 @@ defmodule SalixAgent.LiveLlmE2eTest do
     do: SalixAgent.LiveLlmTestSupport.create_agent!(agent, llm, agent_config)
 
   defp eventually(fun, timeout_ms \\ 180_000) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    deadline = SystemsClock.monotonic_time(:millisecond) + timeout_ms
 
     Stream.repeatedly(fn ->
       case fun.() do
@@ -318,7 +318,9 @@ defmodule SalixAgent.LiveLlmE2eTest do
           {:halt, v}
 
         :retry ->
-          if System.monotonic_time(:millisecond) > deadline, do: raise("eventually: timed out")
+          if SystemsClock.monotonic_time(:millisecond) > deadline,
+            do: raise("eventually: timed out")
+
           SystemsRuntime.Proc.sleep(1_000)
           :cont
       end
@@ -328,7 +330,7 @@ defmodule SalixAgent.LiveLlmE2eTest do
   end
 
   defp eventually_idle_session(agent_id, session_id, timeout_ms \\ 180_000) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    deadline = SystemsClock.monotonic_time(:millisecond) + timeout_ms
     await_idle_session(agent_id, session_id, deadline, nil)
   end
 
@@ -363,7 +365,7 @@ defmodule SalixAgent.LiveLlmE2eTest do
         session
 
       {:ok, session} ->
-        if System.monotonic_time(:millisecond) > deadline do
+        if SystemsClock.monotonic_time(:millisecond) > deadline do
           raise "session #{agent_id}/#{session_id} did not become idle; last=#{inspect(session_summary(session))}"
         end
 
@@ -371,7 +373,7 @@ defmodule SalixAgent.LiveLlmE2eTest do
         await_idle_session(agent_id, session_id, deadline, session_summary(session))
 
       {:error, :not_found} ->
-        if System.monotonic_time(:millisecond) > deadline do
+        if SystemsClock.monotonic_time(:millisecond) > deadline do
           raise "session #{agent_id}/#{session_id} was not found; last=#{inspect(last_seen)}"
         end
 
@@ -408,7 +410,7 @@ defmodule SalixAgent.LiveLlmE2eTest do
   end
 
   defp await_settled_run!(agent_id, session_id, timeout_ms \\ 180_000) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    deadline = SystemsClock.monotonic_time(:millisecond) + timeout_ms
 
     await_captured_run(agent_id, session_id, deadline, %{
       deltas: [],
@@ -419,7 +421,7 @@ defmodule SalixAgent.LiveLlmE2eTest do
   end
 
   defp await_captured_run(agent_id, session_id, deadline, captured) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+    remaining = max(deadline - SystemsClock.monotonic_time(:millisecond), 0)
 
     SystemsRuntime.Proc.receive do
       {:live_llm_notification, ^agent_id, {:delta, ^session_id, text}} ->
@@ -1484,7 +1486,7 @@ defmodule SalixAgent.LiveLlmE2eTest do
         "client_request_id" => "ui-parent-#{unique_suffix()}"
       })
 
-    started = System.monotonic_time(:millisecond)
+    started = SystemsClock.monotonic_time(:millisecond)
 
     {:ok, task} =
       SalixCluster.TaskSchedules.create_task_conversation(group, router, worker, %{
@@ -1547,7 +1549,7 @@ defmodule SalixAgent.LiveLlmE2eTest do
     if path = System.get_env("COMMA_UI_EVAL_OUTPUT"),
       do: File.write!(path, Jason.encode!(payload))
 
-    IO.puts("UI_RESULT_EVAL home_card_ms=#{System.monotonic_time(:millisecond) - started}")
+    IO.puts("UI_RESULT_EVAL home_card_ms=#{SystemsClock.monotonic_time(:millisecond) - started}")
 
     # Exercise the real Router follow-up path, not a direct ui.create request.
     for {request, redesign?} <- [

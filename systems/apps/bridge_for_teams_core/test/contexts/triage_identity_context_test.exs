@@ -89,7 +89,7 @@ defmodule BridgeForTeams.TriageIdentityContextTest do
                thread_reader: {ThreadReader, test_pid: SystemsRuntime.Proc.self()}
              )
 
-    assert_receive {:product_options, opts}
+    assert_received {:product_options, opts}
     assert opts[:recheck_context_refs] == ["triage-context://due-reminder"]
     assert opts[:knowledge_query] == "好"
 
@@ -211,7 +211,7 @@ defmodule BridgeForTeams.TriageIdentityContextTest do
                thread_reader: {ThreadReader, test_pid: SystemsRuntime.Proc.self()}
              )
 
-    assert_receive :thread_read
+    assert_received :thread_read
 
     identity = frozen["identity_context"]
     assert identity["schema"] == "comma.triage-identity-context.v1"
@@ -269,7 +269,7 @@ defmodule BridgeForTeams.TriageIdentityContextTest do
              "sanctioned_bot_identity_backfill"
 
     assert frozen["identity_context"]["self_endpoint"]["bot_user_id"] == "U_SELF"
-    assert_receive :thread_read
+    assert_received :thread_read
   end
 
   test "sender attribution remains source content but contributes no recipient evidence" do

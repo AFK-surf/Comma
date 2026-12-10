@@ -133,13 +133,15 @@ fn question_of(m : comma_protocol::SalixMessage) -> Option[comma_protocol::Quest
 // person's between is `Replaced`. An answer and a reply to one message address that message alone: they close no other
 // card. A card bound outside the conversation (`independent`) is decided only by its own answer, and is no question to
 // the ones before it. A background station message (`station-task:`) stands between nothing. The person's words still
-// on their way count as theirs.
+// on their way count as theirs. Read over the transcript a person sees (`inTranscript`): a message hidden from it (an
+// Agent's input, a runtime note, an internal event, the client's context) is none of these, and a platform's message
+// is the person's or an Agent's as its platform says (`platform_message.role`).
 fn settled_questions(c : ChatState) -> Map[String, CardState] {
   let out : Map[String, CardState] = Map::new()
   let answered : Map[String, Bool] = Map::new()
   let replied_to : Map[String, Bool] = Map::new()
   for m in c.messages {
-    if !m.is_user() {
+    if m.is_hidden_in_chat() || !m.is_effective_user() {
       continue
     }
     let mut explicit = false
@@ -172,7 +174,12 @@ fn settled_questions(c : ChatState) -> Map[String, CardState] {
   let mut i = c.messages.length() - 1
   while i >= 0 {
     let m = c.messages[i]
-    match (if m.is_user() { None } else { question_of(m) }) {
+    if m.is_hidden_in_chat() {
+      i -= 1
+      continue
+    }
+    let person_said = m.is_effective_user()
+    match (if person_said { None } else { question_of(m) }) {
       Some(q) =>
       if !q.independent {
         if !answered.contains(q.message_id) {
@@ -186,7 +193,7 @@ fn settled_questions(c : ChatState) -> Map[String, CardState] {
         person = false
       }
       None =>
-      if m.is_user() {
+      if person_said {
         if !has_answer(m) && m.reply_to_message_id.is_none() {
           person = true
           later = false
@@ -468,6 +475,11 @@ fn Core::load_dynamic_ui(self : Core, group : String, conv : String, message : S
 fn Core::request_dynamic_ui(self : Core, key : String, attempt : Int) -> Unit {
   match self.live.uis.get(key) {
     Some(e) => {
+      // (a station's file is never asked of the server's conversation (`comma_protocol::attachment_owner`))
+      if comma_protocol::attachment_owner(e.conversation) != comma_protocol::AttachmentOwner::CommaServer {
+        e.status = DynamicUiStatus::Failed("load", comma_protocol::STATION_MESH_UNAVAILABLE)
+        return self.bump_cards()
+      }
       let path = comma_protocol::message_attachment_path(e.group, e.conversation, e.message, e.index)
       if !self.live_request("GET", path, None, LiveReq::DynamicUi(key, attempt)) {
         e.status = DynamicUiStatus::Failed("load", "signed_out")

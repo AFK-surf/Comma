@@ -259,8 +259,8 @@ defmodule SalixIM.TriageRouterHandoffBoundaryTest do
     assert authorized.request_id == ref
     assert authorized.source_refs["triage_obligation_id"] == obligation
     refute Map.has_key?(authorized.source_refs, "origin_session_id")
-    assert_receive {:authorized_target, ^obligation, _, "chosen-worker"}
-    assert_receive {:checked_source, ^obligation}
+    assert_received {:authorized_target, ^obligation, _, "chosen-worker"}
+    assert_received {:checked_source, ^obligation}
 
     # The same original source remains addressable after the product effect
     # settled. A lookup is read-only and must not reserve the absent Task.
@@ -300,8 +300,8 @@ defmodule SalixIM.TriageRouterHandoffBoundaryTest do
            end), params}
         ] do
       assert {:error, _} = DelegationAuthorization.prepare(scope, bad_context, bad_params, opts)
-      refute_receive {:authorized_target, _, _, _}, 0
-      refute_receive {:checked_source, _}, 0
+      refute_received {:authorized_target, _, _, _}
+      refute_received {:checked_source, _}
     end
 
     Process.put(:triage_target_authority, {:error, :delegation_authority_changed, false})
@@ -309,8 +309,8 @@ defmodule SalixIM.TriageRouterHandoffBoundaryTest do
     assert {:error, "triage_delegation_authority_rejected: delegation_authority_changed"} =
              DelegationAuthorization.prepare(scope, context, params, opts)
 
-    assert_receive {:authorized_target, _, _, _}
-    refute_receive {:checked_source, _}, 0
+    assert_received {:authorized_target, _, _, _}
+    refute_received {:checked_source, _}
 
     Process.put(:triage_target_authority, :ok)
     Process.put(:triage_source_freshness, {:ok, %{status: :stale, reason: :new_source_message}})

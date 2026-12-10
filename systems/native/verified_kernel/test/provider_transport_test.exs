@@ -75,6 +75,39 @@ defmodule SalixVerifiedKernel.ProviderTransportTest do
     refute Map.has_key?(permanent, "status")
   end
 
+  test "an unavailable service inside an HTTP-200 answer can be retried as a 503" do
+    sse = fn event -> "data: " <> IO.iodata_to_binary(:json.encode(event)) <> "\n\n" end
+
+    # The shape OpenAI sent on 2026-12-07: no code, only the type.
+    unavailable = %{
+      "type" => "error",
+      "sequence_number" => 2,
+      "error" => %{
+        "type" => "service_unavailable_error",
+        "code" => nil,
+        "param" => nil,
+        "message" => "Unable to verify model access right now. Please retry."
+      }
+    }
+
+    for protocol <- ["chat", "responses"] do
+      assert {:error,
+              %{
+                "category" => "retryable_provider_error",
+                "retryable" => true,
+                "status" => 503,
+                "provider_status" => "failed"
+              }} = call(:decode_stream, {protocol, sse.(unavailable), "test"})
+    end
+
+    # An overload has the same type and its own code: it keeps the 529 of load shedding.
+    overloaded =
+      put_in(unavailable, ["error", "code"], "server_is_overloaded")
+
+    assert {:error, %{"retryable" => true, "status" => 529}} =
+             call(:decode_stream, {"responses", sse.(overloaded), "test"})
+  end
+
   test "wide JSON arrays and objects decode without native stack growth" do
     # The decoder runs on a BEAM dirty scheduler with a stack of a few hundred
     # kilobytes. One native frame per item overflowed it at a few thousand

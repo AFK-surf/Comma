@@ -217,14 +217,6 @@ defmodule SalixAgent.ToolsMediaTest do
     end
   end
 
-  describe "image.generate and video.generate failures" do
-    for {kind, generate, endpoint} <- [
-          {"image", :generate_image, "/v1/images/generations"},
-          {"video", :generate_video, "/v1/videos/generations"}
-        ] do
-    end
-  end
-
   describe "audio.transcribe" do
     test "uses the current agent scope and writes the complete transcript to VFS", %{
       agent: agent,
@@ -233,7 +225,7 @@ defmodule SalixAgent.ToolsMediaTest do
       assert {content, [event]} =
                Media.transcribe_audio(%{"path" => "/uploads/interview.m4a"}, ctx)
 
-      assert_receive {:audio_transcribe, ^agent, "/uploads/interview.m4a"}
+      assert_received {:audio_transcribe, ^agent, "/uploads/interview.m4a"}
       assert %{"type" => "vfs_write", "path" => transcript_path} = event
       assert transcript_path =~ ~r{^/artifacts/transcripts/audio-transcript-\d+\.txt$}
 

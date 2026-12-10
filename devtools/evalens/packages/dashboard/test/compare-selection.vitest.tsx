@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CompareTray } from "../src/components/CompareTray";
@@ -9,7 +9,7 @@ import {
   parseStoredSelection,
   useCompareSelection,
 } from "../src/selection/CompareSelection";
-import { render } from "./render";
+import { render, settle } from "./render";
 
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children, search }: { children: React.ReactNode; search: unknown }) => (
@@ -61,7 +61,8 @@ describe("compare selection", () => {
         <Harness />
       </CompareSelectionProvider>
     );
-    await screen.findByText("eval-a:valid");
+    await settle();
+    expect(screen.getByText("eval-a:valid")).toBeInTheDocument();
     expect(dashboardDataSource.compareEvaluations).toHaveBeenCalledTimes(1);
     expect(dashboardDataSource.compareEvaluations).toHaveBeenCalledWith(
       ["eval-a"],
@@ -69,7 +70,8 @@ describe("compare selection", () => {
       200
     );
     fireEvent.click(screen.getByRole("button", { name: "Add B twice" }));
-    await screen.findByText("eval-a:valid,eval-b:valid");
+    await settle();
+    expect(screen.getByText("eval-a:valid,eval-b:valid")).toBeInTheDocument();
     expect(
       JSON.parse(localStorage.getItem("evalens.compare-selection") ?? "{}")
     ).toEqual({ version: 1, evalIds: ["eval-a", "eval-b"] });
@@ -82,11 +84,13 @@ describe("compare selection", () => {
         <Harness />
       </CompareSelectionProvider>
     );
-    await screen.findByText("eval-a:valid,eval-b:valid");
+    await settle();
+    expect(screen.getByText("eval-a:valid,eval-b:valid")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Load selected comparison" }));
+    await settle();
 
-    await screen.findByText("comparison loaded");
+    expect(screen.getByText("comparison loaded")).toBeInTheDocument();
     expect(dashboardDataSource.compareEvaluations).toHaveBeenCalledTimes(1);
     expect(dashboardDataSource.compareEvaluations).toHaveBeenCalledWith(
       ["eval-a", "eval-b"],
@@ -103,9 +107,13 @@ describe("compare selection", () => {
       </CompareSelectionProvider>
     );
     fireEvent.click(screen.getByRole("button", { name: "Add A" }));
-    await screen.findByText("eval-a:valid");
+    await settle();
+    expect(screen.getByText("eval-a:valid")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Add B twice" }));
-    await screen.findByText(/Aggregate dataset name or digest differs/);
+    await settle();
+    expect(
+      screen.getByText(/Aggregate dataset name or digest differs/)
+    ).toBeInTheDocument();
     expect(screen.getByTestId("selection")).toHaveTextContent("eval-a:valid");
     expect(screen.getByTestId("selection")).not.toHaveTextContent("eval-b");
     expect(dashboardDataSource.compareEvaluations).not.toHaveBeenCalled();
@@ -126,8 +134,9 @@ describe("compare selection", () => {
         <Harness />
       </CompareSelectionProvider>
     );
+    await settle();
 
-    await waitFor(() => expect(screen.getByTestId("selection")).toBeEmptyDOMElement());
+    expect(screen.getByTestId("selection")).toBeEmptyDOMElement();
     expect(dashboardDataSource.compareEvaluations).toHaveBeenCalledTimes(1);
   });
 
@@ -138,10 +147,12 @@ describe("compare selection", () => {
       </CompareSelectionProvider>
     );
     fireEvent.click(screen.getByRole("button", { name: "Add A" }));
-    await screen.findByText("eval-a:valid");
+    await settle();
+    expect(screen.getByText("eval-a:valid")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Add B and C" }));
+    await settle();
 
-    await screen.findByText("eval-a:valid,eval-b:valid");
+    expect(screen.getByText("eval-a:valid,eval-b:valid")).toBeInTheDocument();
     expect(screen.getByTestId("selection")).not.toHaveTextContent("eval-c");
   });
 
@@ -158,8 +169,9 @@ describe("compare selection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add B once" }));
     expect(screen.getByTestId("selection")).toHaveTextContent("eval-a:loading");
     pending.resolve(comparisonFor(["eval-a"]));
+    await settle();
 
-    await screen.findByText("eval-a:valid,eval-b:valid");
+    expect(screen.getByText("eval-a:valid,eval-b:valid")).toBeInTheDocument();
   });
 
   it("does not resurrect an add after clear", async () => {
@@ -175,8 +187,9 @@ describe("compare selection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add B once" }));
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     pending.resolve(comparisonFor(["eval-a"]));
+    await settle();
 
-    await screen.findByText(/selection changed/i);
+    expect(screen.getByText(/selection changed/i)).toBeInTheDocument();
     expect(screen.getByTestId("selection")).toHaveTextContent("");
     expect(screen.getByTestId("selection")).not.toHaveTextContent("eval-b");
   });
@@ -196,8 +209,9 @@ describe("compare selection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add B once" }));
     fireEvent.click(screen.getByRole("button", { name: "Replace from URL" }));
     pending.resolve(comparisonFor(["eval-a"]));
+    await settle();
 
-    await screen.findByText("eval-c:valid");
+    expect(screen.getByText("eval-c:valid")).toBeInTheDocument();
     expect(screen.getByTestId("selection")).not.toHaveTextContent("eval-b");
     expect(screen.getByText(/selection changed/i)).toBeVisible();
   });
@@ -218,11 +232,13 @@ describe("compare selection", () => {
         <Harness candidates={[entries[0]!, entries[1]!, incompatible]} />
       </CompareSelectionProvider>
     );
-    await screen.findByText("eval-a:valid");
+    await settle();
+    expect(screen.getByText("eval-a:valid")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Replace mixed from URL" }));
+    await settle();
 
-    await waitFor(() => expect(screen.getByTestId("selection")).toBeEmptyDOMElement());
+    expect(screen.getByTestId("selection")).toBeEmptyDOMElement();
   });
 
   it("supports tray ordering, removal, clearing, and compare CTA state", async () => {
@@ -232,11 +248,10 @@ describe("compare selection", () => {
         <CompareTray />
       </CompareSelectionProvider>
     );
-    await waitFor(() =>
-      expect(screen.getByRole("link", { name: /Compare/ })).toHaveAttribute(
-        "data-search",
-        expect.stringContaining("eval-a")
-      )
+    await settle();
+    expect(screen.getByRole("link", { name: /Compare/ })).toHaveAttribute(
+      "data-search",
+      expect.stringContaining("eval-a")
     );
     fireEvent.click(screen.getByLabelText("Move eval-b earlier"));
     expect(screen.getByRole("link", { name: /Compare/ })).toHaveAttribute(

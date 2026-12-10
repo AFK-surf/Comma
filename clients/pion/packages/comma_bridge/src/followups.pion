@@ -32,15 +32,50 @@ pub let TASK_DEVICES_PLUGIN : String = "stillfail"
 // (`NON_REPLY_MESSAGE_TYPES`, useChatSuggestions.ts: no follow-ups under these)
 let NON_REPLY_TYPES : Array[String] = ["task_run_blocked", "task_turn_failed", "sandbox_notice", "cloud_vm_notice"]
 
+// A thread whose settled turn's suggestions the core is asked for (Home's Router chat, the open Task's): the
+// conversation's group and id, the turn's key (conversation, message, locale; "" none), the thread the model shows
+// them in, and what it was last told.
+struct SugSlot {
+  mut group : String
+  mut conv : String
+  mut turn : String
+  mut thread : String
+  mut seen : Array[comma_app_state::ChatSuggestion]
+  mut told : Bool
+}
+
+fn SugSlot::new() -> SugSlot {
+  SugSlot::{ group: "", conv: "", turn: "", thread: "", seen: [], told: false }
+}
+
+fn SugSlot::forget(self : SugSlot) -> Unit {
+  self.group = ""
+  self.conv = ""
+  self.turn = ""
+  self.thread = ""
+  self.seen = []
+  self.told = false
+}
+
 struct FollowLink {
-  // The turn whose suggestions the core is asked for: group, conversation, message, locale ("" none).
-  mut sug_group : String
-  mut sug_conv : String
-  mut sug_turn : String
-  mut sug_seen : Array[comma_app_state::ChatSuggestion]
-  mut sug_for : String
+  // The open Task's and Home's Router chat's settled turns whose suggestions the core is asked for.
+  sug_task : SugSlot
+  sug_home : SugSlot
+  // The open Task and the revision its needs-review dot was last read at here, and the one its conversation was last
+  // asked to be read at.
+  mut review_seen : (String, Double)
+  mut review_asked : (String, Double, Double)
   mut recs_open : Bool
   mut recs_seen : Option[comma_app_state::RoutinesFeed]
+  mut recs_dismiss_failed_seen : Int
+  mut recs_dismiss_settled_seen : Int
+  mut upcoming_open : Bool
+  mut upcoming_seen : Option[comma_app_state::UpcomingMeetingsFeed]
+  mut bots_seen : Array[comma_app_state::PersonalMeetingBot]
+  mut bot_joining_seen : Array[String]
+  mut bot_sync_key : String
+  mut bot_fail_seen : Option[(String, String)]
+  mut bot_joined_seq_seen : Int
   mut paging_seen : comma_app_state::TaskPaging
   // What the Tasks' cards wear and their Workers' steps, the list's read as last told, and the drops not saved as
   // last counted.
@@ -54,7 +89,13 @@ struct FollowLink {
   mut options_seen : comma_app_state::TaskFacetOptions
   mut loading_seen : Bool
   mut new_task_open : Bool
+  // The workspace whose stations the open New task window holds ("" none).
+  mut new_task_stations_ws : String
   mut devices_seen : Array[comma_app_state::NewTaskDevice]
+  // The computer whose station's runs were asked for (once per choice), and its runs as last told the window.
+  mut computer_asked : String
+  mut computer_seen : comma_app_state::NewTaskComputerRuns
+  mut devices_of_seen : Array[(String, String)]
   // The New task window's reads (comma_app `NewTaskSource`): the core's version of them last seen and a signal the
   // window's reads follow; the run chosen ("" the first); the repositories asked for while Code is chosen, the
   // repository whose branches were asked for; whether the place kept from before is still to be looked at as the
@@ -73,13 +114,21 @@ struct FollowLink {
 
 fn FollowLink::new() -> FollowLink {
   FollowLink::{
-    sug_group: "",
-    sug_conv: "",
-    sug_turn: "",
-    sug_seen: [],
-    sug_for: "",
+    sug_task: SugSlot::new(),
+    sug_home: SugSlot::new(),
+    review_seen: ("", -1.0),
+    review_asked: ("", -1.0, -1.0),
     recs_open: false,
     recs_seen: None,
+    recs_dismiss_failed_seen: 0,
+    recs_dismiss_settled_seen: 0,
+    upcoming_open: false,
+    upcoming_seen: None,
+    bots_seen: [],
+    bot_joining_seen: [],
+    bot_sync_key: "",
+    bot_fail_seen: None,
+    bot_joined_seq_seen: 0,
     paging_seen: comma_app_state::TaskPaging::{ has_more: false, loading_more: false },
     meta_seen: [],
     steps_seen: [],
@@ -90,7 +139,11 @@ fn FollowLink::new() -> FollowLink {
     options_seen: comma_app_state::task_facet_options_none,
     loading_seen: false,
     new_task_open: false,
+    new_task_stations_ws: "",
     devices_seen: [],
+    computer_asked: "",
+    computer_seen: comma_app_state::new_task_computer_none,
+    devices_of_seen: [],
     places_ver: -1,
     places_rev: signals::signal(0),
     run_chosen: signals::signal(""),
@@ -104,13 +157,20 @@ fn FollowLink::new() -> FollowLink {
 }
 
 fn FollowLink::forget(self : FollowLink) -> Unit {
-  self.sug_group = ""
-  self.sug_conv = ""
-  self.sug_turn = ""
-  self.sug_seen = []
-  self.sug_for = ""
+  self.sug_task.forget()
+  self.sug_home.forget()
+  self.review_seen = ("", -1.0)
+  self.review_asked = ("", -1.0, -1.0)
   self.recs_open = false
   self.recs_seen = None
+  self.recs_dismiss_settled_seen = 0
+  self.upcoming_open = false
+  self.upcoming_seen = None
+  self.bots_seen = []
+  self.bot_joining_seen = []
+  self.bot_sync_key = ""
+  self.bot_fail_seen = None
+  self.bot_joined_seq_seen = 0
   self.paging_seen = comma_app_state::TaskPaging::{ has_more: false, loading_more: false }
   self.meta_seen = []
   self.steps_seen = []
@@ -121,6 +181,9 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.loading_seen = false
   self.new_task_open = false
   self.devices_seen = []
+  self.computer_asked = ""
+  self.computer_seen = comma_app_state::new_task_computer_none
+  self.devices_of_seen = []
   self.places_ver = -1
   self.places_rev.set(self.places_rev.untracked() + 1)
   self.run_chosen.set("")
@@ -143,12 +206,22 @@ fn suggestions_locale() -> String {
 // The reply that ended the newest turn, when the newest row is one (`settledReplyId`): an assistant's message, not a
 // system note, a notice or a blocked run; nothing while a send waits or a reply streams.
 pub fn settled_reply(v : comma_core::ChatView, cards : comma_core::ChatCards) -> Option[String] {
-  if v.rows.length() == 0 {
+  // (the newest row a person sees: a message hidden from the transcript (an Agent's input, an internal event, the
+  // client's context) is none of the turn's, as conversationChannel.ts `normalizeServerMessages` leaves it out)
+  let mut at = v.rows.length() - 1
+  while at >= 0 {
+    match v.rows[at] {
+      comma_core::ChatRow::Message(m) if m.is_hidden_in_chat() => at -= 1
+      _ => break
+    }
+  }
+  if at < 0 {
     return None
   }
-  match v.rows[v.rows.length() - 1] {
+  match v.rows[at] {
     comma_core::ChatRow::Message(m) => {
-      if m.is_user() || m.actor_type == "system" {
+      // (who wrote it as its platform says: `platform_message.role`, then the actor)
+      if m.is_effective_user() || m.actor_type == "system" {
         return None
       }
       // (a request the Router brought into the Task: an instruction, no reply)
@@ -181,40 +254,35 @@ pub fn settled_reply(v : comma_core::ChatView, cards : comma_core::ChatCards) ->
   }
 }
 
-fn Bridge::followups_from_core(self : Bridge) -> Unit {
-  let s = self.ports.signals
+// The settled turn of `conv` (shown as `thread`; "" none) asked for its follow-ups, and what the core has of them told
+// to the model under `thread`; a thread no longer shown is told it has none.
+fn Bridge::follow_suggestions(self : Bridge, slot : SugSlot, thread : String, conv : String, view : Option[comma_core::ChatView]) -> Unit {
   let core = self.ports.core
-  let f = self.follow
   let send = self.ports.dispatch
-  // The open task's settled turn and its follow-ups.
-  let _ = s.chats_version.get()
-  let _ = s.suggestions_version.get()
-  let _ = s.cards_version.get()
-  let view = if self.open_conv == "" { None } else { core.chat_view(self.open_conv) }
   let (group, turn) = match view {
     Some(v) =>
-    match settled_reply(v, core.chat_cards(self.open_conv)) {
+    match settled_reply(v, core.chat_cards(conv)) {
       Some(m) => (v.group_id, m)
       None => (v.group_id, "")
     }
     None => ("", "")
   }
   let locale = suggestions_locale()
-  let key = if turn == "" { "" } else { self.open_conv + " " + turn + " " + locale }
-  if key != f.sug_turn {
-    if f.sug_conv != "" && (f.sug_conv != self.open_conv || key == "") {
-      send(comma_core::CoreCmd::HideSuggestions(f.sug_group, f.sug_conv))
+  let key = if conv == "" || turn == "" { "" } else { conv + " " + turn + " " + locale }
+  if key != slot.turn {
+    if slot.conv != "" && (slot.conv != conv || key == "") {
+      send(comma_core::CoreCmd::HideSuggestions(slot.group, slot.conv))
     }
-    f.sug_turn = key
-    f.sug_group = if key == "" { "" } else { group }
-    f.sug_conv = if key == "" { "" } else { self.open_conv }
+    slot.turn = key
+    slot.group = if key == "" { "" } else { group }
+    slot.conv = if key == "" { "" } else { conv }
     if key != "" {
-      send(comma_core::CoreCmd::ShowSuggestions(group, self.open_conv, turn, locale))
+      send(comma_core::CoreCmd::ShowSuggestions(group, conv, turn, locale))
     }
   }
   let items : Array[comma_app_state::ChatSuggestion] = []
   if key != "" {
-    match core.chat_suggestions(f.sug_group, f.sug_conv) {
+    match core.chat_suggestions(slot.group, slot.conv) {
       Some(xs) => {
         for x in xs {
           items.push(comma_app_state::ChatSuggestion::{ id: x.id, label: x.label, prompt: x.prompt })
@@ -223,11 +291,42 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
       None => ()
     }
   }
-  if items != f.sug_seen || self.open_conv != f.sug_for {
-    f.sug_seen = items
-    f.sug_for = self.open_conv
-    self.model_do(comma_app_state::AppAction::SuggestionsLoaded(self.open_conv, if key == "" { "" } else { self.open_conv + " " + turn }, items))
+  // (the thread shown changed: the one before is told it has none)
+  if slot.thread != thread && slot.told {
+    self.model_do(comma_app_state::AppAction::SuggestionsLoaded(slot.thread, "", []))
+    slot.told = false
   }
+  if thread == "" {
+    slot.thread = ""
+    slot.seen = []
+    return
+  }
+  if items != slot.seen || slot.thread != thread || !slot.told {
+    slot.seen = items
+    slot.thread = thread
+    slot.told = true
+    self.model_do(comma_app_state::AppAction::SuggestionsLoaded(thread, if key == "" { "" } else { conv + " " + turn }, items))
+  }
+}
+
+fn Bridge::followups_from_core(self : Bridge) -> Unit {
+  let s = self.ports.signals
+  let core = self.ports.core
+  let f = self.follow
+  let send = self.ports.dispatch
+  // The open task's settled turn and its follow-ups, and Home's Router chat's (ConversationView.tsx asks for each
+  // shown chat's own, `variant` route or home), each in its own thread.
+  let _ = s.chats_version.get()
+  let _ = s.suggestions_version.get()
+  let _ = s.cards_version.get()
+  let view = if self.open_conv == "" { None } else { core.chat_view(self.open_conv) }
+  self.follow_suggestions(f.sug_task, self.open_conv, self.open_conv, view)
+  let home = s.home_chat.get().chat
+  let home_conv = match home {
+    Some(v) => if v.conversation_id == self.open_conv { "" } else { v.conversation_id }
+    None => ""
+  }
+  self.follow_suggestions(f.sug_home, "home", home_conv, if home_conv == "" { None } else { home })
   // The open thread loading (not empty) until its history is known.
   // (a failed read is the error shown, not loading)
   let loading = match view {
@@ -237,6 +336,39 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
   if loading != f.loading_seen {
     f.loading_seen = loading
     self.model_do(comma_app_state::AppAction::ChatLoading(loading))
+  }
+  // The open Task's needs-review dot read once its conversation shows at the list's revision, and again as it updates
+  // while it shows (useMarkLoadedTaskReviewSeen.ts: `renderedRevision >= projectionUpdatedAt`), however it was opened
+  // (the Tasks page, Home's dock, a link). A list newer than the conversation read reads the conversation again, once
+  // per revision (the Task-list invalidation's exact read); the dot stays until it comes.
+  match view {
+    Some(v) =>
+    // (a Task a still.fail station hosts is no Salix conversation: nothing is read of it here)
+    if v.history_known && !comma_protocol::is_station_hosted_task_id(self.open_conv) {
+      for t in self.tasks_seen {
+        if t.id == self.open_conv {
+          let row = t.updated_at.unwrap_or(0.0)
+          match core.task_read_revision(t.id) {
+            Some(read) if read >= row => {
+              let mark = (t.id, row)
+              if mark != f.review_seen {
+                f.review_seen = mark
+                send(comma_core::CoreCmd::MarkTaskReviewSeen(t.id))
+              }
+            }
+            read => {
+              // (asked again once a read under way comes back older than the row: a new read revision, a new ask)
+              let ask = (t.id, row, read.unwrap_or(-1.0))
+              if ask != f.review_asked {
+                f.review_asked = ask
+                send(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadTask(t.id)))
+              }
+            }
+          }
+        }
+      }
+    }
+    None => ()
   }
   // Tasks' paging and the tasks the facets let through. (How the list's read went is told before the paging: a page
   // that failed is known failed as its reading ends, so nothing asks for it again by itself.)
@@ -269,11 +401,81 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
   }
   // Home's Routines.
   if f.recs_open {
-    let feed = routines_feed(s.recommendations.get())
+    let rv = s.recommendations.get()
+    if rv.dismiss_failed_seq != f.recs_dismiss_failed_seen {
+      f.recs_dismiss_failed_seen = rv.dismiss_failed_seq
+      if rv.dismiss_failed_seq > 0 {
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+          comma_app::msg("recommendations_title"),
+          comma_app::msg("recommendations_dismiss_failed"),
+          comma_app_state::NoticeTone::NoticeFailed,
+        )))
+      }
+    }
+    if rv.dismiss_settled_seq != f.recs_dismiss_settled_seen {
+      let delta = rv.dismiss_settled_seq - f.recs_dismiss_settled_seen
+      f.recs_dismiss_settled_seen = rv.dismiss_settled_seq
+      if delta > 0 {
+        for _ in 0..<delta {
+          self.model_do(comma_app_state::AppAction::RecommendationDismissSettled)
+        }
+      }
+    }
+    let feed = routines_feed(rv)
     if Some(feed) != f.recs_seen {
       f.recs_seen = Some(feed)
       self.model_do(comma_app_state::AppAction::RecommendationsLoaded(feed))
     }
+  }
+  // Upcoming calendar meetings stay subscribed across all signed-in routes (#6856, #6908).
+  if f.upcoming_open {
+    let uv = s.upcoming_meetings.get()
+    let uitems : Array[comma_app_state::UpcomingMeetingItem] = []
+    for um in uv.meetings {
+      uitems.push(comma_app_state::UpcomingMeetingItem::{
+        id: um.id,
+        occurrence_key: um.occurrence_key,
+        title: um.title,
+        start_ms: um.start_ms,
+        end_ms: um.end_ms,
+        meeting_url: um.meeting_url,
+        meeting_platform: um.meeting_platform,
+        html_link: um.html_link,
+        source_toolkit: um.source_toolkit,
+        bot_eligible: um.bot_eligible,
+        attendee_count: um.attendee_count,
+      })
+    }
+    let ufeed = comma_app_state::UpcomingMeetingsFeed::{
+      calendar_connected: uv.calendar_connected,
+      meetings: uitems,
+      loading: uv.loading,
+      error: uv.error,
+    }
+    if Some(ufeed) != f.upcoming_seen {
+      f.upcoming_seen = Some(ufeed)
+      self.model_do(comma_app_state::AppAction::UpcomingMeetingsLoaded(ufeed))
+    }
+  }
+  let bot_sessions = self.ports.core.personal_meeting_sessions()
+  let bots : Array[comma_app_state::PersonalMeetingBot] = []
+  for bs in bot_sessions {
+    bots.push(comma_app_state::PersonalMeetingBot::{
+      meeting_id: bs.meeting_id,
+      status: bs.status,
+      meet_url: bs.meet_url,
+      meet_code: bs.meet_code,
+      conversation_id: bs.conversation_id,
+    })
+  }
+  if bots != f.bots_seen {
+    f.bots_seen = bots
+    self.model_do(comma_app_state::AppAction::PersonalMeetingBotsLoaded(bots))
+  }
+  let joining_urls = self.ports.core.personal_meeting_joining_urls()
+  if joining_urls != f.bot_joining_seen {
+    f.bot_joining_seen = joining_urls
+    self.model_do(comma_app_state::AppAction::PersonalMeetingJoiningLoaded(joining_urls))
   }
   // The deck's Tasks being accepted, told when the core settled them.
   self.accepts_from_core()
@@ -286,28 +488,71 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
   self.new_task_places_from_core()
 }
 
-// The New task window's reads moved: the window reads them again. A Comma Station counts as reached only over the
-// device mesh (NewStationTaskDialog's `firstReached`), which this app has not: none is chosen by default, and a station
-// kept from before gives way to Comma's cloud as the window opens, so Create is never held back from the start.
+// The New task window's reads moved: the window reads them again. One of the account's own computers is reached over
+// the device mesh: chosen (or kept from before), its station's runs are read once for the choice
+// (`stations.profiles`) and told the window as they come; where it cannot be reached the window says so.
 fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
   let f = self.follow
-  let ver = self.ports.core.version_new_task_reads()
+  let core = self.ports.core
+  let ver = core.version_new_task_reads()
   if ver != f.places_ver {
     f.places_ver = ver
     f.places_rev.set(f.places_rev.untracked() + 1)
   }
-  if !f.default_pending {
+  f.default_pending = false
+  let station = match self.model.new_task.get() {
+    Some(d) =>
+      match d.target {
+        comma_app_state::NewTaskTarget::TargetComputer(s) => s
+        _ => ""
+      }
+    None => ""
+  }
+  // (each computer's Connector device, for a Team Workspace's Task bound to it)
+  let devices : Array[(String, String)] = []
+  for s in core.task_machines().stations {
+    if s.device_id != "" {
+      devices.push((s.id, s.device_id))
+    }
+  }
+  if devices != f.devices_of_seen {
+    f.devices_of_seen = devices
+    self.model_do(comma_app_state::AppAction::NewTaskComputerDevices(devices))
+  }
+  // (a Team Workspace's computer runs its Task in the cloud: its station's runs are not asked, #7034)
+  if station == "" || signals::untracked(fn() { self.model.workspace_team.get() }) {
+    f.computer_asked = ""
     return
   }
-  let d = match self.model.new_task.get() {
-    Some(d) => d
-    None => return
+  if station != f.computer_asked {
+    f.computer_asked = station
+    (self.ports.dispatch)(comma_core::CoreCmd::ReadStationProfiles("", station))
   }
-  f.default_pending = false
-  match d.target {
-    comma_app_state::NewTaskTarget::TargetComputer(_) => self.model_do(comma_app_state::AppAction::NewTaskRestore("salix", comma_app_state::new_task_model_code(d.model)))
-    _ => ()
+  let runs = computer_runs(station, core.station_profiles_here(station))
+  if runs != f.computer_seen {
+    f.computer_seen = runs
+    self.model_do(comma_app_state::AppAction::NewTaskComputerRunsLoaded(runs))
   }
+}
+
+// A station's profiles as the window's runs (`runsOf`): each profile that runs something, with each model it offers,
+// else its own default.
+fn computer_runs(station : String, v : Option[comma_core::StationProfilesView]) -> comma_app_state::NewTaskComputerRuns {
+  let view = match v {
+    Some(x) => x
+    None => return comma_app_state::NewTaskComputerRuns::{ station, loading: true, failed: "", runs: [] }
+  }
+  let runs : Array[comma_app_state::NewTaskComputerRun] = []
+  for p in view.profiles {
+    if p.runtimes.length() == 0 {
+      continue
+    }
+    let models = if p.models.length() > 0 { p.models } else { [p.model.unwrap_or("")] }
+    for m in models {
+      runs.push(comma_app_state::NewTaskComputerRun::{ key: p.id + "\t" + m, profile: p.id, profile_name: p.name, runtime: p.runtimes[0], model: m })
+    }
+  }
+  comma_app_state::NewTaskComputerRuns::{ station, loading: view.loading, failed: view.failed, runs }
 }
 
 // The New task window's reads (comma_app `NewTaskSource`), over the core.
@@ -348,7 +593,7 @@ fn Bridge::install_new_task_source(self : Bridge) -> Unit {
       }
       let installs : Array[comma_app::NewTaskInstall] = []
       for d in v.installs {
-        installs.push(comma_app::NewTaskInstall::{ device_id: d.device_id, name: d.name, outdated: d.outdated })
+        installs.push(comma_app::NewTaskInstall::{ device_id: d.device_id, name: d.name, outdated: d.outdated, needs_access: d.needs_access })
       }
       (v.known, stations, installs)
     },
@@ -361,17 +606,24 @@ fn Bridge::install_new_task_source(self : Bridge) -> Unit {
       }
       (out, v.known)
     },
-    run_chosen: fn() { f.run_chosen.get() },
-    choose_run: fn(key : String) { f.run_chosen.set(key) },
+    run_chosen: fn() {
+      let from_model = self.model.new_task_sandbox_run.get()
+      if from_model != "" { from_model } else { f.run_chosen.get() }
+    },
+    choose_run: fn(key : String) {
+      f.run_chosen.set(key)
+      self.model.new_task_sandbox_run.set(key)
+    },
   }))
 }
 
 // (the run a coding session goes with: the one chosen while offered, else the first)
 fn Bridge::sandbox_run_now(self : Bridge) -> Option[comma_protocol::SandboxRun] {
   let runs = self.ports.core.sandbox_runs().runs
-  let chosen = self.follow.run_chosen.untracked()
+  let from_model = self.model.new_task_sandbox_run.untracked()
+  let chosen = if from_model != "" { from_model } else { self.follow.run_chosen.untracked() }
   for r in runs {
-    if comma_protocol::sandbox_run_key(r) == chosen {
+    if comma_protocol::sandbox_run_key(r) == chosen || r.runtime == chosen {
       return Some(r)
     }
   }
@@ -421,6 +673,26 @@ fn Bridge::task_place_of(self : Bridge, key : String, t : comma_app_state::NewTa
   Some(place)
 }
 
+fn has_visible_upcoming_reminder(m : comma_app_state::AppModel) -> Bool {
+  let feed = m.upcoming_meetings.get()
+  if feed.meetings.length() == 0 {
+    return false
+  }
+  let dismissed = m.ui.upcoming_dismissed.get()
+  let now = m.clock.get()
+  let lead_ms = 15L * 60L * 1000L
+  for it in feed.meetings {
+    if dismissed.contains(it.occurrence_key) {
+      continue
+    }
+    let end_ms = if it.end_ms > it.start_ms { it.end_ms } else { it.start_ms + 30L * 60L * 1000L }
+    if it.start_ms - lead_ms <= now && now < end_ms {
+      return true
+    }
+  }
+  false
+}
+
 fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -> Unit {
   let f = self.follow
   let send = self.ports.dispatch
@@ -437,10 +709,44 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FlushDeck))
     send(comma_core::CoreCmd::CloseRecommendations)
   }
+  // Upcoming meetings stay open across all signed-in routes (Home, Tasks, etc.) for the global reminder card (#6856).
+  let signed_in_ws = self.workspace_seen != ""
+  if signed_in_ws && !f.upcoming_open {
+    f.upcoming_open = true
+    send(comma_core::CoreCmd::OpenUpcomingMeetings(""))
+  } else if !signed_in_ws && f.upcoming_open {
+    f.upcoming_open = false
+    send(comma_core::CoreCmd::CloseUpcomingMeetings)
+  }
+  // Personal meeting bot auto-sync shared by Desktop & Web (`usePersonalMeetings.ts:45`, `UpcomingMeetingReminderHost.tsx:58`):
+  // active only when personal workspace + personalMeetingBotEnabled=true + at least one visible due reminder card.
+  let has_reminder = has_visible_upcoming_reminder(self.model)
+  let bot_cap = signed_in_ws && !self.model.workspace_team.get() && self.model.pref_on("personalMeetingBotEnabled", false) && has_reminder
+  let bot_key = if bot_cap { self.workspace_seen + ":1" } else { "" }
+  if bot_key != "" && bot_key != f.bot_sync_key {
+    f.bot_sync_key = bot_key
+    send(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::SubscribeCloudBotReminder))
+  } else if bot_key == "" && f.bot_sync_key != "" {
+    f.bot_sync_key = ""
+    send(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::UnsubscribeCloudBotReminder))
+  }
   // (the New task panel opened: its devices listed again, the account's machines read once; the place kept from
   // before looked at once it is put back)
   let draft = self.model.new_task.get()
   let open = draft.is_some()
+  // (the window holds its workspace's stations while it is open and the workspace offers a person's own computers, as
+  // its `stations` topic does: listed, their presence followed; the workspace it held is the one let go)
+  let ws_now = self.ports.core.current_workspace().unwrap_or("")
+  let held_ws = if open && self.ports.core.workspace_local_computers(ws_now) { ws_now } else { "" }
+  if held_ws != f.new_task_stations_ws {
+    if f.new_task_stations_ws != "" {
+      send(comma_core::CoreCmd::HoldStations(f.new_task_stations_ws, "new_task", false))
+    }
+    if held_ws != "" {
+      send(comma_core::CoreCmd::HoldStations(held_ws, "new_task", true))
+    }
+    f.new_task_stations_ws = held_ws
+  }
   if open && !f.new_task_open {
     send(comma_core::CoreCmd::ListTaskDevices(TASK_DEVICES_PLUGIN))
     send(comma_core::CoreCmd::ReadTaskMachines)
@@ -548,7 +854,9 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
   let send = self.ports.dispatch
   match e {
     comma_app_state::Effect::SendReply(thread, words, reply_to) =>
-    if thread == "home" {
+    if self.try_send_staged_local_files(thread, words, reply_to=Some(reply_to)) {
+      ()
+    } else if thread == "home" {
       let target = self.resolve_thread_conv("home")
       if target != "" {
         send(comma_core::CoreCmd::SetReplyTo(target, Some(reply_to)))
@@ -578,6 +886,14 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
       self.follow.recs_seen = None
       send(comma_core::CoreCmd::DismissRecommendation(src, url))
     }
+    comma_app_state::Effect::JoinPersonalMeeting(meet_url, title) => {
+      let bot_cap = !signals::untracked(fn() { self.model.workspace_team.get() }) && signals::untracked(fn() { self.model.pref_on("personalMeetingBotEnabled", false) })
+      if bot_cap {
+        send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::JoinPersonalMeeting(meet_url, title)))
+      }
+    }
+    comma_app_state::Effect::LeavePersonalMeeting(meeting_id) =>
+      send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::LeavePersonalMeeting(meeting_id)))
     // (Tasks narrow their list themselves, over what each Task says (comma_app_state task_filter.pion), as
     // TasksRoute.tsx visibleTasks does: nothing for the core)
     comma_app_state::Effect::SetTaskFacets(_) => ()
@@ -749,6 +1065,26 @@ pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::Ro
     }
     None => ("", false, "", "")
   }
+  // (the sources the briefing reads, as the envelope's settings name them: HomeDailyReminders.tsx `connectedSources`)
+  let sources : Array[comma_app_state::RoutineSource] = []
+  match v.envelope {
+    Some(e) => {
+      for s in e.settings.sources {
+        if s.enabled {
+          // (its app's id from the envelope's sources by connection: `recommendationSourceSchema`'s `appId`)
+          let mut app_id = ""
+          for x in e.sources {
+            if x.connection_id == s.connection_id {
+              app_id = x.app_id
+              break
+            }
+          }
+          sources.push(comma_app_state::RoutineSource::{ connection_id: s.connection_id, app_id, app_name: s.app_name })
+        }
+      }
+    }
+    None => ()
+  }
   comma_app_state::RoutinesFeed::{
     workspace: v.workspace,
     state,
@@ -759,6 +1095,7 @@ pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::Ro
     failure: v.failure.unwrap_or(""),
     discovering: v.discovering,
     refreshing: v.refreshing,
+    sources,
   }
 }
 
@@ -943,5 +1280,15 @@ fn task_meta(t : comma_protocol::TaskConversation) -> comma_app_state::TaskMeta 
     requested_by_id: if t.origin == Some("task_request") { t.requested_by_id.unwrap_or("") } else { "" },
     created_ms: ms_of(t.created_at),
     client_platform: t.client_platform.unwrap_or(""),
+    // (their avatar, a `sender-avatar` file of the request (tasks.ts `requestedBy.avatar`))
+    requested_by_avatar: match t.requested_by_avatar {
+      Some((w, q, r)) if t.origin == Some("task_request") => comma_app::sender_avatar_key(w, q, r)
+      _ => ""
+    },
+    // (a Task a station hosts: where it runs and on which model (useWorkspaceTasks.ts `toTaskHost`))
+    host: match t.station_host {
+      Some(h) => Some(comma_app_state::TaskHost::{ station: h.station_id, model: h.model.unwrap_or("") })
+      None => None
+    },
   }
 }

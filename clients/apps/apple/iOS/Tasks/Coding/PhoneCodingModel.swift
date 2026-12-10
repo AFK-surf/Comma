@@ -328,6 +328,7 @@ struct PhoneNewTaskChoice: Codable, Equatable {
 
 @MainActor @Observable final class PhoneNewTaskModel {
     static let salixID = "salix"
+    static let workDevicePrefix = "work-device:"
     static let sandboxID = "sandbox"
     static let retiredPlainSandboxID = "plain_sandbox"
     static let stillfailPrefix = "stillfail:"
@@ -382,10 +383,10 @@ struct PhoneNewTaskChoice: Codable, Equatable {
         self.choiceStore = choiceStore
     }
 
-    /// Mirrors `getWorkspaceCapabilities`: personal (`standard`, `guest`, or legacy nil) workspaces allow local machines and Monoid.
+    /// Mirrors `getWorkspaceCapabilities`: personal (`standard`, `guest`, legacy nil) and Team (`team`) workspaces allow local machines and Monoid.
     var localMachines: Bool {
         let kind = scope.workspace.kind
-        return kind == nil || kind == "standard" || kind == "guest"
+        return kind == nil || kind == "standard" || kind == "guest" || kind == "team"
     }
 
     static func stillfailMachineKey(deviceId: String, stationId: String? = nil) -> String {
@@ -419,7 +420,20 @@ struct PhoneNewTaskChoice: Codable, Equatable {
 
     var inCoding: Bool { environmentID == Self.sandboxID }
     var inSandbox: Bool { inCoding }
-    var inCloud: Bool { environmentID == Self.salixID }
+    /// A Team Workspace has no personal CLI accounts: a Task on a member's computer runs in its cloud, on the org's
+    /// model and credits, and its Worker works on that computer (`chat.startTask` `computer`).
+    var onComputer: Bool {
+        scope.workspace.kind == "team" && !environmentID.isEmpty && environmentID != Self.salixID
+            && environmentID != Self.sandboxID && Self.stillfailMachine(of: environmentID) == nil
+    }
+    /// The Connector device of the chosen computer's station, as the person's own computers and the devices name it.
+    var computerDevice: String? {
+        guard onComputer else { return nil }
+        if environmentID.hasPrefix(Self.workDevicePrefix) { return String(environmentID.dropFirst(Self.workDevicePrefix.count)) }
+        if let id = ownComputers.first(where: { $0.string("id") == environmentID })?.string("deviceId") { return id }
+        return devices.first(where: { $0.string("station_id") == environmentID })?.string("device_id")
+    }
+    var inCloud: Bool { environmentID == Self.salixID || onComputer }
     var chosenStillfailMachine: (deviceId: String, stationId: String?)? { Self.stillfailMachine(of: environmentID) }
     var inStillfail: Bool { chosenStillfailMachine != nil }
     var chosenStillfail: PhoneNewTaskStillfailWorkspace? {
@@ -476,12 +490,32 @@ struct PhoneNewTaskChoice: Codable, Equatable {
         }
     }
 
+    /// A Team Workspace's connected computers that have no station: its Task runs in the cloud and only works on the
+    /// computer, so it needs none there.
+    private var teamComputerDevices: [PhoneTaskEnvironment] {
+        guard scope.workspace.kind == "team", localMachines else { return [] }
+        let stationIDs = Set(mergedStations.map(\.id))
+        return devices.compactMap { device in
+            guard device.string("status") == "connected", !device.bool("isStillfailStation"),
+                  let id = device.string("device_id") else { return nil }
+            let readiness = device.string("tasks_readiness")
+            guard readiness == "device_needs_station" || readiness == "station_outdated" else { return nil }
+            if let station = device.string("station_id") {
+                if stationIDs.contains(station) { return nil }
+                let access = device.string("access")
+                if access == "off" || access == "read" { return nil }
+            }
+            return .init(id: Self.workDevicePrefix + id, name: device.string("name") ?? id, online: true, isDevice: true)
+        }
+    }
+
     var environments: [PhoneTaskEnvironment] {
         var list: [PhoneTaskEnvironment] = [
             .init(id: Self.salixID, name: String(localized: "Cloud computer"), online: true),
             .init(id: Self.sandboxID, name: String(localized: "Write code"), online: true),
         ]
         list.append(contentsOf: mergedStations)
+        list.append(contentsOf: teamComputerDevices)
         if localMachines {
             for ws in stillfailStations {
                 let subtitle: String?
@@ -534,7 +568,7 @@ struct PhoneNewTaskChoice: Codable, Equatable {
         }
         let selection = models.taskSelection
         let preferred = selection.kind == "catalog" ? selection.model : nil
-        let served = models.models.filter { !$0.serving.isEmpty }.map {
+        let served = models.models.filter { !$0.serving.isEmpty && ($0.listed || $0.id == preferred) }.map {
             PhoneCloudModelOption(id: $0.id, name: $0.name, vendor: $0.vendor, explicit: false)
         }
         let hasAgents = models.value.object?.object("agents")?.object("task_model") != nil
@@ -586,7 +620,7 @@ struct PhoneNewTaskChoice: Codable, Equatable {
         }
         guard models.loaded,
               environments.contains(where: { $0.id == environmentID && $0.online }) else { return false }
-        if inCloud { return cloudModel != nil }
+        if inCloud { return cloudModel != nil && (!onComputer || computerDevice != nil) }
         if inCoding { return repo != nil && run != nil }
         return run != nil
     }
@@ -653,7 +687,7 @@ struct PhoneNewTaskChoice: Codable, Equatable {
 
     private func resolveEnvironmentIfNeeded() {
         guard environmentsLoaded, environmentID.isEmpty else { return }
-        let firstReached = mergedStations.first(where: \.online)?.id ?? Self.salixID
+        let firstReached = scope.workspace.kind == "team" ? Self.salixID : (mergedStations.first(where: \.online)?.id ?? Self.salixID)
         let saved = choiceStore.read(scope.workspace.id)
         let preferred = saved?.machine
         let resolved: String
@@ -721,8 +755,9 @@ struct PhoneNewTaskChoice: Codable, Equatable {
 
     func selectCloudModel(_ id: String) {
         cloudModelID = id
+        let machine = environmentID.isEmpty ? Self.salixID : environmentID
         choiceStore.update(scope.workspace.id) {
-            $0.machine = Self.salixID
+            $0.machine = machine
             $0.cloudModel = id
         }
     }
@@ -869,6 +904,7 @@ struct PhoneNewTaskChoice: Codable, Equatable {
             } else {
                 params["model"] = ["id": model.id, "name": model.name]
             }
+            if let device = computerDevice { params["computer"] = ["deviceId": device] }
         } else if inStillfail, let ws = chosenStillfail {
             method = "chat.startTask"
             params["workspaceId"] = scope.workspace.id

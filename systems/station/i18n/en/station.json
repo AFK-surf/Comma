@@ -167,6 +167,8 @@
   "station.notice.noResult": "This turn stopped without a result; reply to continue",
   "station.notice.rateLimit": "Hit a usage or rate limit; continuing with another account or model, or reply later: {error}",
   "station.notice.stopped": "Stopped the task",
+  "station.notice.webPage": "the service sent back a web page (HTTP {status}) instead of an answer; a network, proxy or region block usually causes this",
+  "station.notice.webPageNoStatus": "the service sent back a web page instead of an answer; a network, proxy or region block usually causes this",
   "station.port.mcp": "the agents' MCP endpoint",
   "station.port.taken": "Port {host}:{port} for {what} is taken by another program (the config names this port). Run `lsof -nP -iTCP:{port} -sTCP:LISTEN` to see which, or pick another port in the config.",
   "station.preview.badAddress": "Bad address: {error}",

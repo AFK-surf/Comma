@@ -543,7 +543,13 @@ defmodule CommaWeb.ChannelBridge do
   Project, then delivers the reply to the originating external IM provider
   thread (if any) and records the Router agent message in SalixIM.
   """
-  def handle_channel_outbound(station_id, %{"thread_key" => thread_key} = payload)
+  def handle_channel_outbound(station_id, payload, expected_enrolled_at_us \\ nil)
+
+  def handle_channel_outbound(
+        station_id,
+        %{"thread_key" => thread_key} = payload,
+        expected_enrolled_at_us
+      )
       when is_binary(station_id) and is_binary(thread_key) do
     text = extract_outbound_text(payload)
 
@@ -557,13 +563,19 @@ defmodule CommaWeb.ChannelBridge do
         {:error, :mcp_only_thread}
 
       true ->
-        with {:ok, ctx} <- CmftControl.authorize_channel_outbound(station_id, thread_key) do
+        with {:ok, ctx} <-
+               CmftControl.authorize_channel_outbound(
+                 station_id,
+                 thread_key,
+                 expected_enrolled_at_us
+               ) do
           deliver_outbound(ctx, payload, text)
         end
     end
   end
 
-  def handle_channel_outbound(_station_id, _payload), do: {:error, :invalid_channel_outbound}
+  def handle_channel_outbound(_station_id, _payload, _expected_enrolled_at_us),
+    do: {:error, :invalid_channel_outbound}
 
   defp deliver_outbound(ctx, payload, text) do
     deliverer =

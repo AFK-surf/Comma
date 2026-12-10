@@ -65,6 +65,16 @@ export async function startPosthogCapture() {
   return {
     events,
     requests,
+    waitForEvent: (predicate: (event: Event) => boolean) =>
+      new Promise<void>((resolve) => {
+        const observe = () => {
+          if (!events.some(predicate)) return;
+          observers.delete(observe);
+          resolve();
+        };
+        observers.add(observe);
+        observe();
+      }),
     waitForEvents: (name: string, count: number) =>
       new Promise<void>((resolve) => {
         const observe = () => {

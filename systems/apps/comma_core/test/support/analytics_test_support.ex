@@ -47,8 +47,8 @@ defmodule Comma.AnalyticsTestSupport do
 
   def collect(worker) do
     SystemsRuntime.Proc.send(worker, :flush)
-    assert_receive {:posthog, "/batch/", %{"batch" => events}}
     :sys.get_state(worker)
+    assert_received {:posthog, "/batch/", %{"batch" => events}}
     events
   end
 end

@@ -772,6 +772,10 @@
   color: var(--color-text-primary);
 }
 
+.comma-remote-screen-segments[data-segmented-ready="true"] button[aria-pressed="true"] {
+  --comma-button-hover-bg: transparent;
+}
+
 /* A narrow panel takes two rows, so the name keeps its room and nothing is left out or cut off, down to the
    sidebar's least width: the name with Watch and Control, then the rest, its icons at the far end. The name stands
    as high as in one row, and the icons as far from the rule under them. (A container query takes no custom
@@ -1868,6 +1872,10 @@
 .comma-remote-screen-choice button[aria-pressed="true"] {
   --comma-button-hover-fg: var(--color-text-primary);
   color: var(--color-text-primary);
+}
+
+.comma-remote-screen-choice[data-segmented-ready="true"] button[aria-pressed="true"] {
+  --comma-button-hover-bg: transparent;
 }
 
 .comma-remote-screen-choice button[data-attention] {

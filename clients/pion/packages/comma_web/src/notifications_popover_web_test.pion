@@ -12,32 +12,6 @@ test "audit6872 invitation identity survives browser deep link" {
   debug_assert(b.model.route.get() == comma_app_state::Route::InboxOpen(comma_app_state::inbox_collab_id("invite-demo")), "INVITATION_ID_LOST")
 }
 
-test "audit6872 browser history closes pinned" {
-  let b = start_app("home", Some(false), false)
-  let w = WebRouter::new(b, "/", "#/drive")
-  b.act(comma_app_state::AppAction::NotificationsPopover(comma_app_state::NotificationsPopoverAct::TogglePinned))
-  w.tick(b, "/", "#/tasks", fn(_s : String, _r : Bool) { () })
-  debug_assert(route_name(b.model.route.get()) == "tasks", "browser route applied")
-  debug_assert(b.model.notifications_popover.get() == comma_app_state::NotificationsPopoverMode::Closed, "HISTORY_LEFT_PINNED")
-}
-
-test "audit6872 shortcut search closes pinned" {
-  let b = start_app("home", Some(false), false)
-  b.act(comma_app_state::AppAction::NotificationsPopover(comma_app_state::NotificationsPopoverAct::TogglePinned))
-  b.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteAction(comma_app_state::Shortcut::GoSearch)))
-  debug_assert(b.model.palette.get() is Some(_), "search opened")
-  debug_assert(b.model.notifications_popover.get() == comma_app_state::NotificationsPopoverMode::Closed, "SEARCH_LEFT_PINNED")
-}
-
-test "audit6872 physical platform settings shortcut closes pinned" {
-  let b = start_app("home", Some(false), false)
-  b.act(comma_app_state::AppAction::NotificationsPopover(comma_app_state::NotificationsPopoverAct::TogglePinned))
-  let mods = if b.model.platform == comma_app_state::Platform::MacOS { "cmd" } else { "ctrl" }
-  b.act(comma_app_state::AppAction::Key(comma_app_state::key("Comma", mods~), 200.0, false))
-  debug_assert(b.model.settings.get() is Some(_), "settings opened")
-  debug_assert(b.model.notifications_popover.get() == comma_app_state::NotificationsPopoverMode::Closed, "SETTINGS_LEFT_PINNED")
-}
-
 test "audit6872 positive normal inbox detail link retains conversation" {
   let b = start_app("home", Some(false), false)
   debug_assert(apply_web_location(b, "/", "#/inbox/ws_demo/g_demo/t-smoke"), "URL accepted")
@@ -52,6 +26,7 @@ test "detailB reload preserves sent request detail" {
     incoming_requests: Some([]),
     sent_requests: Some([
       comma_app_state::SentRequestRow::{
+        avatar: "",
         id: "req-demo",
         to_id: "u-demo",
         to: "Demo",

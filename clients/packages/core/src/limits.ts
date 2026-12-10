@@ -8,10 +8,13 @@ export interface CoreLimits {
   readonly computeReadsPerVisit: number;
   /** Failed reads of a briefing run the core accepts; the next failure makes the run unavailable. */
   readonly briefingReadFailures: number;
+  /** Largest recording audio payload sent to transcription (bytes). */
+  readonly maxTranscribedBytes: number;
 }
 
 export const CORE_LIMITS: CoreLimits = {
   telegramLoginReads: 200,
   computeReadsPerVisit: 60,
   briefingReadFailures: 45,
+  maxTranscribedBytes: 256 * 1024 * 1024,
 };

@@ -12,15 +12,15 @@ test "Tasks journey: Board/List toggle, reactive filter & live TasksLoaded, dire
   let t = page(m)
   ui::words_over_known([("", 8)])
   ui::sizes_across_known([("", 1)])
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "冒烟任务") && shows(t, "整理 Q4 季度报告"), "Board shows fixture tasks across statuses")
   // Status filter reactively narrows Board cards
   m.act(comma_app_state::AppAction::SetTaskFilter(Some(comma_app_state::TaskState::NeedsReview)))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, "冒烟任务") && !shows(t, "整理 Q4 季度报告"), "NeedsReview filter hides InProgress task on Board: \{joined(drawn_words(t))}")
   // Switch to List view: filter still applies and live TasksLoaded updates rows
   m.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::List))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, "冒烟任务") && !shows(t, "整理 Q4 季度报告"), "List view respects status filter")
   let updated = m.tasks.get().copy()
   updated.push(comma_app_state::TaskItem::{
@@ -33,29 +33,29 @@ test "Tasks journey: Board/List toggle, reactive filter & live TasksLoaded, dire
     report: "Check v2 endpoints",
   })
   m.act(comma_app_state::AppAction::TasksLoaded(updated))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, "Review API migration"), "List view reacts to live TasksLoaded")
   // Clear filter and switch directly from Task A to Task B
   m.act(comma_app_state::AppAction::SetTaskFilter(None))
   m.act(comma_app_state::AppAction::SelectTask(Some("t-smoke")))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, "冒烟任务") && shows(t, "Worker"), "Task A detail opens")
   m.act(comma_app_state::AppAction::SelectTask(Some("t-q4")))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, "整理 Q4 季度报告"), "Direct Task A -> Task B switch updates detail title and view")
   // Toggle task outline rail
   m.act(surface(comma_app_state::SurfaceAct::ToggleOutline))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.ui.outline.get(), "outline rail opens")
   // New Task dialog: blank submit refused/no-op, valid submit emits StartTask, failure clears on edit, Started navigates
   m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
     comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
   ]))
   m.act(comma_app_state::AppAction::OpenNewTask)
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, msg("station_task_new")), "New Task dialog opens")
   t.click(view::Role::Button, label=msg("station_task_create"))
-  t.run_shown(150.0)
+  t.run_for(150.0)
   let mut started_count = 0
   for e in fx {
     match e {
@@ -67,23 +67,23 @@ test "Tasks journey: Board/List toggle, reactive filter & live TasksLoaded, dire
   t.click(view::Role::TextField, label=msg("station_task_first_message"))
   t.type_text("Audit release checklist")
   t.click(view::Role::Button, label=msg("station_task_create"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let task_key = match m.new_task.get() { Some(d) => d.key; None => "" }
   debug_assert(task_key != "" && fx.contains(comma_app_state::Effect::StartTask(task_key, "Audit release checklist")), "StartTask emitted with typed prompt")
   m.act(comma_app_state::AppAction::NewTaskFailed(task_key, "Quota exceeded"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, "Quota exceeded"), "NewTaskFailed renders refusal error")
   // Typing after refusal clears the refusal stage immediately
   t.click(view::Role::TextField, label=msg("station_task_first_message"))
   t.type_text(" now")
-  t.run_shown(250.0)
+  t.run_for(250.0)
   let draft_now = m.new_task.get()
   let stage_after_edit = match draft_now { Some(d) => d.stage; None => comma_app_state::NewTaskStage::NewTaskStarting }
   let draft_txt = match draft_now { Some(d) => d.text; None => "" }
   let still_shown = shows(t, "Quota exceeded")
   debug_assert(stage_after_edit == comma_app_state::NewTaskStage::NewTaskEditing && !still_shown, "typing clears NewTaskRefused error: txt=\{draft_txt}, still_shown=\{still_shown}")
   m.act(comma_app_state::AppAction::NewTaskStarted(task_key, "t-created-1"))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(m.new_task.get() == None, "NewTaskStarted closes dialog")
   t.dispose()
 }

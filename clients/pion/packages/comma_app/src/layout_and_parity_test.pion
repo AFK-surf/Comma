@@ -1,0 +1,275 @@
+// UI parity regression tests for Drive read-only empty state (#6923), Tasks Split vertical centering (#6925),
+// adaptive Floating Router FAB clearance (#6920), collaborative Worker reply quoting (#6928),
+// direct calendar meetings in Home daily reminders (#6908), and deduplicated briefing empty logos (#6903).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "Floating Router FAB clearance: 0 on wide panes, adaptive at transition, clamped on narrow panes" {
+  let inset = comma_tokens::space_3xl // 24.0
+  let wide = floating_router_fab_extra(1280.0, inset)
+  debug_assert(wide == 0.0, "wide pane keeps 0 extra padding so composer aligns with messages: \{wide}")
+  let mid = floating_router_fab_extra(840.0, inset)
+  debug_assert(mid > 0.0 && mid < 48.0, "transition width uses intermediate clearance: \{mid}")
+  let narrow = floating_router_fab_extra(640.0, inset)
+  debug_assert(narrow == 48.0, "narrow pane clamps to 72 - 24 = 48: \{narrow}")
+}
+
+test "Home daily reminders: direct calendar meetings merge with briefing, preserve same-day occurrences, deduplicate briefing" {
+  let day_start = 1796774400000L // 2026-12-09T00:00:00Z
+  let now = day_start + 9L * 3600000L
+  let u1 = comma_app_state::UpcomingMeetingItem::{
+    id: "ev_standup",
+    occurrence_key: "ev_standup:2026-12-09T10:00:00Z",
+    title: "Team Standup",
+    start_ms: day_start + 10L * 3600000L,
+    end_ms: day_start + 10L * 3600000L + 1800000L,
+    meeting_url: "https://meet.google.com/abc-defg-hij",
+    meeting_platform: "google_meet",
+    html_link: "https://calendar.google.com/event?eid=1",
+    source_toolkit: "googlecalendar",
+    bot_eligible: false,
+    attendee_count: 0,
+  }
+  let u2 = comma_app_state::UpcomingMeetingItem::{
+    ..u1,
+    occurrence_key: "ev_standup:2026-12-09T15:00:00Z",
+    start_ms: day_start + 15L * 3600000L,
+    end_ms: day_start + 15L * 3600000L + 1800000L,
+  }
+  // Briefing item duplicating u1 via html_link must be deduplicated.
+  let dup_row = (
+    "Google Calendar",
+    comma_app_state::RoutineItem::{
+      id: "r_dup",
+      title: "Team Standup",
+      text: "",
+      action: None,
+      source_id: "conn-cal",
+      source_url: "https://calendar.google.com/event?eid=1",
+      image_url: "",
+      detail: comma_app_state::RoutineDetail::{
+        ..comma_app_state::routine_detail_none,
+        app_id: "googlecalendar",
+        source_name: "Google Calendar",
+        link_href: "https://calendar.google.com/event?eid=1",
+      },
+    },
+  )
+  let ms = daily_meetings_with_upcoming([dup_row], [u1, u2], now)
+  debug_assert(ms.length() == 2, "two distinct same-day occurrences kept, duplicate briefing row dropped: \{ms.length()}")
+  debug_assert(ms[0].meta == "Google Meet" && ms[0].time == "10:00", "first occurrence formatted")
+  debug_assert(ms[1].time == "15:00", "second occurrence preserved")
+}
+
+test "Home daily_sources: deduplicates multiple accounts under the same app" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  // (the briefing's own envelope names the sources, read with Home's briefing: no Settings › Briefing visit needed)
+  let _ = m.dispatch(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    state: "fresh",
+    sources: [comma_app_state::RoutineSource::named("Gmail"), comma_app_state::RoutineSource::named("Gmail"), comma_app_state::RoutineSource::named("GitHub")],
+  }))
+  let srcs = daily_sources(m)
+  debug_assert(srcs.length() == 2, "two unique apps after deduplicating two Gmail accounts: \{srcs.length()}")
+}
+
+test "Collaborative Worker replies always use quoted preview targeting exact reply_to message" {
+  let alice = comma_app_state::Message::{ id: "u_alice", from: "other", at_ms: 1L, parts: [comma_app_state::Part::Markdown("Move launch to Thursday?")] }
+  let w1 = comma_app_state::Message::{ id: "w_1", from: "agent", at_ms: 2L, parts: [comma_app_state::Part::Markdown("Sounds good")] }
+  let bob = comma_app_state::Message::{ id: "u_bob", from: "other", at_ms: 3L, parts: [comma_app_state::Part::Markdown("Update the deck too")] }
+  let w2 = comma_app_state::Message::{ id: "w_2", from: "agent", at_ms: 4L, parts: [comma_app_state::Part::Markdown("Updated")] }
+  let replies = [
+    comma_app_state::ReplyLink::{ message: "w_1", reply_to: "u_alice", thread_root: "u_alice" },
+    comma_app_state::ReplyLink::{ message: "u_bob", reply_to: "w_1", thread_root: "u_alice" },
+    comma_app_state::ReplyLink::{ message: "w_2", reply_to: "u_bob", thread_root: "u_alice" },
+  ]
+  let senders = [
+    comma_app_state::ChatSender::{ message: "u_alice", role: "member", actor: "usr_alice", participant: "p_alice", name: "Alice", platform: false, root: "u_alice" },
+    comma_app_state::ChatSender::{ message: "w_1", role: "worker", actor: "agt_w", participant: "p_w", name: "Comma", platform: false, root: "u_alice" },
+    comma_app_state::ChatSender::{ message: "u_bob", role: "member", actor: "usr_bob", participant: "p_bob", name: "Bob", platform: false, root: "u_alice" },
+    comma_app_state::ChatSender::{ message: "w_2", role: "worker", actor: "agt_w", participant: "p_w", name: "Comma", platform: false, root: "u_alice" },
+  ]
+  let pres = compute_reply_presentations([alice, w1, bob, w2], replies, senders, [], true, always_preview_assistant=true)
+  match pres.get("w_1") {
+    Some(p) => debug_assert(p.kind == "preview" && p.target == "u_alice", "w_1 quotes u_alice")
+    None => debug_assert(false, "w_1 preview missing")
+  }
+  match pres.get("w_2") {
+    Some(p) => debug_assert(p.kind == "preview" && p.target == "u_bob", "w_2 quotes exact reply_to u_bob, not thread root u_alice")
+    None => debug_assert(false, "w_2 preview missing")
+  }
+}
+
+test "Drive read-only empty folder hides upload prompt and button" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([
+    comma_app_state::DriveSpace::{ id: "sp_ro", name: "Task Files", remote: true, synced: true, writable: false },
+  ], []))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenDriveSpace("sp_ro"))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("drive_empty_folder_title")), "empty folder title shown")
+  debug_assert(!shows(t, msg("drive_empty_folder_description")), "read-only empty folder hides upload description")
+  debug_assert(t.query(view::Role::Button, label=msg("drive_empty_folder_upload")) is None, "read-only empty folder hides upload CTA")
+  t.dispose()
+}
+
+test "collaborative worker reply in an existing task renders clickable author quotation" {
+  let msgs = [
+    comma_app_state::Message::{ id: "p", from: "", at_ms: 1L, parts: [comma_app_state::Part::Said("Check the build")] },
+    comma_app_state::Message::{ id: "w", from: "Worker", at_ms: 2L, parts: [comma_app_state::Part::Markdown("Done")] },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  fed(comma_app_state::MoreFeed::Together(["t-smoke"]))
+  fed(comma_app_state::MoreFeed::ChatSenders([
+    comma_app_state::ChatSender::{ message: "p", role: "member", actor: "u-a", participant: "pa", name: "Lin", platform: false, root: "p" },
+    comma_app_state::ChatSender::{ message: "w", role: "worker", actor: "w-a", participant: "pw", name: "Comma", platform: false, root: "p" },
+  ]))
+  fed(comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "w", reply_to: "p", thread_root: "p" }]))
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(shows(t, "Check the build") && shows(t, "Done"), "both messages rendered")
+  let has_preview = t.query(view::Role::Button, label=msg("chat_reply_view", args=[("message", "Lin: Check the build")])).is_some()
+  t.dispose()
+  debug_assert(has_preview, "existing collaborative task worker reply renders clickable author quotation")
+}
+
+test "upcoming meeting reminder surfaces globally on Tasks page, supports Send bot, hides Record locally while recording, and survives workspace switch" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let fx = effects_of(m)
+  let now = m.clock.get()
+  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "meeting1", occurrence_key: "meeting1:a", title: "Review meeting", start_ms: now + 60000L, end_ms: now + 3600000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  let t = page(m)
+  t.run_for(600.0)
+  debug_assert(shows(t, "Review meeting"), "due meeting reminder visible on Tasks page")
+  debug_assert(t.query(view::Role::Button, label=msg("upcoming_meeting_record_locally")).is_some(), "Record locally shown when idle")
+  debug_assert(t.query(view::Role::Button, label=msg("upcoming_meeting_send_bot")).is_none(), "Send bot hidden while personalMeetingBotEnabled is default false")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("upcoming_meeting_send_bot")).is_some(), "Send bot shown when bot_eligible and pref enabled")
+  t.click(view::Role::Button, label=msg("upcoming_meeting_send_bot"))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::JoinPersonalMeeting("https://meet.google.com/abc-defg-hij", "Review meeting")), "Send bot emits JoinPersonalMeeting")
+  // Active local recording hides both Record locally and Send bot
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(now))))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("upcoming_meeting_record_locally")).is_none(), "Record locally hidden while recording")
+  debug_assert(t.query(view::Role::Button, label=msg("upcoming_meeting_send_bot")).is_none(), "Send bot hidden while locally recording")
+  // Dismiss hides meeting and persists across workspace round-trip
+  t.click(view::Role::Button, label=msg("upcoming_meeting_dismiss"))
+  t.run_for(300.0)
+  debug_assert(!shows(t, "Review meeting"), "dismissed meeting reminder hides")
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  m.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
+  t.run_for(400.0)
+  debug_assert(!shows(t, "Review meeting"), "dismissed meeting stays dismissed across workspace switch")
+  t.dispose()
+}
+
+test "existing collaborative task worker reply quoting self renders You author label" {
+  let msgs = [
+    comma_app_state::Message::{ id: "p", from: "", at_ms: 1L, parts: [comma_app_state::Part::Said("Check the build")] },
+    comma_app_state::Message::{ id: "w", from: "Worker", at_ms: 2L, parts: [comma_app_state::Part::Markdown("Done")] },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  fed(comma_app_state::MoreFeed::Together(["t-smoke"]))
+  fed(comma_app_state::MoreFeed::ChatSenders([
+    comma_app_state::ChatSender::{ message: "p", role: "self", actor: "u-a", participant: "pa", name: "Lin", platform: false, root: "p" },
+    comma_app_state::ChatSender::{ message: "w", role: "worker", actor: "w-a", participant: "pw", name: "Comma", platform: false, root: "p" },
+  ]))
+  fed(comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "w", reply_to: "p", thread_root: "p" }]))
+  let t = page(m)
+  t.run_for(400.0)
+  let has_preview = t.query(view::Role::Button, label=msg("chat_reply_view", args=[("message", msg("people_member_you_tag") + ": Check the build")])).is_some()
+  t.dispose()
+  debug_assert(has_preview, "existing collaborative task quoting self renders You author label")
+}
+
+test "direct daily calendar row opens in-app browser while briefing calendar row focuses deck card inside Home" {
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  let fx = effects_of(m)
+  let t = fr_page(m)
+  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "googlecalendar",
+    source_name: "Google Calendar",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+  })
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
+  t.run_for(400.0)
+  let tabs_before = m.ui.browser_tabs.get().length()
+  t.click(view::Role::Button, label="Design review at 3pm")
+  t.run_for(200.0)
+  debug_assert(m.ui.browser_tabs.get().length() == tabs_before, "briefing calendar row does not open browser tab")
+  debug_assert(m.ui.deck_focus_id.get().1 == "r-meet", "briefing calendar row focuses its review card in Home")
+
+  // Direct calendar-only row opens in-app browser
+  let now = m.clock.get()
+  let href = "https://calendar.google.com/calendar/event?eid=abc"
+  let direct = comma_app_state::UpcomingMeetingItem::{ id: "ev", occurrence_key: "ev:a", title: "Calendar link probe", start_ms: now, end_ms: now + 600000L, meeting_url: "", meeting_platform: "", html_link: href, source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0 }
+  m.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [direct], loading: false, error: false }))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Calendar link probe"), "calendar row rendered")
+  t.click(view::Role::Button, label="Calendar link probe")
+  t.run_for(300.0)
+  let external = fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(href)))
+  debug_assert(!external, "clicked calendar row must not emit host OpenUrl")
+  debug_assert(m.right_sidebar_open.get(), "clicked calendar row opens in-app browser sidebar")
+  t.dispose()
+}
+
+test "daily row scrolls offscreen briefing card into view, countdown updates with clock, and overlapping meetings show one Join" {
+  // 1. Offscreen briefing card scrolls into view on click
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  let t = fr_page(m)
+  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "googlecalendar",
+    source_name: "Google Calendar",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+  })
+  let rows : Array[comma_app_state::RoutineItem] = []
+  for i in 0..<12 {
+    rows.push(fr_row("row-" + i.to_string(), "Earlier " + i.to_string(), "https://example.com/" + i.to_string(), comma_app_state::routine_detail_none))
+  }
+  rows.push(meeting)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(rows)))
+  t.run_shown(400.0)
+  let visible_target = fn() {
+    for d in t.drawn() {
+      if d.words == "Design review at 3pm" && d.x > 700.0 && d.y >= 0.0 && d.y + d.h <= 900.0 && d.alpha > 0.5 {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(!visible_target(), "target card starts offscreen before click")
+  t.click(view::Role::Button, label="Design review at 3pm")
+  t.run_shown(600.0)
+  debug_assert(visible_target(), "clicking daily row scrolls offscreen briefing card into view")
+  t.dispose()
+
+  // 2. Countdown updates reactively with clock & overlapping meetings show 1 actionable Join card
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let now = m2.clock.get()
+  let u1 = comma_app_state::UpcomingMeetingItem::{ id: "meeting1", occurrence_key: "meeting1:a", title: "Review meeting", start_ms: now + 600000L, end_ms: now + 3600000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let u2 = comma_app_state::UpcomingMeetingItem::{ ..u1, id: "two", occurrence_key: "two:a", title: "Second meeting" }
+  let _ = m2.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [u1, u2], loading: false, error: false }))
+  let t2 = page(m2)
+  t2.run_shown(300.0)
+  debug_assert(shows(t2, msg("upcoming_meeting_in_minutes", args=[("minutes", "10")])), "initial 10 min countdown")
+  debug_assert(t2.all(view::Role::Button, label=msg("upcoming_meeting_join_google_meet")).length() == 1, "overlapping meetings show only 1 actionable Join button")
+  m2.act(comma_app_state::AppAction::Clock(now + 540000L))
+  t2.run_shown(300.0)
+  debug_assert(shows(t2, msg("upcoming_meeting_in_minutes", args=[("minutes", "1")])) && !shows(t2, msg("upcoming_meeting_in_minutes", args=[("minutes", "10")])), "countdown updates reactively to 1 min")
+  t2.dispose()
+}

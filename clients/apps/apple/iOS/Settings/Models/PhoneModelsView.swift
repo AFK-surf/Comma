@@ -57,7 +57,7 @@ struct PhoneModelSelectionView: View {
     }
 
     private var option: PhoneModelOption? { model.models.first { $0.id == selection.model } }
-    private var offered: [PhoneModelOption] { model.models.filter { !$0.serving.isEmpty } }
+    private var offered: [PhoneModelOption] { model.models.filter { $0.listed && !$0.serving.isEmpty } }
 
     var body: some View {
         SettingsPage {

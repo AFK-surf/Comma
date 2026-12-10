@@ -7,6 +7,7 @@ import {
 } from "../src/TaskDetailPage";
 import {
   appendNewer,
+  computeMessageDisplayMeta,
   mergeMessages,
   prependOlder,
   startThread,
@@ -70,5 +71,42 @@ describe("task thread", () => {
     expect(nextPollDelay(pollIntervalMs, false)).toBe(pollIntervalMs * 2);
     expect(nextPollDelay(pollMaxIntervalMs, false)).toBe(pollMaxIntervalMs);
     expect(nextPollDelay(pollMaxIntervalMs, true)).toBe(pollIntervalMs);
+  });
+
+  it("groups consecutive same-sender turns and splits centered timestamps on 15-minute gaps", () => {
+    const timed = (
+      seq: number,
+      author: string,
+      fromPerson: boolean,
+      createdAt: string | null
+    ): BftTaskMessage => ({
+      ...message(seq),
+      author,
+      from_person: fromPerson,
+      created_at: createdAt,
+    });
+
+    const meta = computeMessageDisplayMeta([
+      timed(1, "Router", false, "2026-11-23T08:00:00Z"),
+      timed(2, "Router", false, "2026-11-23T08:04:00Z"),
+      timed(3, "Lin Chen", true, "2026-11-23T08:05:00Z"),
+      timed(4, "Lin Chen", true, "2026-11-23T08:25:00Z"),
+      timed(5, "Router", false, null),
+    ]);
+
+    expect(
+      meta.map(({ showTimestamp, groupFirst, groupLast }) => ({
+        showTimestamp,
+        groupFirst,
+        groupLast,
+      }))
+    ).toEqual([
+      { showTimestamp: true, groupFirst: true, groupLast: false },
+      { showTimestamp: false, groupFirst: false, groupLast: true },
+      { showTimestamp: false, groupFirst: true, groupLast: true },
+      { showTimestamp: true, groupFirst: true, groupLast: true },
+      { showTimestamp: false, groupFirst: true, groupLast: true },
+    ]);
+    expect(Number.isNaN(meta[4]?.time)).toBe(true);
   });
 });

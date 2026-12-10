@@ -133,7 +133,7 @@ defmodule CommaWeb.ProactiveReplayTest do
     queries = Enum.map(scenario["queries"], & &1["query"])
 
     # Only channels the input names survive; keywords are not targets.
-    assert "in:#patrol-test after:2026-10-10" in queries
+    assert "in:#patrol-test after:2026-10-09" in queries
     refute Enum.any?(queries, &(is_binary(&1) and (&1 =~ "made-up" or &1 =~ "payroll")))
 
     # A thread counts once, by its latest message; chatter without a request,

@@ -6,7 +6,6 @@
 // is turned away.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -63,17 +62,20 @@ async function ask(conn: Connection, method: string, path: string, body?: unknow
   return [head.status, JSON.parse((await reader.rest()).toString() || "null")] as const;
 }
 
+let toolSeq = 0;
+
 /// One device tool on its own stream.
 async function tool(conn: Connection, op: string, args: Record<string, unknown>, workspace = "ws1") {
   const stream = await conn.openBi();
-  await line(stream, { op, id: randomBytes(4).toString("hex"), context: { workspace, user_email: "owner@x", agent: "salix" }, args });
+  await line(stream, { op, id: `req-${++toolSeq}`, context: { workspace, user_email: "owner@x", agent: "salix" }, args });
   await stream.finish();
   return new Reader(stream).line();
 }
 
 test("a station in Comma: enrolled, online, a member admitted, a viewer read-only, the gateway's tools as access allows", async (t) => {
   const mesh = memoryMesh();
-  const bindClient = () => mesh.bind({ secretKey: randomBytes(32), alpns: [Buffer.from("client/1")], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
+  let keySeq = 0;
+  const bindClient = () => mesh.bind({ secretKey: Buffer.alloc(32, ++keySeq), alpns: [Buffer.from("client/1")], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
   const [gateway, stranger, client, viewerDevice] = await Promise.all([bindClient(), bindClient(), bindClient(), bindClient()]);
 
   // Comma, naming the gateway.
@@ -132,11 +134,12 @@ test("a station in Comma: enrolled, online, a member admitted, a viewer read-onl
   const addr = { id: station.id(), ips: [`127.0.0.1:${station.sockets()[0]!.split(":").at(-1)}`] };
 
   // A member's credential, as Comma signs it for this device.
-  const now = Math.floor(Date.now() / 1000);
+  const issuedAt = 1_700_000_000;
+  const expiresAt = 4_102_444_800;
   const credential = (device: string, role: string) =>
-    comma.grant.credential({ typ: "comma-member+jwt" }, { iss: "comma", sub: `usr_${role}`, email: `${role}@x`, name: role, ws: "ws1", role, device, sid: `s_${role}`, iat: now, exp: now + 3600 });
+    comma.grant.credential({ typ: "comma-member+jwt" }, { iss: "comma", sub: `usr_${role}`, email: `${role}@x`, name: role, ws: "ws1", role, device, sid: `s_${role}`, iat: issuedAt, exp: expiresAt });
   const owner = await client.connect(addr, ALPN);
-  assert.deepEqual(await member(owner, credential(client.id(), "owner")), { ok: true, station: "studio", expires_at: now + 3600 });
+  assert.deepEqual(await member(owner, credential(client.id(), "owner")), { ok: true, station: "studio", expires_at: expiresAt });
   assert.deepEqual(await ask(owner, "GET", "/admin/api/tools/access"), [200, { access: "off", levels: ["off", "read", "full"], read_ops: ["fs.read", "fs.list", "fs.stat", "runtime.probe", "process.list", "process.tail", "session.status"], about: ABOUT }]);
 
   // The same member over Comma's own direct connection (`comma/mesh/1`, the @comma/mesh client): admin API paths.
@@ -163,7 +166,7 @@ test("a station in Comma: enrolled, online, a member admitted, a viewer read-onl
 
   // still.fail cloud's credential is no member's here.
   const other = await stranger.connect(addr, ALPN);
-  const refused = await member(other, comma.grant.credential({ typ: "stillfail-member+jwt" }, { iss: "stillfail-cloud", ws: "ws1", device: stranger.id(), exp: now + 3600 }));
+  const refused = await member(other, comma.grant.credential({ typ: "stillfail-member+jwt" }, { iss: "stillfail-cloud", ws: "ws1", device: stranger.id(), exp: expiresAt }));
   assert.equal(refused.error, "not a member's credential");
 
   // A viewer reads, and changes nothing.

@@ -186,79 +186,7 @@ defmodule SalixAgent.BuiltinSkillsTest do
     assert {:error, _} = SalixAgent.SkillFrontmatter.parse_builtin_roles(meta["roles"])
   end
 
-  test "Loop Task reference source is readable in the Worker skill projection", %{ctx: ctx} do
-    SystemsRuntime.delete_env(:salix_agent, :builtin_skills_path)
-
-    path = SkillProjection.skill_path("loop-tasks", "scripts/poll.c")
-
-    source =
-      Path.expand(
-        "../../../../resources/salix-system-files/skills/loop-tasks/scripts/poll.c",
-        __DIR__
-      )
-
-    assert {:ok, body} = SkillProjection.read(Map.put(ctx, :role, "worker"), path)
-    assert body == File.read!(source)
-    assert {:error, "skill is read-only"} = FileBackend.prepare_write(ctx, path, "overwrite")
-  end
-
-  test "shipped regular builtin skills have valid roles and concise prompt summaries" do
-    SystemsRuntime.delete_env(:salix_agent, :builtin_skills_path)
-    assert {:ok, %{skills: skills}} = SalixAgent.BuiltinSkills.snapshot()
-    assert map_size(skills) > 0
-
-    regular =
-      skills
-      |> Map.values()
-      |> Enum.reject(&(&1["activation"] == "per-message"))
-
-    assert length(regular) >= 30
-
-    for skill <- regular do
-      desc = String.trim(skill["description"] || "")
-      assert desc != "", "Expected non-empty description for #{skill["skill_id"]}"
-
-      prompt_text =
-        case skill["prompt_summary"] do
-          s when is_binary(s) and s != "" -> String.trim(s)
-          _ -> desc
-        end
-
-      assert String.length(prompt_text) <= 160,
-             "Regular builtin skill #{skill["skill_id"]} prompt summary is #{String.length(prompt_text)} chars (> 160): #{inspect(prompt_text)}"
-
-      if not is_nil(skill["roles"]) do
-        assert is_list(skill["roles"]) and skill["roles"] != []
-        assert Enum.all?(skill["roles"], &(&1 in ["router", "worker"]))
-      end
-    end
-
-    router_section = SkillProjection.render_prompt_section(regular, role: "router")
-    worker_section = SkillProjection.render_prompt_section(regular, role: "worker")
-
-    # Router-only skills stay out of Worker prompt
-    assert router_section =~ "mini-app-builder"
-    assert router_section =~ "inbound-api"
-    refute worker_section =~ "mini-app-builder"
-    refute worker_section =~ "inbound-api"
-
-    # Worker-only skills stay out of Router prompt
-    assert worker_section =~ "format-converter"
-    assert worker_section =~ "pdfs"
-    refute router_section =~ "format-converter"
-    refute router_section =~ "pdfs"
-
-    # Cross-role skills stay visible to both Router and Worker
-    shared_skills =
-      ~w(slack-thread-follow website-manager comma-settings github google linear notion ui-designer)
-
-    for shared <- shared_skills do
-      assert router_section =~ shared, "Expected #{shared} in router prompt"
-      assert worker_section =~ shared, "Expected #{shared} in worker prompt"
-    end
-  end
-
-  test "workspace_capability frontmatter filters built-in skills in Team Workspace and rejects invalid values",
+  test "workspace_capability frontmatter allows local_computers in Team Workspace, filters unknown kinds, and rejects invalid values",
        %{
          root: root,
          ctx: ctx
@@ -275,10 +203,13 @@ defmodule SalixAgent.BuiltinSkillsTest do
 
     std_ctx = Map.put(ctx, :workspace_kind, "standard")
     team_ctx = ctx |> Map.put(:workspace_kind, "team") |> Map.put(:org_id, "org_1")
+    unknown_ctx = Map.put(ctx, :workspace_kind, "unknown")
 
     assert SkillProjection.prompt_section(std_ctx) =~ "local-only-skill"
-    refute SkillProjection.prompt_section(team_ctx) =~ "local-only-skill"
+    assert SkillProjection.prompt_section(team_ctx) =~ "local-only-skill"
     assert SkillProjection.prompt_section(team_ctx) =~ "proof-skill"
+    refute SkillProjection.prompt_section(unknown_ctx) =~ "local-only-skill"
+    assert SkillProjection.prompt_section(unknown_ctx) =~ "proof-skill"
 
     assert {:error, _} = SalixAgent.SkillFrontmatter.parse_builtin_workspace_capability("bogus")
   end

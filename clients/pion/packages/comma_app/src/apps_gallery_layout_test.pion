@@ -10,7 +10,7 @@ import "view"
 fn apps_at(w : Double, h : Double) -> (comma_app_state::AppModel, ui::Tester) {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
   let t = page(m, w=w, h=h)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   (m, t)
 }
 
@@ -18,15 +18,15 @@ test "apps P1-032: the running app's tab shows its × as the pointer comes to it
   let (m, t) = apps_at(1440.0, 900.0)
   let a = m.apps.get()[0]
   m.act(comma_app_state::AppAction::RunApp(Some(a.id)))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let close = "Close " + a.name
   debug_assert(t.query(view::Role::Button, label=close) is None, "no × at rest")
   let tab = t.get(view::Role::Tab, label=a.name).rect
   t.move_to(tab.0 + comma_tokens::space_md + 24.0, tab.1 + tab.3 / 2.0)
-  t.run_shown(16.0)
+  t.run_for(16.0)
   debug_assert(t.query(view::Role::Button, label=close) is Some(_), "its × within a frame")
   t.click(view::Role::Button, label=close)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.app_running.get() == None, "closed")
   t.dispose()
 }
@@ -68,7 +68,7 @@ test "apps P2-003: beside a running app at 960 the header stays in the column; a
   let (m, t) = apps_at(960.0, 700.0)
   let id = m.apps.get()[0].id
   m.act(comma_app_state::AppAction::RunApp(Some(id)))
-  t.run_shown(500.0)
+  t.run_for(500.0)
   let (left, right) = gallery_column(t, id)
   let title = drawn_rect(t, msg("mini_apps_title"))
   let search = t.get(view::Role::TextField, label=msg("mini_apps_search")).rect
@@ -82,7 +82,7 @@ test "apps P2-003: beside a running app at 960 the header stays in the column; a
     let (m2, t2) = apps_at(960.0 + want - col, 700.0)
     let apps = m2.apps.get()
     m2.act(comma_app_state::AppAction::RunApp(Some(apps[0].id)))
-    t2.run_shown(500.0)
+    t2.run_for(500.0)
     let (l2, r2) = gallery_column(t2, apps[0].id)
     debug_assert((r2 - l2 - want).abs() <= 1.0, "a column of \{want}: \{r2 - l2}")
     let a = t2.get(view::Role::Group, label="apps-card:" + apps[0].id).rect

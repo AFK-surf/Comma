@@ -9,6 +9,7 @@ import {
   LoadingCircleIcon,
   XIcon,
 } from "@comma/ui/components/icons";
+import { SegmentedIndicator, useSegmentedIndicator } from "@comma/ui/components/Button";
 import { cx } from "@comma/ui/components/utils";
 import { registerToastObstructionTarget } from "@comma/ui/components/toast";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
@@ -317,30 +318,18 @@ export function DriveTransferPanel({
       style={{ maxHeight: panelMaxHeightPx }}
     >
       <div className="flex w-full items-center justify-between gap-md">
-        <div className="flex min-w-0 flex-1 items-center gap-xs">
-          <button
-            className={panelTabButton(tab === "upload")}
-            data-testid="drive-transfer-tab-upload"
-            onClick={() => setTab("upload")}
-            type="button"
-          >
-            {messages.drive_transfers_upload_tab({
-              done: String(doneCount(uploads)),
-              total: String(uploads.length),
-            })}
-          </button>
-          <button
-            className={panelTabButton(tab === "download")}
-            data-testid="drive-transfer-tab-download"
-            onClick={() => setTab("download")}
-            type="button"
-          >
-            {messages.drive_transfers_download_tab({
-              done: String(doneCount(downloads)),
-              total: String(downloads.length),
-            })}
-          </button>
-        </div>
+        <DriveTransferTabs
+          downloadLabel={messages.drive_transfers_download_tab({
+            done: String(doneCount(downloads)),
+            total: String(downloads.length),
+          })}
+          onChange={setTab}
+          tab={tab}
+          uploadLabel={messages.drive_transfers_upload_tab({
+            done: String(doneCount(uploads)),
+            total: String(uploads.length),
+          })}
+        />
         {/* The same control as the shell's sidebar toggle: one dismiss
             affordance across the app, hit target and hover included. */}
         <ShellIconButtonControl
@@ -429,5 +418,51 @@ export function DriveTransferPanel({
         </ScrollArea>
       </div>
     </section>
+  );
+}
+
+function DriveTransferTabs({
+  tab,
+  onChange,
+  uploadLabel,
+  downloadLabel,
+}: {
+  tab: DriveTransferDirection;
+  onChange: (next: DriveTransferDirection) => void;
+  uploadLabel: string;
+  downloadLabel: string;
+}) {
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLDivElement>(tab);
+
+  return (
+    <div
+      className="comma-segmented-track flex min-w-0 flex-1 items-center gap-xs"
+      data-segmented-ready={ready ? "true" : undefined}
+      ref={containerRef}
+    >
+      <SegmentedIndicator
+        className="rounded-md bg-quaternary"
+        indicatorRef={indicatorRef}
+      />
+      <button
+        aria-pressed={tab === "upload"}
+        className={panelTabButton(tab === "upload", ready)}
+        data-testid="drive-transfer-tab-upload"
+        onClick={() => onChange("upload")}
+        type="button"
+      >
+        {uploadLabel}
+      </button>
+      <button
+        aria-pressed={tab === "download"}
+        className={panelTabButton(tab === "download", ready)}
+        data-testid="drive-transfer-tab-download"
+        onClick={() => onChange("download")}
+        type="button"
+      >
+        {downloadLabel}
+      </button>
+    </div>
   );
 }

@@ -133,6 +133,26 @@ enabled =
 
 config :comma, enabled_subsystems: enabled
 
+deployed =
+  case System.get_env("COMMA_DEPLOYED_SUBSYSTEMS") do
+    value when value in [nil, ""] ->
+      nil
+
+    subs ->
+      subs
+      |> String.split(",", trim: true)
+      |> Enum.map(fn raw_name ->
+        name = String.trim(raw_name)
+
+        Enum.find(known_subsystems, &(Atom.to_string(&1) == name)) ||
+          raise "unknown COMMA_DEPLOYED_SUBSYSTEMS entry #{inspect(name)}; known: #{inspect(known_subsystems)}"
+      end)
+  end
+
+if is_list(deployed) do
+  config :comma, deployed_subsystems: deployed
+end
+
 redis_required? = Enum.any?(enabled, &(&1 in [:salix, :comma_product, :bridge_for_teams]))
 
 redis_url =

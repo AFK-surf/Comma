@@ -9,7 +9,11 @@ import {
   type Spring,
 } from "@comma/ui/motion";
 import { useCommaMessages } from "@comma/i18n/react";
-import { Button } from "@comma/ui/components/Button";
+import {
+  Button,
+  SegmentedIndicator,
+  useSegmentedIndicator,
+} from "@comma/ui/components/Button";
 import { ChevronLeftSmallIcon, MoonIcon, SunIcon } from "@comma/ui/components/icons";
 import {
   commaThemeChromaGainMax,
@@ -668,20 +672,39 @@ export function CustomThemeStudio() {
     { id: "dark", label: m.settings_appearance_dark(), icon: MoonIcon },
   ];
 
+  const {
+    containerRef: schemeTrackRef,
+    indicatorRef: schemeIndicatorRef,
+    ready: schemeIndicatorReady,
+  } = useSegmentedIndicator<HTMLDivElement>(customScheme);
+
   return (
     <div className="comma-custom-theme-studio" data-slot="custom-theme-studio">
       <div
         className="comma-custom-theme-studio__stage comma-custom-theme-studio__chunk"
         data-chunk="0"
       >
-        <div className="comma-custom-theme-studio__scheme" data-slot="studio-scheme">
+        <div
+          className="comma-segmented-track comma-custom-theme-studio__scheme"
+          data-segmented-ready={schemeIndicatorReady ? "true" : undefined}
+          data-slot="studio-scheme"
+          ref={schemeTrackRef}
+        >
+          <SegmentedIndicator
+            className="rounded-md border-[length:var(--border-width-0-5)] border-primary bg-primary shadow-xs"
+            indicatorRef={schemeIndicatorRef}
+          />
           {schemes.map((scheme) => {
             const Icon = scheme.icon;
             return (
               <Button
                 aria-label={scheme.label}
                 aria-pressed={customScheme === scheme.id}
-                className="text-secondary"
+                className={
+                  customScheme === scheme.id && schemeIndicatorReady
+                    ? "bg-transparent text-secondary [--comma-button-hover-bg:transparent]"
+                    : "text-secondary"
+                }
                 data-slot="studio-press"
                 hierarchy="tertiary-gray"
                 {...(Icon ? { iconLeading: <Icon /> } : {})}

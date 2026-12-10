@@ -1,0 +1,59 @@
+// Drive's files previewed as tabs of the Chat Sidebar (sidebar.pion `SideTab::Drive`, ChatSidebarContext.tsx
+// `openDrivePreview` / `closeDrivePreview`): each file its own tab, the one shown Drive's preview, `+`'s web page beside
+// them; a file no tab holds any more let go of (`SurfaceFx::ForgetFile`).
+
+fn dt_ids(m : AppModel) -> Array[String] {
+  let out : Array[String] = []
+  for i in m.sidebar_view().items {
+    out.push(i.id())
+  }
+  out
+}
+
+fn dt_forgot(fx : Array[Effect]) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      Effect::Surface(SurfaceFx::ForgetFile(id)) => out.push(id)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "P2-196 Drive tabs: a.md then b.png are two tabs; a.md chosen again shows it; b.png closed leaves a.md shown and lets b.png go" {
+  let m = AppModel::new(route=Route::Place(Nav::Drive))
+  let _ = m.dispatch(AppAction::PreviewFile(Some("f-brief")))
+  let _ = m.dispatch(AppAction::PreviewFile(Some("f-shot")))
+  // (old: the second file took the first's place)
+  debug_assert(dt_ids(m) == ["drive:f-brief", "drive:f-shot"], "two tabs: \{dt_ids(m).join(",")}")
+  debug_assert(m.right_sidebar_open.get() && m.drive.get().preview == Some("f-shot"), "the latest shown")
+  // (opened again: its tab chosen, no second one)
+  let _ = m.dispatch(AppAction::PreviewFile(Some("f-brief")))
+  debug_assert(dt_ids(m).length() == 2 && m.drive.get().preview == Some("f-brief"), "a.md back")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::SelectTab("drive:f-shot")))
+  debug_assert(m.drive.get().preview == Some("f-shot"), "b.png chosen")
+  let fx = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("drive:f-shot")))
+  debug_assert(dt_ids(m) == ["drive:f-brief"] && m.drive.get().preview == Some("f-brief"), "its neighbour shown")
+  debug_assert(dt_forgot(fx) == ["f-shot"], "b.png let go: \{dt_forgot(fx).join(",")}")
+}
+
+test "P2-196 Drive tabs: + opens a web page beside the file's tab, which stays; closing the last tab closes the sidebar" {
+  let m = AppModel::new(route=Route::Place(Nav::Drive))
+  let _ = m.dispatch(AppAction::PreviewFile(Some("f-brief")))
+  // (old: + closed the preview before opening the page)
+  let fx = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("")))
+  let ids = dt_ids(m)
+  debug_assert(ids.length() == 2 && ids[0] == "drive:f-brief" && ids[1].starts_with("page:"), "a.md kept beside the page: \{ids.join(",")}")
+  debug_assert(m.drive.get().preview == None && dt_forgot(fx).length() == 0, "the page shown, a.md's read kept")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::SelectTab("drive:f-brief")))
+  debug_assert(m.drive.get().preview == Some("f-brief"), "a.md shown again")
+  // (another page of the app and back: the file's tab is still Drive's)
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  debug_assert(m.drive.get().preview == None, "Home's sidebar: no Drive preview")
+  let gone = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  debug_assert(m.drive.get().preview == Some("f-brief") && dt_forgot(gone).length() == 0, "Drive's sidebar back as it was")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab(ids[1])))
+  let last = m.dispatch(AppAction::PreviewFile(None))
+  debug_assert(dt_ids(m).length() == 0 && !m.right_sidebar_open.get() && dt_forgot(last) == ["f-brief"], "the sidebar closed, a.md let go")
+}

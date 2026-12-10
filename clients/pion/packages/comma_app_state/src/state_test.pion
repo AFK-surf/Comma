@@ -20,15 +20,15 @@ test "Home's rails fold exactly at 681 and 997, both ways, with no hysteresis" {
   debug_assert(physical_equal(resolve_rail_folds(one, 900.0), one), "previous kept when nothing changes")
 }
 
-test "the desk at 1440 and 1024 keeps its deck; below 681 of route it folds" {
+test "three-column Home keeps both rails at 1440, folds deck at 1024, and folds both below 681" {
   let wide = AppModel::new(w=1440.0, h=900.0)
   debug_assert(wide.route_width() == 1440.0 - left_rail_width - 4.0, "route width \{wide.route_width()} (4px window gutter)")
   debug_assert(wide.folds.get() == rail_folds_open, "1440: nothing folded")
   let narrow = AppModel::new(w=1024.0, h=700.0)
   debug_assert(narrow.route_width() < home_tasks_fold_width, "1024: \{narrow.route_width()}")
-  debug_assert(!narrow.folds.get().tasks, "1024: the deck stays (the desk has no Greeting rail)")
+  debug_assert(!narrow.folds.get().greet && narrow.folds.get().tasks, "1024: right deck folds first while left greeting stays")
   let _ = wide.dispatch(AppAction::Resized(700.0, 700.0, 10.0))
-  debug_assert(wide.folds.get().tasks, "a resize under 681 of route folds the deck")
+  debug_assert(wide.folds.get().greet && wide.folds.get().tasks, "a resize under 681 of route folds both rails")
   debug_assert(!wide.resize.get().transitions_on(), "while the window moves, transitions stand down")
   let _ = wide.dispatch(AppAction::Tick(509.0))
   debug_assert(!wide.resize.get().transitions_on(), "still within the quiet period")
@@ -42,9 +42,10 @@ test "the desk at 1440 and 1024 keeps its deck; below 681 of route it folds" {
 test "the rail keeps its column only while the frame holds it" {
   debug_assert(rail_fits_frame(68.0 + 425.0, home_content_min_width), "Home at its minimum")
   debug_assert(!rail_fits_frame(68.0 + 424.0, home_content_min_width), "a pixel less")
-  debug_assert(!rail_fits_frame(68.0 + 425.0 + 319.0, home_content_min_width, chat_sidebar_open=true), "with the sidebar's 320")
+  debug_assert(!rail_fits_frame(68.0 + 425.0 + 320.0 + 7.0, home_content_min_width, chat_sidebar_open=true), "with the sidebar's 320 and the gap's 8")
+  debug_assert(rail_fits_frame(68.0 + 425.0 + 320.0 + 8.0, home_content_min_width, chat_sidebar_open=true), "both held")
   debug_assert(rail_fits_frame(0.0, home_content_min_width), "an unmeasured frame keeps it")
-  debug_assert(chat_sidebar_max_for_frame(1440.0, 68.0, 425.0) == Some(947.0), "sidebar bound")
+  debug_assert(chat_sidebar_max_for_frame(1440.0, 68.0, 425.0) == Some(939.0), "sidebar bound: 1440 - 68 - 425 - 8")
   debug_assert(chat_sidebar_max_for_frame(700.0, 68.0, 425.0) == Some(320.0), "never under its minimum")
 }
 
@@ -103,24 +104,24 @@ test "routes: shortcuts navigate, history goes back and forth, Settings sits ove
   let m = AppModel::new()
   let _ = m.dispatch(AppAction::Key(key("KeyG"), 0.0, false))
   let _ = m.dispatch(AppAction::Key(key("KeyT"), 200.0, false))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, None), "G T opens Tasks (Split default with floating layout on)")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None), "G T opens Tasks (Board default)")
   debug_assert(m.route.get().nav() == Some(Nav::Tasks), "lights Tasks")
   let _ = m.dispatch(AppAction::SelectTask(Some("t-smoke")))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-smoke")), "a task beside the board")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "a task beside the board")
   let fx = m.dispatch(AppAction::Key(key("Comma", mods="cmd"), 300.0, false))
   debug_assert(fx.length() == 0 && m.settings.get() == Some(SettingsTab::General), "⌘, opens Settings on General")
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-smoke")), "over the route, which stays")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "over the route, which stays")
   let _ = m.dispatch(AppAction::Key(key("Escape"), 400.0, false))
   debug_assert(m.settings.get() == None, "Escape closes Settings first")
   let _ = m.dispatch(AppAction::Key(key("Escape"), 500.0, false))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, None), "then the open task")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None), "then the open task")
   let _ = m.dispatch(AppAction::Back)
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-smoke")), "back")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "back")
   let _ = m.dispatch(AppAction::Back)
   let _ = m.dispatch(AppAction::Back)
   debug_assert(m.route.get() == Route::Home && !m.can_back(), "back to Home, nothing further")
   let _ = m.dispatch(AppAction::Forward)
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, None) && m.can_forward(), "forward")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None) && m.can_forward(), "forward")
   let search = m.dispatch(AppAction::Key(key("KeyK", mods="cmd"), 600.0, false))
   debug_assert(search == [Effect::OpenSearch], "⌘K asks the host for the search")
   let _ = m.dispatch(AppAction::Key(key("KeyB", mods="cmd"), 700.0, false))
@@ -270,7 +271,7 @@ test "chat sidebar: tabs open it, its width held to 320–720 and to the route's
   debug_assert(m.sidebar_width.get() == chat_sidebar_max_width, "no wider than 720")
   let n = AppModel::new(w=1000.0)
   let _ = n.dispatch(AppAction::ResizeSidebar(2000.0))
-  debug_assert(n.sidebar_width.get() == 1000.0 - left_rail_width - home_content_min_width, "Home keeps its 425: \{n.sidebar_width.get()}")
+  debug_assert(n.sidebar_width.get() == 1000.0 - left_rail_width - home_content_min_width - split_panel_gap, "Home keeps its 425 and the gap its 8: \{n.sidebar_width.get()}")
   debug_assert(n.route_width() == 1000.0 - left_rail_width - 4.0, "closed, it takes nothing (4px window gutter)")
 }
 
@@ -302,7 +303,9 @@ test "drive, plugins, apps, people: listing, preview, add and take out, run, rol
   debug_assert(m.dispatch(AppAction::PreviewFile(Some("f-plan"))) == [Effect::OpenDocument("f-plan")], "a PDF goes to the host's web view")
   debug_assert(m.dispatch(AppAction::PreviewFile(Some("f-brief"))) == [] && m.drive.get().preview == Some("f-brief"), "Markdown previews natively")
   let _ = m.dispatch(AppAction::OpenDrivePath(["reports"]))
-  debug_assert(m.drive.get().path == ["reports"] && m.drive.get().preview == None, "a folder")
+  // (old: opening a folder closed the preview; now the file is a tab of the Chat Sidebar, kept as the list moves on
+  // (ChatSidebarContext.tsx's drivePreviews))
+  debug_assert(m.drive.get().path == ["reports"] && m.drive.get().preview == Some("f-brief"), "a folder; the file's tab kept")
   let ps = fixture_plugins()
   debug_assert(installed_plugins(ps).length() == 4 && plugin_categories(ps, "").length() == 2, "installed, categories")
   debug_assert(plugin_categories(ps, "linear")[0].1.length() == 1, "search")
@@ -472,21 +475,21 @@ test "new task: ⌘N opens the panel, Create asks once under its key, a refusal 
 
 test "deep link LinkTask preserves workspace and group across same-workspace, cross-workspace, and cold sign-in" {
   let ws_list = [
-    WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
-    WorkspaceRef::{ id: "ws-team", name: "Acme Team", kind: "standard", org_name: "", icon_hash: "" },
+    WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    WorkspaceRef::{ id: "ws-team", name: "Acme Team", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
   ]
   // 1) Same workspace opens route and emits OpenTaskIn(group, task) immediately
   let m = AppModel::new()
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-personal")))
   let fx1 = m.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-personal", "g-deep", "t-deep")))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-deep")), "same-ws route opened")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-deep")), "same-ws route opened")
   debug_assert(fx1 == [Effect::More(MoreCmd::OpenTaskIn("g-deep", "t-deep"))], "same-ws emits OpenTaskIn")
   // 2) Cross-workspace switches workspace first, then opens route + OpenTaskIn once WorkspacesLoaded matches
   let fx2 = m.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-team", "g-team", "t-team")))
   debug_assert(fx2 == [Effect::Surface(SurfaceFx::SelectWorkspace("ws-team"))], "cross-ws requests SelectWorkspace")
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-deep")), "cross-ws waits for workspace switch before navigating")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-deep")), "cross-ws waits for workspace switch before navigating")
   let fx3 = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-team")))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-team")), "arriving on target workspace opens task route")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-team")), "arriving on target workspace opens task route")
   debug_assert(fx3 == [Effect::More(MoreCmd::OpenTaskIn("g-team", "t-team"))], "arriving on target workspace emits OpenTaskIn")
   // 3) Cold sign-in before WorkspacesLoaded: does not emit premature OpenTaskIn; switches once workspaces arrive
   let cold = AppModel::new(route=Route::Login)
@@ -516,14 +519,19 @@ test "settings platform & canonical IDs: Permissions shown on macOS and Web only
   debug_assert(settings_tab_of("archived-tasks") == SettingsTab::ArchivedTasks, "archived-tasks alias")
   debug_assert(settings_tab_of("shared-tasks") == SettingsTab::SharedTasks, "shared-tasks alias")
   debug_assert(settings_tab_of("recommendations") == SettingsTab::Briefing, "recommendations alias")
-  // Team Workspace policy filtering: excludes localComputers tabs (Devices, Tailscale) and redirects personal-only tabs
+  // Team Workspace policy filtering: includes localComputers tabs (Devices, Tailscale, Permissions) and redirects personal-only tabs
   let team_groups = settings_groups(team=true)
-  debug_assert(!team_groups[2].1.contains(SettingsTab::Devices) && !team_groups[2].1.contains(SettingsTab::Tailscale), "Team Workspace omits Devices and Tailscale")
+  debug_assert(team_groups[0].1.contains(SettingsTab::Permissions), "Team Workspace includes Permissions on macOS")
+  debug_assert(team_groups[2].1.contains(SettingsTab::Devices) && team_groups[2].1.contains(SettingsTab::Tailscale), "Team Workspace includes Devices and Tailscale")
   debug_assert(team_groups[2].1.contains(SettingsTab::Briefing), "Team Workspace includes Briefing")
   let mt = AppModel::new()
   let _ = mt.dispatch(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, team: true })))
   let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
-  debug_assert(mt.settings.get() == Some(SettingsTab::TeamSecurity), "Devices redirects to TeamSecurity in Team Workspace")
+  debug_assert(mt.settings.get() == Some(SettingsTab::Devices), "Devices stays open in Team Workspace")
+  let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::Tailscale))
+  debug_assert(mt.settings.get() == Some(SettingsTab::Tailscale), "Tailscale stays open in Team Workspace")
+  let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::Permissions))
+  debug_assert(mt.settings.get() == Some(SettingsTab::Permissions), "Permissions stays open in Team Workspace")
   let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::Models))
   debug_assert(mt.settings.get() == Some(SettingsTab::TeamPermissions), "Models redirects to TeamPermissions in Team Workspace")
   let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::UsageBilling))
@@ -534,10 +542,10 @@ test "settings platform & canonical IDs: Permissions shown on macOS and Web only
   debug_assert(mt.settings.get() == Some(SettingsTab::General), "SharedTasks redirects to General in Team Workspace")
   // Opening a personal-only tab first, then receiving SettingsAction::Loaded(team=true), redirects it in place
   let mt2 = AppModel::new()
-  let _ = mt2.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
-  debug_assert(mt2.settings.get() == Some(SettingsTab::Devices), "Devices allowed before team feed arrives")
+  let _ = mt2.dispatch(AppAction::OpenSettings(SettingsTab::UsageBilling))
+  debug_assert(mt2.settings.get() == Some(SettingsTab::UsageBilling), "UsageBilling allowed before team feed arrives")
   let _ = mt2.dispatch(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, team: true })))
-  debug_assert(mt2.settings.get() == Some(SettingsTab::TeamSecurity), "Loaded(team=true) redirects already-open Devices to TeamSecurity")
+  debug_assert(mt2.settings.get() == Some(SettingsTab::TeamUsage), "Loaded(team=true) redirects already-open UsageBilling to TeamUsage")
   // ThreadTitleLoaded populates fallback title and clears on WorkspaceSwitched and SignedOut
   let _ = mt.dispatch(AppAction::ThreadTitleLoaded("t-unpaged", "Deep-linked Task Title"))
   debug_assert(mt.thread_title("t-unpaged") == "Deep-linked Task Title", "thread title stored")

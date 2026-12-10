@@ -456,6 +456,22 @@ test "system files: a root the server refuses is an error with a retry, never an
   debug_assert(comma_pages == 20 && shown == 20 && h.core.system_files().failed == "", "bounded: \{comma_pages} pages, \{shown} shown")
 }
 
+test "system files: a load whose answers the closed lease dropped is never left loading; it says so and its retry loads" {
+  let h = wx_host()
+  let sv = sf_server(500)
+  sv.files.set("/memory/index.md", "x")
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  debug_assert(h.core.system_files().loading, "loading")
+  // (the lease closes with the reads out: their answers carry the old epoch and are dropped)
+  h.core.close_team()
+  let _ = sv.serve(h)
+  let load = h.core.system_files()
+  debug_assert(!load.loading && load.failed == "network", "not loading, said failed: \{load.failed}")
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  debug_assert(!h.core.system_files().loading && sf_paths(h).contains("/memory/index.md"), "the retry loaded")
+}
+
 test "system files: + on a path already there opens it and never writes it empty (memory/index.md keeps its text)" {
   let h = wx_host()
   let sv = sf_server(500)
@@ -504,4 +520,16 @@ fn quota_occupied(o : Option[comma_protocol::KeepaliveQuota]) -> Int64 {
     Some(q) => q.occupied
     None => -1L
   }
+}
+
+test "system files: a lease closed twice, then a load asked again before the old answers come, lists the current files" {
+  let h = wx_host()
+  let sv = sf_server(500)
+  sv.files.set("/memory/index.md", "review")
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  h.core.close_team()
+  h.core.close_team()
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  debug_assert(!h.core.system_files().loading && h.core.system_files().failed == "" && sf_paths(h).contains("/memory/index.md"), "retry with old answers in flight")
 }

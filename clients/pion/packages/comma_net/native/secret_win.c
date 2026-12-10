@@ -174,6 +174,9 @@ int32_t comma_keychain_here(void) { return 0; }
 int32_t comma_keychain_set(const char *service, const char *account, const char *data) { (void)service; (void)account; (void)data; return -4; }
 void *comma_keychain_get(const char *service, const char *account, int64_t *out_len) { (void)service; (void)account; if (out_len) *out_len = -2; return NULL; }
 int32_t comma_keychain_delete(const char *service, const char *account) { (void)service; (void)account; return -4; }
+// errSecUnimplemented
+void *comma_keychain_read(const char *service, const char *account, int64_t *out_len, int32_t *out_status) { (void)service; (void)account; *out_len = -1; *out_status = -4; return NULL; }
+void comma_keychain_free(void *p, int64_t n) { (void)p; (void)n; }
 
 // The freedesktop Secret Service is Linux's (secret_posix.c): not here (the sealed file is the store).
 int32_t comma_secret_service_here(void) { return 0; }

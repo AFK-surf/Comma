@@ -1,0 +1,1349 @@
+// Thin Synchronicity control-plane client contract for Comma desktop (1:1 with Electron's
+// `clients/apps/electron/src/main/modules/synchronicity/{control-client,default-root,local-path,staged-imports,index}.ts`
+// and `synchronicity-paths.ts`). Strictly a thin control client — never reimplements the Synchronicity sync engine.
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+
+extern "C" fn comma_fs_write_exclusive_file(path : Ptr, data : Ptr, len : Int64) -> Int
+
+///|
+/// Control protocol wire version (`control-client.ts` `synchControlWireVersion`).
+pub let SYNCH_CONTROL_WIRE_VERSION : String = "8"
+
+///|
+/// Auth token file inside the daemon's data directory (`control-client.ts` `TOKEN_FILE`).
+pub let SYNCH_TOKEN_FILE : String = "control.token"
+
+///|
+/// Exact byte length of `control.token` (`control-client.ts` `TOKEN_BYTES`).
+pub let SYNCH_TOKEN_BYTES : Int = 32
+
+///|
+/// Control protocol headers (`control-client.ts`).
+pub let SYNCH_VERSION_HEADER : String = "x-synch-control-version"
+
+///|
+pub let SYNCH_TOKEN_HEADER : String = "x-synch-control-token-bin"
+
+///|
+pub let SYNCH_ERROR_CODE_HEADER : String = "x-synch-error-code"
+
+///|
+/// Space settings file inside the node's data directory (`index.ts` `SETTINGS_FILE`).
+pub let SYNCH_SETTINGS_FILE : String = "comma-drive-settings.json"
+
+///|
+/// Maximum staged import references retained at once (`staged-imports.ts` `MAX_STAGED`).
+pub let SYNCH_MAX_STAGED : Int = 1000
+
+///|
+/// Default local Drive space id.
+pub let SYNCH_DEFAULT_SPACE : String = "comma-drive"
+
+// ---- Default root & path contract (`default-root.ts`, `local-path.ts`) ----
+
+///|
+/// Default local folder and previous install paths (`default-root.ts` `defaultLocalRoots`).
+pub fn default_local_roots(home : String, os : DesktopOs) -> (String, Array[String]) {
+  let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
+  let base = if home.ends_with("/") || home.ends_with("\\") { home.slice(0, home.length() - 1) } else { home }
+  (base + sep + "Comma Drive", [base + sep + "Drive"])
+}
+
+///|
+/// Returns the folder safe to publish (`default-root.ts` `prepareDefaultRoot`):
+/// moves legacy folder into `root` when `root` does not exist; keeps legacy when both exist; creates `root` otherwise.
+pub fn prepare_default_root(w : World, root : String, legacy_roots : Array[String]) -> String {
+  for legacy in legacy_roots {
+    if !fs_exists(w, legacy) {
+      continue
+    }
+    if fs_exists(w, root) {
+      return legacy
+    }
+    if fs_rename(w, legacy, root) {
+      return root
+    }
+    return legacy
+  }
+  let _ = fs_mkdir_p(w, root)
+  root
+}
+
+///|
+/// Classified result of `synch source ls` for a single space:
+/// distinguishes missing, filesystem source (with non-empty path), and non-filesystem source (e.g. `api`).
+#derive(Eq, Debug)
+pub enum PublishedSource {
+  Missing
+  Filesystem(String)
+  NonFilesystem(String)
+}
+
+///|
+/// Classifies the `synch source ls` row for `space` (`<space> <kind> [path...]`).
+pub fn parse_published_source(stdout : String, space : String) -> PublishedSource {
+  for raw in stdout.split("\n") {
+    let line = raw.trim(" \t\r").to_string()
+    if line == "" {
+      continue
+    }
+    let mut i = 0
+    let n = line.length()
+    while i < n && line.code_unit_at(i) != 0x20 && line.code_unit_at(i) != 0x09 {
+      i = i + 1
+    }
+    if line.slice(0, i) != space {
+      continue
+    }
+    while i < n && (line.code_unit_at(i) == 0x20 || line.code_unit_at(i) == 0x09) {
+      i = i + 1
+    }
+    let kind_start = i
+    while i < n && line.code_unit_at(i) != 0x20 && line.code_unit_at(i) != 0x09 {
+      i = i + 1
+    }
+    let kind = line.slice(kind_start, i)
+    while i < n && (line.code_unit_at(i) == 0x20 || line.code_unit_at(i) == 0x09) {
+      i = i + 1
+    }
+    let path = line.slice(i, n).trim(" \t\r").to_string()
+    if kind != "api" && path != "" {
+      return PublishedSource::Filesystem(path)
+    } else {
+      return PublishedSource::NonFilesystem(kind)
+    }
+  }
+  PublishedSource::Missing
+}
+
+///|
+/// The path `synch source ls` reports for `space`, keeping spaces in the path (`default-root.ts` `publishedSourcePath`).
+pub fn published_source_path(stdout : String, space : String) -> Option[String] {
+  match parse_published_source(stdout, space) {
+    PublishedSource::Missing => None
+    PublishedSource::Filesystem(p) => Some(p)
+    PublishedSource::NonFilesystem(_) => Some("")
+  }
+}
+
+///|
+/// Windows extended-length verbatim path prefix (`control-client.ts` `verbatimWindowsPath`).
+pub fn verbatim_windows_path(path : String) -> String {
+  if path.starts_with("\\\\?\\") {
+    path
+  } else if path.starts_with("\\\\") {
+    "\\\\?\\UNC\\" + path.slice(2, path.length())
+  } else {
+    "\\\\?\\" + path
+  }
+}
+
+///|
+/// Compares two source paths, normalizing Windows `\\?\` extended-length prefixes (`default-root.ts` `sameSourcePath`).
+pub fn same_source_path(left : String, right : String, os : DesktopOs) -> Bool {
+  if os == DesktopOs::Windows {
+    verbatim_windows_path(left) == verbatim_windows_path(right)
+  } else {
+    left == right
+  }
+}
+
+///|
+/// Whether `path` is an absolute filesystem path on `os`.
+pub fn is_abs_path(path : String, os : DesktopOs) -> Bool {
+  if path == "" {
+    return false
+  }
+  if os == DesktopOs::Windows {
+    path.starts_with("\\\\") || (path.length() >= 3 && path.code_unit_at(1) == 0x3A && (path.code_unit_at(2) == 0x5C || path.code_unit_at(2) == 0x2F))
+  } else {
+    path.starts_with("/")
+  }
+}
+
+// ---- Minimal BLAKE3 single-chunk hash (for Windows named-pipe endpoint name, `control-client.ts`) ----
+
+fn rotr32(x : Int64, n : Int) -> Int64 {
+  let u = x & 0xFFFFFFFFL
+  ((u >> n) | (u << (32 - n))) & 0xFFFFFFFFL
+}
+
+fn b3_g(s : Array[Int64], a : Int, b : Int, c : Int, d : Int, mx : Int64, my : Int64) -> Unit {
+  s[a] = (s[a] + s[b] + mx) & 0xFFFFFFFFL
+  s[d] = rotr32(s[d] ^ s[a], 16)
+  s[c] = (s[c] + s[d]) & 0xFFFFFFFFL
+  s[b] = rotr32(s[b] ^ s[c], 12)
+  s[a] = (s[a] + s[b] + my) & 0xFFFFFFFFL
+  s[d] = rotr32(s[d] ^ s[a], 8)
+  s[c] = (s[c] + s[d]) & 0xFFFFFFFFL
+  s[b] = rotr32(s[b] ^ s[c], 7)
+}
+
+fn b3_round(s : Array[Int64], m : Array[Int64]) -> Unit {
+  b3_g(s, 0, 4, 8, 12, m[0], m[1])
+  b3_g(s, 1, 5, 9, 13, m[2], m[3])
+  b3_g(s, 2, 6, 10, 14, m[4], m[5])
+  b3_g(s, 3, 7, 11, 15, m[6], m[7])
+  b3_g(s, 0, 5, 10, 15, m[8], m[9])
+  b3_g(s, 1, 6, 11, 12, m[10], m[11])
+  b3_g(s, 2, 7, 8, 13, m[12], m[13])
+  b3_g(s, 3, 4, 9, 14, m[14], m[15])
+}
+
+fn b3_compress(cv : Array[Int64], block : Array[Int64], block_len : Int, flags : Int64) -> Array[Int64] {
+  let iv : Array[Int64] = [
+    0x6A09E667L, 0xBB67AE85L, 0x3C6EF372L, 0xA54FF53AL,
+    0x510E527FL, 0x9B05688CL, 0x1F83D9ABL, 0x5BE0CD19L,
+  ]
+  let s : Array[Int64] = [
+    cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+    iv[0], iv[1], iv[2], iv[3], 0L, 0L, block_len.to_int64(), flags,
+  ]
+  let perm : Array[Int] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+  let m = block.copy()
+  for r in 0..<7 {
+    b3_round(s, m)
+    if r < 6 {
+      let next : Array[Int64] = []
+      for i in 0..<16 {
+        next.push(m[perm[i]])
+      }
+      for i in 0..<16 {
+        m[i] = next[i]
+      }
+    }
+  }
+  for i in 0..<8 {
+    s[i] = (s[i] ^ s[i + 8]) & 0xFFFFFFFFL
+    s[i + 8] = (s[i + 8] ^ cv[i]) & 0xFFFFFFFFL
+  }
+  s
+}
+
+///|
+/// First 16 lowercase hex chars of BLAKE3(input) for inputs up to 1024 bytes (Windows named-pipe endpoint name).
+pub fn blake3_hex16(input : Bytes) -> String {
+  let mut cv : Array[Int64] = [
+    0x6A09E667L, 0xBB67AE85L, 0x3C6EF372L, 0xA54FF53AL,
+    0x510E527FL, 0x9B05688CL, 0x1F83D9ABL, 0x5BE0CD19L,
+  ]
+  let n = input.length()
+  let mut off = 0
+  let mut first = true
+  let mut last_state : Array[Int64] = []
+  while first || off < n {
+    let take = if n - off > 64 { 64 } else { n - off }
+    let is_last = off + take >= n
+    let words : Array[Int64] = []
+    for w in 0..<16 {
+      let mut v = 0L
+      for k in 0..<4 {
+        let idx = w * 4 + k
+        let b = if idx < take { input[off + idx].to_int().to_int64() & 0xFFL } else { 0L }
+        v = v | (b << (k * 8))
+      }
+      words.push(v)
+    }
+    let mut flags = 0L
+    if first { flags = flags | 1L }
+    if is_last { flags = flags | 2L | 8L }
+    let out = b3_compress(cv, words, take, flags)
+    last_state = out
+    let next_cv : Array[Int64] = []
+    for i in 0..<8 {
+      next_cv.push(out[i])
+    }
+    cv = next_cv
+    off = off + take
+    first = false
+  }
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for w in 0..<2 {
+    let v = last_state[w]
+    for k in 0..<4 {
+      let byte_val = ((v >> (k * 8)) & 0xFFL).to_int()
+      let hi = (byte_val >> 4) & 0xF
+      let lo = byte_val & 0xF
+      sb.write_string(hex.slice(hi, hi + 1))
+      sb.write_string(hex.slice(lo, lo + 1))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Local transport endpoint for the Synchronicity daemon (`control-client.ts` `synchControlEndpoint`).
+pub fn synch_control_endpoint(data_dir : String, os : DesktopOs) -> String {
+  if os != DesktopOs::Windows {
+    let base = if data_dir.ends_with("/") { data_dir.slice(0, data_dir.length() - 1) } else { data_dir }
+    return "unix:" + base + "/control.sock"
+  }
+  let hash = blake3_hex16(data_dir.to_bytes())
+  "unix:\\\\.\\pipe\\synchronicity-" + hash
+}
+
+// ---- Output parsers (`synchronicity/index.ts`) ----
+
+///|
+/// One parsed entry from `synch ls --all <space>` or `synch ls <origin>:<space>`.
+#derive(Eq, Debug)
+pub struct SynchLsEntry {
+  pub kind : String // "file" | "dir" | "symlink" | "deleted" | "socket"
+  pub size : Int64
+  pub versions : Int
+  pub rel_path : String
+}
+
+fn try_parse_ls_entry_line(line : String) -> Option[(String, Int64, String)] {
+  let n = line.length()
+  let mut i = 0
+  while i < n && line.code_unit_at(i) == 0x20 {
+    i = i + 1
+  }
+  if i >= n {
+    return None
+  }
+  // 1. Leading decimal size token (`{:>12}`)
+  let size_start = i
+  while i < n && line.code_unit_at(i) >= 0x30 && line.code_unit_at(i) <= 0x39 {
+    i = i + 1
+  }
+  if i == size_start {
+    return None
+  }
+  let size = match line.slice(size_start, i).to_int64() {
+    Some(sz) if sz >= 0L => sz
+    _ => return None
+  }
+  // 2. Exact 2-space column separator + kind token (`  {:<8}  `)
+  if i + 2 > n || line.code_unit_at(i) != 0x20 || line.code_unit_at(i + 1) != 0x20 {
+    return None
+  }
+  let kind_start = i + 2
+  let mut j = kind_start
+  while j < n && line.code_unit_at(j) != 0x20 && line.code_unit_at(j) != 0x09 {
+    j = j + 1
+  }
+  let kind = line.slice(kind_start, j)
+  if kind != "file" && kind != "dir" && kind != "symlink" && kind != "deleted" && kind != "socket" {
+    return None
+  }
+  // 3. Exact `render.rs:97-105` column layout `{:<8}  `: path starts at `kind_start + 10`
+  //    (preserves any leading spaces in the filename such as `" report.md"`).
+  let path_start = kind_start + 10
+  if path_start > n {
+    return None
+  }
+  for k in j..<path_start {
+    if line.code_unit_at(k) != 0x20 {
+      return None
+    }
+  }
+  Some((kind, size, line.slice(path_start, n)))
+}
+
+fn validate_ls_rel_path(rest : String) -> Option[String] {
+  // Validate per-segment (reject leading `/`, NUL, or `.`/`..` segments; allow valid names like `draft..final.md`).
+  if rest == "" || rest.starts_with("/") {
+    return None
+  }
+  let rel_path = if rest.ends_with("/") { rest.slice(0, rest.length() - 1) } else { rest }
+  if rel_path == "" {
+    return None
+  }
+  for k in 0..<rel_path.length() {
+    if rel_path.code_unit_at(k) == 0 {
+      return None
+    }
+  }
+  for seg in rel_path.split("/") {
+    if seg == "" || seg == "." || seg == ".." {
+      return None
+    }
+  }
+  Some(rel_path)
+}
+
+fn flush_ls_all_entry(
+  pending : Option[(String, Int64, String)],
+  ver_count : Int,
+  out : Array[SynchLsEntry],
+) -> Unit {
+  match pending {
+    None => ()
+    Some((kind, size, raw_rest)) => {
+      let versions = if ver_count >= 1 { ver_count } else { 1 }
+      let mut path_text = raw_rest
+      // Bijection with `synch v0.1.20` `render.rs:115-125`:
+      // - When K == 1 (`!is_divergent()`), `render.rs` appends NO suffix: keep `raw_rest` verbatim
+      //   even if the literal filename ends with `"  ⑂2"`.
+      // - When K >= 2 (`is_divergent()`), `render.rs` appends exactly one `"  ⑂<K>"` suffix:
+      //   strip that exact suffix once to recover the exact original path.
+      if versions >= 2 {
+        let exact_suffix = "  \u{2442}" + versions.to_string()
+        if path_text.ends_with(exact_suffix) {
+          path_text = path_text.slice(0, path_text.length() - exact_suffix.length())
+        }
+      }
+      match validate_ls_rel_path(path_text) {
+        Some(rel_path) => out.push(SynchLsEntry::{ kind, size, versions, rel_path })
+        None => ()
+      }
+    }
+  }
+}
+
+///|
+/// Parses verbatim `synch v0.1.20` `render.rs:115-125` `synch ls --all <space>` output.
+/// Each entry line (`{:>12}  {:<8}  {}{}`) is followed by `K` 4-space-indented version lines.
+pub fn parse_synch_ls_all(text : String) -> Array[SynchLsEntry] {
+  let out : Array[SynchLsEntry] = []
+  let mut pending : Option[(String, Int64, String)] = None
+  let mut ver_count = 0
+  for raw in text.split("\n") {
+    let line = if raw.ends_with("\r") { raw.slice(0, raw.length() - 1) } else { raw }
+    match try_parse_ls_entry_line(line) {
+      Some(entry) => {
+        flush_ls_all_entry(pending, ver_count, out)
+        pending = Some(entry)
+        ver_count = 0
+      }
+      None => {
+        if pending is Some(_) && line.starts_with("    ") && line.length() > 4 && line.code_unit_at(4) != 0x20 {
+          ver_count = ver_count + 1
+        }
+      }
+    }
+  }
+  flush_ls_all_entry(pending, ver_count, out)
+  out
+}
+
+///|
+/// Parses verbatim `synch v0.1.20` `render.rs:97-105` single-origin `synch ls <origin>:<space>` output.
+/// Single-origin views always pass `mark: None`, so no `  ⑂<N>` suffix is ever stripped.
+pub fn parse_synch_ls_origin(text : String) -> Array[SynchLsEntry] {
+  let out : Array[SynchLsEntry] = []
+  for raw in text.split("\n") {
+    let line = if raw.ends_with("\r") { raw.slice(0, raw.length() - 1) } else { raw }
+    match try_parse_ls_entry_line(line) {
+      Some((kind, size, raw_rest)) => {
+        match validate_ls_rel_path(raw_rest) {
+          Some(rel_path) => out.push(SynchLsEntry::{ kind, size, versions: 1, rel_path })
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// Projects daemon `synch ls` entries into `DriveFile` rows for `space_id`, synthesizing parent
+/// folders and reading local preview text only when the file exists locally and is not a symlink.
+pub fn project_synch_ls_files(
+  w : World,
+  space_id : String,
+  root : String,
+  entries : Array[SynchLsEntry],
+) -> Array[comma_app_state::DriveFile] {
+  let out : Array[comma_app_state::DriveFile] = []
+  let seen_dirs : Array[String] = []
+  for e in entries {
+    if e.kind == "deleted" || e.kind == "symlink" || e.kind == "socket" {
+      continue
+    }
+    let parts : Array[String] = []
+    for seg in e.rel_path.split("/") {
+      if seg != "" && seg != "." && seg != ".." {
+        parts.push(seg)
+      }
+    }
+    if parts.length() == 0 {
+      continue
+    }
+    // Synthesize ancestor folder rows so nested peer-only files are browsable.
+    let mut prefix : Array[String] = []
+    for i in 0..<(parts.length() - 1) {
+      let dir_name = parts[i]
+      let dir_rel = comma_app_state::drive_rel_path(prefix, dir_name)
+      if !seen_dirs.contains(dir_rel) {
+        seen_dirs.push(dir_rel)
+        out.push(comma_app_state::DriveFile::{
+          id: "synch:" + space_id + ":" + dir_rel,
+          space: space_id,
+          path: prefix.copy(),
+          name: dir_name,
+          folder: true,
+          size: 0L,
+          modified_ms: 0L,
+          versions: 1,
+          kind: comma_app_state::FileKind::KindOther,
+          body: "",
+        })
+      }
+      prefix.push(dir_name)
+    }
+    let name = parts[parts.length() - 1]
+    let rel_str = comma_app_state::drive_rel_path(prefix, name)
+    if e.kind == "dir" {
+      if !seen_dirs.contains(rel_str) {
+        seen_dirs.push(rel_str)
+        out.push(comma_app_state::DriveFile::{
+          id: "synch:" + space_id + ":" + rel_str,
+          space: space_id,
+          path: prefix,
+          name,
+          folder: true,
+          size: 0L,
+          modified_ms: 0L,
+          versions: 1,
+          kind: comma_app_state::FileKind::KindOther,
+          body: "",
+        })
+      }
+    } else {
+      let kind = comma_app_state::kind_of_name(name)
+      let mut body = ""
+      if root != "" && (kind == comma_app_state::FileKind::KindMarkdown || kind == comma_app_state::FileKind::KindCode) && e.size <= 262144L {
+        let local_abs = root + "/" + rel_str
+        if fs_exists(w, local_abs) && !is_symlink_path(w, local_abs) && !fs_is_dir(w, local_abs) {
+          body = fs_read(w, local_abs).unwrap_or("")
+        }
+      }
+      out.push(comma_app_state::DriveFile::{
+        id: "synch:" + space_id + ":" + rel_str,
+        space: space_id,
+        path: prefix,
+        name,
+        folder: false,
+        size: e.size,
+        modified_ms: 0L,
+        versions: e.versions,
+        kind,
+        body,
+      })
+    }
+  }
+  out
+}
+
+///|
+/// One parsed version row from `synch status <space>/<path>` (`parseSynchVersions`).
+#derive(Eq, Debug)
+pub struct SynchParsedVersion {
+  pub root : String
+  pub kind : String
+  pub size : Int64
+  pub seq : Int64
+  pub attestors : Array[String]
+}
+
+fn split_ws(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    while i < n && (s.code_unit_at(i) == 0x20 || s.code_unit_at(i) == 0x09 || s.code_unit_at(i) == 0x0D) {
+      i = i + 1
+    }
+    let start = i
+    while i < n && s.code_unit_at(i) != 0x20 && s.code_unit_at(i) != 0x09 && s.code_unit_at(i) != 0x0D {
+      i = i + 1
+    }
+    if i > start {
+      out.push(s.slice(start, i))
+    }
+  }
+  out
+}
+
+fn split_two_spaces(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let trimmed = s.trim(" \t\r").to_string()
+  let n = trimmed.length()
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    if trimmed.code_unit_at(i) == 0x20 && i + 1 < n && trimmed.code_unit_at(i + 1) == 0x20 {
+      if i > start {
+        out.push(trimmed.slice(start, i))
+      }
+      while i < n && trimmed.code_unit_at(i) == 0x20 {
+        i = i + 1
+      }
+      start = i
+    } else {
+      i = i + 1
+    }
+  }
+  if start < n {
+    out.push(trimmed.slice(start, n))
+  }
+  out
+}
+
+///|
+/// Parses `synch status <ref>` indented version rows (`index.ts` `parseSynchVersions`).
+pub fn parse_synch_versions(text : String) -> Array[SynchParsedVersion] {
+  let out : Array[SynchParsedVersion] = []
+  for raw in text.split("\n") {
+    if !raw.starts_with("    ") {
+      continue
+    }
+    let toks = split_ws(raw)
+    if toks.length() < 6 || toks[3] != "seq" {
+      continue
+    }
+    let size = toks[2].to_int64().unwrap_or(-1L)
+    let seq = toks[4].to_int64().unwrap_or(-1L)
+    if size < 0L || seq < 0L {
+      continue
+    }
+    let rest_parts : Array[String] = []
+    for k in 5..<toks.length() {
+      rest_parts.push(toks[k])
+    }
+    let attestors : Array[String] = []
+    for part in rest_parts.join(" ").split(",") {
+      let a = part.trim(" \t\r").to_string()
+      if a != "" {
+        attestors.push(a)
+      }
+    }
+    out.push(SynchParsedVersion::{
+      root: if toks[0] == "(deleted)" { "" } else { toks[0] },
+      kind: if toks[1] == "deleted" { "tombstone" } else { toks[1] },
+      size,
+      seq,
+      attestors,
+    })
+  }
+  out
+}
+
+///|
+/// Parses `synch pin ls` operator pins (`index.ts` `parseSynchPins`).
+pub fn parse_synch_pins(text : String) -> Array[String] {
+  let out : Array[String] = []
+  for raw in text.split("\n") {
+    let cols = split_two_spaces(raw)
+    if cols.length() < 4 {
+      continue
+    }
+    let mut is_op = false
+    for h in cols[2].split(",") {
+      if h.trim(" \t\r").to_string() == "operator" {
+        is_op = true
+      }
+    }
+    if is_op {
+      let rest : Array[String] = []
+      for k in 3..<cols.length() {
+        rest.push(cols[k])
+      }
+      out.push(rest.join("  "))
+    }
+  }
+  out
+}
+
+///|
+/// Parses trusted canonical origins from `synch peer ls` (`index.ts` `parseSynchPeerOrigins`).
+pub fn parse_synch_peer_origins(text : String) -> Array[String] {
+  let out : Array[String] = []
+  for raw in text.split("\n") {
+    let cols = split_two_spaces(raw)
+    if cols.length() < 2 {
+      continue
+    }
+    let names = cols[1]
+    if names == "" || names == "(untrusted)" {
+      continue
+    }
+    for part in names.split(",") {
+      let o = part.trim(" \t\r").to_string()
+      if o != "" && !out.contains(o) {
+        out.push(o)
+      }
+    }
+  }
+  out
+}
+
+fn extract_count_after(text : String, label : String) -> Int {
+  let key = label + " "
+  let at = text.index_of(key)
+  if at < 0 {
+    return 0
+  }
+  let mut i = at + key.length()
+  let n = text.length()
+  while i < n && text.code_unit_at(i) == 0x20 {
+    i = i + 1
+  }
+  let start = i
+  while i < n && text.code_unit_at(i) >= 0x30 && text.code_unit_at(i) <= 0x39 {
+    i = i + 1
+  }
+  if i == start { 0 } else { text.slice(start, i).to_int().unwrap_or(0) }
+}
+
+///|
+/// Counts parsed from `synch adopt-tree` (`index.ts` `parseSynchAdoptTree`).
+#derive(Eq, Debug)
+pub struct SynchAdoptCounts {
+  pub adopt : Int
+  pub current : Int
+  pub differing : Int
+  pub skipped : Int
+}
+
+pub fn parse_synch_adopt_tree(text : String) -> SynchAdoptCounts {
+  let a1 = extract_count_after(text, "would adopt")
+  let a2 = extract_count_after(text, "adopted")
+  SynchAdoptCounts::{
+    adopt: if a1 > 0 { a1 } else { a2 },
+    current: extract_count_after(text, "current"),
+    differing: extract_count_after(text, "differing"),
+    skipped: extract_count_after(text, "skipped"),
+  }
+}
+
+///|
+/// Counts parsed from `synch replica sync` (`index.ts` `parseSynchReplicaSync`).
+#derive(Eq, Debug)
+pub struct SynchReplicaCounts {
+  pub written : Int
+  pub current : Int
+  pub removed : Int
+  pub blocked : Int
+}
+
+pub fn parse_synch_replica_sync(text : String) -> SynchReplicaCounts {
+  let mut line = ""
+  for raw in text.split("\n") {
+    let t = raw.trim(" \t\r").to_string()
+    if t.starts_with("checkout ") {
+      line = t
+      break
+    }
+  }
+  SynchReplicaCounts::{
+    written: extract_count_after(line, "written"),
+    current: extract_count_after(line, "current"),
+    removed: extract_count_after(line, "removed"),
+    blocked: extract_count_after(line, "blocked"),
+  }
+}
+
+///|
+/// Parses `synch id` output -> `(origin, domain, waiting_on)`.
+pub fn parse_synch_id(text : String) -> (String, String, String) {
+  let mut origin = ""
+  let mut domain = ""
+  let mut waiting_on = ""
+  for raw in text.split("\n") {
+    let t = raw.trim(" \t\r").to_string()
+    if t.starts_with("origin:") {
+      origin = t.slice(7, t.length()).trim(" \t").to_string()
+    } else if t.starts_with("waiting on:") {
+      waiting_on = t.slice(11, t.length()).trim(" \t").to_string()
+    } else if t.starts_with("named by:") {
+      let named = t.slice(9, t.length()).trim(" \t").to_string()
+      if named != "" && !named.starts_with("this device key") {
+        let toks = split_ws(named)
+        if toks.length() > 0 {
+          domain = toks[0]
+        }
+      }
+    }
+  }
+  if waiting_on != "" {
+    ("", "", waiting_on)
+  } else {
+    (origin, domain, "")
+  }
+}
+
+// ---- Staged imports (`staged-imports.ts`) ----
+
+///|
+/// Opaque staged file entry kept by the desktop host (`staged-imports.ts`).
+#derive(Eq, Debug)
+pub struct StagedImport {
+  pub ref_id : String
+  pub name : String
+  pub size : Int64
+}
+
+///|
+/// Bounded FIFO registry of staged local file paths (max `SYNCH_MAX_STAGED = 1000`).
+pub struct StagedImports {
+  entries : Array[(String, String)]
+  mut seq : Int
+}
+
+pub fn StagedImports::new() -> StagedImports {
+  StagedImports::{ entries: [], seq: 0 }
+}
+
+fn path_basename(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 && path.code_unit_at(i) != 0x2F && path.code_unit_at(i) != 0x5C {
+    i = i - 1
+  }
+  path.slice(i + 1, path.length())
+}
+
+///|
+/// Validates and stages `source_path` under an opaque ref; evicts oldest past `SYNCH_MAX_STAGED`.
+pub fn StagedImports::stage(self : StagedImports, w : World, source_path : String, os : DesktopOs) -> Option[StagedImport] {
+  if !is_abs_path(source_path, os) || !fs_exists(w, source_path) || fs_is_dir(w, source_path) {
+    return None
+  }
+  let size = fs_size(w, source_path)
+  if size < 0L {
+    return None
+  }
+  self.seq = self.seq + 1
+  let ref_id = "staged-" + self.seq.to_string()
+  self.entries.push((ref_id, source_path))
+  while self.entries.length() > SYNCH_MAX_STAGED {
+    let rest : Array[(String, String)] = []
+    for i in 1..<self.entries.length() {
+      rest.push(self.entries[i])
+    }
+    self.entries.clear()
+    for e in rest {
+      self.entries.push(e)
+    }
+  }
+  Some(StagedImport::{ ref_id, name: path_basename(source_path), size })
+}
+
+///|
+/// Resolves a staged ref to its absolute filesystem path (None if released or evicted).
+pub fn StagedImports::path(self : StagedImports, ref_id : String) -> Option[String] {
+  for e in self.entries {
+    if e.0 == ref_id {
+      return Some(e.1)
+    }
+  }
+  None
+}
+
+///|
+/// Releases staged refs once imported or discarded.
+pub fn StagedImports::release(self : StagedImports, refs : Array[String]) -> Unit {
+  if refs.length() == 0 {
+    return
+  }
+  let keep : Array[(String, String)] = []
+  for e in self.entries {
+    if !refs.contains(e.0) {
+      keep.push(e)
+    }
+  }
+  self.entries.clear()
+  for e in keep {
+    self.entries.push(e)
+  }
+}
+
+// ---- Safe path validation & settings persistence (`comma-drive-settings.json`) ----
+
+///|
+/// Validates and joins a folder path + entry name into a safe relative POSIX path inside a space.
+pub fn safe_drive_rel_path(folder : Array[String], name : String) -> Option[String] {
+  let clean_name = name.trim(" ").to_string()
+  if clean_name == "" || clean_name == "." || clean_name == ".." || clean_name.contains("/") || clean_name.contains("\\") {
+    return None
+  }
+  let segs : Array[String] = []
+  for seg in folder {
+    if seg == "" || seg == "." || seg == ".." || seg.contains("/") || seg.contains("\\") {
+      return None
+    }
+    segs.push(seg)
+  }
+  segs.push(clean_name)
+  Some(segs.join("/"))
+}
+
+///|
+/// Per-space local settings persisted in `<dataDir>/comma-drive-settings.json`.
+#derive(Eq, Debug)
+pub struct SpaceLocalSetting {
+  pub space_id : String
+  pub auto_adopt : Option[Bool]
+  pub label : Option[String]
+  pub root_path : Option[String]
+}
+
+///|
+/// Full settings document persisted in `<dataDir>/comma-drive-settings.json`.
+#derive(Eq, Debug)
+pub struct DriveSettingsData {
+  pub next_space_seq : Int
+  pub spaces : Array[SpaceLocalSetting]
+}
+
+pub fn load_drive_settings_data(w : World, data_dir : String) -> DriveSettingsData {
+  let out : Array[SpaceLocalSetting] = []
+  let mut next_seq = 1
+  let raw = match fs_read(w, data_dir + "/" + SYNCH_SETTINGS_FILE) {
+    Ok(s) => s
+    Err(_) => return DriveSettingsData::{ next_space_seq: next_seq, spaces: out }
+  }
+  match json::parse(raw) {
+    Ok(v) => {
+      match v.get_i64("nextSpaceSeq") {
+        Some(n) if n >= 1L => next_seq = n.to_int()
+        _ => ()
+      }
+      match v.get("spaces") {
+        Some(json::Json::Object(entries)) => {
+          for sid in entries.keys() {
+            match entries.get(sid) {
+              Some(obj) => {
+                let auto_adopt = obj.get_bool("autoAdopt")
+                let label = obj.get_str("label")
+                let root_path = obj.get_str("rootPath")
+                out.push(SpaceLocalSetting::{ space_id: sid, auto_adopt, label, root_path })
+              }
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    Err(_) => ()
+  }
+  DriveSettingsData::{ next_space_seq: next_seq, spaces: out }
+}
+
+pub fn load_drive_settings(w : World, data_dir : String) -> Array[SpaceLocalSetting] {
+  load_drive_settings_data(w, data_dir).spaces
+}
+
+pub fn save_drive_settings_data(w : World, data_dir : String, data : DriveSettingsData) -> Bool {
+  let pairs : Array[(String, json::Json)] = []
+  for s in data.spaces {
+    let fields : Array[(String, json::Json)] = []
+    match s.auto_adopt {
+      Some(b) => fields.push(("autoAdopt", json::Json::Bool(b)))
+      None => ()
+    }
+    match s.label {
+      Some(l) => fields.push(("label", comma_protocol::jstr(l)))
+      None => ()
+    }
+    match s.root_path {
+      Some(r) if r != "" => fields.push(("rootPath", comma_protocol::jstr(r)))
+      _ => ()
+    }
+    pairs.push((s.space_id, comma_protocol::jobj(fields)))
+  }
+  let doc = comma_protocol::encode(comma_protocol::jobj([
+    ("nextSpaceSeq", json::Json::Int(data.next_space_seq.to_int64())),
+    ("spaces", comma_protocol::jobj(pairs)),
+  ])) + "\n"
+  let path = data_dir + "/" + SYNCH_SETTINGS_FILE
+  let tmp = path + ".tmp"
+  let _ = fs_mkdir_p(w, data_dir)
+  fs_write(w, tmp, doc) is Ok(_) && fs_rename(w, tmp, path)
+}
+
+pub fn save_drive_settings(w : World, data_dir : String, settings : Array[SpaceLocalSetting]) -> Bool {
+  save_drive_settings_data(w, data_dir, DriveSettingsData::{ next_space_seq: 1, spaces: settings })
+}
+
+///|
+/// Reads and validates the 32-byte `control.token` fresh from `data_dir` on every control attempt (`control-client.ts`).
+pub fn read_synch_control_token(w : World, data_dir : String) -> Result[Bytes, String] {
+  match fs_read_bytes(w, data_dir + "/" + SYNCH_TOKEN_FILE) {
+    Ok(b) =>
+      if b.length() == SYNCH_TOKEN_BYTES {
+        Ok(b)
+      } else {
+        Err("unauthorized: control token must be 32 bytes")
+      }
+    Err(_) => Err("unavailable: control token not found")
+  }
+}
+
+///|
+/// Verifies that the daemon's local control endpoint (`control.sock` on POSIX) and 32-byte `control.token` exist.
+pub fn verify_synch_control_transport(w : World, data_dir : String, os : DesktopOs) -> Result[Bytes, String] {
+  let tok = match read_synch_control_token(w, data_dir) {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
+  if os != DesktopOs::Windows {
+    let base = if data_dir.ends_with("/") { data_dir.slice(0, data_dir.length() - 1) } else { data_dir }
+    let sock = base + "/control.sock"
+    if !fs_exists(w, sock) {
+      return Err("unavailable: control socket not found at " + sock)
+    }
+  }
+  Ok(tok)
+}
+
+///|
+/// Invokes the bundled/discovered `synch` CLI against `data_dir` (which speaks gRPC `synch.control.v1.Control` over
+/// `synch_control_endpoint` with `x-synch-control-version: 8` and 32-byte `control.token`).
+/// Strictly fail-closed: returns `Err` whenever `synch_bin` is missing or the daemon/CLI returns non-zero.
+pub fn synch_cli_exec(w : World, synch_bin : String, data_dir : String, args : Array[String]) -> Result[String, String] {
+  if synch_bin == "" || !fs_exists(w, synch_bin) || fs_is_dir(w, synch_bin) {
+    return Err("unavailable: synch binary not found")
+  }
+  if data_dir == "" {
+    return Err("unavailable: synch data directory not configured")
+  }
+  let full : Array[String] = [synch_bin, "--data-dir", data_dir]
+  for a in args {
+    full.push(a)
+  }
+  proc_exec_capture(w, full)
+}
+
+// ---- OS-level root containment, anti-symlink boundary, and non-overwrite naming ----
+
+///|
+/// True when `path` is a symbolic link (including dangling symlinks).
+pub fn is_symlink_path(w : World, path : String) -> Bool {
+  fs_readlink(w, path) is Ok(_)
+}
+
+///|
+/// Canonical physical path of an existing directory on POSIX (`cd -P <dir> && pwd -P`).
+fn canonical_dir_posix(w : World, dir : String) -> Option[String] {
+  let cmd = "cd -P " + sh_quote(dir) + " 2>/dev/null && pwd -P"
+  match proc_exec_capture(w, ["/bin/sh", "-c", cmd]) {
+    Ok(out) => {
+      let t = out.trim(" \t\r\n").to_string()
+      if t == "" { None } else { Some(t) }
+    }
+    Err(_) => None
+  }
+}
+
+///|
+/// Splits a filename into `(stem, ext)` where `ext` includes the leading dot (e.g. `report.pdf` -> `("report", ".pdf")`).
+pub fn split_name_ext(name : String) -> (String, String) {
+  let mut dot = -1
+  let n = name.length()
+  for i in 1..<n {
+    if name.code_unit_at(i) == 0x2E {
+      dot = i
+    }
+  }
+  if dot <= 0 || dot == n - 1 {
+    (name, "")
+  } else {
+    (name.slice(0, dot), name.slice(dot, n))
+  }
+}
+
+///|
+/// Resolves a destination path under `root` for writes/imports/drops:
+/// 1. Validates every path segment (`safe_drive_rel_path`).
+/// 2. Walks every parent directory component, rejecting any symlink (`fs_readlink`).
+/// 3. Verifies OS-level physical containment (`cd -P && pwd -P` on POSIX) so `parent` stays inside `root`.
+/// 4. Rejects if the exact target path is a symlink (even dangling).
+/// 5. When `avoid_overwrite` is true and the target already exists, picks `stem (N)ext` without silently overwriting.
+/// Returns `Ok((abs_dest, final_rel, final_name))`.
+pub fn resolve_safe_local_dest(
+  w : World,
+  root : String,
+  folder : Array[String],
+  name : String,
+  os : DesktopOs,
+  avoid_overwrite~ : Bool = true,
+) -> Result[(String, String, String), String] {
+  if root == "" || !fs_exists(w, root) || !fs_is_dir(w, root) {
+    return Err("Local Drive root is unavailable")
+  }
+  let clean_name = name.trim(" ").to_string()
+  if safe_drive_rel_path(folder, clean_name) is None {
+    return Err("Unsafe file path")
+  }
+  let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
+  let base = if root.ends_with("/") || root.ends_with("\\") { root.slice(0, root.length() - 1) } else { root }
+  let mut cur = base
+  for seg in folder {
+    let next = cur + sep + seg
+    if is_symlink_path(w, next) {
+      return Err("Refusing to follow symlink inside Drive root: " + seg)
+    }
+    if !fs_exists(w, next) {
+      if !fs_mkdir_p(w, next) {
+        return Err("Could not create folder: " + seg)
+      }
+    }
+    if is_symlink_path(w, next) || !fs_is_dir(w, next) {
+      return Err("Refusing to traverse non-directory or symlink: " + seg)
+    }
+    cur = next
+  }
+  if os != DesktopOs::Windows {
+    match (canonical_dir_posix(w, base), canonical_dir_posix(w, cur)) {
+      (Some(canon_root), Some(canon_parent)) => {
+        let prefix = if canon_root.ends_with("/") { canon_root } else { canon_root + "/" }
+        if canon_parent != canon_root && !canon_parent.starts_with(prefix) {
+          return Err("Target directory escapes Drive root boundary")
+        }
+      }
+      _ => return Err("Could not verify canonical Drive root boundary")
+    }
+  }
+  let initial_abs = cur + sep + clean_name
+  if is_symlink_path(w, initial_abs) {
+    return Err("Refusing to write through symlink: " + clean_name)
+  }
+  let mut final_name = clean_name
+  let mut final_abs = initial_abs
+  if avoid_overwrite && fs_exists(w, final_abs) {
+    let (stem, ext) = split_name_ext(clean_name)
+    let mut found = false
+    for idx in 1..<1001 {
+      let cand_name = stem + " (" + idx.to_string() + ")" + ext
+      let cand_abs = cur + sep + cand_name
+      if !fs_exists(w, cand_abs) && !is_symlink_path(w, cand_abs) {
+        final_name = cand_name
+        final_abs = cand_abs
+        found = true
+        break
+      }
+    }
+    if !found {
+      return Err("Too many duplicate files for " + clean_name)
+    }
+  }
+  if is_symlink_path(w, final_abs) {
+    return Err("Refusing to write through symlink: " + final_name)
+  }
+  let final_rel = match safe_drive_rel_path(folder, final_name) {
+    Some(r) => r
+    None => return Err("Unsafe resolved path")
+  }
+  Ok((final_abs, final_rel, final_name))
+}
+
+///|
+/// Atomically creates and writes a unique non-colliding file under `root/folder` without TOCTOU overwrite:
+/// 1. Validates every path segment, walks parent folders rejecting symlinks, and verifies OS-level root containment.
+/// 2. Rejects if the exact requested path is a symlink (even dangling).
+/// 3. Stages bytes into a hidden unique temp file in the verified parent directory, then atomically links
+///    (`ln <tmp> <candidate>` on POSIX, kernel `link(2)` EEXIST guarantee) trying `name`, `stem (1)ext`, ...
+///    so concurrent drops can never overwrite an existing file or follow a symlink.
+/// Returns `Ok((abs_dest, final_rel, final_name))`.
+pub fn write_bytes_exclusive_unique(
+  w : World,
+  root : String,
+  folder : Array[String],
+  name : String,
+  raw : Bytes,
+  os : DesktopOs,
+  seq : Int,
+) -> Result[(String, String, String), String] {
+  if root == "" || !fs_exists(w, root) || !fs_is_dir(w, root) {
+    return Err("Local Drive root is unavailable")
+  }
+  let clean_name = name.trim(" ").to_string()
+  if safe_drive_rel_path(folder, clean_name) is None {
+    return Err("Unsafe file path")
+  }
+  let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
+  let base = if root.ends_with("/") || root.ends_with("\\") { root.slice(0, root.length() - 1) } else { root }
+  let mut cur = base
+  for seg in folder {
+    let next = cur + sep + seg
+    if is_symlink_path(w, next) {
+      return Err("Refusing to follow symlink inside Drive root: " + seg)
+    }
+    if !fs_exists(w, next) {
+      if !fs_mkdir_p(w, next) {
+        return Err("Could not create folder: " + seg)
+      }
+    }
+    if is_symlink_path(w, next) || !fs_is_dir(w, next) {
+      return Err("Refusing to traverse non-directory or symlink: " + seg)
+    }
+    cur = next
+  }
+  if os != DesktopOs::Windows {
+    match (canonical_dir_posix(w, base), canonical_dir_posix(w, cur)) {
+      (Some(canon_root), Some(canon_parent)) => {
+        let prefix = if canon_root.ends_with("/") { canon_root } else { canon_root + "/" }
+        if canon_parent != canon_root && !canon_parent.starts_with(prefix) {
+          return Err("Target directory escapes Drive root boundary")
+        }
+      }
+      _ => return Err("Could not verify canonical Drive root boundary")
+    }
+  }
+  let initial_abs = cur + sep + clean_name
+  if is_symlink_path(w, initial_abs) {
+    return Err("Refusing to write through symlink: " + clean_name)
+  }
+  let _ = seq
+  let raw_len = raw.length()
+  let buf = if raw_len > 0 {
+    let b = ptr_alloc(raw_len.to_int64())
+    for i in 0..<raw_len {
+      ptr_write_u8(b, i.to_int64(), raw[i].to_int())
+    }
+    b
+  } else {
+    ptr_alloc(1L)
+  }
+  let (stem, ext) = split_name_ext(clean_name)
+  for idx in 0..<1001 {
+    let cand_name = if idx == 0 { clean_name } else { stem + " (" + idx.to_string() + ")" + ext }
+    let cand_abs = cur + sep + cand_name
+    if is_symlink_path(w, cand_abs) {
+      if idx == 0 {
+        ptr_free(buf)
+        return Err("Refusing to write through symlink: " + cand_name)
+      }
+      continue
+    }
+    // Single-handle atomic exclusive create + write (`O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX,
+    // `CREATE_NEW|FILE_FLAG_OPEN_REPARSE_POINT` on Windows): returns 0 on success, 1 if target exists, <0 on IO error.
+    let rc = comma_fs_write_exclusive_file(cand_abs.as_cstr(), buf, raw_len.to_int64())
+    let _ = cand_abs.length()
+    if rc == 0 {
+      ptr_free(buf)
+      let final_rel = match safe_drive_rel_path(folder, cand_name) {
+        Some(r) => r
+        None => return Err("Unsafe resolved path")
+      }
+      return Ok((cand_abs, final_rel, cand_name))
+    }
+    if rc != 1 {
+      ptr_free(buf)
+      return Err("Could not exclusively write local Drive file: " + cand_name)
+    }
+  }
+  ptr_free(buf)
+  Err("Too many duplicate files for " + clean_name)
+}
+
+///|
+/// Verifies an existing relative path under `root` has no `..` traversal, no symlink components, and stays inside `root`.
+pub fn verify_existing_local_path(w : World, root : String, rel : String, os : DesktopOs) -> Result[String, String] {
+  if root == "" || !fs_exists(w, root) || !fs_is_dir(w, root) {
+    return Err("Local Drive root is unavailable")
+  }
+  let segs : Array[String] = []
+  for seg in rel.split("/") {
+    if seg == "" || seg == "." || seg == ".." || seg.contains("\\") {
+      return Err("Unsafe file path")
+    }
+    segs.push(seg)
+  }
+  if segs.length() == 0 {
+    return Err("Unsafe file path")
+  }
+  let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
+  let base = if root.ends_with("/") || root.ends_with("\\") { root.slice(0, root.length() - 1) } else { root }
+  let mut cur = base
+  for i in 0..<segs.length() {
+    let next = cur + sep + segs[i]
+    if is_symlink_path(w, next) {
+      return Err("Refusing to follow symlink: " + segs[i])
+    }
+    if i + 1 < segs.length() && !fs_is_dir(w, next) {
+      return Err("Parent path is not a directory")
+    }
+    cur = next
+  }
+  if os != DesktopOs::Windows {
+    let parent = if segs.length() == 1 { base } else { parent_of_path(cur) }
+    match (canonical_dir_posix(w, base), canonical_dir_posix(w, parent)) {
+      (Some(canon_root), Some(canon_parent)) => {
+        let prefix = if canon_root.ends_with("/") { canon_root } else { canon_root + "/" }
+        if canon_parent != canon_root && !canon_parent.starts_with(prefix) {
+          return Err("Target path escapes Drive root boundary")
+        }
+      }
+      _ => return Err("Could not verify canonical Drive root boundary")
+    }
+  }
+  Ok(cur)
+}
+
+///|
+/// Scans a local filesystem directory recursively into `DriveFile` entries for `space_id` (skipping symlinks).
+pub fn scan_local_space_files(w : World, space_id : String, root : String) -> Array[comma_app_state::DriveFile] {
+  let out : Array[comma_app_state::DriveFile] = []
+  if root == "" || !fs_exists(w, root) || !fs_is_dir(w, root) {
+    return out
+  }
+  scan_local_dir_rec(w, space_id, root, [], out)
+  out
+}
+
+fn scan_local_dir_rec(
+  w : World,
+  space_id : String,
+  abs_dir : String,
+  rel : Array[String],
+  out : Array[comma_app_state::DriveFile],
+) -> Unit {
+  for name in fs_list_dir(w, abs_dir) {
+    if name == "." || name == ".." || name.starts_with(".") {
+      continue
+    }
+    let child_abs = abs_dir + "/" + name
+    if is_symlink_path(w, child_abs) {
+      continue
+    }
+    let rel_str = comma_app_state::drive_rel_path(rel, name)
+    if fs_is_dir(w, child_abs) {
+      let next_rel = rel.copy()
+      next_rel.push(name)
+      out.push(comma_app_state::DriveFile::{
+        id: "synch:" + space_id + ":" + rel_str,
+        space: space_id,
+        path: rel.copy(),
+        name,
+        folder: true,
+        size: 0L,
+        modified_ms: 0L,
+        versions: 1,
+        kind: comma_app_state::FileKind::KindOther,
+        body: "",
+      })
+      scan_local_dir_rec(w, space_id, child_abs, next_rel, out)
+    } else {
+      let size = fs_size(w, child_abs)
+      let kind = comma_app_state::kind_of_name(name)
+      let body = if (kind == comma_app_state::FileKind::KindMarkdown || kind == comma_app_state::FileKind::KindCode) && size >= 0L && size <= 262144L {
+        fs_read(w, child_abs).unwrap_or("")
+      } else {
+        ""
+      }
+      out.push(comma_app_state::DriveFile::{
+        id: "synch:" + space_id + ":" + rel_str,
+        space: space_id,
+        path: rel.copy(),
+        name,
+        folder: false,
+        size: if size < 0L { 0L } else { size },
+        modified_ms: 0L,
+        versions: 1,
+        kind,
+        body,
+      })
+    }
+  }
+}

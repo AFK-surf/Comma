@@ -362,7 +362,9 @@ defmodule CommaWeb.CmftV3BridgeTest do
     assert Jason.decode!(conn.resp_body)["sandbox_id"] == sbx["id"]
 
     # Delivering managed_profiles_frame marks OAuth handed over -> reassigning returns HTTP 409
-    assert {:ok, _frame} = Cmft.managed_profiles_frame(station.id)
+    st_row_oauth = SalixStore.Repo.get!(SalixStore.Stations.Station, station.id)
+    st_us_oauth = DateTime.to_unix(st_row_oauth.enrolled_at, :microsecond)
+    assert {:ok, _frame} = Cmft.managed_profiles_frame(station.id, st_us_oauth)
     conn2 = admin_req(:post, "/v1/comma/admin/cmft/projects/#{project.id}/sandboxes", %{})
     assert conn2.status == 201
     sbx2 = Jason.decode!(conn2.resp_body)
@@ -640,7 +642,9 @@ defmodule CommaWeb.CmftV3BridgeTest do
              )
 
     {:ok, _} = Cmft.set_execution_mode(project_a.id, "cmft", force: true)
-    assert {:ok, _} = Cmft.station_mcp_context(station.id)
+    st_row_mcp = SalixStore.Repo.get!(SalixStore.Stations.Station, station.id)
+    st_us_mcp = DateTime.to_unix(st_row_mcp.enrolled_at, :microsecond)
+    assert {:ok, _} = Cmft.station_mcp_context(station.id, st_us_mcp)
 
     # Now enroll the SAME station into Project B's sandbox (moves station to Project B's group)
     {:ok, _sbx_b} = Cmft.create_sandbox(project_b.id, %{"cloud_origin" => @origin})

@@ -1,0 +1,105 @@
+// An agent's video streamed to its player a part at a time (MessageInlineVideo.tsx over Electron Main's
+// file-streams.ts): what the player reads is asked of the core in parts of at most 8 MiB, each answered as it comes with
+// the file's whole size, the next asked while the read wants more; a refusal ends the read unreadable; a read let go of
+// is answered no more, and no part is held for it.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+test "chat: a video's read is asked a part at a time and answered as each part comes" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let key = "att:m1:1"
+  let reader = SpanReader::{ key, asks: [] }
+  let track = stream_track(m, reader, "talk.mp4", "video/mp4")
+  let got : Array[(Int, Double, Bool)] = []
+  let _ = (track.read)(0.0, 20000000, fn(b : Bytes, total : Double, more : Bool) { got.push((b.length(), total, more)) })
+  let ask = fn(o : Int64, n : Int) { comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadMediaSpan(key, o, n)) }
+  debug_assert(fx.contains(ask(0L, comma_app_state::media_part_max)), "its first part asked, at most 8 MiB")
+  let feed = fn(o : Int64, r : comma_app_state::SpanRead) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MediaSpan(key, o, r))))
+    reader.take(m, m.media_spans_of(key))
+  }
+  feed(0L, comma_app_state::SpanRead::SpanHere(Bytes::new(8388608), 451694249L))
+  debug_assert(got.length() == 1 && got[0] == (8388608, 451694249.0, true), "answered with the whole size, more to come")
+  debug_assert(fx.contains(ask(8388608L, comma_app_state::media_part_max)), "the next part asked from where it ended")
+  debug_assert(m.media_spans_of(key).length() == 0, "the part taken: not held")
+  feed(8388608L, comma_app_state::SpanRead::SpanRefused("network"))
+  debug_assert(got.length() == 2 && got[1] == (0, -2.0, false), "a refusal: unreadable, the read over")
+  // (a short read: answered to its end)
+  let tail : Array[(Int, Double, Bool)] = []
+  let _ = (track.read)(451694245.0, 4, fn(b : Bytes, total : Double, more : Bool) { tail.push((b.length(), total, more)) })
+  feed(451694245L, comma_app_state::SpanRead::SpanHere(Bytes::new(4), 451694249L))
+  debug_assert(tail == [(4, 451694249.0, false)], "its last bytes, no more")
+  // (a read let go of: not answered, its part not held)
+  let gone : Array[Int] = []
+  let stop = (track.read)(100.0, 10, fn(b : Bytes, _t : Double, _m : Bool) { gone.push(b.length()) })
+  stop()
+  feed(100L, comma_app_state::SpanRead::SpanHere(Bytes::new(10), 451694249L))
+  debug_assert(gone.length() == 0 && m.media_spans_of(key).length() == 0, "let go: no answer, nothing held")
+}
+
+test "chat: two reads from one start share one part, each given no more than it asked" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let r = SpanReader::{ key: "clip", asks: [] }
+  let tr = stream_track(m, r, "clip.mp4", "video/mp4")
+  let got : Array[Int] = []
+  let _ = (tr.read)(4294967296.0, 8, fn(b : Bytes, _t : Double, _m : Bool) { got.push(b.length()) })
+  let _ = (tr.read)(4294967296.0, 2, fn(b : Bytes, _t : Double, _m : Bool) { got.push(b.length()) })
+  r.take(m, [(4294967296L, comma_app_state::SpanRead::SpanHere(Bytes::new(8), 8589934592L))])
+  debug_assert(got == [8, 2], "each its own length: \{got.length()}")
+}
+
+test "chat: a read let go of before its seek's tail past 4 GiB comes is answered no more; the tail is" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let r = SpanReader::{ key: "clip", asks: [] }
+  let tr = stream_track(m, r, "clip.webm", "video/webm")
+  let got : Array[(Int, Double, Bool)] = []
+  let add = fn(b : Bytes, t : Double, more : Bool) { got.push((b.length(), t, more)) }
+  let stop = (tr.read)(0.0, 32, add)
+  let _ = (tr.read)(4294967296.0, 32, add)
+  stop()
+  r.take(m, [(4294967296L, comma_app_state::SpanRead::SpanHere(Bytes::new(8), 4294967304L))])
+  r.take(m, [(0L, comma_app_state::SpanRead::SpanHere(Bytes::new(32), 4294967304L))])
+  debug_assert(got == [(8, 4294967304.0, false)], "only the tail, to the file's end")
+}
+
+test "chat: nine parts read at once are each handed to their read in one update" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let r = SpanReader::{ key: "clip", asks: [] }
+  let tr = stream_track(m, r, "clip.webm", "video/webm")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.reacts(fn() { m.media_spans_of("clip") }, fn(rows) { r.take(m, rows) })
+  }, w=100.0, h=100.0)
+  t.run_for(32.0)
+  let got : Array[Int] = []
+  for i in 0..<9 {
+    let _ = (tr.read)(i.to_double(), 1, fn(b : Bytes, _t : Double, _m : Bool) { got.push(b.length()) })
+  }
+  for i in 0..<9 {
+    let feed = comma_app_state::MoreFeed::MediaSpan("clip", i.to_int64(), comma_app_state::SpanRead::SpanHere(Bytes::new(1), 16L))
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(feed)))
+  }
+  t.run_for(32.0)
+  t.dispose()
+  debug_assert(got.length() == 9, "every read answered: \{got.length()}/9")
+}
+
+test "chat: a part that comes after its player let go of the read and was taken down is not held" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let r = SpanReader::{ key: "clip", asks: [] }
+  let tr = stream_track(m, r, "clip.webm", "video/webm")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.reacts(fn() { m.media_spans_of("clip") }, fn(rows) { r.take(m, rows) })
+  }, w=100.0, h=100.0)
+  t.run_for(32.0)
+  let got : Array[Int] = []
+  let stop = (tr.read)(0.0, 262144, fn(b : Bytes, _t : Double, _m : Bool) { got.push(b.length()) })
+  stop()
+  t.dispose()
+  let feed = comma_app_state::MoreFeed::MediaSpan("clip", 0L, comma_app_state::SpanRead::SpanHere(Bytes::new(262144), 451694249L))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(feed)))
+  debug_assert(got.length() == 0, "not answered")
+  debug_assert(m.media_spans_of("clip").length() == 0, "its 256 KiB not held in the model")
+}

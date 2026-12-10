@@ -1,0 +1,64 @@
+// The Router's name (RouterIdentityProvider.tsx: the workspace's Router Agent read once per workspace,
+// `routerDisplayName(name, "Comma")`): read as the workspace is known, it is what the assistant goes by in the model
+// (the chat's Router rows, the floating Router); "Comma" until it is read, and where the Router has no name of its own.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+fn rn_signed_in() -> (comma_core::FakeHost, Bridge) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  host.start()
+  let _ = sig.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_r\",\"expires_in\":600}")
+  let _ = sig.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_r\",\"token\":\"t-r\",\"user\":{\"id\":\"u_r\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_r\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_r\",\"id\":\"ws_r\",\"name\":\"AFK AI, Inc.\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  let _ = sig.apply(host.core)
+  b.sync()
+  (host, b)
+}
+
+fn rn_agents(name : String) -> String {
+  "{\"workspace_id\":\"ws_r\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"" + name + "\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}}}"
+}
+
+fn rn_name(b : Bridge) -> String {
+  signals::untracked(fn() { b.model.assistant_name.get() })
+}
+
+test "#20: the workspace's Router is called by its stored name once read, Comma before" {
+  let (host, b) = rn_signed_in()
+  debug_assert(rn_name(b) == "Comma", "Comma until the Router is read: \{rn_name(b)}")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_r/agent-models", 200, rn_agents("AFK AI, Inc. Router")), "the Router read as the workspace is known")
+  let _ = b.ports.signals.apply(host.core)
+  b.sync()
+  debug_assert(rn_name(b) == "AFK AI, Inc. Router", "the Router's stored name: \{rn_name(b)}")
+}
+
+test "#20: a Router with no name of its own (provisioned `Default workspace Router`) is Comma" {
+  let (host, b) = rn_signed_in()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_r/agent-models", 200, rn_agents("Default workspace Router")), "the Router read")
+  let _ = b.ports.signals.apply(host.core)
+  b.sync()
+  debug_assert(rn_name(b) == "Comma", "the role is no name: \{rn_name(b)}")
+}

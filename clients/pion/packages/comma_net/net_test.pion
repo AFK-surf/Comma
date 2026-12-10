@@ -361,7 +361,7 @@ impl comma_store::KvStore for FailingDestKv {
       let r = match w {
         comma_store::StoreWrite::Put(k, v) => self.put(k, v)
         comma_store::StoreWrite::PutIfExists(k, v) =>
-          if self.data.get(k).is_some() { self.put(k, v) } else { Ok(()) }
+        if self.data.get(k).is_some() { self.put(k, v) } else { Ok(()) }
         comma_store::StoreWrite::Delete(k) => self.delete(k)
         comma_store::StoreWrite::DeletePrefix(p) => self.delete_prefix(p)
       }
@@ -435,7 +435,7 @@ test "P1-301 R8: mixed Home migration runs in one atomic StoreBatch (rollback on
     for e in fx {
       match e {
         comma_core::Effect::StorePut(_, _) | comma_core::Effect::StoreDelete(_) | comma_core::Effect::StoreBatch(_) =>
-          host.apply_store_call(host_call("", e))
+        host.apply_store_call(host_call("", e))
         _ => ()
       }
     }
@@ -475,7 +475,7 @@ test "P1-301 R8: mixed Home migration runs in one atomic StoreBatch (rollback on
   for e in fx_d {
     match e {
       comma_core::Effect::StorePut(_, _) | comma_core::Effect::StoreDelete(_) | comma_core::Effect::StoreBatch(_) =>
-        host_d.apply_store_call(host_call("", e))
+      host_d.apply_store_call(host_call("", e))
       _ => ()
     }
   }
@@ -493,7 +493,7 @@ test "P1-301 R8: mixed Home migration runs in one atomic StoreBatch (rollback on
   for e in ops {
     match e {
       comma_core::Effect::StorePut(_, _) | comma_core::Effect::StoreDelete(_) | comma_core::Effect::StoreBatch(_) =>
-        host_d.apply_store_call(host_call("", e))
+      host_d.apply_store_call(host_call("", e))
       _ => ()
     }
   }
@@ -510,4 +510,68 @@ test "P1-301 R8: mixed Home migration runs in one atomic StoreBatch (rollback on
     }
   }
   debug_assert(!reappeared, "discarded message must never reappear on cold Home")
+}
+
+test "wire: keep_alive encoding, ResponseReader::can_reuse, and is_loopback_name fast path" {
+  // 1. is_loopback_name fast path + fallback parity
+  debug_assert(is_loopback_name("127.0.0.1") && is_loopback_name("localhost") && is_loopback_name("::1") && is_loopback_name("[::1]"), "literal loopback hosts")
+  debug_assert(is_loopback_name("LOCALHOST") && is_loopback_name("app.localhost") && is_loopback_name("127.0.1.9"), "extended loopback hosts")
+  debug_assert(!is_loopback_name("salix.comma.surf") && !is_loopback_name("10.0.0.1"), "non-loopback hosts")
+
+  // 2. encode_request connection header (default close vs keep_alive=true)
+  let o = match parse_origin("http://127.0.0.1:4200") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let close_wire = match encode_request(o, "GET", "/ping", [], None, None) {
+    Ok(b) => b.to_string()
+    Err(e) => panic(e)
+  }
+  let ka_wire = match encode_request(o, "POST", "/chat", [("content-type", "application/json")], None, Some("{}")) {
+    Ok(b) => b.to_string()
+    Err(e) => panic(e)
+  }
+  let ka_on = match encode_request(o, "POST", "/chat", [("content-type", "application/json")], None, Some("{}"), keep_alive=true) {
+    Ok(b) => b.to_string()
+    Err(e) => panic(e)
+  }
+  debug_assert(close_wire.contains("connection: close\r\n") && ka_wire.contains("connection: close\r\n"), "default encodes connection: close")
+  debug_assert(ka_on.contains("connection: keep-alive\r\n") && !ka_on.contains("connection: close\r\n"), "keep_alive=true encodes connection: keep-alive")
+
+  // 3. ResponseReader::can_reuse across framing & Connection headers
+  let r_cl = ResponseReader::new()
+  let _ = r_cl.feed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_bytes())
+  debug_assert(r_cl.can_reuse(), "HTTP/1.1 Content-Length without close is reusable")
+
+  let r_chunked = ResponseReader::new()
+  let _ = r_chunked.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n".to_bytes())
+  debug_assert(r_chunked.can_reuse(), "HTTP/1.1 chunked without close is reusable")
+
+  let r_close = ResponseReader::new()
+  let _ = r_close.feed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, close\r\n\r\nok".to_bytes())
+  debug_assert(!r_close.can_reuse(), "Connection: close disables reuse")
+
+  let r_eof = ResponseReader::new()
+  let _ = r_eof.feed("HTTP/1.1 200 OK\r\n\r\nok".to_bytes())
+  let _ = r_eof.close()
+  debug_assert(!r_eof.can_reuse(), "read-until-close framing disables reuse")
+
+  let r_extra = ResponseReader::new()
+  let _ = r_extra.feed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA".to_bytes())
+  debug_assert(!r_extra.can_reuse(), "trailing extra bytes disable reuse")
+}
+
+test "keychain: a read with an empty or over-long service or account is refused before the keychain is asked" {
+  let long = StringBuilder::new()
+  for _ in 0..<257 {
+    long.write_string("a")
+  }
+  let (s1, _) = keychain_read("", "Chrome")
+  let (s2, _) = keychain_read("Chrome Safe Storage", "")
+  let (s3, _) = keychain_read(long.to_string(), "Chrome")
+  let (s4, d4) = keychain_read("Chrome Safe Storage", long.to_string())
+  debug_assert(s1 == -50, "empty service")
+  debug_assert(s2 == -50, "empty account")
+  debug_assert(s3 == -50, "a 257-byte service")
+  debug_assert(s4 == -50 && d4 is None, "a 257-byte account, no bytes")
 }

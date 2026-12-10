@@ -59,7 +59,8 @@ test("reconnect keeps an observed reply visible through its first snapshot and l
       };
     });
     stub.reconnectStreamingReply();
-    await expect.poll(() => stub.streamingReconnectCount).toBe(1);
+    await stub.waitForStreamingReconnectCount(1);
+    expect(stub.streamingReconnectCount).toBe(1);
     // Includes the deliberately separate post-snapshot status/draft replay.
     await page.waitForTimeout(180);
     await expect(draft).toContainText(first);

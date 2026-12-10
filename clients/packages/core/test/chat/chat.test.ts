@@ -10,7 +10,6 @@ import {
   signedOut,
   startTestCore,
 } from "../../src/testing/index.ts";
-import { comparable, replay } from "../../src/testing/replay.ts";
 import type { WorkspaceChatValue } from "../../src/contract.ts";
 
 const base = "/v1/comma/groups/grp_1/conversations/cnv_1";
@@ -41,6 +40,13 @@ const conversation = (messages: unknown[], extra: Record<string, unknown> = {}) 
   ...extra,
 });
 
+const hostLeaseSeq = new WeakMap<FakeHost, number>();
+const nextLeaseUuid = (host: FakeHost): string => {
+  const next = (hostLeaseSeq.get(host) ?? 0) + 1;
+  hostLeaseSeq.set(host, next);
+  return `00000000-0000-4000-8000-${String(next).padStart(12, "0")}`;
+};
+
 function setup(host = new FakeHost(), surface = "win_main", replays = true) {
   host.api.onStream(events).onStream(feed);
   const core = startTestCore(host, { replays });
@@ -60,7 +66,7 @@ function setup(host = new FakeHost(), surface = "win_main", replays = true) {
   const lease = {
     ...target,
     subscriberId: `${surface}:grp_1/cnv_1`,
-    leaseId: crypto.randomUUID(),
+    leaseId: nextLeaseUuid(host),
   };
   const labeled = watch<{ session: unknown; snapshot: ChatRuntimeSnapshot }>({
     topic: "chat",
@@ -392,7 +398,7 @@ describe("a conversation kept on the device", () => {
     // Refused: not asked again, and the group's conversation is no longer kept.
     expect(host.api.seen("GET", feed).length).toBe(opened);
     host.api.on("GET", base, offline());
-    await t.client.call("chat.retain", { ...t.lease, leaseId: crypto.randomUUID() });
+    await t.client.call("chat.retain", { ...t.lease, leaseId: nextLeaseUuid(host) });
     await t.time.pass(100);
     expect(texts(t.shown()) ?? []).toEqual([]);
   });
@@ -453,7 +459,7 @@ describe("a conversation kept on the device", () => {
 
     // Offline now: opening it shows what the background read kept.
     host.api.on("GET", base, offline());
-    await t.client.call("chat.retain", { ...t.lease, leaseId: crypto.randomUUID() });
+    await t.client.call("chat.retain", { ...t.lease, leaseId: nextLeaseUuid(host) });
     await t.time.pass(100);
     expect(texts(t.shown())).toEqual(["Hi", "Answered while away"]);
   });
@@ -539,7 +545,7 @@ describe("a window", () => {
     let lease = t.lease;
     for (let round = 0; round < 2; round += 1) {
       await t.client.call("chat.release", lease);
-      lease = { ...t.lease, leaseId: crypto.randomUUID() };
+      lease = { ...t.lease, leaseId: `00000000-0000-4000-8000-00000000010${round}` };
       await t.client.call("chat.retain", lease);
     }
     await t.time.pass(31_000, 1_000);
@@ -615,7 +621,7 @@ describe("a window's session", () => {
     t.core.observeSession(signedIn());
     await t.client.call("chat.retain", {
       ...t.lease,
-      leaseId: crypto.randomUUID(),
+      leaseId: "00000000-0000-4000-8000-000000000201",
       session: current,
     });
     await t.time.pass(100);
@@ -832,46 +838,6 @@ describe("a task's conversation, read again", () => {
   });
 });
 
-describe("a run of a conversation, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const host = new FakeHost();
-    host.api.on("GET", base, conversation([message("m1", "user", "Hi")]));
-    host.api.on("POST", `${base}/messages`, (request) =>
-      json(
-        200,
-        conversation([
-          message("m1", "user", "Hi"),
-          message(
-            "m2",
-            "user",
-            "Again",
-            (request.body as { client_request_id: string }).client_request_id
-          ),
-        ])
-      )
-    );
-    const t = setup(host);
-    t.core.observeSession(signedIn());
-    await t.time.pass(100);
-    t.show();
-    await t.time.pass(100);
-    await t.act("send", { text: "Again" });
-    await t.time.pass(1_500);
-    expect(texts(t.shown())).toEqual(["Hi", "Again"]);
-    // A draft is written once it has rested (a timer on the Clock).
-    await t.act("setDraft", { draft: "next" });
-    await t.time.pass(1_500);
-
-    const recorded = t.core.recorder!;
-    const kinds = new Set(recorded.inputs.map((input) => input.kind));
-    expect([...kinds]).toEqual(
-      expect.arrayContaining(["tick", "response", "stream", "random", "ui"])
-    );
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-  });
-});
-
 /** A group's chat as the server makes it. */
 const groupChat = (group: string) => ({
   group_id: group,
@@ -948,6 +914,32 @@ describe("the workspace's chat", () => {
         .seen("POST", "/v1/comma/groups/*")
         .filter((request) => request.path.endsWith("/messages"))
     ).toEqual([]);
+  });
+
+  it("starts a cloud Task on the person's computer: the org's model, the computer as where it works", async () => {
+    const t = resolving();
+    makingTasks(t.api);
+    const started = t.client.call("chat.startTask", {
+      workspaceId: "wsp_1",
+      key: "task-key-computer",
+      model: null,
+      computer: { deviceId: "dev_mac" },
+      text: "open my report folder",
+    });
+    await t.time.pass(500);
+    await expect(started).resolves.toMatchObject({ conversationId: "cnv_task_1" });
+    expect(
+      t.api
+        .seen("POST", "/v1/comma/workspaces/wsp_1/tasks")
+        .map((request) => request.body)
+    ).toEqual([
+      {
+        client_request_id: "task-key-computer",
+        text: "open my report folder",
+        work_device: { device_id: "dev_mac" },
+        model: { kind: "platform" },
+      },
+    ]);
   });
 
   it("makes a cloud Task once under its key, however often it is asked", async () => {

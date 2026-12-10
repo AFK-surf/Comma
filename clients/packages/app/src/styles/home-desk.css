@@ -999,27 +999,18 @@
    fold and resize it exactly as they do Home's classic rails.
    ========================================================================== */
 
-.comma-fp-desk {
+.comma-fp-desk,
+.comma-fp-deck-sheet {
   --comma-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --comma-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --comma-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
-  /* One surface language for every deck card: raised card on Home's panel,
-     like the chat dock's focus card, 1px border, shadow-xs. */
+  /* One surface for the deck: the card floats on the scrim by itself, a
+     popup surface with a hairline and the deepest shadow. */
   --fp-card-bg: var(--color-bg-popup-primary);
   --fp-rail-bg: var(--color-main-panel-bg);
-  --fp-tint: 6.5%;
   /* Wide enough for a two-word label ("Yearly price") on one line. */
   --fp-label-col: 88px;
-  --fp-card-pad-x: var(--spacing-2xl);
-  --fp-card-badge-size: var(--spacing-3xl);
-  /* A card's one content axis: past its logo column, where its title,
-     summary, choices, draft and main action all start. */
-  --fp-card-axis: calc(
-    var(--fp-card-pad-x) + var(--fp-card-badge-size) + var(--spacing-lg)
-  );
-  /* Text inside a card's boxes (chips, draft, main button) sits one inset in
-     from the axis, so it too reads as one line. */
-  --fp-card-inset: var(--spacing-lg);
+  --fp-card-pad-x: var(--spacing-3xl);
   --fp-card-ring: var(--color-border-primary);
   --fp-card-ring-hover: color-mix(
     in srgb,
@@ -1027,9 +1018,17 @@
     var(--color-border-primary)
   );
   --fp-card-sheen: 0 0 0 0 transparent;
+  /* The sheets under the card, a step and two steps toward the page. */
+  --fp-sheet-dim: var(--color-bg-secondary);
+  /* Where Comma's words wait to be sent: a well in the card. */
   --fp-well-bg: var(--color-bg-secondary);
-  --fp-well-ring: transparent;
+  --fp-well-ring: var(--color-border-primary);
   --fp-choice-bg: color-mix(in srgb, var(--color-text-primary) 6%, transparent);
+  --fp-eyebrow-h: var(--text-sm--line-height);
+  --fp-hairline: var(--color-border-secondary);
+}
+
+.comma-fp-desk {
   /* The desk is Home's width owner, as the Home chat route is for the
      classic layout: rail widths resolve against it (100cqw). */
   container: comma-home / inline-size;
@@ -1043,26 +1042,26 @@
 
 /* Dark: the rail recedes toward bg-primary and cards lift a step above the
    panel, so cards read as raised surfaces rather than holes. */
-:where(.dark, [data-theme="Dark mode"]) .comma-fp-desk {
+:where(.dark, [data-theme="Dark mode"]) :where(.comma-fp-desk, .comma-fp-deck-sheet) {
   --fp-card-bg: color-mix(
     in srgb,
     var(--color-bg-popup-secondary) 42%,
     var(--color-bg-popup-primary)
   );
-  --fp-tint: 11%;
   /* Light falls on a raised sheet's top edge: a one-pixel sheen, and a ring
-     a step brighter than the panel's rules, keep cards from sinking into it. */
+     a step brighter than the panel's rules, keep the card off the scrim. */
   --fp-card-sheen: inset 0 0.5px 0 0
-    color-mix(in srgb, var(--color-text-primary) 9%, transparent);
+    color-mix(in srgb, var(--color-text-primary) 12%, transparent);
   --fp-card-ring: color-mix(
     in srgb,
-    var(--color-text-primary) 7%,
+    var(--color-text-primary) 9%,
     var(--color-border-primary)
   );
+  --fp-sheet-dim: color-mix(in srgb, var(--fp-card-bg) 55%, var(--color-bg-primary));
   /* The draft is a well cut into the sheet: darker than it, with its own
      hairline, rather than a flat patch of the panel colour. */
-  --fp-well-bg: color-mix(in srgb, var(--color-bg-primary) 38%, var(--fp-card-bg));
-  --fp-well-ring: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
+  --fp-well-bg: color-mix(in srgb, var(--color-bg-primary) 45%, var(--fp-card-bg));
+  --fp-well-ring: color-mix(in srgb, var(--color-text-primary) 8%, transparent);
   --fp-choice-bg: color-mix(in srgb, var(--color-text-primary) 9%, transparent);
 }
 
@@ -1075,26 +1074,8 @@
   transition: opacity var(--motion-duration-enter) var(--motion-easing-smooth-out);
 }
 
-/* The desk has no leading rail, so its left inset mirrors the right one,
-   including the clearance a folded deck's seam keeps from the Chat Sidebar's
-   resize target (shell-layout.css): with the deck folded, Router Chat sits
-   in the exact centre of Home. */
-.comma-fp-desk > .comma-home-layout {
-  padding-left: calc(
-    var(--spacing-xl) + var(--comma-home-tasks-shell-clearance) *
-      var(--comma-home-tasks-fold)
-  );
-}
-
-/* Under 560px the layout drops its inset for the chat's own 16px edge
-   (shell-layout.css). */
-@container comma-home (width < 560px) {
-  .comma-fp-desk > .comma-home-layout {
-    padding-left: var(--spacing-none);
-  }
-}
-
 .comma-fp-chat-hemisphere {
+  position: relative;
   display: flex;
   min-height: 0;
   min-width: 0;
@@ -1132,50 +1113,24 @@
 }
 
 /* ==========================================================================
-   Greeting + Decision Desk layout (Router Chat lives in bottom-right launcher)
+   Leading rail: Greeting + Daily Reminders
    ========================================================================== */
 
-/* Two columns on one set of horizontal anchors:
-   - the eyebrow row: the date (left) and the deck title, count and refresh (right)
-     share one top and one 20px line box, so their baselines meet;
-   - the content row: the greeting's glyph tops meet the first card's top edge
-     (eyebrow + the deck's 12px edge-mask inset on the right, eyebrow + 2px +
-     the title's half-leading on the left).
-   One 0.5px rule language: hairlines are box-shadows, which Blink draws as one
-   device pixel at 2x, where a 0.5px border rounds up to two. */
-.comma-fp-greeting-shell {
-  --fp-eyebrow-h: var(--text-sm--line-height);
-  --fp-hairline: var(--color-border-secondary);
-  display: grid;
-  min-height: 0;
-  min-width: 0;
-  flex: 1;
-  width: 100%;
-  max-width: 1000px;
-  margin-inline: auto;
-  grid-template-columns: minmax(240px, 304px) minmax(0, 560px);
-  justify-content: center;
-  column-gap: clamp(var(--spacing-4xl), 5cqw, var(--spacing-7xl));
-  padding: var(--spacing-4xl) var(--spacing-3xl) 0;
-}
-
 .comma-fp-greeting-col {
-  /* Extra horizontal bleed inside the column keeps negative-margin row hover
-     pills, footer washes, and focus rings from being clipped. Top greeting and
-     bottom connected-apps bar stay pinned while only `.comma-fp-daily-scroll`
-     scrolls in the middle. */
-  --fp-col-bleed: var(--spacing-xl);
+  /* Horizontal inset inside the rail keeps negative-margin row hover pills,
+     footer washes, and focus rings inside the rail's overflow: clip boundary.
+     Top greeting and bottom connected-apps bar stay pinned while only
+     `.comma-fp-daily-scroll` scrolls in the middle. */
+  --fp-col-bleed: var(--spacing-lg);
   display: flex;
   min-height: 0;
   min-width: 0;
+  flex: 1;
   flex-direction: column;
   align-items: stretch;
   overflow: hidden;
-  margin-inline: calc(-1 * var(--fp-col-bleed));
   padding-inline: var(--fp-col-bleed);
-  /* The Router launcher sits bottom-right, not under this column: the column
-     only keeps the panel's own bottom inset. */
-  padding-bottom: var(--spacing-4xl);
+  padding-bottom: 0;
 }
 
 .comma-fp-greeting-date {
@@ -1192,10 +1147,10 @@
   flex: none;
   margin: var(--spacing-xxs) 0 0;
   color: var(--color-text-primary);
-  font-size: var(--text-2xl);
+  font-size: var(--text-lg);
   font-weight: var(--font-weight-semibold);
-  letter-spacing: -0.012em;
-  line-height: var(--spacing-4xl);
+  letter-spacing: var(--text-lg--letter-spacing);
+  line-height: var(--text-lg--line-height);
   text-wrap: balance;
 }
 
@@ -1206,6 +1161,304 @@
   font-size: var(--text-sm);
   line-height: var(--text-sm--line-height);
   font-variant-numeric: tabular-nums;
+}
+
+.comma-fp-greeting-subtitle-button {
+  display: inline-flex;
+  align-self: flex-start;
+  width: fit-content;
+  max-width: calc(100% + var(--spacing-lg));
+  align-items: center;
+  margin-inline-start: calc(-1 * var(--spacing-sm));
+  padding: var(--spacing-xxs) var(--spacing-sm);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  transform: scale(1);
+  transition:
+    background-color var(--motion-duration-state-change) ease,
+    color var(--motion-duration-state-change) ease,
+    transform var(--motion-duration-state-change) var(--comma-ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-fp-greeting-subtitle-button:hover {
+    background: var(--color-bg-secondary-hover);
+    color: var(--color-text-primary);
+  }
+}
+
+.comma-fp-greeting-subtitle-button:focus-visible {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+}
+
+.comma-fp-greeting-subtitle-button:active {
+  transform: scale(0.98);
+}
+
+/* The window's button over Router Chat while the greeting is folded away. */
+.comma-fp-deck-pill {
+  position: absolute;
+  top: var(--spacing-lg);
+  left: var(--spacing-lg);
+  z-index: 2;
+  display: inline-flex;
+  height: var(--spacing-4xl);
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding: 0 var(--spacing-md) 0 var(--spacing-lg);
+  border: var(--border-width-0-5) solid var(--color-border-primary);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-popup-primary);
+  box-shadow: var(--shadow-xs);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  transition:
+    transform var(--motion-duration-press-recoil)
+      var(--motion-easing-surface-smooth-out),
+    background-color var(--motion-duration-state-change) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-fp-deck-pill:hover {
+    background: var(--color-bg-secondary-hover);
+  }
+}
+
+.comma-fp-deck-pill:active {
+  transform: scale(var(--motion-scale-pressed));
+  transition-duration: var(--motion-duration-press-travel);
+}
+
+.comma-fp-deck-pill-count {
+  display: inline-flex;
+  min-width: var(--spacing-2xl);
+  height: var(--spacing-2xl);
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--spacing-xs);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-secondary);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Decision deck modal window (centered on desktop; bottom slide-up sheet on
+   compact viewports). */
+.comma-fp-deck-sheet-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  height: 100dvh;
+  box-sizing: border-box;
+  /* Visually centered in the viewport, with room above the card for the
+     floating settled toast even when a card reaches full height. */
+  align-items: center;
+  justify-content: center;
+  padding: max(var(--spacing-7xl), 6dvh, env(safe-area-inset-top))
+    max(var(--spacing-xl), env(safe-area-inset-right))
+    max(var(--spacing-5xl), 5dvh, env(safe-area-inset-bottom))
+    max(var(--spacing-xl), env(safe-area-inset-left));
+  outline: none;
+}
+
+.comma-fp-deck-sheet-overlay[data-entering] {
+  animation: comma-fp-deck-sheet-fade-in var(--motion-duration-dialog-enter)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+.comma-fp-deck-sheet-overlay[data-exiting] {
+  pointer-events: none;
+  animation: comma-fp-deck-sheet-fade-out var(--motion-duration-feedback-out)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+/* One card at a time gets the room a reader needs for its whole context:
+   wide enough for a quoted mail and its drafted reply, as tall as the card
+   asks up to most of the screen (past that, the card's middle scrolls). */
+.comma-fp-deck-sheet-modal {
+  /* Window enter/leave: grows from a touch small and a step low. */
+  --fp-window-scale: var(--motion-scale-picture-in-picture);
+  --fp-window-shift: var(--motion-distance-login-stage-shift);
+  display: flex;
+  width: min(620px, 100%);
+  max-width: 100%;
+  max-height: 100%;
+  flex-direction: column;
+  outline: none;
+  transform-origin: center center;
+}
+
+/* The window spans the scrim from the card's top line to its foot, but
+   only the card, the later list, the empty note, the bar and the note
+   take the pointer: a click on the scrim between them closes the window as
+   anywhere else on it. Leaving, nothing takes it, from the first frame. */
+:is(
+  .comma-fp-deck-sheet-modal,
+  .comma-fp-deck-sheet,
+  .comma-fp-deck-hemisphere,
+  .comma-fp-deck-view,
+  .comma-fp-deck-stage,
+  .comma-fp-deck-foot,
+  .comma-fp-deck-note-slot
+) {
+  pointer-events: none;
+}
+
+:is(
+  .comma-fp-stack,
+  .comma-fp-snoozed-tray,
+  .comma-fp-deck-empty-card,
+  .comma-fp-deck-bar,
+  .comma-fp-settled-banner
+) {
+  pointer-events: auto;
+}
+
+.comma-fp-deck-sheet-modal[data-exiting]
+  :is(
+    .comma-fp-stack,
+    .comma-fp-snoozed-tray,
+    .comma-fp-deck-empty-card,
+    .comma-fp-deck-bar,
+    .comma-fp-settled-banner
+  ) {
+  pointer-events: none;
+}
+
+/* Opens fast and settles long (strong ease-out); closes faster than it
+   opened, and lets clicks through from its first frame. */
+.comma-fp-deck-sheet-modal[data-entering] {
+  animation: comma-fp-deck-window-in var(--motion-duration-dialog-enter)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+.comma-fp-deck-sheet-modal[data-exiting] {
+  pointer-events: none;
+  animation: comma-fp-deck-window-out var(--motion-duration-feedback-out)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+/* No frame: the dialog holds the card stack and its bar and draws nothing
+   itself, so the card is the window. */
+.comma-fp-deck-sheet {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  flex-direction: column;
+  outline: none;
+}
+
+@keyframes comma-fp-deck-sheet-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes comma-fp-deck-sheet-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes comma-fp-deck-window-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--fp-window-shift)) scale(var(--fp-window-scale));
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes comma-fp-deck-window-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(var(--fp-window-shift)) scale(var(--fp-window-scale));
+  }
+}
+
+@keyframes comma-fp-deck-sheet-slide-up {
+  from {
+    opacity: 0;
+    transform: translateY(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes comma-fp-deck-sheet-slide-down {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(100%);
+  }
+}
+
+@container comma-window (width <= 640px) {
+  .comma-fp-deck-sheet-overlay {
+    align-items: flex-end;
+    padding: max(var(--spacing-3xl), env(safe-area-inset-top))
+      max(var(--spacing-lg), env(safe-area-inset-right))
+      max(var(--spacing-md), env(safe-area-inset-bottom))
+      max(var(--spacing-lg), env(safe-area-inset-left));
+  }
+
+  .comma-fp-deck-sheet-modal[data-entering] {
+    animation-name: comma-fp-deck-sheet-slide-up;
+    animation-timing-function: var(--motion-easing-drawer);
+  }
+
+  .comma-fp-deck-sheet-modal[data-exiting] {
+    animation-name: comma-fp-deck-sheet-slide-down;
+  }
+
+  /* Narrow: smaller vertical step so the depth stack stays compact. */
+  .comma-fp-deck-stage .comma-fp-stack {
+    --fp-stack-step: var(--spacing-md);
+  }
+
+  /* Narrow: the card and its bar sit low, in thumb's reach. */
+  .comma-fp-deck-view {
+    justify-content: flex-end;
+  }
+
+  .comma-fp-deck-note-slot {
+    position: static;
+    bottom: auto;
+    left: auto;
+    transform: none;
+    width: auto;
+  }
+
+  .comma-fp-deck-note-slot:not(:empty) {
+    margin-bottom: var(--spacing-sm);
+  }
 }
 
 /* Daily reminders under the greeting: meetings, in-progress tasks, and
@@ -1324,6 +1577,60 @@
   transition-duration: 90ms;
 }
 
+.comma-fp-daily-row-shell {
+  position: relative;
+}
+
+.comma-fp-daily-row-actions {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  display: flex;
+  align-items: center;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity var(--motion-duration-feedback-in) ease;
+}
+
+.comma-fp-daily-row-shell:focus-within .comma-fp-daily-row-actions,
+.comma-fp-daily-row-shell[data-menu-open="true"] .comma-fp-daily-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.comma-fp-daily-row-shell:focus-within .comma-fp-daily-row--has-actions,
+.comma-fp-daily-row-shell[data-menu-open="true"] .comma-fp-daily-row--has-actions {
+  padding-inline-end: calc(var(--fp-daily-bleed) + var(--spacing-4xl));
+}
+
+.comma-fp-daily-row-shell[data-menu-open="true"] .comma-fp-daily-row--has-actions {
+  background: var(--color-bg-secondary-hover);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-fp-daily-row-shell:hover .comma-fp-daily-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .comma-fp-daily-row-shell:hover .comma-fp-daily-row--has-actions {
+    background: var(--color-bg-secondary-hover);
+    padding-inline-end: calc(var(--fp-daily-bleed) + var(--spacing-4xl));
+  }
+}
+
+@media (hover: none) {
+  .comma-fp-daily-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .comma-fp-daily-row--has-actions {
+    padding-inline-end: calc(var(--fp-daily-bleed) + var(--spacing-4xl));
+  }
+}
+
 /* The glyph is centred on the title's first line (20px line box). */
 .comma-fp-daily-glyph {
   display: inline-flex;
@@ -1335,7 +1642,8 @@
   color: var(--color-text-tertiary);
 }
 
-.comma-fp-daily-glyph[data-status="needs_review"] {
+.comma-fp-daily-glyph[data-status="needs_review"],
+.comma-fp-daily-glyph[data-status="invited"] {
   color: var(--color-warning-500);
 }
 
@@ -1452,7 +1760,7 @@
 .comma-fp-daily-footer-action {
   display: flex;
   width: calc(100% + var(--fp-daily-bleed) * 2);
-  min-height: var(--spacing-4xl);
+  min-height: calc(36px + var(--border-width-default) + var(--border-width-default));
   align-items: center;
   justify-content: space-between;
   gap: var(--spacing-md);
@@ -1614,108 +1922,12 @@
   transform: scale(0.97);
 }
 
-.comma-fp-greeting-deck {
-  display: flex;
-  min-height: 0;
-  min-width: 0;
-  flex-direction: column;
-}
-
-.comma-fp-desk[data-layout="greeting-desk"] .comma-fp-deck-scroll-content {
-  padding-bottom: 88px;
-}
-
-/* One column (a narrow window, or the Chat Sidebar open beside Home): the
-   page scrolls as one, greeting then decisions, both on the deck's 560px
-   measure, so a reminder row never stretches its time far from its title and
-   the decisions are never squeezed under a fixed-height greeting. */
-@container comma-home (max-width: 820px) {
-  .comma-fp-greeting-shell {
-    display: flex;
-    max-width: none;
-    flex-direction: column;
-    justify-content: flex-start;
-    align-items: center;
-    overflow-y: auto;
-    /* Reminders and cards arrive after the first paint; the page stays at its
-       top instead of anchoring to whatever was in view. */
-    overflow-anchor: none;
-    padding: var(--spacing-3xl) var(--spacing-3xl) 0;
-  }
-
-  .comma-fp-greeting-col,
-  .comma-fp-greeting-deck {
-    width: 100%;
-    max-width: 560px;
-    flex: none;
-  }
-
-  .comma-fp-greeting-col {
-    overflow: visible;
-    margin-inline: 0;
-    padding-inline: 0;
-    padding-bottom: 0;
-  }
-
-  .comma-fp-daily {
-    flex: none;
-    margin-top: var(--spacing-xl);
-  }
-
-  .comma-fp-daily-scroll {
-    flex: none;
-    gap: var(--spacing-2xl);
-    overflow: visible;
-    margin-inline: 0;
-    padding: var(--spacing-xl) 0 var(--spacing-2xl);
-  }
-
-  .comma-fp-daily-footer {
-    margin-top: 0;
-  }
-
-  .comma-fp-daily-connect {
-    margin-top: var(--spacing-xl);
-  }
-
-  .comma-fp-greeting-deck {
-    margin-top: var(--spacing-4xl);
-  }
-
-  .comma-fp-greeting-deck .comma-fp-deck-scroll {
-    flex: none;
-    overflow: visible;
-  }
-
-  .comma-fp-greeting-deck .comma-fp-deck-scroll [data-slot="scroll-area-viewport"] {
-    height: auto;
-    overflow: visible;
-  }
-
-  .comma-fp-desk[data-layout="greeting-desk"] .comma-fp-deck-scroll-content {
-    min-height: 0;
-  }
-}
-
-/* Two columns of a few apps each fit a mid-width single column side by side. */
-@container comma-home (min-width: 600px) and (max-width: 820px) {
-  .comma-fp-daily-scroll:has(> .comma-fp-daily-group + .comma-fp-daily-group) {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: var(--spacing-4xl);
-  }
-}
-
-@container comma-home (max-width: 560px) {
-  .comma-fp-greeting-shell {
-    padding-inline: var(--spacing-xl);
-  }
-}
-
 /* Trailing rail: Scrollable Editorial Decision Feed + Ambient Workers */
 
 .comma-fp-deck-hemisphere {
   container: comma-fp-deck / inline-size;
+  /* Holds focus for the window's keys (Escape, arrows) when no control has it. */
+  outline: none;
   display: flex;
   min-height: 0;
   min-width: 0;
@@ -1724,6 +1936,7 @@
 }
 
 .comma-fp-deck-view {
+  position: relative;
   display: flex;
   min-height: 0;
   min-width: 0;
@@ -1731,43 +1944,41 @@
   flex-direction: column;
 }
 
-/* The deck's eyebrow: one 20px row on the greeting date's line. Its words
-   start on the cards' left edge (the scroll content's 2px side inset); the
-   refresh glyph ends on the cards' content edge, over their source arrows and
-   action glyphs. */
-.comma-fp-deck-header {
-  display: flex;
-  height: var(--text-sm--line-height);
-  flex: 0 0 auto;
+/* Prev, "2 / 5", Next: one quiet group beside the title. */
+.comma-fp-deck-pager {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-md);
-  padding: 0 calc(var(--spacing-xxs) + var(--fp-card-pad-x) - 5px) 0 var(--spacing-xxs);
+  gap: var(--spacing-xxs);
 }
 
-.comma-fp-deck-header-left {
-  display: flex;
-  min-width: 0;
-  margin-inline-end: auto;
-  align-items: baseline;
-  gap: var(--spacing-sm);
+.comma-fp-deck-nav-btn[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.35;
+  pointer-events: none;
 }
 
 .comma-fp-deck-title {
   margin: 0;
+  padding-inline: var(--spacing-md) var(--spacing-xs);
   color: var(--color-text-primary);
   font-size: var(--text-sm);
-  font-weight: var(--font-weight-semibold);
+  font-weight: var(--font-weight-medium);
   line-height: var(--text-sm--line-height);
   white-space: nowrap;
 }
 
 .comma-fp-deck-count {
-  color: var(--color-text-quaternary);
-  font-size: var(--text-sm);
+  min-width: var(--spacing-4xl);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
   font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
-  line-height: var(--text-sm--line-height);
+  line-height: var(--text-xs--line-height);
+  text-align: center;
+}
+
+.comma-fp-deck-count-total {
+  color: var(--color-text-quaternary);
 }
 
 .comma-fp-later-link {
@@ -1839,8 +2050,8 @@
 
 .comma-fp-refresh-btn:active:not(:disabled),
 .comma-fp-refresh-btn[data-pressed]:not(:disabled) {
-  transform: scale(0.95);
-  transition-duration: 90ms;
+  transform: scale(var(--motion-scale-tactile-pressed));
+  transition-duration: var(--motion-duration-press-travel);
 }
 
 .comma-fp-refresh-btn:disabled {
@@ -1861,47 +2072,49 @@
   color: var(--color-text-primary);
 }
 
-.comma-fp-deck-scroll {
-  min-height: 0;
-  flex: 1;
-}
-
-/* The feed anchors its own scroll on user actions (FLIP in
-   HomeFirstPrinciples); native anchoring would move it again a frame later. */
-.comma-fp-deck-scroll [data-slot="scroll-area-viewport"] {
-  overflow-anchor: none;
-}
-
-.comma-fp-deck-scroll-content {
+/* The stage: the card stack, the snoozed list or the empty note, filling
+   the window between its header and its foot row. */
+.comma-fp-deck-stage {
+  position: relative;
   display: flex;
-  min-height: 100%;
+  min-height: 0;
+  flex: 0 1 auto;
   flex-direction: column;
-  justify-content: flex-start;
-  gap: var(--spacing-md);
-  /* 12px top = the edge mask and the sticky Undo bar's offset. The 2px sides
-     keep the cards' hairline and shadow inside the viewport's clip. */
-  padding: var(--spacing-md) var(--spacing-xxs) var(--spacing-xl);
+}
+
+/* Empty card keeps the deck's calm 620px silhouette so clearing the last
+   card never collapses the window width. */
+.comma-fp-deck-stage > .comma-fp-deck-empty-card {
+  width: 100%;
+  min-height: 280px;
 }
 
 .comma-fp-snoozed-tray {
   display: flex;
+  min-height: 0;
+  max-height: min(78dvh, 720px);
   flex-direction: column;
   gap: var(--spacing-xs);
-  padding: var(--spacing-md) var(--spacing-lg);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
+  margin-top: var(--spacing-4xl);
+  padding: var(--spacing-xl) var(--spacing-xl) var(--spacing-md) var(--spacing-lg);
   border-radius: var(--radius-2xl);
   background: var(--fp-card-bg);
-  box-shadow: var(--shadow-xs);
-  transform-origin: top right;
+  box-shadow:
+    var(--fp-card-sheen),
+    0 0 0 0.5px var(--fp-card-ring),
+    var(--shadow-3xl);
+  transform-origin: bottom center;
   opacity: 1;
   transform: translateY(0) scale(1);
   transition:
-    transform 180ms var(--comma-ease-out),
-    opacity 150ms var(--comma-ease-out);
+    transform var(--motion-duration-spatial-move)
+      var(--motion-easing-surface-smooth-out),
+    opacity var(--motion-duration-feedback-out) var(--motion-easing-surface-smooth-out);
 
   @starting-style {
     opacity: 0;
-    transform: translateY(-4px) scale(0.97);
+    transform: translateY(var(--motion-distance-reveal-item))
+      scale(var(--motion-scale-pressed));
   }
 }
 
@@ -1924,58 +2137,200 @@
   border-top: var(--border-width-0-5) solid var(--color-border-secondary);
 }
 
+.comma-fp-snoozed-scroll {
+  min-height: 0;
+  flex: 0 1 auto;
+}
+
 .comma-fp-snoozed-tray-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
+  gap: var(--spacing-xs);
+  padding-bottom: var(--spacing-xs);
 }
 
-/* Undo stays reachable however far the feed is scrolled: sticky under the
-   header (just below the 12px top edge mask). The second shadow is a band of
-   rail colour above it, so no half-masked text peeks between bar and header. */
+.comma-fp-snoozed-tray-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+}
+
+/* The note of what was just settled: a small floating toast pill above
+   the card, in the deck's material. */
 .comma-fp-settled-banner {
-  position: sticky;
-  top: 12px;
-  z-index: 2;
-  display: flex;
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
   align-items: center;
   gap: var(--spacing-sm);
-  padding: var(--spacing-sm) var(--spacing-md) var(--spacing-sm) var(--spacing-lg);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-2xl);
+  padding: var(--spacing-xs) var(--spacing-xs) var(--spacing-xs) var(--spacing-md);
+  border-radius: var(--radius-full);
   background: var(--fp-card-bg);
   box-shadow:
-    var(--shadow-xs),
-    0 -12px 0 0 var(--fp-rail-bg);
+    var(--fp-card-sheen),
+    0 0 0 0.5px var(--fp-card-ring),
+    var(--shadow-lg);
+  font-size: var(--text-xs);
   opacity: 1;
   transform: translateY(0) scale(1);
   transition:
-    transform 200ms var(--comma-ease-out),
-    opacity 180ms var(--comma-ease-out);
+    transform var(--motion-duration-spatial-move)
+      var(--motion-easing-surface-smooth-out),
+    opacity var(--motion-duration-feedback-out) var(--motion-easing-surface-smooth-out);
 
   @starting-style {
     opacity: 0;
-    transform: translateY(-6px) scale(0.98);
+    transform: translateY(var(--motion-distance-reveal-item))
+      scale(var(--motion-scale-pressed));
   }
+}
+
+.comma-fp-settled-banner .comma-review-settled-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-fp-settled-banner:not(:has(.comma-review-undo-button)) {
+  padding-inline-end: var(--spacing-lg);
+}
+
+/* Under the card, on the scrim: the floating bar. */
+.comma-fp-deck-foot {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: center;
+  padding-top: var(--spacing-lg);
+}
+
+/* A light pill: the deck's name, its place, the later list and a refresh. */
+.comma-fp-deck-bar {
+  display: inline-flex;
+  max-width: 100%;
+  height: var(--spacing-5xl);
+  align-items: center;
+  gap: var(--spacing-xxs);
+  padding: 0 var(--spacing-sm);
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--fp-card-bg) 88%, transparent);
+  box-shadow:
+    var(--fp-card-sheen),
+    0 0 0 0.5px var(--fp-card-ring),
+    var(--shadow-lg);
+  backdrop-filter: blur(12px) saturate(1.4);
+}
+
+.comma-fp-deck-bar-rule {
+  width: var(--border-width-0-5);
+  height: var(--spacing-xl);
+  margin-inline: var(--spacing-xs);
+  background: var(--color-border-primary);
+}
+
+.comma-fp-deck-note-slot {
+  position: absolute;
+  bottom: calc(100% + var(--spacing-lg));
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  width: max-content;
+  max-width: 100%;
+  justify-content: center;
 }
 
 /* Scrollable Editorial Decision Feed (Single-Surface Crisp Cards + shadow-xs) */
 
-/* Cards stand further apart than anything inside one, so each reads as one
-   whole (proximity). */
-.comma-fp-feed {
+/* Single-card depth stack: the active card sits in front with up to two
+   centered sheets stepping cleanly upward and scaling back behind it, with
+   graduated shadow elevation (front: 3xl -> layer 1: lg -> layer 2: sm). */
+.comma-fp-stack {
+  --fp-stack-step: calc(var(--spacing-md) + var(--spacing-xxs));
   position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-2xl);
+  display: grid;
+  min-height: 0;
+  flex: 0 1 auto;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  padding-top: var(--spacing-3xl);
 }
 
-/* Inert fading copies of cards that just left (see playCardExit). The layer
-   comes first so real cards, positioned later, paint above it while they
-   glide into the freed slot. */
+.comma-fp-stack > .comma-fp-feed-card,
+.comma-fp-stack-layer {
+  grid-area: 1 / 1;
+}
+
+.comma-fp-stack-layer {
+  border-radius: var(--radius-2xl);
+  background: var(--fp-card-bg);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(0) scale(1);
+  transform-origin: center top;
+  transition:
+    transform var(--motion-duration-spatial-move)
+      var(--motion-easing-surface-smooth-out),
+    opacity var(--motion-duration-spatial-move) var(--motion-easing-surface-smooth-out);
+}
+
+/* Each receding layer softens in both brightness and shadow elevation. */
+.comma-fp-stack-layer[data-layer="1"] {
+  z-index: 1;
+  background: color-mix(in srgb, var(--fp-card-bg) 72%, var(--fp-sheet-dim));
+  box-shadow:
+    var(--fp-card-sheen),
+    0 0 0 0.5px var(--fp-card-ring),
+    var(--shadow-lg);
+}
+
+.comma-fp-stack-layer[data-layer="2"] {
+  z-index: 0;
+  background: var(--fp-sheet-dim);
+  box-shadow:
+    var(--fp-card-sheen),
+    0 0 0 0.5px var(--fp-card-ring),
+    var(--shadow-sm);
+}
+
+.comma-fp-stack:is([data-depth="1"], [data-depth="2"])
+  .comma-fp-stack-layer[data-layer="1"] {
+  opacity: 1;
+  transform: translateY(calc(var(--fp-stack-step) * -1)) scale(0.95);
+}
+
+.comma-fp-stack[data-depth="2"] .comma-fp-stack-layer[data-layer="2"] {
+  opacity: 1;
+  transform: translateY(calc(var(--fp-stack-step) * -2)) scale(0.9);
+}
+
+.comma-fp-stack > .comma-fp-feed-card {
+  z-index: 2;
+  min-height: 0;
+  max-height: min(78dvh, 720px);
+  /* Pan vertically to scroll a long card; sideways is the deck's drag. */
+  touch-action: pan-y;
+}
+
+/* The header is the mouse's drag handle (homeDeckMotion.ts). */
+.comma-fp-stack:not([data-depth="0"]) .comma-fp-feed-card-head {
+  cursor: grab;
+}
+
+.comma-fp-stack > .comma-fp-feed-card[data-dragging="true"] {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.comma-fp-card-scroll {
+  min-height: 0;
+  flex: 1;
+}
+
+/* Inert copies of cards thrown off the stack (playDeckCardExit), above the
+   card that takes their place. */
 .comma-fp-feed-ghosts {
   position: absolute;
   inset: 0;
@@ -1984,9 +2339,9 @@
 
 .comma-fp-feed-ghost {
   position: absolute;
-  left: 0;
+  z-index: 3;
   margin: 0;
-  transform-origin: center top;
+  transform-origin: center bottom;
 }
 
 .comma-fp-feed-card {
@@ -2000,13 +2355,9 @@
   box-shadow:
     var(--fp-card-sheen),
     0 0 0 0.5px var(--fp-card-ring),
-    var(--shadow-xs);
+    var(--shadow-3xl);
   opacity: 1;
   transform: translateY(0);
-  transition:
-    transform 200ms var(--comma-ease-out),
-    opacity 180ms var(--comma-ease-out),
-    box-shadow 150ms ease;
 }
 
 .comma-fp-feed-card[data-clickable="true"] {
@@ -2014,15 +2365,6 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .comma-fp-feed-card[data-clickable="true"]:hover:not(
-      :has(.comma-fp-card-footer:hover, .comma-fp-editable:hover)
-    ) {
-    box-shadow:
-      var(--fp-card-sheen),
-      0 0 0 0.5px var(--fp-card-ring-hover),
-      var(--shadow-sm);
-  }
-
   .comma-fp-feed-card[data-clickable="true"]:hover:not(
       :has(.comma-fp-card-footer:hover, .comma-fp-editable:hover)
     )
@@ -2037,19 +2379,6 @@
     .comma-fp-card-ref-arrow {
     color: var(--color-text-primary);
     transform: translate(1px, -1px);
-  }
-}
-
-/* Only cards that arrive after the first paint (Undo, a live item) enter;
-   the feed shown on mount or on returning from Task Detail is static. They
-   settle in from just above their slot, a touch small, as the settled bar
-   and the snoozed tray do, while the cards below make room (FLIP). */
-.comma-fp-feed[data-live="true"] .comma-fp-feed-card {
-  transform-origin: top center;
-
-  @starting-style {
-    opacity: 0;
-    transform: translateY(-4px) scale(0.98);
   }
 }
 
@@ -2099,131 +2428,115 @@
   }
 }
 
-/* Subtle Brand-Tinted Top Header Strip */
-
+/* The card's head: where it comes from on one quiet line, the close button
+   at its end, and the page's one title under them. It is also the mouse's
+   drag handle (homeDeckMotion.ts). */
 .comma-fp-feed-card-head {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--spacing-lg) var(--spacing-md);
+  padding: var(--spacing-2xl) var(--spacing-xl) 0 var(--fp-card-pad-x);
+}
+
+.comma-fp-card-provenance {
   display: flex;
   min-width: 0;
-  /* A title on two lines keeps its icon, time and Details on its first line. */
-  align-items: flex-start;
-  gap: 10px;
-  padding: 12px var(--fp-card-pad-x);
-  /* Its tint is the header's edge: no rule under it. */
-  background: color-mix(in srgb, var(--color-bg-secondary) 70%, var(--fp-card-bg));
-}
-
-/* Its words' 20px lines sit centred on the 22px icon. */
-.comma-fp-feed-card-head > :not(.comma-fp-card-icon-badge) {
-  margin-block: 1px;
-}
-
-/* A platform's card wears a soft tint of its colour; the rest stay grey. */
-.comma-fp-feed-card-head[data-brand="gmail"] {
-  --fp-card-brand: #ea4335;
-}
-
-.comma-fp-feed-card-head[data-brand="outlook"] {
-  --fp-card-brand: #0078d4;
-}
-
-.comma-fp-feed-card-head[data-brand="linear"] {
-  --fp-card-brand: #5e6ad2;
-}
-
-.comma-fp-feed-card-head[data-brand="slack"] {
-  --fp-card-brand: #7c3aed;
-}
-
-.comma-fp-feed-card-head[data-brand="github"] {
-  --fp-card-brand: #64748b;
-}
-
-.comma-fp-feed-card-head[data-brand="calendar"] {
-  --fp-card-brand: #1a73e8;
-}
-
-.comma-fp-feed-card-head[data-brand="discord"] {
-  --fp-card-brand: #5865f2;
-}
-
-.comma-fp-feed-card-head[data-brand="atlassian"] {
-  --fp-card-brand: #0052cc;
-}
-
-.comma-fp-feed-card-head[data-brand="feishu"] {
-  --fp-card-brand: #3370ff;
-}
-
-.comma-fp-feed-card-head[data-brand="telegram"] {
-  --fp-card-brand: #229ed9;
-}
-
-.comma-fp-feed-card-head[data-brand="whatsapp"] {
-  --fp-card-brand: #25d366;
-}
-
-.comma-fp-feed-card-head[data-brand] {
-  background: color-mix(
-    in srgb,
-    var(--fp-card-brand) var(--fp-tint),
-    var(--fp-card-bg)
-  );
-}
-
-.comma-fp-card-icon-badge {
-  display: inline-flex;
-  width: var(--fp-card-badge-size);
-  height: var(--fp-card-badge-size);
-  flex: 0 0 auto;
+  height: var(--spacing-3xl);
   align-items: center;
-  justify-content: center;
-  border-radius: var(--radius-sm);
-  background: var(--fp-card-bg);
-  box-shadow:
-    0 0 0 0.5px var(--color-border-primary),
-    var(--shadow-xs);
+  gap: var(--spacing-md);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-fp-deck-close {
+  align-self: center;
 }
 
 .comma-fp-card-glyph {
   display: inline-flex;
-  width: 14px;
-  height: 14px;
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   color: var(--color-text-secondary);
 }
 
 .comma-fp-card-glyph svg {
-  width: 14px;
-  height: 14px;
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
 }
 
-/* Two lines at most: a long title keeps the header light (its whole text is
-   the element's title). */
+/* The page's anchor: what is to be decided, in the deck's one large size.
+   Three lines at most (its whole text is the element's title). */
 .comma-fp-feed-card-title {
   display: -webkit-box;
+  grid-column: 1 / -1;
   margin: 0;
   min-width: 0;
-  flex: 1;
+  padding-inline-end: var(--spacing-md);
   overflow: hidden;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   color: var(--color-text-primary);
-  font-size: 13px;
-  font-weight: var(--font-weight-medium);
-  line-height: 19px;
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--text-lg--line-height);
+  letter-spacing: -0.01em;
+  text-wrap: pretty;
 }
 
-/* Card sections: one rhythm of space, no rules between them. What a card
-   holds (its facts, the words it quotes, its draft or result) reads as one
-   group under the header, and the actions close it. */
-
+/* The body: Context, then what will be done, each a block under a small
+   label; space alone sets them apart. */
 .comma-fp-feed-card-sections {
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: var(--spacing-lg);
-  padding-block: 14px 2px;
+  gap: var(--spacing-3xl);
+  padding: var(--spacing-2xl) var(--fp-card-pad-x) var(--spacing-3xl);
+}
+
+.comma-fp-card-block,
+.comma-fp-card-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-md);
+}
+
+.comma-fp-card-block-label {
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+}
+
+/* Inside a block, the parts a card shares with other surfaces (a Task's
+   result, a quoted reply) hang from the block's edge, not their own. */
+.comma-fp-card-block
+  :is(
+    .comma-fp-card-section,
+    .comma-fp-card-body-section,
+    .comma-fp-card-context-section
+  ) {
+  padding-inline: 0;
+}
+
+/* The words the main button sends, read before it is pressed. */
+.comma-fp-card-prompt {
+  margin: 0;
+  padding: var(--spacing-md) var(--spacing-lg);
+  border-radius: var(--radius-xl);
+  background: var(--fp-well-bg);
+  box-shadow: inset 0 0 0 0.5px var(--fp-well-ring);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .comma-fp-card-section {
@@ -2805,35 +3118,13 @@ ol.comma-fp-prose-list {
   box-shadow: 0 0 0 2px var(--color-border-primary);
 }
 
-/* A Task card's header carries its quiet Details link, words alone; the
-   body is its result. */
-
-.comma-fp-card-details-btn {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-text-tertiary);
-  font-size: 12px;
-  line-height: 18px;
-  cursor: pointer;
-  transition: color 150ms ease;
-}
-
-.comma-fp-card-details-btn:hover {
-  color: var(--color-text-primary);
-}
-
-/* When the card last changed, beside its Details: quieter than the link. */
+/* When the card last changed, after its source: quieter than the link. */
 .comma-fp-card-time {
   flex: 0 0 auto;
   color: var(--color-text-quaternary);
-  font-size: 13px;
+  font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
-  line-height: 20px;
+  line-height: var(--text-xs--line-height);
   white-space: nowrap;
 }
 
@@ -2842,8 +3133,31 @@ ol.comma-fp-prose-list {
    on hover. */
 .comma-fp-card-source-btn,
 .comma-fp-card-source-label {
-  max-width: 48%;
+  display: inline-flex;
+  max-width: 70%;
   min-width: 0;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--spacing-xs);
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-fp-card-source-btn {
+  cursor: pointer;
+  transition: color 150ms ease;
+}
+
+.comma-fp-card-source-btn:focus-visible {
+  border-radius: var(--radius-xs);
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
 }
 
 .comma-fp-card-source-name,
@@ -2859,20 +3173,11 @@ ol.comma-fp-prose-list {
 
 .comma-fp-card-source-channel {
   min-width: 0;
-  color: var(--color-text-secondary);
-}
-
-.comma-fp-card-source-label {
-  display: inline-flex;
-  flex: 0 1 auto;
-  align-items: center;
-  gap: 5px;
-  overflow: hidden;
   color: var(--color-text-tertiary);
-  font-size: 12px;
-  line-height: 18px;
+  font-weight: var(--font-weight-regular);
 }
 
+.comma-fp-card-source-btn:hover,
 .comma-fp-card-source-btn:hover .comma-fp-card-ref-arrow {
   color: var(--color-text-primary);
 }
@@ -2982,17 +3287,16 @@ ol.comma-fp-prose-list {
   width: 62%;
 }
 
-/* Quiet Editorial Card Footer: [ Action ] [ 💬 ] [ 🔔 ] [ ✓ ] */
-
-/* One row: the main action (and Reset) leads, the other actions keep to the
-   right as one group, never split. A very narrow card wraps the group whole
-   onto the next row. */
+/* The decision, anchored under the body behind one hairline: the quieter
+   ways out on the left, each named; the main one on the right. */
 .comma-fp-card-footer {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 14px var(--fp-card-pad-x) 14px;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-lg) var(--spacing-xl) var(--spacing-lg) var(--spacing-md);
+  border-top: var(--border-width-0-5) solid var(--fp-hairline);
   cursor: default;
 }
 
@@ -3000,17 +3304,17 @@ ol.comma-fp-prose-list {
   display: inline-flex;
   flex-shrink: 0;
   align-items: center;
-  gap: 6px;
+  gap: var(--spacing-xxs);
 }
 
-/* On a wide card the actions show as icons; the More menu is for narrow. */
+/* On a wide card the actions show by name; the More menu is for narrow. */
 .comma-fp-card-footer .comma-fp-card-more {
   display: none;
 }
 
-/* Narrow (the main action, Reset and three icons would not fit on a line):
-   a card's three fold into one More menu that names them. A Task's card has
-   only its snooze button, which stays as it is. */
+/* Narrow (the main action and three named actions would not fit on a
+   line): a card's three fold into one More menu that names them. A Task's
+   card keeps its Later and Details as they are. */
 @container comma-fp-deck (width < 400px) {
   .comma-fp-card-secondary-actions[data-foldable] {
     display: none;
@@ -3020,39 +3324,29 @@ ol.comma-fp-prose-list {
     display: inline-flex;
   }
 
-  /* Narrow: no logo column to hang from; the body takes the card's width
-     and starts on the logo's edge. */
   .comma-fp-deck-view {
     --fp-card-pad-x: var(--spacing-xl);
   }
-
-  .comma-fp-feed-card {
-    --fp-card-axis: var(--fp-card-pad-x);
-  }
-
-  .comma-fp-feed-card-head {
-    gap: 8px;
-  }
 }
 
-/* The main action, and Reset once the card's text was reworded, lead the
-   footer; the icon buttons keep to the right. */
+/* The main action ends the footer; Reset, once the card's text was
+   reworded, waits beside it. */
 .comma-fp-card-primary-group {
   display: flex;
-  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
-  gap: 2px;
-  margin-inline-end: auto;
+  gap: var(--spacing-xs);
+  margin-inline-start: auto;
 }
 
 .comma-fp-card-reset-btn {
-  height: 32px;
-  padding: 0 10px;
+  height: var(--spacing-4xl);
+  padding: 0 var(--spacing-lg);
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: transparent;
   color: var(--color-text-tertiary);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: var(--font-weight-medium);
   cursor: pointer;
   transition:
@@ -3065,24 +3359,26 @@ ol.comma-fp-prose-list {
   color: var(--color-text-primary);
 }
 
-/* Primary action on the left (white on light, dark on dark); secondary icon
-   controls grouped on the opposite side. */
+/* The decision itself: solid ink, the one filled control on the page
+   (dark on light, light on dark). */
 .comma-fp-quiet-primary-btn {
   display: inline-flex;
-  height: 32px;
+  min-width: 0;
+  max-width: 100%;
+  height: var(--spacing-5xl);
   align-items: center;
   justify-content: center;
-  padding: 0 var(--fp-card-inset);
+  padding: 0 var(--spacing-xl);
   border: 0;
   border-radius: var(--radius-lg);
-  background: var(--fp-card-bg);
-  box-shadow:
-    0 0 0 0.5px var(--color-border-primary),
-    var(--shadow-xs);
-  color: var(--color-text-primary);
+  background: var(--color-text-primary);
+  box-shadow: var(--shadow-xs);
+  color: var(--fp-card-bg);
   font-size: var(--text-sm);
   font-weight: var(--font-weight-medium);
-  line-height: 1;
+  line-height: var(--text-sm--line-height);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
   transition:
@@ -3093,18 +3389,12 @@ ol.comma-fp-prose-list {
 
 @media (hover: hover) and (pointer: fine) {
   .comma-fp-quiet-primary-btn:hover:not(:disabled) {
-    background: var(--color-bg-secondary-hover);
-    box-shadow:
-      0 0 0 0.5px var(--fp-card-ring-hover),
-      var(--shadow-xs);
+    background: color-mix(in srgb, var(--color-text-primary) 86%, var(--fp-card-bg));
   }
 }
 
 .comma-fp-quiet-primary-btn:focus-visible {
-  background: var(--color-bg-secondary-hover);
-  box-shadow:
-    0 0 0 0.5px var(--fp-card-ring-hover),
-    var(--shadow-focus-gray-shadow-xs);
+  box-shadow: var(--shadow-focus-gray);
   outline: none;
 }
 
@@ -3113,53 +3403,173 @@ ol.comma-fp-prose-list {
   cursor: not-allowed;
 }
 
-.comma-fp-quiet-icon-btn {
+/* A quieter decision: its glyph and its name, no box until hovered. The
+   glyph's side is a step tighter than the text's. */
+.comma-fp-deck-action {
   display: inline-flex;
-  width: 32px;
-  height: 32px;
+  height: var(--spacing-4xl);
   flex: 0 0 auto;
   align-items: center;
-  justify-content: center;
-  padding: 0;
+  gap: var(--spacing-sm);
+  padding: 0 var(--spacing-lg) 0 var(--spacing-md);
   border: 0;
   border-radius: var(--radius-lg);
-  background: var(--fp-card-bg);
-  box-shadow:
-    0 0 0 0.5px var(--color-border-primary),
-    var(--shadow-xs);
-  color: var(--color-text-tertiary);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+  white-space: nowrap;
   cursor: pointer;
   transition:
     transform 150ms var(--comma-ease-out),
     background-color 150ms ease,
-    border-color 150ms ease,
     color 150ms ease;
 }
 
-.comma-fp-quiet-icon-btn:hover,
-.comma-fp-quiet-icon-btn:focus-visible {
+.comma-fp-deck-action svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+  transition: color 150ms ease;
+}
+
+.comma-fp-deck-action.comma-fp-card-more {
+  width: var(--spacing-4xl);
+  justify-content: center;
+  padding: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-fp-deck-action:hover {
+    background: var(--color-bg-secondary-hover);
+    color: var(--color-text-primary);
+  }
+
+  .comma-fp-deck-action:hover svg {
+    color: var(--color-text-primary);
+  }
+}
+
+.comma-fp-deck-action:focus-visible {
   background: var(--color-bg-secondary-hover);
-  box-shadow:
-    0 0 0 0.5px var(--fp-card-ring-hover),
-    var(--shadow-xs);
+  box-shadow: var(--shadow-focus-gray);
   color: var(--color-text-primary);
   outline: none;
 }
 
-.comma-fp-quiet-icon-btn[data-active="true"] {
-  background: color-mix(in srgb, var(--color-brand-500) 10%, var(--fp-card-bg));
-  box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--color-brand-500) 48%, transparent);
+.comma-fp-deck-action[data-pressed],
+.comma-fp-deck-action[aria-expanded="true"] {
+  background: var(--color-bg-secondary-hover);
+  color: var(--color-text-primary);
+}
+
+/* Staged in the chat's composer: the brand's one accent on the page. */
+.comma-fp-deck-action[data-active="true"],
+.comma-fp-deck-action[data-active="true"] svg {
   color: var(--color-brand-500);
 }
 
-/* Cleared: the feed's place says so (RoutinesCleared), filling the room the
-   cards left, so the note sits in its middle and the burst has all of it. */
+/* Empty state card: pure, serene surface matching Comma's typographic empty
+   grammar — no decorative icons, no confetti, no redundant header or footer. */
+.comma-fp-deck-empty-card {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--radius-2xl);
+  background: var(--fp-card-bg);
+  box-shadow:
+    var(--fp-card-sheen),
+    0 0 0 0.5px var(--fp-card-ring),
+    var(--shadow-3xl);
+}
+
+.comma-fp-empty-close {
+  position: absolute;
+  top: var(--spacing-lg);
+  right: var(--spacing-lg);
+  z-index: 1;
+}
+
 .comma-fp-deck-empty {
   position: relative;
   display: flex;
   min-height: 0;
   flex: 1;
   flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: var(--spacing-5xl) var(--spacing-4xl);
+  text-align: center;
+}
+
+.comma-fp-deck-empty .comma-recommendations-empty-state {
+  align-items: center;
+  gap: var(--spacing-md);
+  padding: 0;
+  text-align: center;
+}
+
+.comma-fp-deck-empty .comma-recommendations-empty-logos {
+  justify-content: center;
+  width: auto;
+  padding-inline: 0;
+  gap: var(--spacing-sm);
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
+.comma-fp-deck-empty .comma-recommendations-empty-copy {
+  max-width: 340px;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-regular);
+  line-height: 1.55;
+}
+
+.comma-fp-cleared-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--spacing-xs);
+  max-width: 420px;
+  text-align: center;
+}
+
+.comma-fp-cleared-copy[data-celebrating="true"] {
+  animation: comma-fp-cleared-in var(--motion-duration-dialog-enter)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+@keyframes comma-fp-cleared-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.comma-fp-cleared-title {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: -0.015em;
+  line-height: var(--text-lg--line-height);
+}
+
+.comma-fp-cleared-detail {
+  margin: 0;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  text-wrap: balance;
 }
 
 /* Proactive Message Card Anchors inside Router Chat */
@@ -3236,92 +3646,25 @@ ol.comma-fp-prose-list {
 
 /* Emil Design-Eng: tactile press feedback + reduced-motion accessibility */
 
-/* Minimal brief card: pure white sheet, quiet context + inline Original toggle,
-   unmistakable soft-surface editable reply, borderless secondary controls. */
-
-/* Brief card: a plain sheet on one grid.
-   - Logo column: pad-x .. pad-x + 24px; the logo is centred on the title's
-     first line.
-   - Content axis (--fp-card-axis): the title, the summary, the choice row,
-     the draft well and the main button all start here; their right edge is
-     pad-x from the card's.
-   - Inner text axis: axis + 12px, the text inside every box (chip, draft,
-     main button) starts here.
-   Space steps 2 (title to summary) < 12 (within the action group) < 16 (to
-   the footer) < 20 (the card's own inset), so proximity groups the parts. */
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-feed-card-head {
-  align-items: flex-start;
-  gap: var(--spacing-lg);
-  padding: var(--spacing-2xl) var(--fp-card-pad-x) 0;
-  background: transparent;
-}
-
-/* 24px logo on a 20px line: 2px above and below the line box. */
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-icon-badge {
-  margin-block: calc(-1 * var(--spacing-xxs));
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-feed-card-title {
-  font-size: var(--text-sm);
-  font-weight: var(--font-weight-semibold);
-  line-height: var(--text-sm--line-height);
-  text-wrap: pretty;
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-source-btn,
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-source-label {
-  height: var(--text-sm--line-height);
-  gap: var(--spacing-sm);
-  color: var(--color-text-quaternary);
-  font-size: var(--text-xs);
-  line-height: var(--text-sm--line-height);
-}
-
-.comma-fp-origin-avatar-compact {
-  width: var(--spacing-xl);
-  height: var(--spacing-xl);
-  font-size: 9px;
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-source-channel {
-  color: inherit;
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-feed-card-sections {
-  gap: var(--spacing-lg);
-  padding-block: var(--spacing-xxs) 0;
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-section,
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-body-section {
-  padding-inline: var(--fp-card-axis) var(--fp-card-pad-x);
-}
-
-/* The summary is the title's second line: on the axis, close under it. */
 .comma-fp-brief-context {
-  display: flex;
-  flex-direction: column;
   gap: var(--spacing-md);
 }
 
+/* Comma's reading of the source: the page's first paragraph. */
 .comma-fp-brief-understanding {
   margin: 0;
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
   font-weight: var(--font-weight-regular);
-  line-height: var(--text-xs--line-height);
+  line-height: 1.65;
   overflow-wrap: anywhere;
   text-wrap: pretty;
 }
 
-/* A small button at the end of the summary, the card's main button in
-   miniature. It is exactly one line box tall and aligned to the line box's
-   top, so it sits optically centred beside CJK and Latin text alike and the
-   line keeps its height. */
+/* Inline Original / Hide pill right at the end of the summary sentence. */
 .comma-fp-brief-original-inline {
   display: inline-flex;
-  height: var(--text-xs--line-height);
+  height: var(--text-sm--line-height);
   align-items: center;
   margin-inline-start: var(--spacing-sm);
   padding: 0 var(--spacing-sm);
@@ -3331,16 +3674,16 @@ ol.comma-fp-prose-list {
   box-shadow: inset 0 0 0 0.5px var(--color-border-primary);
   color: var(--color-text-tertiary);
   font-family: inherit;
-  font-size: var(--text-micro);
+  font-size: var(--text-xs);
   font-weight: var(--font-weight-medium);
   line-height: 1;
   vertical-align: top;
   white-space: nowrap;
   cursor: pointer;
   transition:
-    background-color 150ms ease,
-    box-shadow 150ms ease,
-    color 150ms ease;
+    background-color var(--motion-duration-state-change) ease,
+    box-shadow var(--motion-duration-state-change) ease,
+    color var(--motion-duration-state-change) ease;
 }
 
 .comma-fp-brief-original-inline:hover,
@@ -3366,12 +3709,12 @@ ol.comma-fp-prose-list {
   display: flex;
   align-items: center;
   gap: var(--spacing-md);
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
 }
 
 .comma-fp-brief-original-author {
-  color: var(--color-text-tertiary);
+  color: var(--color-text-secondary);
   font-weight: var(--font-weight-medium);
 }
 
@@ -3381,14 +3724,13 @@ ol.comma-fp-prose-list {
   font-variant-numeric: tabular-nums;
 }
 
-/* The source's own words, one step quieter than the draft: a plain
-   paragraph inherits this directly, structured prose through .comma-fp-prose. */
+/* The source's own words, threaded under the author's avatar. */
 .comma-fp-brief-original-quote {
   margin-top: 0;
   border-inline-start-color: var(--color-border-primary);
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.65;
 }
 
 .comma-fp-brief-original-quote > p {
@@ -3404,33 +3746,33 @@ ol.comma-fp-prose-list {
 .comma-fp-brief-action {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-md);
+  gap: var(--spacing-xl);
 }
 
 .comma-fp-brief-options {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--spacing-sm);
+  gap: var(--spacing-md);
 }
 
-/* Choices: every one a hairline pill; the chosen one fills in and its ring
-   darkens, so the pick reads by weight, not by colour alone. Their text
-   starts on the inner axis, as the draft's does. */
+/* Choices: every one a hairline pill with a radio; the chosen one fills in,
+   its ring darkens and its radio fills, so the pick reads without colour. */
 .comma-fp-brief-option-chip {
   display: inline-flex;
-  height: 28px;
+  height: var(--spacing-4xl);
   align-items: center;
-  padding: 0 var(--fp-card-inset);
+  gap: var(--spacing-md);
+  padding: 0 var(--spacing-lg) 0 var(--spacing-md);
   border: 0;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: transparent;
   box-shadow: inset 0 0 0 0.5px var(--color-border-primary);
-  color: var(--color-text-tertiary);
+  color: var(--color-text-secondary);
   font-family: inherit;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   font-weight: var(--font-weight-medium);
-  line-height: var(--text-xs--line-height);
+  line-height: var(--text-sm--line-height);
   white-space: nowrap;
   cursor: pointer;
   outline: none;
@@ -3439,6 +3781,38 @@ ol.comma-fp-prose-list {
     box-shadow 150ms ease,
     color 150ms ease,
     transform 150ms var(--comma-ease-out);
+}
+
+.comma-fp-brief-option-radio {
+  position: relative;
+  width: var(--spacing-lg);
+  height: var(--spacing-lg);
+  flex: 0 0 auto;
+  border-radius: var(--radius-full);
+  box-shadow: inset 0 0 0 1px var(--color-border-primary);
+  transition: box-shadow 150ms ease;
+}
+
+.comma-fp-brief-option-radio::after {
+  position: absolute;
+  inset: 3px;
+  border-radius: inherit;
+  background: var(--color-text-primary);
+  content: "";
+  opacity: 0;
+  transform: scale(0.5);
+  transition:
+    opacity 150ms ease,
+    transform 150ms var(--comma-ease-out);
+}
+
+.comma-fp-brief-option-chip[data-selected="true"] .comma-fp-brief-option-radio {
+  box-shadow: inset 0 0 0 1px var(--color-text-primary);
+}
+
+.comma-fp-brief-option-chip[data-selected="true"] .comma-fp-brief-option-radio::after {
+  opacity: 1;
+  transform: scale(1);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -3451,7 +3825,7 @@ ol.comma-fp-prose-list {
 .comma-fp-brief-option-chip[data-selected="true"] {
   background: var(--fp-choice-bg);
   box-shadow: inset 0 0 0 0.5px
-    color-mix(in srgb, var(--color-text-primary) 18%, transparent);
+    color-mix(in srgb, var(--color-text-primary) 28%, transparent);
   color: var(--color-text-primary);
 }
 
@@ -3465,31 +3839,31 @@ ol.comma-fp-prose-list {
   transform: scale(0.98);
 }
 
-/* The draft: a well in the sheet, text on the inner axis. Hover rings it;
-   focus lifts it to the sheet's own colour with a darker ring. Its box never
+/* The draft: a well in the card, edited where it stands. Hover rings it;
+   focus lifts it to the card's own colour with a darker ring. Its box never
    changes size, so nothing moves when the caret lands. */
-.comma-fp-feed-card[data-brief="true"] .comma-fp-editable {
+.comma-fp-feed-card .comma-fp-editable {
   width: 100%;
   min-height: calc(var(--text-sm--line-height) + var(--spacing-md) * 2 + 2px);
   margin: 0;
-  padding: 9px var(--fp-card-inset);
+  padding: var(--spacing-md) var(--spacing-lg);
   border: 0;
   border-radius: var(--radius-xl);
   background: var(--fp-well-bg);
   box-shadow: inset 0 0 0 0.5px var(--fp-well-ring);
   font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
+  line-height: 1.6;
   transition:
     background-color 150ms ease,
     box-shadow 150ms ease;
 }
 
-.comma-fp-feed-card[data-brief="true"] .comma-fp-editable:hover:not(:focus) {
+.comma-fp-feed-card .comma-fp-editable:hover:not(:focus) {
   background: var(--fp-well-bg);
-  box-shadow: inset 0 0 0 0.5px var(--color-border-primary);
+  box-shadow: inset 0 0 0 0.5px var(--fp-card-ring-hover);
 }
 
-.comma-fp-feed-card[data-brief="true"] .comma-fp-editable:focus {
+.comma-fp-feed-card .comma-fp-editable:focus {
   background: var(--fp-card-bg);
   box-shadow:
     inset 0 0 0 0.5px
@@ -3497,52 +3871,20 @@ ol.comma-fp-prose-list {
     0 0 0 3px color-mix(in srgb, var(--color-text-primary) 6%, transparent);
 }
 
-/* Main button on the axis; the icon buttons' glyphs, not their 32px hit
-   areas, end on the content edge, under the header's source arrow. */
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-footer {
-  padding: var(--spacing-xl) calc(var(--fp-card-pad-x) - var(--spacing-md))
-    var(--spacing-2xl) var(--fp-card-axis);
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-secondary-actions {
-  gap: var(--spacing-xxs);
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-quiet-icon-btn {
-  background: transparent;
-  box-shadow: none;
-  color: var(--color-text-quaternary);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .comma-fp-feed-card[data-brief="true"] .comma-fp-quiet-icon-btn:hover {
-    background: var(--color-bg-secondary-hover);
-    box-shadow: none;
-    color: var(--color-text-primary);
-  }
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-quiet-icon-btn:focus-visible {
-  background: var(--color-bg-secondary-hover);
-  box-shadow: 0 0 0 0.5px var(--color-border-primary);
-  color: var(--color-text-primary);
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-quiet-icon-btn[data-active="true"] {
-  background: color-mix(in srgb, var(--color-brand-500) 10%, var(--fp-card-bg));
-  color: var(--color-brand-500);
-}
-
 .comma-fp-brief-single-choice {
   margin: 0;
+  padding: var(--spacing-md) var(--spacing-lg);
+  border-radius: var(--radius-xl);
+  background: var(--fp-well-bg);
+  box-shadow: inset 0 0 0 0.5px var(--fp-well-ring);
   color: var(--color-text-primary);
   font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
+  line-height: 1.6;
 }
 
-.comma-fp-desk .comma-review-undo-button,
-.comma-fp-desk .comma-fp-later-link,
-.comma-fp-desk .comma-proactive-anchor-chip {
+:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-review-undo-button,
+:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-later-link,
+:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-proactive-anchor-chip {
   transition:
     transform 150ms var(--comma-ease-out),
     background-color 150ms ease,
@@ -3550,16 +3892,16 @@ ol.comma-fp-prose-list {
     color 150ms ease;
 }
 
-.comma-fp-desk .comma-fp-quiet-primary-btn:active:not(:disabled),
-.comma-fp-desk .comma-fp-quiet-icon-btn:active,
-.comma-fp-desk .comma-review-undo-button:active,
-.comma-fp-desk .comma-fp-later-link:active,
-.comma-fp-desk .comma-proactive-anchor-chip:active {
-  transform: scale(0.97);
+:where(.comma-fp-desk, .comma-fp-deck-sheet)
+  .comma-fp-quiet-primary-btn:active:not(:disabled),
+:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-deck-action:active,
+:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-review-undo-button:active,
+:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-later-link:active,
+:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-proactive-anchor-chip:active {
+  transform: scale(var(--motion-scale-pressed));
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .comma-fp-feed[data-live="true"] .comma-fp-feed-card,
   .comma-fp-settled-banner,
   .comma-fp-snoozed-tray {
     transform: none;
@@ -3575,15 +3917,22 @@ ol.comma-fp-prose-list {
     transition: none;
   }
 
+  .comma-fp-cleared-copy[data-celebrating="true"] {
+    animation: none;
+  }
+
   .comma-fp-feed-card[data-flash]::after {
     animation-duration: 600ms;
   }
 
-  .comma-fp-desk .comma-fp-quiet-primary-btn:active,
-  .comma-fp-desk .comma-fp-quiet-icon-btn:active,
-  .comma-fp-desk .comma-review-undo-button:active,
-  .comma-fp-desk .comma-fp-later-link:active,
-  .comma-fp-desk .comma-proactive-anchor-chip:active,
+  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-quiet-primary-btn:active,
+  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-deck-action:active,
+  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-review-undo-button:active,
+  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-later-link:active,
+  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-proactive-anchor-chip:active,
+  .comma-fp-refresh-btn:active,
+  .comma-fp-deck-pill:active,
+  .comma-fp-greeting-subtitle-button:active,
   .comma-fp-daily-row:active,
   .comma-fp-daily-footer-action:active,
   .comma-fp-daily-inline-connect:active,
@@ -3592,6 +3941,18 @@ ol.comma-fp-prose-list {
   .comma-fp-card-inline-open:hover .comma-fp-card-ref-arrow,
   .comma-fp-card-source-btn:hover .comma-fp-card-ref-arrow {
     transform: none;
+  }
+
+  .comma-fp-stack-layer {
+    transition: opacity var(--motion-duration-state-change) ease;
+  }
+
+  .comma-fp-deck-sheet-modal[data-entering] {
+    animation-name: comma-fp-deck-sheet-fade-in;
+  }
+
+  .comma-fp-deck-sheet-modal[data-exiting] {
+    animation-name: comma-fp-deck-sheet-fade-out;
   }
 }
 

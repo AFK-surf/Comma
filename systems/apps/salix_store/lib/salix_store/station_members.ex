@@ -50,7 +50,23 @@ defmodule SalixStore.StationMembers do
 
   @doc "Whether this product admits the user to a personal sandbox in the Group."
   @callback personal_sandbox_owner?(String.t(), String.t(), String.t()) :: boolean()
-  @optional_callbacks personal_sandbox_owner?: 3
+
+  @doc """
+  Whether a member's local device station may be lent the tenant's LLM accounts
+  (`SalixWeb.StationProfiles`). When omitted, falls back to `enroller?/3`.
+  """
+  @callback device_accounts_allowed?(String.t(), String.t(), String.t()) :: boolean()
+
+  @doc """
+  Whether stations in the workspace `(tenant_id, group_id)` (including member
+  Agent VMM Host `group_station` Workloads and device stations) may be lent
+  tenant-level LLM accounts (`SalixWeb.StationProfiles`). Returns `boolean()`
+  when this product owns the Group, or `:none` otherwise.
+  """
+  @callback workspace_accounts_allowed?(String.t(), String.t()) :: boolean() | :none
+  @optional_callbacks personal_sandbox_owner?: 3,
+                      device_accounts_allowed?: 3,
+                      workspace_accounts_allowed?: 2
 
   def personal_sandbox_owner?(tenant, group, user) when is_binary(user) and user != "" do
     Enum.any?(implementations(), fn module ->
@@ -253,6 +269,91 @@ defmodule SalixStore.StationMembers do
   end
 
   def enroller?(_tenant_id, _group_id, _user_id), do: false
+
+  @doc """
+  Whether a member's local device station in `(tenant_id, group_id)` may receive
+  tenant LLM accounts via `SalixWeb.StationProfiles` (`station_profiles` / `share.*`).
+  Products whose workspaces share an organization tenant (such as Comma Team
+  Workspaces) implement `c:device_accounts_allowed?/3` to keep org credentials
+  off member laptops. Products that do not implement the callback fall back to
+  `enroller?/3`.
+  """
+  @spec device_accounts_allowed?(String.t(), String.t(), String.t()) :: boolean()
+  def device_accounts_allowed?(tenant_id, group_id, @group_enroller)
+      when is_binary(tenant_id) and is_binary(group_id) do
+    Enum.any?(implementations(), fn module ->
+      SystemsRuntime.Proc.ensure_loaded?(module)
+
+      if function_exported?(module, :open_enrollment?, 2) and
+           module.open_enrollment?(tenant_id, group_id) do
+        if function_exported?(module, :device_accounts_allowed?, 3),
+          do: module.device_accounts_allowed?(tenant_id, group_id, @group_enroller) == true,
+          else: true
+      else
+        false
+      end
+    end)
+  end
+
+  def device_accounts_allowed?(tenant_id, group_id, user_id)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(user_id) do
+    case answer(tenant_id, group_id, user_id) do
+      {module, role} ->
+        SystemsRuntime.Proc.ensure_loaded?(module)
+
+        if function_exported?(module, :device_accounts_allowed?, 3) do
+          module.device_accounts_allowed?(tenant_id, group_id, user_id) == true
+        else
+          not module.read_only_role?(role)
+        end
+
+      nil ->
+        false
+    end
+  end
+
+  def device_accounts_allowed?(_tenant_id, _group_id, _user_id), do: false
+
+  @doc """
+  Whether a member-owned Agent VMM Host station (`provider: "agent_vmm"`) in
+  `(tenant_id, group_id)` is explicitly authorized by an owning product to
+  receive tenant-level LLM accounts via `SalixWeb.StationProfiles`.
+
+  Fails closed (`false`) when no product adapter is registered (e.g. a
+  standalone `COMMA_SUBSYSTEMS=salix` node without `:comma_product`) or when
+  no owning product explicitly returns `true`.
+  """
+  @spec vmm_host_accounts_allowed?(String.t(), String.t()) :: boolean()
+  def vmm_host_accounts_allowed?(tenant_id, group_id)
+      when is_binary(tenant_id) and is_binary(group_id) do
+    responders =
+      implementations()
+      |> Enum.filter(fn module ->
+        SystemsRuntime.Proc.ensure_loaded?(module) and
+          function_exported?(module, :workspace_accounts_allowed?, 2)
+      end)
+
+    case responders do
+      [] ->
+        false
+
+      modules ->
+        Enum.reduce_while(modules, false, fn module, any_allowed? ->
+          case module.workspace_accounts_allowed?(tenant_id, group_id) do
+            false -> {:halt, false}
+            true -> {:cont, true}
+            :none -> {:cont, any_allowed?}
+          end
+        end)
+    end
+  end
+
+  def vmm_host_accounts_allowed?(_tenant_id, _group_id), do: false
+
+  @doc "Alias for `vmm_host_accounts_allowed?/2`."
+  @spec workspace_accounts_allowed?(String.t(), String.t()) :: boolean()
+  def workspace_accounts_allowed?(tenant_id, group_id),
+    do: vmm_host_accounts_allowed?(tenant_id, group_id)
 
   @doc "The Group's name as its stations show it; empty when no product names it."
   @spec workspace_name(String.t(), String.t()) :: String.t()

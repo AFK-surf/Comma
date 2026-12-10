@@ -220,12 +220,12 @@ defmodule CommaWeb.WeChatIntegrationTest do
                Map.put(message.("foreign", "设备列表"), "from_user_id", "mallory")
              )
 
-    refute_receive {:wechat_reply, _, _}
+    refute_received {:wechat_reply, _, _}
 
     assert {:ok, :queued} =
              ProviderHTTP.handle_wechat_update(connect, message.("device-list", "设备列表"))
 
-    assert_receive {:wechat_reply, _, body}
+    assert_received {:wechat_reply, _, body}
     assert body["msg"]["context_token"] == "device-context"
     text = get_in(body, ["msg", "item_list"]) |> hd() |> get_in(["text_item", "text"])
     assert text =~ "Studio Mac"
@@ -237,28 +237,28 @@ defmodule CommaWeb.WeChatIntegrationTest do
 
     assert {:ok, :queued} = ProviderHTTP.handle_wechat_update(connect, quoted_choice)
 
-    assert_receive {:wechat_reply, _, detail}
+    assert_received {:wechat_reply, _, detail}
     assert Jason.encode!(detail) =~ "设备操作权限"
     refute_receive {:router_input, _, _, _}
 
     assert {:ok, :duplicate} =
              ProviderHTTP.handle_wechat_update(connect, message.("device-detail", command))
 
-    refute_receive {:wechat_reply, _, _}
+    refute_received {:wechat_reply, _, _}
 
     assert {:ok, :queued} =
              ProviderHTTP.handle_wechat_update(connect, message.("device-new-list", "设备列表"))
 
-    assert_receive {:wechat_reply, _, _}
+    assert_received {:wechat_reply, _, _}
 
     assert {:ok, :queued} =
              ProviderHTTP.handle_wechat_update(connect, message.("device-old-selection", command))
 
-    assert_receive {:wechat_reply, _, expired}
+    assert_received {:wechat_reply, _, expired}
     assert Jason.encode!(expired) =~ "已过期"
     api(c.session, :delete, path(c)) |> json(200)
     assert {:error, _} = ProviderHTTP.handle_wechat_update(connect, message.("revoked", command))
-    refute_receive {:wechat_reply, _, _}
+    refute_received {:wechat_reply, _, _}
   end
 
   test "task list command uses the current WeChat binding and opens Comma login", c do
@@ -304,12 +304,12 @@ defmodule CommaWeb.WeChatIntegrationTest do
                Map.put(message.("foreign-task-list", "查看任务列表"), "from_user_id", "mallory")
              )
 
-    refute_receive {:wechat_reply, _, _}
+    refute_received {:wechat_reply, _, _}
 
     assert {:ok, :queued} =
              ProviderHTTP.handle_wechat_update(connect, message.("task-list", "查看任务列表"))
 
-    assert_receive {:wechat_reply, _, body}
+    assert_received {:wechat_reply, _, body}
     assert body["msg"]["context_token"] == "task-list-context"
     text = get_in(body, ["msg", "item_list"]) |> hd() |> get_in(["text_item", "text"])
     assert text =~ "Review WeChat task panel"
@@ -340,7 +340,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
     assert {:error, _} =
              ProviderHTTP.handle_wechat_update(connect, message.("revoked-task-list", "/tasks"))
 
-    refute_receive {:wechat_reply, _, _}
+    refute_received {:wechat_reply, _, _}
   end
 
   test "QR pairing authorizes one sender, routes official item text and disconnects", c do
@@ -362,7 +362,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
 
     assert connected["connection_active"]
     refute Jason.encode!(connected) =~ "private-test-token"
-    assert_receive {:provider, "/ilink/bot/get_qrcode_status", %{"verify_code" => "123456"}}
+    assert_received {:provider, "/ilink/bot/get_qrcode_status", %{"verify_code" => "123456"}}
 
     {:ok, connect} =
       ProviderConnects.get_active_connect_by_id(
@@ -399,7 +399,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
                "params" => %{"text" => "reply from Comma"}
              })
 
-    assert_receive {:wechat_reply, ["Bearer private-test-token"], reply}
+    assert_received {:wechat_reply, ["Bearer private-test-token"], reply}
     assert reply["msg"]["to_user_id"] == "alice"
     assert reply["msg"]["context_token"] == "ctx-1"
 
@@ -471,23 +471,23 @@ defmodule CommaWeb.WeChatIntegrationTest do
     assert {:error, :ignored} =
              ProviderHTTP.handle_wechat_update(connect, %{message | "from_user_id" => "mallory"})
 
-    refute_receive :media_download, 20
+    refute_received :media_download
     assert {:ok, _} = ProviderHTTP.handle_wechat_update(connect, message)
-    assert_receive :media_download
-    assert_receive {:published, agent, media_path, ref}
+    assert_received :media_download
+    assert_received {:published, agent, media_path, ref}
     assert {:ok, ^body} = SalixStore.Blob.get(agent, ref)
     assert_receive {:router_input, ^agent, payload, _}
     assert inspect(payload) =~ media_path
     refute inspect(payload) =~ "private-query"
     refute inspect(payload) =~ Base.encode64(key)
     assert {:ok, :duplicate} = ProviderHTTP.handle_wechat_update(connect, message)
-    refute_receive :media_download, 20
+    refute_received :media_download
     api(c.session, :delete, path(c)) |> json(200)
 
     assert {:error, _} =
              ProviderHTTP.handle_wechat_update(connect, %{message | "message_id" => "media-2"})
 
-    refute_receive :media_download, 20
+    refute_received :media_download
   end
 
   test "a late poller cannot duplicate admission or regress a successor's cursor and context",
@@ -503,7 +503,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
       assert {:ok, :polled} = SalixIM.ProviderRuntime.poll_connect(connect)
       assert_ordered_admissions()
       assert_finished_pair(connect)
-      refute_receive {:provider, "/ilink/bot/getupdates", _}, 20
+      refute_received {:provider, "/ilink/bot/getupdates", _}
     after
       SystemsRuntime.Proc.send(downloader, :release_media)
     end
@@ -537,7 +537,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
       assert response.status in [403, 404]
     end
 
-    refute_receive {:provider, _, _}
+    refute_received {:provider, _, _}
   end
 
   test "foreign bot conflict preserves the working connection", c do

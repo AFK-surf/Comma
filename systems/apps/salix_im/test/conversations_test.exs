@@ -2351,6 +2351,8 @@ defmodule SalixIM.ConversationsTest do
     {conversation_id, session_id, watch} =
       start_watched_plain_task(group_id, router_id, worker_id, "task-worker-watch-nudge")
 
+    attach_interrupted()
+
     stopped_at = SystemsClock.system_time(:millisecond)
     version = Integer.to_string(stopped_at)
     TaskSessionActivity.set(worker_id, session_id, "stopped", stopped_at)
@@ -2367,6 +2369,8 @@ defmodule SalixIM.ConversationsTest do
     settle_receive({:captured_agent_delivery, ^worker_id, nudge, _opts})
     assert nudge.content =~ "publish exactly one result Message"
     settle_refute_receive({:captured_agent_delivery, ^router_id, _, _}, 100)
+    # The silent stop is counted once, at the reminder.
+    settle_receive({:interrupted, %{kind: :worker, reason: :no_result}})
 
     assert {:acted, ^version, :stopped, nil, nil, nil} =
              watch_stop(watch, {worker_id, session_id})
@@ -2399,6 +2403,8 @@ defmodule SalixIM.ConversationsTest do
     settle_receive({:captured_agent_delivery, ^router_id, notice, _opts})
     assert notice.content =~ "stopped without publishing a result (stopped_after_reminder)"
     settle_refute_receive({:captured_agent_delivery, ^worker_id, _, _}, 100)
+    # The Router's notice is the same stop: no second count.
+    refute_received {:interrupted, _}
     # A third silent stop in the same delegation sends nothing more.
     stopped_third = stopped_at + 2_000
     version_third = Integer.to_string(stopped_third)
@@ -2418,6 +2424,7 @@ defmodule SalixIM.ConversationsTest do
            end)
 
     settle_refute_receive({:captured_agent_delivery, _, _, _}, 100)
+    refute_received {:interrupted, _}
 
     assert {:ok, messages} =
              Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 20)
@@ -2444,6 +2451,125 @@ defmodule SalixIM.ConversationsTest do
 
     assert {:ok, %{"status" => "active"}} =
              Conversations.get_group_conversation(group_id, conversation_id)
+  end
+
+  # A node restart stops every Task owner, and with it the owner's watch and
+  # its timers. Nothing writes to a Task whose Worker stopped silently, so
+  # only the node-start sweep starts its owner again.
+  test "TaskWorkerWatch reminds a Worker that stopped before a node restart, once the node starts",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {conversation_id, session_id, watch} =
+      start_watched_plain_task(group_id, router_id, worker_id, "task-worker-watch-restart-1")
+
+    stopped_at = SystemsClock.system_time(:millisecond)
+    TaskSessionActivity.set(worker_id, session_id, "stopped", stopped_at)
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:scheduled, _version, :stopped, nil, _timer, _token} =
+             eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+    # The node restarts inside the grace: the armed timer goes with the owner.
+    SalixIM.TestSupport.Fleet.stop_all!()
+    refute SalixIM.ConversationFleet.running?(group_id, conversation_id)
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+    settle_refute_receive({:captured_agent_delivery, _, _, _}, 100)
+    assert watch_message_types(group_id, conversation_id) == []
+
+    assert_node_start_reminds(group_id, conversation_id, worker_id)
+  end
+
+  # The sweep arms the watches only: it starts no participant of the Task, so
+  # a deployment does not put every recent Task's participants in memory. The
+  # node's own sweep finds the Group by walking the Groups with an open Task.
+  test "the node-start sweep starts a Task's owner without waking its participants",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {conversation_id, session_id, _watch} =
+      start_watched_plain_task(group_id, router_id, worker_id, "task-worker-watch-restart-quiet")
+
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "active",
+      SystemsClock.system_time(:millisecond)
+    )
+
+    SalixIM.TestSupport.Fleet.stop_all!()
+
+    assert {:ok, %{tasks: 1, started: 1, failed: []}} =
+             SalixIM.TaskWatchRecovery.sweep(group_id: group_id)
+
+    # The owner would wake participants after its recovery: give it time.
+    assert SalixIM.ConversationFleet.running?(group_id, conversation_id)
+    settle_after(1_000)
+    assert participant_owners(group_id, conversation_id) == []
+    assert open_task_group_walk_reaches?(group_id, nil)
+  end
+
+  # The sweep keeps to Tasks updated in the last day, so the first deployment
+  # does not remind every Task left open and abandoned.
+  test "the node-start sweep leaves a Task untouched for a day unwatched",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {conversation_id, session_id, _watch} =
+      start_watched_plain_task(group_id, router_id, worker_id, "task-worker-watch-restart-old")
+
+    SalixIM.TestSupport.Fleet.stop_all!()
+    settle_after(:timer.hours(25))
+
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "stopped",
+      SystemsClock.system_time(:millisecond)
+    )
+
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:ok, %{tasks: 0, failed: []}} =
+             SalixIM.TaskWatchRecovery.sweep(group_id: group_id)
+
+    refute SalixIM.ConversationFleet.running?(group_id, conversation_id)
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+    settle_refute_receive({:captured_agent_delivery, _, _, _}, 100)
+  end
+
+  test "TaskWorkerWatch reminds a Worker that stopped after a node restart, once the node starts",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {conversation_id, session_id, _watch} =
+      start_watched_plain_task(group_id, router_id, worker_id, "task-worker-watch-restart-2")
+
+    # The node restarts while the Worker still runs; the Worker's session is
+    # woken from its own durable rows and stops later without a result. A
+    # memory consultation or a maintenance call starts the owner without its
+    # watches, so no watch is subscribed to hear the stop.
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "active",
+      SystemsClock.system_time(:millisecond)
+    )
+
+    SalixIM.TestSupport.Fleet.stop_all!()
+    settle_after(1_000)
+
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "stopped",
+      SystemsClock.system_time(:millisecond)
+    )
+
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:ok, _owner} =
+             SalixIM.ConversationPlacement.ensure_started(group_id, conversation_id,
+               wake_on_recovery: false
+             )
+
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+    settle_refute_receive({:captured_agent_delivery, _, _, _}, 100)
+    assert watch_message_types(group_id, conversation_id) == []
+
+    assert_node_start_reminds(group_id, conversation_id, worker_id)
   end
 
   test "TaskWorkerWatch threads task_worker_nudge to the delegation and unwraps Worker replies",
@@ -2842,6 +2968,105 @@ defmodule SalixIM.ConversationsTest do
 
     SystemsClock.advance(200)
     settle_refute_receive({:collab_wake_gate_evaluated, _, _}, 100)
+  end
+
+  test "CollaborationWakeGate evaluates a batch deferred while the Worker was busy once it settles silently",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    prev =
+      for key <- [
+            :collaboration_wake_gate_enabled,
+            :collaboration_wake_gate_mod,
+            :collaboration_wake_gate_debounce_ms,
+            :collaboration_wake_gate_busy_retry_ms,
+            :collaboration_wake_gate_busy_retry_max_ms,
+            :collaboration_wake_gate_max_evals_per_window,
+            :fake_collab_wake_gate_pid,
+            :fake_collab_wake_gate_decision
+          ],
+          do: {key, SystemsRuntime.get_env(:salix_im, key)}
+
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_enabled, true)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_mod, FakeCollabWakeGate)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_debounce_ms, 50)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_busy_retry_ms, 100)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_busy_retry_max_ms, 400)
+    # The window's evaluations are spent: only a batch that calls Comma by name goes through.
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_max_evals_per_window, 0)
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_decision, :wake)
+
+    on_exit(fn ->
+      Enum.each(prev, fn
+        {k, nil} -> SystemsRuntime.delete_env(:salix_im, k)
+        {k, v} -> SystemsRuntime.put_env(:salix_im, k, v)
+      end)
+    end)
+
+    {conversation_id, session_id, _watch} =
+      start_watched_plain_task(
+        group_id,
+        router_id,
+        worker_id,
+        "collab-wake-gate-busy",
+        true,
+        %{
+          "owner_user_id" => "current",
+          "conversation_metadata" => %{"collaboration" => %{"host_user_id" => "current"}},
+          "initial_message_attrs" => %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "user_id" => "current",
+            "content" => "Summarize the thread.",
+            "metadata" => %{"message_type" => "task_command"},
+            "client_request_id" => "collab-wake-gate-busy-opening",
+            "created_at" => SystemsClock.system_time(:millisecond)
+          }
+        }
+      )
+
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "active",
+      SystemsClock.system_time(:millisecond)
+    )
+
+    assert {:ok, %{"message_id" => addressed_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "comma 来个规划",
+                 "client_request_id" => "collab-wake-gate-busy-addressed"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _ctx_payload, ctx_opts})
+    assert ctx_opts[:no_wake] == true
+
+    # The Worker is busy: the batch waits.
+    SystemsClock.advance(1_000)
+    settle_refute_receive({:collab_wake_gate_evaluated, _, _}, 100)
+
+    # The Worker ends its turn without a visible reply.
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "stopped",
+      SystemsClock.system_time(:millisecond)
+    )
+
+    SystemsClock.advance(1_000)
+
+    settle_receive({:collab_wake_gate_evaluated, gate_request, _identity})
+    assert gate_request["addressed_by_name"] == true
+    assert [%{"text" => "comma 来个规划"}] = gate_request["new_messages"]
+
+    settle_receive({:captured_agent_delivery, ^worker_id, wake_payload, wake_opts})
+    assert wake_opts[:no_wake] == false
+    assert wake_payload.trusted_origin["provider"] == "collaboration_wake_gate"
+    assert wake_payload.trusted_origin["triggered_message_ids"] == [addressed_id]
   end
 
   test "TaskWorkerWatch reminds a Worker that recorded only milestones before it stopped", %{
@@ -3536,6 +3761,74 @@ defmodule SalixIM.ConversationsTest do
     assert {:ok, %{"status" => "active"}} = Conversations.get_group_conversation(group_id, child)
   end
 
+  test "a child Task whose Worker billing refuses again counts the interruption once",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {parent, child_attrs} = worker_parent_task(group_id, router_id, worker_id, "blocked-parent")
+
+    {_child, session_id, watch} =
+      start_watched_plain_task(
+        group_id,
+        router_id,
+        worker_id,
+        "blocked-child",
+        false,
+        child_attrs
+      )
+
+    attach_interrupted()
+
+    # The child Task records nothing of its report to the parent, so each
+    # stop is decided anew: only the first appends, and only it counts.
+    fail = fn at ->
+      version = Integer.to_string(at)
+
+      TaskSessionActivity.set(
+        worker_id,
+        session_id,
+        "error",
+        at,
+        "insufficient_credits",
+        nil,
+        "error: not enough credits; add credits and try again"
+      )
+
+      TaskSessionActivity.notify(worker_id, session_id)
+
+      assert {:scheduled, ^version, :error, "insufficient_credits", _timer, token} =
+               eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+      SystemsRuntime.Proc.send(
+        watch,
+        {:task_worker_stopped_timeout, {worker_id, session_id}, version, token}
+      )
+
+      assert eventually_value(fn ->
+               match?({:acted, ^version, _, _, _, _}, watch_stop(watch, {worker_id, session_id}))
+             end)
+    end
+
+    failed_at = SystemsClock.system_time(:millisecond)
+    fail.(failed_at)
+    settle_receive({:captured_agent_delivery, ^worker_id, report, _opts})
+    assert report.content =~ "insufficient_credits"
+    settle_receive({:interrupted, %{kind: :worker, reason: :runtime_blocked}})
+
+    TaskSessionActivity.set(worker_id, session_id, "active", failed_at + 500)
+    TaskSessionActivity.notify(worker_id, session_id)
+    assert eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) == nil end)
+    fail.(failed_at + 1_000)
+    refute_received {:interrupted, _}
+
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(group_id, parent, limit: 20)
+
+    assert [_one_report] =
+             Enum.filter(
+               messages,
+               &(get_in(&1, ["metadata", "message_type"]) == "child_task_report")
+             )
+  end
+
   test "TaskWorkerWatch leaves a Loop Task's results to its running Loop and reviews them once it stopped",
        %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
     SalixIM.TestSupport.TaskLoops.install(
@@ -3870,6 +4163,8 @@ defmodule SalixIM.ConversationsTest do
     {conversation_id, session_id, watch} =
       start_watched_plain_task(group_id, router_id, worker_id, "task-worker-watch-billing")
 
+    attach_interrupted()
+
     failed_at = SystemsClock.system_time(:millisecond)
     version = Integer.to_string(failed_at)
 
@@ -3898,6 +4193,8 @@ defmodule SalixIM.ConversationsTest do
     assert notice.content =~ "add credits"
     assert notice.content =~ "not a platform outage"
     settle_refute_receive({:captured_agent_delivery, ^worker_id, _, _}, 100)
+    settle_receive({:interrupted, %{kind: :worker, reason: :runtime_blocked}})
+    refute_received {:interrupted, _}
 
     assert {:ok, messages} =
              Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 20)
@@ -5975,6 +6272,59 @@ defmodule SalixIM.ConversationsTest do
     messages
     |> Enum.map(&get_in(&1, ["metadata", "message_type"]))
     |> Enum.filter(&(&1 in watch_types))
+  end
+
+  # `salix.tasks.interrupted.total` events, to this test process.
+  defp attach_interrupted do
+    handler = "interrupted-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix, :task, :interrupted],
+        fn _event, _measurements, metadata, pid ->
+          SystemsRuntime.Proc.send(pid, {:interrupted, metadata})
+        end,
+        SystemsRuntime.Proc.self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  # The node-start sweep starts the Task's owner again, or asks a running one
+  # to arm its watches; the watch finds the silent stop and reminds the
+  # Worker once.
+  defp assert_node_start_reminds(group_id, conversation_id, worker_id) do
+    # One Task a page, so the sweep reads a second page after the cursor.
+    assert {:ok, %{tasks: 1, started: 1, failed: []}} =
+             SalixIM.TaskWatchRecovery.sweep(group_id: group_id, page_size: 1)
+
+    assert SalixIM.ConversationFleet.running?(group_id, conversation_id)
+
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+    settle_receive({:captured_agent_delivery, ^worker_id, nudge, _opts})
+    assert nudge.content =~ "publish exactly one result Message"
+    assert watch_message_types(group_id, conversation_id) == ["task_worker_nudge"]
+  end
+
+  defp participant_owners(group_id, conversation_id) do
+    for {{:conversation_participant, ^group_id, ^conversation_id, id}, _pid} <-
+          SalixIM.ConversationFleet.local_owners(),
+        do: id
+  end
+
+  # Reads only: the walk the node's own sweep takes, up to this Group.
+  defp open_task_group_walk_reaches?(group_id, after_group) do
+    case SalixIM.ConversationPGStore.next_open_task_group(after_group) do
+      {:ok, ^group_id} ->
+        true
+
+      {:ok, next} when is_binary(next) and next < group_id ->
+        open_task_group_walk_reaches?(group_id, next)
+
+      _ ->
+        false
+    end
   end
 
   defp watch_stop(watch, key) do

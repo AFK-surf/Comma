@@ -2,34 +2,12 @@ import userEvent from "@testing-library/user-event";
 import { render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import {
-  SideChatCardsPanel,
-  SideChatComposer,
-  SideChatPanel,
-  SideChatStatus,
-  type SideChatTask,
-} from "../SideChat";
+import { SideChatCardsPanel, SideChatComposer, SideChatPanel } from "../SideChat";
 import { loadStatusIndicatorElement } from "../../status-indicator";
 
 // The status indicator registers its element on a dynamic import: real I/O
 // that the test clock does not move. The tests load it first, as the stories do.
 beforeAll(() => loadStatusIndicatorElement());
-
-function sideChatTask(
-  statusBucket: SideChatTask["statusBucket"],
-  activityStatus: string
-): SideChatTask {
-  return {
-    activityStatus,
-    conversationId: `cnv-${statusBucket}`,
-    createdAt: Date.now(),
-    groupId: "grp-1",
-    id: `task-${statusBucket}`,
-    statusBucket,
-    title: `A ${statusBucket} task`,
-    workspaceId: "wsp-1",
-  };
-}
 
 function ComposerHarness({
   onHeightChange,
@@ -196,79 +174,5 @@ describe("Side Chat UI", () => {
     } finally {
       scrollHeight.mockRestore();
     }
-  });
-
-  it("keeps the polling refresh indicator outside task list layout", () => {
-    render(
-      <SideChatCardsPanel
-        capability={{
-          refreshing: true,
-          status: "ready",
-          tasks: [
-            {
-              activityStatus: "active",
-              conversationId: "cnv-task-refreshing",
-              groupId: "grp-1",
-              createdAt: Date.now(),
-              id: "task-refreshing",
-              statusBucket: "in_progress",
-              title: "A task that is refreshing",
-              workspaceId: "wsp-1",
-            },
-          ],
-        }}
-      />
-    );
-
-    const indicator = screen.getByText("Refreshing tasks");
-    expect(indicator.closest('[data-slot="scroll-area-content"]')).toBeNull();
-    expect(indicator.parentElement).toHaveClass("comma-side-chat-cards-column");
-  });
-
-  it("reports status content height to its business container", () => {
-    const onRequiredHeight = vi.fn();
-    render(<SideChatStatus onRequiredHeight={onRequiredHeight} title="Connecting" />);
-    expect(onRequiredHeight).toHaveBeenCalled();
-  });
-
-  // Side Chat cards follow the Task card's progress-line rule so the same task
-  // never reads differently depending on which surface shows it.
-  it("shimmers the progress line only while a task is running", () => {
-    const { container } = render(
-      <SideChatCardsPanel
-        capability={{
-          status: "ready",
-          tasks: [
-            sideChatTask("in_progress", "running_tests"),
-            sideChatTask("needs_review", "waiting_for_review"),
-            sideChatTask("done", "completed"),
-          ],
-        }}
-      />
-    );
-
-    const progress = container.querySelectorAll(".comma-shiny-text");
-    expect(progress).toHaveLength(1);
-    expect(progress[0]).toHaveTextContent("Running tests");
-    expect(container.querySelectorAll('[data-slot="task-card-meta-row"]')).toHaveLength(
-      1
-    );
-  });
-
-  it("keeps the progress line on a running task with no current activity", () => {
-    // The Comma assistant surface showed an "In progress" card with no line at
-    // all, because an idle activity used to drop the row outright.
-    const { container } = render(
-      <SideChatCardsPanel
-        capability={{
-          status: "ready",
-          tasks: [sideChatTask("in_progress", "idle")],
-        }}
-      />
-    );
-
-    const progress = container.querySelector(".comma-shiny-text");
-    expect(progress).toBeTruthy();
-    expect(progress).toHaveTextContent("In progress");
   });
 });

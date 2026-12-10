@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
+import { waitForImageDimensions } from "./e2e-wait-helpers";
 
 /**
  * Drive over the node, end to end through the production renderer, the
@@ -161,11 +162,8 @@ test.describe("drive over the node", () => {
             .getByTestId(`drive-file-synch:comma-drive:${name}`)
             .getByTestId("drive-file-thumbnail");
           await expect(thumbnail).toBeVisible();
-          await expect
-            .poll(() =>
-              thumbnail.evaluate((img) => (img as HTMLImageElement).naturalWidth)
-            )
-            .toBeGreaterThan(0);
+          await expect(thumbnail).toHaveAttribute("src", /\S+/);
+          expect((await waitForImageDimensions(thumbnail)).width).toBeGreaterThan(0);
         }
 
         await rail.getByTestId("drive-space-comma-drive").click({ button: "right" });
@@ -281,9 +279,7 @@ test.describe("drive over the node", () => {
         await expect(
           page.getByTestId("comma-drive-keep-offline-synch:comma-drive:hello.txt")
         ).toContainText("Kept offline");
-        await expect
-          .poll(async () => (await nodeState(page)).pins)
-          .toEqual(["comma-drive/hello.txt"]);
+        expect((await nodeState(page)).pins).toEqual(["comma-drive/hello.txt"]);
 
         // A space another device publishes is mirrored here as a replica with a checkout.
         await rail.getByTestId("drive-space-notes").click({ button: "right" });
@@ -296,13 +292,10 @@ test.describe("drive over the node", () => {
         await expect(page.getByTestId("comma-drive-space-sync-notes")).toContainText(
           "Syncing “notes”"
         );
-        await expect
-          .poll(
-            async () =>
-              (await nodeState(page)).spaces.find((space) => space.id === "notes")
-                ?.checkoutPath
-          )
-          .toMatch(/Comma Spaces\/notes$/);
+        expect(
+          (await nodeState(page)).spaces.find((space) => space.id === "notes")
+            ?.checkoutPath
+        ).toMatch(/Comma Spaces\/notes$/);
         await page.keyboard.press("Escape");
 
         // Delete goes through the node before the row leaves.

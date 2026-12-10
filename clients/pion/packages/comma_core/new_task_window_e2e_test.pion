@@ -44,6 +44,17 @@ test "New task core: the cloud models are the served ones, the Workspace's defau
   debug_assert(chosen.length() == 1 && chosen[0].id == "claude-opus-5-5" && chosen[0].default, "a catalog choice: no built-in in a personal workspace")
   let team = nw_models(h, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"gemini-4\",\"reasoning_effort\":null,\"allow_paid\":false}},\"cloud_task_model_ids\":[\"gemini-4\",\"gpt-6-1\"]}")
   debug_assert(team.length() == 3 && team[0].id == "gemini-4" && team[0].default && team[1].id == "gpt-6-1" && team[2].id == "" && team[2].explicit, "a Team: its platform models, the default first, the built-in last and named")
+
+  // Unlisted models stay out of personal cloudTaskModels unless chosen as default, while Team allowlists keep them.
+  let cat_with_old = "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\",\"kind\":\"api_key\"}},\"models\":[" +
+    "{\"id\":\"claude-opus-5-5\",\"name\":\"Opus 5.5\",\"family\":\"Opus\",\"vendor\":\"anthropic\",\"listed\":true,\"efforts\":[],\"routes\":{\"anthropic\":{\"model\":\"claude-opus-5-5\",\"protocol\":\"anthropic\"}}}," +
+    "{\"id\":\"claude-opus-4-8\",\"name\":\"Opus 4.8\",\"family\":\"Opus\",\"vendor\":\"anthropic\",\"listed\":false,\"efforts\":[],\"routes\":{\"anthropic\":{\"model\":\"claude-opus-4-8\",\"protocol\":\"anthropic\"}}}]}"
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(h.respond("GET", "/v1/comma/model-catalog", 200, cat_with_old), "catalog with unlisted")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, nw_profiles), "profiles")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}}}"), "agents")
+  let filtered = h.core.task_models()
+  debug_assert(filtered.length() == 2 && filtered[1].id == "claude-opus-5-5", "unlisted older model hidden from personal cloudTaskModels")
 }
 
 test "New task core: a Task on the chosen cloud model sends model {id}; the built-in one named sends {kind: platform}" {
@@ -126,4 +137,45 @@ test "New task core: the window's choice is kept per workspace on the device, th
   }
   let capped = h.core.new_task_stillfail_runs("ws_a")
   debug_assert(capped.length() == 32 && capped[31] == ("dev_cap_35", "codex", "m_35"), "at most 32 per-device still.fail runs per workspace")
+}
+
+test "New task core: the model chip spins until the cloud models are read; the last list comes back at once after a restart" {
+  let h = nw_host()
+  // (NewStationTaskDialog.tsx `loading={!shownModels?.catalog && !shownModels?.error}`: nothing read yet)
+  debug_assert(h.core.task_models().length() == 0 && h.core.task_models_loading(), "none read yet: loading")
+  let agents = "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus-5-5\",\"reasoning_effort\":null,\"allow_paid\":true}}}"
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(h.core.task_models_loading(), "asked, not answered: still loading")
+  debug_assert(h.respond("GET", "/v1/comma/model-catalog", 200, nw_catalog), "the catalog read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, nw_profiles), "the profiles read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, agents), "the Agents read")
+  let read = h.core.task_models()
+  debug_assert(!h.core.task_models_loading() && read.length() == 1 && read[0].name == "Opus 5.5" && read[0].vendor == "anthropic" && read[0].default, "read: Opus 5.5 first, no longer loading")
+  // (a cold start of the same account: models.ts starts the topic from the account's `models:<ws>` doc)
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  let _ = h2.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h2.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}")
+  let _ = h2.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}")
+  h2.cmd(CoreCmd::ReadTaskModels)
+  let kept = h2.core.task_models()
+  debug_assert(kept == read && !h2.core.task_models_loading(), "kept: shown while read again, no spinner: \{kept.length()}")
+  // (the read again that fails leaves the kept list)
+  debug_assert(h2.respond("GET", "/v1/comma/model-catalog", 500, "{\"error\":\"internal_error\"}"), "catalog refused")
+  debug_assert(h2.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, nw_profiles), "profiles")
+  debug_assert(h2.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, agents), "agents")
+  debug_assert(h2.core.task_models() == read && !h2.core.task_models_loading(), "a failed read keeps what was shown")
+}
+
+test "New task core: a read that fails with nothing kept stops the spinner (the chip is disabled, not loading)" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(h.respond("GET", "/v1/comma/model-catalog", 200, nw_catalog), "the catalog read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, nw_profiles), "the profiles read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 500, "{\"error\":\"internal_error\"}"), "the Agents refused")
+  debug_assert(h.core.task_models().length() == 0 && !h.core.task_models_loading(), "refused: none, and no longer loading")
 }

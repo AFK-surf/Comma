@@ -1737,4 +1737,514 @@ describe("SynchronicityNodeService space management", () => {
     await starting;
     await service.close();
   });
+
+  it("recovers from an initial start() failure on demand via whenStarted() without duplicate starts", async () => {
+    let startCalls = 0;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const defaultRoot = join(dataDir, "Comma Drive");
+    const service = new SynchronicityNodeService({
+      binaryPath,
+      control: new FakeSynchControl({
+        spaces: () => [
+          {
+            graceSecs: 0n,
+            id: "comma-drive",
+            sourcePath: defaultRoot,
+            sourcePaused: false,
+            writable: true,
+          },
+        ],
+      }),
+      dataDir,
+      defaultSpace: { id: "comma-drive", root: defaultRoot },
+      deviceName: "Studio",
+      runCommand: async (_bin, args) => {
+        if (args[0] === "daemon" && args[1] === "status") {
+          return { code: 1, stderr: "not running", stdout: "" };
+        }
+        if (args[0] === "daemon" && args[1] === "start") {
+          startCalls += 1;
+          if (startCalls === 1) {
+            return { code: 1, stderr: "transient startup failure", stdout: "" };
+          }
+          entered.resolve();
+          await release.promise;
+          return { code: 0, stderr: "", stdout: "" };
+        }
+        return { code: 0, stderr: "", stdout: "" };
+      },
+    });
+
+    await service.start();
+    expect((await service.state()).status).toBe("error");
+
+    const first = resolveLocalDriveTarget(service);
+    const second = resolveLocalDriveTarget(service);
+    await entered.promise;
+    release.resolve();
+
+    await expect(first).resolves.toEqual({
+      localRoot: defaultRoot,
+      space: "comma-drive",
+    });
+    await expect(second).resolves.toEqual({
+      localRoot: defaultRoot,
+      space: "comma-drive",
+    });
+    expect(startCalls).toBe(2);
+    expect((await service.state()).status).toBe("ready");
+    await service.close();
+  });
+
+  it("ensureStarted() shares in-flight recovery and never stops a live daemon on stale retries or transient metadata failures", async () => {
+    let startCalls = 0;
+    let cliStopCalls = 0;
+    let grpcStopCalls = 0;
+    let daemonLive = false;
+    let failPinLs = 0;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const defaultRoot = join(dataDir, "Comma Drive");
+    const control = new FakeSynchControl({
+      run: (command) => {
+        if ("daemonStop" in command) {
+          grpcStopCalls += 1;
+          return "";
+        }
+        if ("pinLs" in command && failPinLs > 0) {
+          failPinLs -= 1;
+          throw new Error("isolated pinLs failure");
+        }
+        if ("id" in command) {
+          return "origin: key:mk6tw5zohhabc\n";
+        }
+        if ("sourceLs" in command) {
+          return `comma-drive  ${defaultRoot}  active\n`;
+        }
+        return "";
+      },
+      spaces: () => [
+        {
+          graceSecs: 0n,
+          id: "comma-drive",
+          sourcePath: defaultRoot,
+          sourcePaused: false,
+          writable: true,
+        },
+      ],
+    });
+    const service = new SynchronicityNodeService({
+      binaryPath,
+      control,
+      dataDir,
+      defaultSpace: { id: "comma-drive", root: defaultRoot },
+      deviceName: "Studio",
+      runCommand: async (_bin, args) => {
+        if (args[0] === "daemon" && args[1] === "status") {
+          return daemonLive
+            ? { code: 0, stderr: "", stdout: "running" }
+            : { code: 1, stderr: "not running", stdout: "" };
+        }
+        if (args[0] === "daemon" && args[1] === "stop") {
+          cliStopCalls += 1;
+          daemonLive = false;
+          return { code: 0, stderr: "", stdout: "" };
+        }
+        if (args[0] === "daemon" && args[1] === "start") {
+          startCalls += 1;
+          if (startCalls === 1) {
+            return { code: 1, stderr: "transient startup failure", stdout: "" };
+          }
+          entered.resolve();
+          await release.promise;
+          daemonLive = true;
+          return { code: 0, stderr: "", stdout: "" };
+        }
+        return { code: 0, stderr: "", stdout: "" };
+      },
+    });
+
+    await service.start();
+    expect((await service.state()).status).toBe("error");
+
+    // 1. Concurrent ensureStarted() during on-demand whenStarted() shares the launch.
+    const recordingTarget = resolveLocalDriveTarget(service);
+    await entered.promise;
+    const autoRecovery = service.ensureStarted();
+    release.resolve();
+
+    await expect(recordingTarget).resolves.toEqual({
+      localRoot: defaultRoot,
+      space: "comma-drive",
+    });
+    await expect(autoRecovery).resolves.toMatchObject({ status: "ready" });
+
+    // 2. Late stale retry after daemon is already ready never stops or relaunches it.
+    await expect(service.ensureStarted()).resolves.toMatchObject({ status: "ready" });
+
+    // 3. Transient pinLs error while daemon is live never stops or relaunches it.
+    failPinLs = 1;
+    await expect(service.ensureStarted()).rejects.toThrow("isolated pinLs failure");
+    await expect(service.ensureStarted()).resolves.toMatchObject({ status: "ready" });
+    expect(startCalls).toBe(2);
+    expect(grpcStopCalls).toBe(0);
+    expect(cliStopCalls).toBe(0);
+
+    // 4. Genuine external daemon exit is detected via daemon status and relaunched.
+    daemonLive = false;
+    await expect(service.ensureStarted()).resolves.toMatchObject({ status: "ready" });
+    expect(startCalls).toBe(3);
+    expect(grpcStopCalls).toBe(0);
+    expect(cliStopCalls).toBe(0);
+
+    await service.close();
+  });
+
+  it("ensureStarted() releases the lifecycle queue before reading state() so close() is not blocked by a slow pinLs", async () => {
+    let grpcStopCalls = 0;
+    const pinLsEntered = Promise.withResolvers<void>();
+    const pinLsRelease = Promise.withResolvers<string>();
+    const defaultRoot = join(dataDir, "Comma Drive");
+    let holdPinLs = false;
+    const control = new FakeSynchControl({
+      run: (command) => {
+        if ("daemonStop" in command) {
+          grpcStopCalls += 1;
+          return "";
+        }
+        if ("pinLs" in command && holdPinLs) {
+          pinLsEntered.resolve();
+          return pinLsRelease.promise;
+        }
+        if ("id" in command) return "origin: key:mk6tw5zohhabc\n";
+        if ("sourceLs" in command) return `comma-drive  ${defaultRoot}  active\n`;
+        return "";
+      },
+      spaces: () => [
+        {
+          graceSecs: 0n,
+          id: "comma-drive",
+          sourcePath: defaultRoot,
+          sourcePaused: false,
+          writable: true,
+        },
+      ],
+    });
+    const service = new SynchronicityNodeService({
+      binaryPath,
+      control,
+      dataDir,
+      defaultSpace: { id: "comma-drive", root: defaultRoot },
+      deviceName: "Studio",
+      runCommand: async () => ({ code: 0, stderr: "", stdout: "running" }),
+    });
+
+    await service.start();
+    expect((await service.state()).status).toBe("ready");
+
+    holdPinLs = true;
+    const retried = service.ensureStarted();
+    await pinLsEntered.promise;
+
+    // close() must send daemonStop and finish without waiting on the pending pinLs read.
+    await service.close();
+    expect(grpcStopCalls).toBe(1);
+
+    pinLsRelease.resolve("");
+    await expect(retried).resolves.toMatchObject({ status: "ready" });
+  });
+
+  it("ensureStarted() bounds the ready daemon status probe and releases the queue without stopping the daemon on timeout", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let startCalls = 0;
+      let grpcStopCalls = 0;
+      let cliStopCalls = 0;
+      let holdStatus = false;
+      const statusEntered = Promise.withResolvers<void>();
+      const defaultRoot = join(dataDir, "Comma Drive");
+      const control = new FakeSynchControl({
+        run: (command) => {
+          if ("daemonStop" in command) {
+            grpcStopCalls += 1;
+            return "";
+          }
+          if ("id" in command) return "origin: key:mk6tw5zohhabc\n";
+          if ("sourceLs" in command) return `comma-drive  ${defaultRoot}  active\n`;
+          return "";
+        },
+        spaces: () => [
+          {
+            graceSecs: 0n,
+            id: "comma-drive",
+            sourcePath: defaultRoot,
+            sourcePaused: false,
+            writable: true,
+          },
+        ],
+      });
+      const service = new SynchronicityNodeService({
+        binaryPath,
+        control,
+        dataDir,
+        defaultSpace: { id: "comma-drive", root: defaultRoot },
+        deviceName: "Studio",
+        runCommand: async (_bin, args, options) => {
+          if (args[0] === "daemon" && args[1] === "status" && holdStatus) {
+            statusEntered.resolve();
+            return new Promise((_resolve, reject) => {
+              options?.signal?.addEventListener(
+                "abort",
+                () => reject(options.signal?.reason ?? new Error("aborted")),
+                { once: true }
+              );
+            });
+          }
+          if (args[0] === "daemon" && args[1] === "start") {
+            startCalls += 1;
+            return { code: 0, stderr: "", stdout: "" };
+          }
+          if (args[0] === "daemon" && args[1] === "stop") {
+            cliStopCalls += 1;
+            return { code: 0, stderr: "", stdout: "" };
+          }
+          return { code: 0, stderr: "", stdout: "running" };
+        },
+      });
+
+      await service.start();
+      expect((await service.state()).status).toBe("ready");
+
+      holdStatus = true;
+      const retried = service.ensureStarted();
+      const caught = retried.then(
+        () => null,
+        (error: unknown) => error
+      );
+      await statusEntered.promise;
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      const error = await caught;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe("synch daemon status timed out");
+      // Queue is released immediately and live daemon was neither stopped nor relaunched.
+      await service.whenStarted();
+      expect(startCalls).toBe(0);
+      expect(grpcStopCalls).toBe(0);
+      expect(cliStopCalls).toBe(0);
+      expect((await service.state()).status).toBe("ready");
+      await service.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds the takeover daemon status probe when recovering from error via whenStarted() or ensureStarted()", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let statusMode: "fail" | "hang" | "ok" = "fail";
+      let startCalls = 0;
+      let grpcStopCalls = 0;
+      let cliStopCalls = 0;
+      let hangEntered = Promise.withResolvers<void>();
+      const defaultRoot = join(dataDir, "Comma Drive");
+      const control = new FakeSynchControl({
+        run: (command) => {
+          if ("daemonStop" in command) {
+            grpcStopCalls += 1;
+            return "";
+          }
+          if ("id" in command) return "origin: key:mk6tw5zohhabc\n";
+          if ("sourceLs" in command) return `comma-drive  ${defaultRoot}  active\n`;
+          return "";
+        },
+        spaces: () => [
+          {
+            graceSecs: 0n,
+            id: "comma-drive",
+            sourcePath: defaultRoot,
+            sourcePaused: false,
+            writable: true,
+          },
+        ],
+      });
+      const service = new SynchronicityNodeService({
+        binaryPath,
+        control,
+        dataDir,
+        defaultSpace: { id: "comma-drive", root: defaultRoot },
+        deviceName: "Studio",
+        runCommand: async (_bin, args, options) => {
+          if (args[0] === "daemon" && args[1] === "status") {
+            if (statusMode === "fail") {
+              return { code: 1, stderr: "not running", stdout: "" };
+            }
+            if (statusMode === "hang") {
+              hangEntered.resolve();
+              return new Promise((_resolve, reject) => {
+                options?.signal?.addEventListener(
+                  "abort",
+                  () => reject(options.signal?.reason ?? new Error("aborted")),
+                  { once: true }
+                );
+              });
+            }
+            return { code: 0, stderr: "", stdout: "running" };
+          }
+          if (args[0] === "daemon" && args[1] === "start") {
+            startCalls += 1;
+            return { code: 1, stderr: "start failed", stdout: "" };
+          }
+          if (args[0] === "daemon" && args[1] === "stop") {
+            cliStopCalls += 1;
+            return { code: 0, stderr: "", stdout: "" };
+          }
+          return { code: 0, stderr: "", stdout: "" };
+        },
+      });
+
+      await service.start();
+      expect((await service.state()).status).toBe("error");
+      expect(startCalls).toBe(1);
+
+      // Recording path from error: whenStarted() -> start() -> #startDaemon(false)
+      statusMode = "hang";
+      const recordingWait = service.whenStarted();
+      await hangEntered.promise;
+      await vi.advanceTimersByTimeAsync(5_000);
+      await recordingWait;
+      expect(await service.state()).toMatchObject({
+        reason: "synch daemon status timed out",
+        status: "error",
+      });
+      expect(startCalls).toBe(1);
+      expect(grpcStopCalls).toBe(0);
+      expect(cliStopCalls).toBe(0);
+
+      // Page retry path from error: ensureStarted() -> #startDaemon(false)
+      hangEntered = Promise.withResolvers<void>();
+      const retryFromError = service.ensureStarted();
+      await hangEntered.promise;
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(retryFromError).resolves.toMatchObject({
+        reason: "synch daemon status timed out",
+        status: "error",
+      });
+      expect(startCalls).toBe(1);
+      expect(grpcStopCalls).toBe(0);
+      expect(cliStopCalls).toBe(0);
+
+      // Once the probe responds again, the next recording adopts the live daemon without restarting it.
+      statusMode = "ok";
+      await service.whenStarted();
+      expect((await service.state()).status).toBe("ready");
+      expect(startCalls).toBe(1);
+      expect(grpcStopCalls).toBe(0);
+      expect(cliStopCalls).toBe(0);
+
+      await service.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds the takeover daemon status probe after a non-zero ready check and releases both ensureStarted() and whenStarted()", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let statusAction: "ok" | "fail-then-hang" = "ok";
+      let statusCallsAfterReady = 0;
+      let startCalls = 0;
+      let grpcStopCalls = 0;
+      let cliStopCalls = 0;
+      const takeoverHangEntered = Promise.withResolvers<void>();
+      const defaultRoot = join(dataDir, "Comma Drive");
+      const control = new FakeSynchControl({
+        run: (command) => {
+          if ("daemonStop" in command) {
+            grpcStopCalls += 1;
+            return "";
+          }
+          if ("id" in command) return "origin: key:mk6tw5zohhabc\n";
+          if ("sourceLs" in command) return `comma-drive  ${defaultRoot}  active\n`;
+          return "";
+        },
+        spaces: () => [
+          {
+            graceSecs: 0n,
+            id: "comma-drive",
+            sourcePath: defaultRoot,
+            sourcePaused: false,
+            writable: true,
+          },
+        ],
+      });
+      const service = new SynchronicityNodeService({
+        binaryPath,
+        control,
+        dataDir,
+        defaultSpace: { id: "comma-drive", root: defaultRoot },
+        deviceName: "Studio",
+        runCommand: async (_bin, args, options) => {
+          if (args[0] === "daemon" && args[1] === "status") {
+            if (statusAction === "fail-then-hang") {
+              statusCallsAfterReady += 1;
+              if (statusCallsAfterReady === 1) {
+                return { code: 1, stderr: "transient non-zero", stdout: "" };
+              }
+              takeoverHangEntered.resolve();
+              return new Promise((_resolve, reject) => {
+                options?.signal?.addEventListener(
+                  "abort",
+                  () => reject(options.signal?.reason ?? new Error("aborted")),
+                  { once: true }
+                );
+              });
+            }
+            return { code: 0, stderr: "", stdout: "running" };
+          }
+          if (args[0] === "daemon" && args[1] === "start") {
+            startCalls += 1;
+            return { code: 0, stderr: "", stdout: "" };
+          }
+          if (args[0] === "daemon" && args[1] === "stop") {
+            cliStopCalls += 1;
+            return { code: 0, stderr: "", stdout: "" };
+          }
+          return { code: 0, stderr: "", stdout: "" };
+        },
+      });
+
+      await service.start();
+      expect((await service.state()).status).toBe("ready");
+
+      statusAction = "fail-then-hang";
+      const retried = service.ensureStarted();
+      const waiting = service.whenStarted();
+      await takeoverHangEntered.promise;
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      await expect(retried).resolves.toMatchObject({
+        reason: "synch daemon status timed out",
+        status: "error",
+      });
+      await waiting;
+      expect(statusCallsAfterReady).toBe(2);
+      expect(startCalls).toBe(0);
+      expect(grpcStopCalls).toBe(0);
+      expect(cliStopCalls).toBe(0);
+
+      // Once status responds again, a follow-up recording adopts the live daemon.
+      statusAction = "ok";
+      await service.whenStarted();
+      expect((await service.state()).status).toBe("ready");
+      expect(startCalls).toBe(0);
+      expect(grpcStopCalls).toBe(0);
+      expect(cliStopCalls).toBe(0);
+
+      await service.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

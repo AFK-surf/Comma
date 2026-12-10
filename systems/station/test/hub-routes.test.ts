@@ -113,7 +113,7 @@ test("uploads wait in the station's uploads, a message takes them into its chat 
     const staged = join(r.data, "uploads");
     mkdirSync(staged, { recursive: true });
     writeFileSync(join(staged, "old"), "x");
-    utimesSync(join(staged, "old"), new Date(Date.now() - 25 * 3600_000), new Date(Date.now() - 25 * 3600_000));
+    utimesSync(join(staged, "old"), new Date(1000), new Date(1000));
     const [status, up] = await r.ask("POST", "/uploads", Buffer.from("png"), [["name", "dir/..\\.a\u0001.png"]]);
     assert.equal(status, 200);
     assert.deepEqual(Object.keys(up), ["name", "path", "size"]);

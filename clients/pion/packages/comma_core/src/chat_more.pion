@@ -27,6 +27,8 @@ pub enum ChatMoreCmd {
   // A file whole (kept), a span of it (offset, length), its media link; the cache emptied.
   LoadMedia(comma_protocol::FileSource)
   LoadMediaRange(comma_protocol::FileSource, Int64, Int64)
+  // A span read let go of once its asker took it (the source, its offset).
+  ForgetMediaRange(comma_protocol::FileSource, Int64)
   MediaLink(comma_protocol::FileSource)
   ClearMedia
   // A file saved where downloads go, streamed to disk by the host (the asker's key, the source, the file's name).
@@ -257,7 +259,12 @@ struct ChatXState {
   mut cache_bytes : Int
   loading : Array[String]
   failed : Map[String, String]
+  // The HTTP status a media read was refused with, by key, while it stands failed so (its code alone may be the
+  // server's own, `404 {"error":"missing_icon"}`).
+  failed_status : Map[String, Int]
   spans : Map[String, comma_protocol::FileSpan]
+  // The spans being read (`key@offset`).
+  spans_loading : Array[String]
   links : Map[String, comma_protocol::MediaLink]
   // Downloads by the asker's key, and those under way by request id (the lease they went under, the key).
   downloads : Map[String, MediaDownload]
@@ -324,7 +331,9 @@ fn new_chatx_state() -> ChatXState {
     cache_bytes: 0,
     loading: [],
     failed: Map::new(),
+    failed_status: Map::new(),
     spans: Map::new(),
+    spans_loading: [],
     links: Map::new(),
     downloads: Map::new(),
     download_ids: Map::new(),
@@ -468,6 +477,11 @@ fn Core::forget_chat_more(self : Core) -> Unit {
 fn Core::close_chat_more(self : Core) -> Unit {
   let x = self.chatx
   x.loading.clear()
+  // (a span under way says it stopped: its asker waits on it no more)
+  for k in x.spans_loading {
+    x.failed.set(k, "signed_out")
+  }
+  x.spans_loading.clear()
   x.web_waiting.clear()
   x.mentions_reading.clear()
   x.skills_loading = false
@@ -514,6 +528,16 @@ pub fn Core::media(self : Core, src : comma_protocol::FileSource) -> MediaRead {
 }
 
 ///|
+/// The HTTP status the read of `src` was refused with, while it stands refused by the server (None else).
+pub fn Core::media_refused_status(self : Core, src : comma_protocol::FileSource) -> Option[Int] {
+  let key = comma_protocol::file_source_key(src)
+  match self.chatx.failed.get(key) {
+    Some(_) => self.chatx.failed_status.get(key)
+    None => None
+  }
+}
+
+///|
 /// How the download asked under `key` stands (None: none asked).
 pub fn Core::media_download(self : Core, key : String) -> Option[MediaDownload] {
   self.chatx.downloads.get(key)
@@ -523,6 +547,25 @@ pub fn Core::media_download(self : Core, key : String) -> Option[MediaDownload] 
 /// The last span read of a source at `offset`.
 pub fn Core::media_span(self : Core, src : comma_protocol::FileSource, offset : Int64) -> Option[comma_protocol::FileSpan] {
   self.chatx.spans.get(comma_protocol::file_source_key(src) + "@" + offset.to_string())
+}
+
+///|
+/// How the span of a source asked from `offset` (`LoadMediaRange`) stands: read, being read, refused (why), or none
+/// asked (or let go of: `ForgetMediaRange`).
+pub fn Core::media_span_read(self : Core, src : comma_protocol::FileSource, offset : Int64) -> MediaRead {
+  let k = comma_protocol::file_source_key(src) + "@" + offset.to_string()
+  let x = self.chatx
+  match x.spans.get(k) {
+    Some(s) => return MediaRead::MediaReady(s)
+    None => ()
+  }
+  if x.spans_loading.contains(k) {
+    return MediaRead::MediaLoading
+  }
+  match x.failed.get(k) {
+    Some(c) => MediaRead::MediaFailed(c)
+    None => MediaRead::MediaNone
+  }
 }
 
 pub fn Core::media_link(self : Core, src : comma_protocol::FileSource) -> Option[comma_protocol::MediaLink] {
@@ -544,13 +587,23 @@ fn Core::own_group(self : Core, group : String) -> Bool {
   false
 }
 
-// The route of a source; a conversation of a Group the account does not have, nor hosts a Task in, is read as a member's.
-fn Core::source_path(self : Core, src : comma_protocol::FileSource) -> Option[String] {
+// The route on Comma's server every read, download and media link of a source goes by, or why there is none: a file a
+// station keeps (`comma_protocol::file_source_owner`) is refused `station_mesh_unavailable` (this client has no channel
+// to its station), never asked of the server's conversation; one no client reads `invalid`. A conversation of a Group
+// the account does not have, nor hosts a Task in, is read as a member's.
+fn Core::file_route(self : Core, src : comma_protocol::FileSource) -> Result[String, String] {
+  match comma_protocol::file_source_owner(src) {
+    comma_protocol::AttachmentOwner::HostStation(_) => return Err(comma_protocol::STATION_MESH_UNAVAILABLE)
+    comma_protocol::AttachmentOwner::CommaServer => ()
+  }
   let member = match src {
     comma_protocol::FileSource::Attachment(g, c, _, _) => !self.own_group(g) && self.listed_task(c) is None
     _ => false
   }
-  comma_protocol::file_source_path(src, member)
+  match comma_protocol::file_source_path(src, member) {
+    Some(p) => Ok(p)
+    None => Err("invalid")
+  }
 }
 
 // A product request with headers of its own (`Range`), given up after `timeout`.
@@ -653,19 +706,20 @@ fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
   if x.loading.contains(key) {
     return
   }
+  x.failed_status.remove(key)
   match src {
     comma_protocol::FileSource::WebImage(url) => return self.load_web_image(key, url)
     _ => ()
   }
-  match (src, self.source_path(src)) {
-    (_, None) => x.failed.set(key, "invalid")
+  match (src, self.file_route(src)) {
+    (_, Err(why)) => x.failed.set(key, why)
     // (a Public Task Share's attachment: read as the share page reads it, without credentials, signed in or out)
-    (comma_protocol::FileSource::PublicAttachment(_, _, _), Some(p)) => {
+    (comma_protocol::FileSource::PublicAttachment(_, _, _), Ok(p)) => {
       self.public_get(p, x.public_share_gen, PublicReq::PublicAttachment(key), comma_protocol::FILE_READ_TIMEOUT_MS)
       x.loading.push(key)
       x.failed.remove(key)
     }
-    (_, Some(p)) => {
+    (_, Ok(p)) => {
       // (asked as its span to one byte past the bound: a larger one fails without the rest)
       let range = [("range", comma_protocol::range_header(0L, (comma_protocol::FILE_READ_MAX + 1).to_int64()))]
       if self.chatx_request("GET", p, range, None, ChatXReq::Media(key, true), comma_protocol::FILE_READ_TIMEOUT_MS) {
@@ -784,10 +838,10 @@ fn Core::download_media(self : Core, key : String, src : comma_protocol::FileSou
   if x.downloads.get(key) == Some(MediaDownload::Downloading) {
     return
   }
-  let path = match self.source_path(src) {
-    Some(p) => p
-    None => {
-      x.downloads.set(key, MediaDownload::DownloadFailed("invalid"))
+  let path = match self.file_route(src) {
+    Ok(p) => p
+    Err(why) => {
+      x.downloads.set(key, MediaDownload::DownloadFailed(why))
       return self.bump_chatx()
     }
   }
@@ -831,26 +885,41 @@ fn Core::on_download_done(self : Core, id : Int, r : Result[(String, Int64), Str
 
 fn Core::load_span(self : Core, src : comma_protocol::FileSource, offset : Int64, length : Int64) -> Unit {
   let key = comma_protocol::file_source_key(src)
+  let k = key + "@" + offset.to_string()
+  let x = self.chatx
+  // (one read of a span at a time: a second ask joins it)
+  if x.spans_loading.contains(k) {
+    return
+  }
+  x.spans.remove(k)
+  x.failed.remove(k)
   if offset < 0L || length <= 0L || length > comma_protocol::FILE_READ_MAX.to_int64() {
-    self.chatx.failed.set(key + "@" + offset.to_string(), "invalid")
+    x.failed.set(k, "invalid")
     return self.bump_chatx()
   }
-  match self.source_path(src) {
-    None => self.chatx.failed.set(key + "@" + offset.to_string(), "invalid")
-    Some(p) => {
-      let _ = self.chatx_request("GET", p, [("range", comma_protocol::range_header(offset, length))], None, ChatXReq::Span(key, offset, length), comma_protocol::FILE_READ_TIMEOUT_MS)
-    }
+  // (a Task a station hosts keeps its files on that station (files.ts `hostedAttachment`, read by its station's
+  // `readAttachmentPart`): refused by `file_route`, never asked of the server's conversation)
+  match self.file_route(src) {
+    Err(why) => x.failed.set(k, why)
+    Ok(p) =>
+      if self.chatx_request("GET", p, [("range", comma_protocol::range_header(offset, length))], None, ChatXReq::Span(key, offset, length), comma_protocol::FILE_READ_TIMEOUT_MS) {
+        x.spans_loading.push(k)
+      } else {
+        x.failed.set(k, "signed_out")
+      }
   }
   self.bump_chatx()
 }
 
+// (a file a station keeps has no link to it (files.ts `link`: `no_link`), as one that is no attachment nor upload)
 fn Core::media_link_ask(self : Core, src : comma_protocol::FileSource) -> Unit {
   let key = comma_protocol::file_source_key(src)
-  let member = match src {
-    comma_protocol::FileSource::Attachment(g, c, _, _) => !self.own_group(g) && self.listed_task(c) is None
-    _ => false
+  let path = match (src, self.file_route(src)) {
+    (comma_protocol::FileSource::Attachment(_, _, _, _), Ok(p)) => Some(p + "/media")
+    (comma_protocol::FileSource::GroupFile(_, _, _), Ok(_)) => comma_protocol::media_link_path(src, false)
+    _ => None
   }
-  match comma_protocol::media_link_path(src, member) {
+  match path {
     Some(p) => {
       let _ = self.chatx_json("POST", p, Some(comma_protocol::jobj([])), ChatXReq::Link(key))
     }
@@ -1298,6 +1367,11 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
     ChatMoreCmd::LoadMedia(src) => self.load_media(src)
     ChatMoreCmd::DownloadMedia(key, src, name) => self.download_media(key, src, name)
     ChatMoreCmd::LoadMediaRange(src, offset, length) => self.load_span(src, offset, length)
+    ChatMoreCmd::ForgetMediaRange(src, offset) => {
+      let k = comma_protocol::file_source_key(src) + "@" + offset.to_string()
+      x.spans.remove(k)
+      x.failed.remove(k)
+    }
     ChatMoreCmd::MediaLink(src) => self.media_link_ask(src)
     ChatMoreCmd::ClearMedia => {
       x.cache.clear()
@@ -1560,6 +1634,10 @@ fn Core::on_chatx_raw(self : Core, req : ChatXReq, r : HttpResult, timed_out : B
   match req {
     ChatXReq::Media(key, _) => {
       drop_from(x.loading, key)
+      match r {
+        HttpResult::Answered(status, _, _) if !((status >= 200 && status < 300) || status == 416) => x.failed_status.set(key, status)
+        _ => x.failed_status.remove(key)
+      }
       match result {
         Ok(s) => self.cache_put(key, s)
         Err(e) => x.failed.set(key, e)
@@ -1567,6 +1645,7 @@ fn Core::on_chatx_raw(self : Core, req : ChatXReq, r : HttpResult, timed_out : B
     }
     ChatXReq::Span(key, offset, _) => {
       let k = key + "@" + offset.to_string()
+      drop_from(x.spans_loading, k)
       match result {
         Ok(s) => x.spans.set(k, s)
         Err(e) => x.failed.set(k, e)

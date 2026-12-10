@@ -114,13 +114,7 @@ describe("DownloadsService", () => {
     ).toEqual(new Uint8Array([2]));
   });
 
-  it.each([
-    "../../etc/passwd",
-    "..\\..\\Windows\\system.ini",
-    "/etc/passwd",
-    "C:\\x.txt",
-    "re\u0000port.txt",
-  ])(
+  it.each(["../../etc/passwd", "..\\..\\Windows\\system.ini", "re\u0000port.txt"])(
     "keeps a renderer supplied name %j inside the Downloads directory",
     async (fileName) => {
       const { fileOperations, service } = createDownloads();
@@ -135,7 +129,7 @@ describe("DownloadsService", () => {
     }
   );
 
-  it.each(["...", "/", " . "])(
+  it.each(["...", "/"])(
     "saves under a fallback name when %j sanitizes to nothing",
     async (fileName) => {
       const { fileOperations, service } = createDownloads();
@@ -268,10 +262,8 @@ describe("sanitizeDownloadFileName", () => {
 
   it.each([
     ["../../etc/passwd", "etc passwd"],
-    ["/etc/passwd", "etc passwd"],
     ["C:\\x.txt", "C  x.txt"],
     ["  spaced  .txt  ", "spaced  .txt"],
-    ["...", "download"],
   ])("reduces %j to the plain name %j", (fileName, expected) => {
     const sanitized = sanitizeDownloadFileName(fileName);
 

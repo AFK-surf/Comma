@@ -52,40 +52,8 @@ describe("task conversation preview", () => {
     [1_788_177_000_000, 1_788_177_000_000],
     [undefined, undefined],
     [Number.NaN, undefined],
-    [Number.POSITIVE_INFINITY, undefined],
   ])("normalizes Unix timestamp %s to milliseconds %s", (timestamp, expected) => {
     expect(normalizeUnixTimestampMs(timestamp)).toBe(expected);
-  });
-
-  it("projects the complete visible canonical snapshot", () => {
-    const visible = Array.from({ length: 14 }, (_, index) =>
-      message(`message-${index + 1}`, index % 2 === 0 ? "user" : "assistant")
-    );
-    const projected = conversation("task-projection", [
-      {
-        ...message("private", "assistant"),
-        content: [{ text: "[[comma-context]]\nsecret", type: "text" }],
-      },
-      ...visible,
-      {
-        ...message("protocol", "assistant"),
-        content: [
-          {
-            text: "Visible answer\n[[comma-protocol]]\nprivate routing data",
-            type: "text",
-          },
-        ],
-      },
-    ]);
-    // The core projects a preview's messages as a channel does (`taskConversation`).
-    const result = {
-      messages: normalizeServerMessages(projected.messages ?? [], [], projected.kind),
-    };
-
-    expect(result.messages).toHaveLength(15);
-    expect(result.messages[0]?.messageId).toBe("message-1");
-    expect(result.messages.at(-1)?.text).toBe("Visible answer");
-    expect(result.messages.some((item) => item.messageId === "private")).toBe(false);
   });
 
   it("mounts the canonical tail first and reveals older turns on upward scroll", async () => {

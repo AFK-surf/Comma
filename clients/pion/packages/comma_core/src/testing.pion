@@ -57,6 +57,11 @@ pub struct FakeHost {
   pub voice_opens : Array[(Int, String, String, String)]
   pub voice_sends : Array[(Int, String)]
   pub voice_closes : Array[Int]
+  // The mesh: endpoints asked for (id, key, relays, policy), requests to stations (id, request), those given up.
+  pub mesh_opens : Array[(Int, String, Array[String], String)]
+  pub mesh_asks : Array[(Int, MeshAskRequest)]
+  pub mesh_cancels : Array[Int]
+  pub mut mesh_resets : Int
 }
 
 pub fn test_host_info() -> HostInfo {
@@ -71,7 +76,7 @@ pub fn test_host_info() -> HostInfo {
 }
 
 pub fn FakeHost::new(info : HostInfo) -> FakeHost {
-  FakeHost::{
+  let h = FakeHost::{
     core: Core::new(info),
     now: 1700000000000L,
     timers: Map::new(),
@@ -99,7 +104,14 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     voice_opens: [],
     voice_sends: [],
     voice_closes: [],
+    mesh_opens: [],
+    mesh_asks: [],
+    mesh_cancels: [],
+    mesh_resets: 0,
   }
+  // (a fake host reaches stations, as the desktop does: `stationMesh`)
+  h.core.set_station_mesh(true)
+  h
 }
 
 // A credential the device already holds from an earlier sign-in (a warm start).
@@ -281,7 +293,35 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::VoiceCallOpen(id, _gen, url, key, first) => self.voice_opens.push((id, url, key, first))
     Effect::VoiceCallSend(id, text) => self.voice_sends.push((id, text))
     Effect::VoiceCallClose(id, _graceful) => self.voice_closes.push(id)
+    Effect::MeshOpen(id, key, relays, policy) => self.mesh_opens.push((id, key, relays, policy))
+    Effect::MeshAsk(id, req, _timeout) => self.mesh_asks.push((id, req))
+    Effect::MeshCancel(id) => self.mesh_cancels.push(id)
+    Effect::MeshReset => self.mesh_resets = self.mesh_resets + 1
   }
+}
+
+///|
+/// The mesh's answer to endpoint `id`: bound with its id and key, or not.
+pub fn FakeHost::mesh_opened(self : FakeHost, id : Int, r : Result[(String, String), String]) -> Unit {
+  self.inputs.push(Input::MeshOpened(id, r))
+  self.pump()
+}
+
+///|
+/// A station's answer to request `id`, as the mesh tells it.
+pub fn FakeHost::mesh_done(self : FakeHost, id : Int, r : MeshResult) -> Unit {
+  let keep : Array[(Int, MeshAskRequest)] = []
+  for a in self.mesh_asks {
+    if a.0 != id {
+      keep.push(a)
+    }
+  }
+  self.mesh_asks.clear()
+  for a in keep {
+    self.mesh_asks.push(a)
+  }
+  self.inputs.push(Input::MeshDone(id, r))
+  self.pump()
 }
 
 pub fn FakeHost::voice_open(self : FakeHost, conn_id : Int) -> Unit {

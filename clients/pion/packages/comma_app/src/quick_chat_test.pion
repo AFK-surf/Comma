@@ -14,11 +14,11 @@ import "ui"
 import "view"
 
 fn qc_test_model() -> comma_app_state::AppModel {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=[])
   let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(
     [
-      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
-      comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Engineering", kind: "team", org_name: "Acme", icon_hash: "" },
+      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+      comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
     ],
     "ws-personal",
   )))
@@ -91,21 +91,21 @@ test "quick chat UI: workspace switcher and submit emit Effect::QuickChat with e
   }, w=1280.0, h=720.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   // Switching the fit-content workspace pill from "Personal" (82px) to "Engineering" (100px) intentionally widens it.
   ui::sizes_across_known([("", 1)])
-  t.run_shown(400.0)
+  t.run_for(400.0)
 
   // Switch Quick Chat's explicit target workspace to Engineering without changing main window's active workspace.
   t.tap_text("Personal")
-  t.run_shown(120.0)
+  t.run_for(120.0)
   t.tap_text("Engineering")
-  t.run_shown(120.0)
+  t.run_for(120.0)
   debug_assert(signals::untracked(fn() { m.quick_chat.state.get().workspace_id }) == "ws-team", "quick chat selected ws-team")
   debug_assert(signals::untracked(fn() { m.ui.workspace_id.get() }) == "ws-personal", "main window workspace untouched")
 
   // Type a message and press Send button -> must emit SendMessage("ws-team", crid, text).
   m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Deploy staging build")))
-  t.run_shown(120.0)
+  t.run_for(120.0)
   t.click(view::Role::Button, label=msg("quick_chat_send"))
-  t.run_shown(120.0)
+  t.run_for(120.0)
 
   let mut sent_ws = ""
   let mut sent_crid = ""
@@ -230,10 +230,10 @@ test "quick chat R10 P1-2: mounted panel modifier gestures cancel on Cmd/Ctrl+A/
 
   // Helper to run a mounted panel editing gesture and return (mic_starts, sends).
   let run_gesture = fn(platform : comma_app_state::Platform, plat_id : Int, gesture : (ui::Tester) -> Unit) -> (Int, Int) {
-    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform~)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform~, tasks=[])
     m.login.set(comma_app_state::LoginStage::SignedIn)
     let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(
-      [comma_app_state::WorkspaceRef::{ id: "ws_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" }],
+      [comma_app_state::WorkspaceRef::{ id: "ws_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }],
       "ws_personal",
     )))
     let mut starts = 0
@@ -247,10 +247,10 @@ test "quick chat R10 P1-2: mounted panel modifier gestures cancel on Cmd/Ctrl+A/
     })
     m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
     let t = ui::Tester::tree(fn(root : view::View) { quick_chat_panel_node(root, m, auto_focus=true) }, w=640.0, h=380.0, theme=comma_ui::ui_theme, platform=plat_id)
-    t.run_shown(80.0)
+    t.run_for(80.0)
     t.click(view::Role::TextField, label=msg("settings_quick_chat"))
     t.type_text("editor words")
-    t.run_shown(45.0)
+    t.run_for(45.0)
     let before = signals::untracked(fn() { m.quick_chat.state.get() })
     debug_assert(before.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && before.text == "editor words", "entered QcEditing with typed words")
     let base_starts = starts
@@ -268,64 +268,64 @@ test "quick chat R10 P1-2: mounted panel modifier gestures cancel on Cmd/Ctrl+A/
   // 2. Standalone ⌘ tap on macOS resumes mic exactly once.
   let (st_mac_tap, _) = run_gesture(comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_cmd)
-    t.run_shown(12.0)
+    t.run_for(12.0)
     t.key(0, mods=0)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(st_mac_tap == 1, "macOS standalone Cmd tap starts=1, got \{st_mac_tap}")
 
   // 3. Standalone Ctrl tap on Windows resumes mic exactly once.
   let (st_win_tap, _) = run_gesture(comma_app_state::Platform::Windows, 1, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_ctrl)
-    t.run_shown(12.0)
+    t.run_for(12.0)
     t.key(0, mods=0)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(st_win_tap == 1, "Windows standalone Ctrl tap starts=1, got \{st_win_tap}")
 
   // 4. macOS ⌘+A then ⌘+C while holding ⌘ -> 0 StartMic!
   let (st_mac_ac, _) = run_gesture(comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_cmd)
-    t.run_shown(10.0)
+    t.run_for(10.0)
     t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
     t.key_release(ui::key_of_char('a'), mods=ui::mod_cmd)
     t.key(ui::key_of_char('c'), mods=ui::mod_cmd)
     t.key_release(ui::key_of_char('c'), mods=ui::mod_cmd)
     t.key(0, mods=0)
-    t.run_shown(18.0)
+    t.run_for(18.0)
   })
   debug_assert(st_mac_ac == 0, "macOS Cmd+A/C MUST NOT start mic, got \{st_mac_ac}")
 
   // 5. Windows Ctrl+A then Ctrl+C while holding Ctrl -> 0 StartMic!
   let (st_win_ac, _) = run_gesture(comma_app_state::Platform::Windows, 1, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_ctrl)
-    t.run_shown(10.0)
+    t.run_for(10.0)
     t.key(ui::key_of_char('a'), mods=ui::mod_ctrl)
     t.key_release(ui::key_of_char('a'), mods=ui::mod_ctrl)
     t.key(ui::key_of_char('c'), mods=ui::mod_ctrl)
     t.key_release(ui::key_of_char('c'), mods=ui::mod_ctrl)
     t.key(0, mods=0)
-    t.run_shown(18.0)
+    t.run_for(18.0)
   })
   debug_assert(st_win_ac == 0, "Windows Ctrl+A/C MUST NOT start mic, got \{st_win_ac}")
 
   // 6. macOS copy command key while holding ⌘ -> 0 StartMic!
   let (st_copy, _) = run_gesture(comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_cmd)
-    t.run_shown(12.0)
+    t.run_for(12.0)
     t.key(ui::key_code_copy, mods=ui::mod_cmd)
     t.key(0, mods=0)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(st_copy == 0, "macOS Cmd+copy MUST NOT start mic, got \{st_copy}")
 
   // 7. Holding ⌘ and clicking inside the TextField -> 0 StartMic!
   let (st_click, _) = run_gesture(comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_cmd)
-    t.run_shown(12.0)
+    t.run_for(12.0)
     t.click(view::Role::TextField, label=msg("settings_quick_chat"))
     t.key(0, mods=0)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(st_click == 0, "Cmd+click inside TextField MUST NOT start mic, got \{st_click}")
 }
@@ -335,10 +335,10 @@ test "quick chat R11 P1-2: mounted panel honors configured quickChatShortcut (ta
   comma_ui::set_dark(Some(false))
 
   let run_with_shortcut = fn(shortcut : String, platform : comma_app_state::Platform, plat_id : Int, gesture : (ui::Tester) -> Unit) -> (Int, String) {
-    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform~)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform~, tasks=[])
     m.login.set(comma_app_state::LoginStage::SignedIn)
     let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(
-      [comma_app_state::WorkspaceRef::{ id: "ws_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" }],
+      [comma_app_state::WorkspaceRef::{ id: "ws_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }],
       "ws_personal",
     )))
     if shortcut != "" {
@@ -353,10 +353,10 @@ test "quick chat R11 P1-2: mounted panel honors configured quickChatShortcut (ta
     })
     m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
     let t = ui::Tester::tree(fn(root : view::View) { quick_chat_panel_node(root, m, auto_focus=true) }, w=640.0, h=380.0, theme=comma_ui::ui_theme, platform=plat_id)
-    t.run_shown(80.0)
+    t.run_for(80.0)
     t.click(view::Role::TextField, label=msg("settings_quick_chat"))
     t.type_text("editor words")
-    t.run_shown(45.0)
+    t.run_for(45.0)
     let hint = quick_chat_resume_trigger(m).hint_key
     let base = starts
     gesture(t)
@@ -367,46 +367,46 @@ test "quick chat R11 P1-2: mounted panel honors configured quickChatShortcut (ta
   // 1. `tap:alt` on macOS: Option tap starts 1, bare Cmd tap starts 0, hint shows `⌥`.
   let (alt_ok, alt_hint) = run_with_shortcut("tap:alt", comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_alt)
-    t.run_shown(12.0)
+    t.run_for(12.0)
     t.key(0, mods=0)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(alt_ok == 1 && alt_hint == "⌥", "R11 P1-2: tap:alt Option tap starts=1 hint=⌥, got starts=\{alt_ok} hint='\{alt_hint}'")
   let (alt_cmd_ignored, _) = run_with_shortcut("tap:alt", comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_cmd)
-    t.run_shown(12.0)
+    t.run_for(12.0)
     t.key(0, mods=0)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(alt_cmd_ignored == 0, "R11 P1-2: tap:alt ignores bare Cmd tap, got \{alt_cmd_ignored}")
 
   // 2. Chord preset `Alt+Space` on macOS: bare Cmd tap starts 0, bare Alt tap starts 0, `Alt+Space` chord starts 1, hint shows `⌥Space`.
   let (chord_cmd_ignored, chord_hint) = run_with_shortcut("Alt+Space", comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_cmd)
-    t.run_shown(12.0)
+    t.run_for(12.0)
     t.key(0, mods=0)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(chord_cmd_ignored == 0 && chord_hint == "⌥Space", "R11 P1-2: Alt+Space ignores bare Cmd (got \{chord_cmd_ignored}), hint='\{chord_hint}'")
   let (chord_alt_ignored, _) = run_with_shortcut("Alt+Space", comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_alt)
-    t.run_shown(12.0)
+    t.run_for(12.0)
     t.key(0, mods=0)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(chord_alt_ignored == 0, "R11 P1-2: Alt+Space ignores bare Alt, got \{chord_alt_ignored}")
   let (chord_fires, _) = run_with_shortcut("Alt+Space", comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(ui::key_space, mods=ui::mod_alt)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(chord_fires == 1, "R11 P1-2: Alt+Space chord resumes mic once, got \{chord_fires}")
 
   // 3. `off` disables bare modifier resume completely.
   let (off_ignored, off_hint) = run_with_shortcut("off", comma_app_state::Platform::MacOS, 0, fn(t : ui::Tester) {
     t.key(0, mods=ui::mod_cmd)
-    t.run_shown(12.0)
+    t.run_for(12.0)
     t.key(0, mods=0)
-    t.run_shown(22.0)
+    t.run_for(22.0)
   })
   debug_assert(off_ignored == 0 && off_hint == "", "R11 P1-2: off disables bare modifier resume, got starts=\{off_ignored} hint='\{off_hint}'")
 }

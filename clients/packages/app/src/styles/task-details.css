@@ -587,8 +587,12 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
 
 /* The chosen filter carries the brand, like the selected chat folder. */
 .comma-embedded-task-filters > button[aria-pressed="true"] {
-  background: var(--color-bg-brand-primary);
   color: var(--color-text-brand-secondary);
+}
+
+.comma-embedded-task-filters:not([data-segmented-ready="true"])
+  > button[aria-pressed="true"] {
+  background: var(--color-bg-brand-primary);
 }
 
 .comma-embedded-task-panel-stage {

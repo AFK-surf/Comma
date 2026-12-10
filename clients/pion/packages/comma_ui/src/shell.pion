@@ -144,7 +144,8 @@ pub fn left_rail_node(parent : view::View, items : Array[RailItem], chosen : sig
 
 ///|
 /// Comma's left rail in `parent`: `items`, item i selected while `selected(i)`, `press(i)` as it is pressed; what `foot`
-/// makes pinned to its foot (the workspace switcher). Read out a navigation named `label`. The node.
+/// makes pinned to its foot (the workspace switcher). Read out a navigation named `label`. A press where none of its
+/// items is moves the window. The node.
 pub fn left_rail_of(
   parent : view::View,
   items : Array[RailItem],
@@ -154,13 +155,16 @@ pub fn left_rail_of(
   label~ : String = "Main",
 ) -> view::View {
   parent.box(fn(r : view::View) -> Unit {
-    // (LeftRail.tsx: `flex h-full flex-col items-center justify-between pt-sm`)
+    // (LeftRail.tsx: `flex h-full flex-col items-center justify-between pt-sm`; it lies on `.comma-app-shell`, which moves
+    // the window (window-chrome.css `-webkit-app-region: drag`), each of its controls taking its own press (`no-drag`):
+    // where nothing of it is, a press moves the window as the window bar's does)
     let _ = r
     .width(view::Live::Is(Some(left_rail_width)))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_xs))
     .padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
     .says(view::Live::Is(Some(view::said(view::Role::Navigation, label=label))))
+    .moves_window(view::Live::Is(true))
     let mut i = 0
     while i < items.length() {
       let at = i
@@ -186,8 +190,9 @@ pub fn shell_icon_button_node(parent : view::View, icon : comma_icons::Icon, lab
 
 ///|
 /// Like `shell_icon_button_node` swapping between `icon_off` and `icon_on` as `active` changes, keeping the button
-/// node and its keyboard focus alive when the glyph swaps (e.g. ChatSidebarToggle outlined ↔ filled).
-pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons::Icon, icon_on : comma_icons::Icon, active : () -> Bool, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false) -> view::View {
+/// node and its keyboard focus alive when the glyph swaps (e.g. ChatSidebarToggle outlined ↔ filled); `on_ink` the
+/// ink of `icon_on` where it has its own (a copied check's `text-fg-success-primary`).
+pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons::Icon, icon_on : comma_icons::Icon, active : () -> Bool, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false, on_ink~ : Option[() -> Int64] = None) -> view::View {
   let out : Array[view::View] = []
   let _ = parent.box(fn(wrap : view::View) -> Unit {
     let _ = wrap.shrink(view::Live::Is(0.0))
@@ -206,6 +211,10 @@ pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons
       press_scale(v, comma_tokens::motion_scale_action_pressed, on=fn() { !disabled() })
       v.switch_by(active, fn(slot : view::View, is_on : Bool) -> Unit {
         let _ = icon_node(slot, if is_on { icon_on } else { icon_off }, tw(5.0), fn() {
+          match on_ink {
+            Some(f) if is_on => return f()
+            _ => ()
+          }
           let c = colors()
           let acrylic = window_acrylic_active()
           let rest = if acrylic { c.sidebar_text_secondary } else { c.sidebar_icon_primary }
@@ -374,11 +383,35 @@ pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, 
 // ---- ScrollArea
 
 ///|
+/// Comma's scroll bar (ScrollArea's `scrollbar`: `size` 8, `inset` 2, `minThumbSize` 28; `.comma-scroll-area__thumb`
+/// in `--color-scrollbar-bg`, held or not; shown while it scrolls, hidden `scrollbarHideDelay` 500ms after it stops,
+/// over `.comma-scroll-area__scrollbar`'s `transition: opacity 140ms ease`): Invar's bar, as it comes, goes and is
+/// held, in Comma's look.
+pub fn scroll_bar() -> view::ScrollBar {
+  let ink = fn() { colors().scrollbar_bg }
+  {
+    ..ui::tree_scroll_bar(),
+    ink,
+    ink_held: ink,
+    size: comma_tokens::css_scroll_area_scrollbar_size,
+    inset: comma_tokens::css_scroll_area_scrollbar_inset,
+    // (`minThumbSize: options.minThumbSize ?? 28`)
+    least: 28.0,
+    // (`scrollbarHoverReveal`: the pointer over its track, as wide as it and its inset, brings it out)
+    near: comma_tokens::css_scroll_area_scrollbar_size + comma_tokens::css_scroll_area_scrollbar_inset,
+    // (`scrollbarHideDelay` 500, `transition: opacity 140ms ease`)
+    hold_ms: 500.0,
+    fade_ms: 140.0,
+  }
+}
+
+///|
 /// Comma's scroll area in `parent`: what `body` makes scrolling in it (the framework's scroller with its bar and touch
 /// slop), faded at its top and foot only where more goes on past them (its `edgeEffect: mask`, as deep as what goes on,
 /// `space-3xl` at most). Its ancestors bound its height (`fill`); `scroll` the scroller's state when its caller moves
-/// it. The node.
-pub fn scroll_area_node(parent : view::View, body : (view::View) -> Unit, label~ : String = "", scroll? : view::Scroll) -> view::View {
+/// it; `by_hand` its bar shown only as the reader scrolls it (wheel, keys, touch, its thumb), never as the app moves it
+/// (`scrollbarRevealSource="interaction"`). The node.
+pub fn scroll_area_node(parent : view::View, body : (view::View) -> Unit, label~ : String = "", scroll? : view::Scroll, by_hand~ : Bool = false) -> view::View {
   parent.box(fn(a : view::View) -> Unit {
     let _ = a.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=label))))
     // (`scroll` given: what holds it moves it too, as Back to bottom does)
@@ -391,14 +424,15 @@ pub fn scroll_area_node(parent : view::View, body : (view::View) -> Unit, label~
       let foot = if rest < 0.0 { 0.0 } else if rest > comma_tokens::space_3xl { comma_tokens::space_3xl } else { rest }
       (0.0, top, 0.0, foot)
     }))
-    let _ = a.scrolls(scroll, body, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+    let _ = a.scrolls(scroll, body, slop=ui::touch_slop(), bar=scroll_bar(), bar_by_hand=by_hand)
   })
 }
 
 ///|
 /// Comma's horizontal scroll area in `parent`: `body` laid out across inside a `view::Scroll::across()` scroller
-/// with horizontal fade masks on the leading and trailing edges when content overflows.
-pub fn scroll_area_x_node(parent : view::View, body : (view::View) -> Unit, label~ : String = "", scroll? : view::Scroll) -> view::View {
+/// with horizontal fade masks on the leading and trailing edges when content overflows; `by_hand` as
+/// `scroll_area_node`'s.
+pub fn scroll_area_x_node(parent : view::View, body : (view::View) -> Unit, label~ : String = "", scroll? : view::Scroll, by_hand~ : Bool = false) -> view::View {
   parent.box(fn(a : view::View) -> Unit {
     let _ = a.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=label))))
     let scroll = match scroll { Some(s) => s; None => view::Scroll::across() }
@@ -410,7 +444,7 @@ pub fn scroll_area_x_node(parent : view::View, body : (view::View) -> Unit, labe
       let trail = if rest < 0.0 { 0.0 } else if rest > comma_tokens::space_3xl { comma_tokens::space_3xl } else { rest }
       (lead, 0.0, trail, 0.0)
     }))
-    let _ = a.scrolls(scroll, body, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+    let _ = a.scrolls(scroll, body, slop=ui::touch_slop(), bar=scroll_bar(), bar_by_hand=by_hand)
   })
 }
 
@@ -632,7 +666,8 @@ fn inline_runs(inl : Array[markdown::Inline], out : Array[text::Run], weight : I
         let r = text::code(s)
         out.push(text::Run::{ ..r, strike })
       }
-      markdown::Inline::SoftBreak => out.push(text::plain(" "))
+      // (a soft line break stays a line break: MarkdownStream.tsx draws text `whitespace-pre-wrap`)
+      markdown::Inline::SoftBreak => out.push(text::plain("\n"))
       markdown::Inline::HardBreak => out.push(text::plain("\n"))
       markdown::Inline::Emphasis(xs) => inline_runs(xs, out, weight, true, strike)
       markdown::Inline::Strong(xs) => inline_runs(xs, out, comma_tokens::weight_semibold, italic, strike)

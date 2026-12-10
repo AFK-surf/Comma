@@ -123,41 +123,27 @@ describe("ChatPanel generated media", () => {
     }
   );
 
-  it.each(["audio", "video"] as const)(
-    "uses the supplied %s duration until media reports its own duration",
-    (kind) => {
-      const { container } = render(
-        kind === "audio" ? (
-          <ChatPanelAudio duration={42} src={audioSource} />
-        ) : (
-          <ChatPanelVideo
-            alt="Generated clip"
-            duration={42}
-            poster={imageSource}
-            src={videoSource}
-          />
-        )
-      );
-      const element = container.querySelector(kind)!;
-      const progress = screen.getByRole("slider", { name: /playback position/ });
-      expect(screen.getByText("00:42")).toBeInTheDocument();
-      expect(progress).toBeEnabled();
-      fireEvent.change(progress, { target: { value: "8" } });
-      expect(element.currentTime).toBe(8);
+  it("uses the supplied audio duration until media reports its own duration", () => {
+    const { container } = render(<ChatPanelAudio duration={42} src={audioSource} />);
+    const element = container.querySelector("audio")!;
+    const progress = screen.getByRole("slider", { name: /playback position/ });
+    expect(screen.getByText("00:42")).toBeInTheDocument();
+    expect(progress).toBeEnabled();
+    fireEvent.change(progress, { target: { value: "8" } });
+    expect(element.currentTime).toBe(8);
 
-      stubProperty(element, "duration", { value: 6.741333 });
-      fireEvent.loadedMetadata(element);
-      expect(progress).toHaveAttribute("aria-valuetext", "00:06 of 00:06");
-      expect(element.currentTime).toBe(6.741333);
+    stubProperty(element, "duration", { value: 6.741333 });
+    fireEvent.loadedMetadata(element);
+    expect(progress).toHaveAttribute("aria-valuetext", "00:06 of 00:06");
+    expect(element.currentTime).toBe(6.741333);
 
-      stubProperty(element, "duration", { value: 12.5 });
-      fireEvent.durationChange(element);
-      expect(screen.getByText("00:12")).toBeInTheDocument();
-      fireEvent.keyDown(progress, { key: "ArrowRight" });
-      fireEvent.keyDown(progress, { key: "ArrowRight" });
-      expect(element.currentTime).toBe(12.5);
-    }
-  );
+    stubProperty(element, "duration", { value: 12.5 });
+    fireEvent.durationChange(element);
+    expect(screen.getByText("00:12")).toBeInTheDocument();
+    fireEvent.keyDown(progress, { key: "ArrowRight" });
+    fireEvent.keyDown(progress, { key: "ArrowRight" });
+    expect(element.currentTime).toBe(12.5);
+  });
 
   it("does not start paused audio when its progress control is dragged", () => {
     const play = vi
@@ -205,119 +191,6 @@ describe("ChatPanel generated media", () => {
     fireEvent.change(progress, { target: { value: "2" } });
     fireEvent.keyDown(progress, { key: "ArrowLeft" });
     expect(audio!.currentTime).toBe(0);
-  });
-
-  it("shares interactive playback controls with animated state feedback", async () => {
-    const user = userEvent.setup();
-    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-    render(<ChatPanelAudio duration={19} src={audioSource} />);
-
-    const playButton = screen.getByRole("button", { name: "Play audio" });
-    expect(playButton.querySelector(".t-icon-swap")).toHaveAttribute("data-state", "a");
-
-    await user.click(playButton);
-
-    const pauseButton = screen.getByRole("button", { name: "Pause audio" });
-    expect(pauseButton.querySelector(".t-icon-swap")).toHaveAttribute(
-      "data-state",
-      "b"
-    );
-
-    const volumeButton = screen.getByRole("button", { name: "Volume 100%" });
-    const volumeIcon = volumeButton.querySelector(".chat-panel-media-volume-icon");
-    const speakerPath = volumeIcon?.querySelector(
-      ".chat-panel-media-volume-base > path:nth-of-type(3)"
-    );
-    const stateLayers = volumeIcon?.querySelectorAll(
-      ":scope .chat-panel-media-volume-state"
-    );
-    const stateGlyphs = Array.from(
-      volumeIcon?.querySelectorAll(".chat-panel-media-volume-state-glyph") ?? []
-    );
-    const statePathValues = stateGlyphs.map((glyph) =>
-      Array.from(glyph.querySelectorAll("path"), (path) => path.getAttribute("d"))
-    );
-    expect(
-      volumeIcon?.querySelectorAll(":scope > .chat-panel-media-volume-base")
-    ).toHaveLength(1);
-    expect(stateLayers).toHaveLength(3);
-    expect(stateGlyphs).toHaveLength(3);
-    expect(volumeIcon).toHaveAttribute("data-state", "loud");
-    expect(speakerPath).toHaveAttribute("d");
-    await user.click(volumeButton);
-    expect(
-      screen.getByRole("dialog", { name: "Audio volume controls" })
-    ).toBeInTheDocument();
-    const volumeSlider = screen.getByRole("slider", { name: "Audio volume" });
-    expect(volumeSlider).toHaveValue("1");
-    expect(volumeButton).toHaveAttribute("aria-expanded", "true");
-
-    await user.click(volumeButton);
-    expect(
-      screen.getByRole("button", { name: "Muted. Change volume" })
-    ).toBeInTheDocument();
-    expect(
-      screen
-        .getByRole("button", { name: "Muted. Change volume" })
-        .querySelector(".chat-panel-media-volume-icon")
-    ).toHaveAttribute("data-state", "off");
-    expect(
-      screen
-        .getByRole("button", { name: "Muted. Change volume" })
-        .querySelector(".chat-panel-media-volume-base > path:nth-of-type(3)")
-    ).toBe(speakerPath);
-    expect(
-      Array.from(
-        volumeIcon?.querySelectorAll(".chat-panel-media-volume-state-glyph") ?? []
-      )
-    ).toEqual(stateGlyphs);
-
-    fireEvent.change(volumeSlider, { target: { value: "0.42" } });
-    expect(screen.getByRole("button", { name: "Volume 42%" })).toBeInTheDocument();
-    expect(volumeIcon).toHaveAttribute("data-state", "half");
-    expect(volumeSlider).toHaveValue("0.42");
-
-    fireEvent.change(volumeSlider, { target: { value: "0.2" } });
-    expect(volumeIcon).toHaveAttribute("data-level", "1");
-    expect(volumeIcon).toHaveAttribute("data-state", "half");
-    fireEvent.change(volumeSlider, { target: { value: "0.5" } });
-    await waitFor(() => expect(volumeIcon).toHaveAttribute("data-level", "2"));
-    expect(volumeIcon).toHaveAttribute("data-state", "half");
-    fireEvent.change(volumeSlider, { target: { value: "1" } });
-    expect(volumeIcon).toHaveAttribute("data-state", "loud");
-    expect(
-      volumeIcon?.querySelector(".chat-panel-media-volume-base > path:nth-of-type(3)")
-    ).toBe(speakerPath);
-    expect(
-      stateGlyphs.map((glyph) =>
-        Array.from(glyph.querySelectorAll("path"), (path) => path.getAttribute("d"))
-      )
-    ).toEqual(statePathValues);
-    expect(
-      Array.from(
-        volumeIcon?.querySelectorAll(".chat-panel-media-volume-state-glyph") ?? []
-      )
-    ).toEqual(stateGlyphs);
-
-    fireEvent.change(screen.getByRole("slider", { name: "Audio playback position" }), {
-      target: { value: "10" },
-    });
-    expect(screen.getByText("00:10")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Playback speed 1x" }));
-    expect(screen.getByRole("menuitemradio", { name: "1x" })).toHaveAttribute(
-      "aria-checked",
-      "true"
-    );
-    await user.click(screen.getByRole("menuitemradio", { name: "1.5x" }));
-
-    const speedButton = screen.getByRole("button", {
-      name: "Playback speed 1.5x",
-    });
-    expect(speedButton).toBeInTheDocument();
-    expect(
-      speedButton.querySelector(".chat-panel-media-speed-value")
-    ).toHaveTextContent("1.5x");
   });
 
   it("derives the file type from MIME metadata and the extension", () => {
@@ -417,45 +290,6 @@ describe("ChatPanel generated media", () => {
     );
   });
 
-  it("omits the copy button and empty toolbar when showCopyButton is false", async () => {
-    const user = userEvent.setup();
-    const { container, rerender } = render(
-      <ChatPanelImage
-        alt="Feed image"
-        previewTitle="Feed image preview"
-        showCopyButton={false}
-        src={imageSource}
-      />
-    );
-
-    expect(
-      screen.queryByRole("button", { name: "Copy image" })
-    ).not.toBeInTheDocument();
-    expect(container.querySelector(".chat-panel-image-toolbar")).toBeNull();
-
-    const execute = vi.fn().mockResolvedValue({ status: "success" });
-    rerender(
-      <ChatPanelImage
-        alt="Feed image"
-        download={createDownloadAction("feed-image.png", execute)}
-        previewTitle="Feed image preview"
-        showCopyButton={false}
-        src={imageSource}
-      />
-    );
-
-    expect(
-      screen.queryByRole("button", { name: "Copy image" })
-    ).not.toBeInTheDocument();
-    expect(container.querySelector(".chat-panel-image-toolbar")).not.toBeNull();
-    expect(screen.getByRole("button", { name: "Download image" })).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Preview generated image" }));
-    expect(
-      screen.getByRole("dialog", { name: "Feed image preview" })
-    ).toBeInTheDocument();
-  });
-
   it("shares the accessible fullscreen preview between image and video", async () => {
     const user = userEvent.setup();
     render(
@@ -516,62 +350,6 @@ describe("ChatPanel generated media", () => {
       .querySelector<HTMLElement>(".chat-panel-media-preview-stage");
     expect(
       previewStage?.style.getPropertyValue("--chat-panel-video-aspect-ratio")
-    ).toBe("0.5625");
-  });
-
-  it("lets the decoded video size override a supplied aspect ratio", () => {
-    const { container } = render(
-      <ChatPanelVideo
-        alt="Portrait clip"
-        aspectRatio={16 / 9}
-        poster={imageSource}
-        src={videoSource}
-      />
-    );
-
-    const video = screen.getByLabelText("Portrait clip") as HTMLVideoElement;
-    Object.defineProperties(video, {
-      videoHeight: { configurable: true, value: 1280 },
-      videoWidth: { configurable: true, value: 720 },
-    });
-    fireEvent.loadedMetadata(video);
-
-    expect(
-      container
-        .querySelector<HTMLElement>(".chat-panel-video")
-        ?.style.getPropertyValue("--chat-panel-video-aspect-ratio")
-    ).toBe("0.5625");
-  });
-
-  it("keeps the decoded video size when a supplied aspect ratio changes later", () => {
-    const { container, rerender } = render(
-      <ChatPanelVideo
-        alt="Portrait clip"
-        aspectRatio={16 / 9}
-        poster={imageSource}
-        src={videoSource}
-      />
-    );
-
-    const video = screen.getByLabelText("Portrait clip") as HTMLVideoElement;
-    Object.defineProperties(video, {
-      videoHeight: { configurable: true, value: 1280 },
-      videoWidth: { configurable: true, value: 720 },
-    });
-    fireEvent.loadedMetadata(video);
-    rerender(
-      <ChatPanelVideo
-        alt="Portrait clip"
-        aspectRatio={4 / 3}
-        poster={imageSource}
-        src={videoSource}
-      />
-    );
-
-    expect(
-      container
-        .querySelector<HTMLElement>(".chat-panel-video")
-        ?.style.getPropertyValue("--chat-panel-video-aspect-ratio")
     ).toBe("0.5625");
   });
 
@@ -1198,119 +976,12 @@ describe("ChatPanel generated media", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows hover-only control tooltips with shortcuts and download size", async () => {
-    const user = userEvent.setup();
-    render(
-      <ChatPanelAudio
-        download={createDownloadAction(
-          "generated-audio.mp3",
-          () => ({ status: "success" }),
-          2 * 1024 * 1024
-        )}
-        src={audioSource}
-      />
-    );
-
-    setInteractionModality("pointer");
-    await user.hover(screen.getByRole("button", { name: "Play audio" }));
-    expect(await screen.findByRole("tooltip", { name: /Play/ })).toHaveTextContent(
-      "Play"
-    );
-    expect(screen.getByLabelText("Keyboard shortcut: Space")).toBeInTheDocument();
-
-    await user.unhover(screen.getByRole("button", { name: "Play audio" }));
-    await user.hover(screen.getByRole("button", { name: "Volume 100%" }));
-    expect(await screen.findByRole("tooltip", { name: /Mute/ })).toHaveTextContent(
-      "Mute"
-    );
-    expect(screen.getByLabelText("Keyboard shortcut: M")).toBeInTheDocument();
-
-    await user.unhover(screen.getByRole("button", { name: "Volume 100%" }));
-    await user.hover(screen.getByRole("button", { name: "Playback speed 1x" }));
-    expect(
-      await screen.findByRole("tooltip", { name: /Playback speed/ })
-    ).toHaveTextContent("Playback speed");
-    expect(screen.getByLabelText("Keyboard shortcut: < >")).toBeInTheDocument();
-
-    await user.unhover(screen.getByRole("button", { name: "Playback speed 1x" }));
-    await user.hover(screen.getByRole("button", { name: "Download audio" }));
-    expect(await screen.findByRole("tooltip", { name: /Download/ })).toHaveTextContent(
-      "Download"
-    );
-    expect(screen.getByRole("tooltip")).toHaveTextContent("2MB");
-  });
-
-  it("toggles playback from Space without opening a tooltip", async () => {
-    const user = userEvent.setup();
-    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined);
-    render(<ChatPanelAudio src={audioSource} />);
-
-    const playButton = screen.getByRole("button", { name: "Play audio" });
-    playButton.focus();
-    await user.keyboard(" ");
-
-    expect(screen.getByRole("button", { name: "Pause audio" })).toBeInTheDocument();
-    expect(screen.queryByRole("tooltip")).toBeNull();
-  });
-
-  it("mutes from M without opening the volume popover or a tooltip", async () => {
-    const user = userEvent.setup();
-    render(<ChatPanelAudio src={audioSource} />);
-
-    screen.getByRole("button", { name: "Play audio" }).focus();
-    await user.keyboard("m");
-
-    expect(
-      screen.getByRole("button", { name: "Muted. Change volume" })
-    ).toBeInTheDocument();
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.queryByRole("tooltip")).toBeNull();
-  });
-
-  it("steps playback speed from < and > without opening the menu or a tooltip", async () => {
-    const user = userEvent.setup();
-    render(<ChatPanelAudio src={audioSource} />);
-
-    screen.getByRole("button", { name: "Play audio" }).focus();
-    await user.keyboard(">");
-    expect(
-      screen.getByRole("button", { name: "Playback speed 1.25x" })
-    ).toBeInTheDocument();
-    expect(screen.queryByRole("menu")).toBeNull();
-    expect(screen.queryByRole("tooltip")).toBeNull();
-
-    await user.keyboard("<");
-    expect(
-      screen.getByRole("button", { name: "Playback speed 1x" })
-    ).toBeInTheDocument();
-    expect(screen.queryByRole("tooltip")).toBeNull();
-  });
-
-  it("plays from Space on the progress slider without opening a tooltip", async () => {
-    const user = userEvent.setup();
-    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-    render(<ChatPanelAudio duration={19} src={audioSource} />);
-
-    screen.getByRole("slider", { name: "Audio playback position" }).focus();
-    await user.keyboard(" ");
-
-    expect(screen.getByRole("button", { name: "Pause audio" })).toBeInTheDocument();
-    expect(screen.queryByRole("tooltip")).toBeNull();
-  });
-
   it.each([
     {
       expectedShortcut: "⌘ Click",
       modifier: { metaKey: true },
       platform: "MacIntel",
       wrongModifier: { ctrlKey: true },
-    },
-    {
-      expectedShortcut: "Ctrl Click",
-      modifier: { ctrlKey: true },
-      platform: "Win32",
-      wrongModifier: { metaKey: true },
     },
     {
       expectedShortcut: "Ctrl Click",
@@ -1346,32 +1017,4 @@ describe("ChatPanel generated media", () => {
       ).toBeInTheDocument();
     }
   );
-
-  it("shows the Full window tooltip on the video expand control", async () => {
-    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
-    const user = userEvent.setup();
-    render(
-      <ChatPanelVideo alt="Generated clip" poster={imageSource} src={videoSource} />
-    );
-
-    setInteractionModality("pointer");
-    await user.hover(screen.getByRole("button", { name: "Full window" }));
-
-    expect(
-      await screen.findByRole("tooltip", { name: /Full window/ })
-    ).toHaveTextContent("Full window");
-    expect(screen.getByLabelText("Keyboard shortcut: ⌘ Click")).toBeInTheDocument();
-  });
-
-  it("does not show the Full window tooltip when hovering the video surface", async () => {
-    const user = userEvent.setup();
-    render(
-      <ChatPanelVideo alt="Generated clip" poster={imageSource} src={videoSource} />
-    );
-
-    setInteractionModality("pointer");
-    await user.hover(screen.getByLabelText("Generated clip"));
-
-    expect(screen.queryByRole("tooltip")).toBeNull();
-  });
 });

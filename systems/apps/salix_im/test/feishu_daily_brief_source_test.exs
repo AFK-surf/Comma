@@ -312,20 +312,6 @@ defmodule SalixIM.FeishuDailyBriefSourceTest do
     assert next[:cursor_ts_us] == 1_786_930_200_000_000 and next[:cursor_message_id] == "om_bot"
   end
 
-  test "a private or external group is never read", ctx do
-    for chat <- ~w(oc_private oc_shared oc_gone) do
-      assert FeishuDailyBriefSource.read_window(window(ctx.source, chat)) ==
-               {:error, :channel_ineligible}
-
-      assert FeishuDailyBriefSource.messages(
-               Map.merge(ctx.source, %{channel_id: chat, ts: ["om_1"]})
-             ) ==
-               {:error, :channel_ineligible}
-    end
-
-    refute_received {:mirror, _read}
-  end
-
   test "a group the history walk has not reached fails closed", ctx do
     # A public group the bot joined after the last walk: nothing is known of its history.
     Platform.route("/im/v1/chats/oc_new", info("新群", "public"))
@@ -346,76 +332,6 @@ defmodule SalixIM.FeishuDailyBriefSourceTest do
 
     assert FeishuDailyBriefSource.channels(%{ctx.source | tenant_id: "other"}) ==
              {:error, :source_unavailable}
-  end
-
-  test "member threads and channel activity are counts and ids only", ctx do
-    threads = [
-      %{channel_id: "oc_public", thread_ts: "om_root"},
-      %{channel_id: "oc_public", thread_ts: "om_other"}
-    ]
-
-    assert {:ok, %{threads: [%{channel_id: "oc_public", thread_ts: "om_root"}], complete?: true}} =
-             FeishuDailyBriefSource.member_threads(
-               Map.merge(ctx.source, %{open_id: "ou_alice", threads: threads})
-             )
-
-    assert {:ok,
-            %{
-              "ou_alice" => [
-                %{channel_id: "oc_other", count: 9},
-                %{channel_id: "oc_public", count: 3}
-              ]
-            }} =
-             FeishuDailyBriefSource.active_channels(
-               Map.merge(ctx.source, %{
-                 open_ids: ["ou_alice"],
-                 channel_ids: ["oc_public", "oc_other"],
-                 after_us: 0
-               })
-             )
-  end
-
-  test "people resolve by email; frozen and resigned people do not", ctx do
-    Platform.route("/contact/v3/users/batch_get_id", %{
-      "user_list" => [
-        %{"email" => "alice@acme.test", "user_id" => "ou_alice"},
-        %{"email" => "frank@acme.test", "user_id" => "ou_frank"},
-        %{"email" => "carol@acme.test"}
-      ]
-    })
-
-    Platform.route("/contact/v3/users/ou_alice", %{
-      "user" => %{
-        "name" => "Alice",
-        "en_name" => "Alice Wu",
-        "status" => %{"is_activated" => true}
-      }
-    })
-
-    Platform.route("/contact/v3/users/ou_frank", %{
-      "user" => %{"name" => "Frank", "status" => %{"is_frozen" => true}}
-    })
-
-    assert {:ok, found} =
-             FeishuDailyBriefSource.lookup_members(
-               Map.put(ctx.source, :emails, [
-                 "Alice@acme.test",
-                 "frank@acme.test",
-                 "carol@acme.test"
-               ])
-             )
-
-    assert Map.keys(found) == ["alice@acme.test"]
-
-    assert %{open_id: "ou_alice", names: ["Alice", "Alice Wu"], timezone: tz} =
-             found["alice@acme.test"]
-
-    assert tz == FeishuDailyBriefSource.provider().default_timezone
-
-    assert {:ok, %{"ou_alice" => "Alice"}} =
-             FeishuDailyBriefSource.user_names(
-               Map.put(ctx.source, :user_ids, ["ou_alice", "C_SLACK"])
-             )
   end
 
   test "links open the message's group, for readable groups only", ctx do

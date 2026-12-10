@@ -1,0 +1,71 @@
+// Drive and Plugins at their edges: a sheet of the node across a switch to a Team Workspace, the transfer panel under the
+// floating Router, a Task File's facts, the Device panel's search and a balance on a half.
+
+import "comma_app_state"
+import "view"
+
+test "drive rail: a space's rename sheet opened in a Standard workspace goes with the switch to a Team Workspace, and nothing renames the node's space there" {
+  let (m, fx, t) = sm_drive()
+  sm_more(t, "Documents")
+  t.click(view::Role::MenuItem, label=msg("drive_space_menu_rename"))
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::WorkspaceKind(true))
+  t.run_for(400.0)
+  if t.query(view::Role::TextField, label=msg("drive_new_folder_name_label")) is Some(_) {
+    t.click(view::Role::TextField, label=msg("drive_new_folder_name_label"))
+    t.type_text(" updated")
+    t.run_for(200.0)
+    t.click(view::Role::Button, label=msg("drive_rename_folder_confirm"))
+    t.run_for(200.0)
+  }
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveRenameSpace(id, _)) => debug_assert(id != "s-docs", "Team mode emitted a local rename")
+      _ => ()
+    }
+  }
+  t.dispose()
+}
+
+test "drive transfers: under the floating Router its launcher takes the press; the panel leaves with Drive for Home" {
+  let files = [dg_file("t1", "one.pdf"), dg_file("t2", "two.pdf")]
+  let (m, _, t) = dg_drive(files)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(ids_of(files))))
+  t.run_for(400.0)
+  let _ = t.get(view::Role::Dialog, label=msg("drive_transfers_title"))
+  fr_press(t, fr_open_label())
+  debug_assert(m.router_open(), "Router should receive the press")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("drive_transfers_title")) is None, "Transfer still on Home")
+  t.dispose()
+}
+
+test "plugins colab: a balance rounds as Intl.NumberFormat does on its decimal (1.005 CU is 1.01, 1234.5649999 is 1,234.56)" {
+  debug_assert(colab_balance_words(1.005) == Some("1.01"), "1.005 CU should display 1.01")
+  debug_assert(colab_balance_words(1234.5649999) == Some("1,234.56"), "just under a half: " + colab_balance_words(1234.5649999).unwrap_or("none"))
+}
+
+test "drive preview: a Task File shows its Task's path and neither Device nor Contents (a System entry)" {
+  let f = comma_app_state::DriveFile::{ ..dg_file("task:c:m:0", "report.txt"), space: drive_task_files_space, path: ["My task"] }
+  let (m, _, t) = dg_drive([f])
+  m.act(comma_app_state::AppAction::PreviewFile(Some(f.id)))
+  t.run_for(500.0)
+  debug_assert(shows(t, "My task/report.txt"), "task path displayed")
+  debug_assert(!shows(t, msg("drive_preview_meta_contents")), "task attachment unexpectedly shows Contents")
+  t.dispose()
+}
+
+test "drive filter: the Device panel finds a device by its label" {
+  let (_, _, t) = sm_drive()
+  t.click(view::Role::Button, label=msg("drive_filters"))
+  t.run_for(400.0)
+  let row = t.get(view::Role::MenuItem, label=msg("drive_device_filter_label")).rect
+  t.move_to(row.0 + row.2 / 2.0, row.1 + row.3 / 2.0)
+  t.run_for(500.0)
+  t.click(view::Role::TextField, label=msg("tasks_filter_search_placeholder"))
+  t.type_text("Studio")
+  t.run_for(300.0)
+  debug_assert(shows(t, "Lin's Mac Studio"), "matching device shown")
+  t.dispose()
+}

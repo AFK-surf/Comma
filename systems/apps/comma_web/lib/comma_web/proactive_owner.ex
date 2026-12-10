@@ -12,6 +12,8 @@ defmodule CommaWeb.ProactiveOwner do
   multi-member Workspaces, rows must match `owner_email` strictly.
   """
 
+  require Logger
+
   @doc "Normalized lowercase owner email for `owner_user_id`, or nil."
   def owner_email(owner_user_id) when is_binary(owner_user_id) do
     case Comma.Accounts.get_user(owner_user_id) do
@@ -87,23 +89,48 @@ defmodule CommaWeb.ProactiveOwner do
 
   def device_owner_emails(_group_id, _owner_user_id, _workspace), do: %{}
 
-  @doc "Lists up to `limit` Comma station Task rows owned by `owner_user_id` in `group_id`."
-  def owner_station_rows(group_id, owner_user_id, limit \\ 50, workspace \\ nil)
+  @doc """
+  Lists up to `limit` active station rows (Comma Tasks and personal `still.fail`
+  chats) owned by `owner_user_id` in `group_id`, distinguishing empty results
+  (`{:ok, []}`) from lookup or query failures (`{:error, reason}`).
+  """
+  def owner_station_rows_result(group_id, owner_user_id, limit \\ 50, workspace \\ nil)
+
+  def owner_station_rows_result(group_id, owner_user_id, limit, workspace)
       when is_binary(group_id) and is_binary(owner_user_id) and is_integer(limit) and limit > 0 do
     case owner_email(owner_user_id) do
       nil ->
-        []
+        {:error, :owner_email_unavailable}
 
       email ->
         device_emails = device_owner_emails(group_id, owner_user_id, workspace)
 
-        group_id
-        |> SalixStore.StationTaskIndex.list_for_members()
-        |> Enum.filter(&station_row_owned_by?(&1, email, device_emails))
-        |> Enum.take(limit)
+        rows =
+          group_id
+          |> SalixStore.StationTaskIndex.list_for_owner(email, device_emails, limit)
+          |> Enum.filter(&station_row_owned_by?(&1, email, device_emails))
+          |> Enum.take(limit)
+
+        {:ok, rows}
     end
   rescue
-    _ -> []
+    e ->
+      Logger.warning(
+        "proactive_owner_station_rows_failed group_id=#{group_id} owner_user_id=#{owner_user_id} error=#{inspect(e.__struct__)}"
+      )
+
+      {:error, {:exception, e.__struct__}}
+  end
+
+  def owner_station_rows_result(_group_id, _owner_user_id, _limit, _workspace),
+    do: {:error, :invalid_args}
+
+  @doc "Lists up to `limit` station rows (Comma Tasks and personal `still.fail` chats) owned by `owner_user_id` in `group_id`."
+  def owner_station_rows(group_id, owner_user_id, limit \\ 50, workspace \\ nil) do
+    case owner_station_rows_result(group_id, owner_user_id, limit, workspace) do
+      {:ok, rows} -> rows
+      {:error, _reason} -> []
+    end
   end
 
   @doc """

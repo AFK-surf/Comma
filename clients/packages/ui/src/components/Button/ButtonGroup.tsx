@@ -1,6 +1,7 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { PlaceholderIcon } from "../icons";
 import { cx } from "../utils";
+import { SegmentedIndicator, useSegmentedIndicator } from "./SegmentedIndicator";
 
 export interface ButtonGroupItem {
   id: string;
@@ -33,8 +34,22 @@ export const ButtonGroup = ({
   className,
   "aria-label": ariaLabel,
 }: ButtonGroupProps) => {
-  const selected = value ?? defaultValue ?? items[0]?.id;
+  const [internalValue, setInternalValue] = useState<string | undefined>(
+    () => defaultValue
+  );
+  const uncontrolledSelected =
+    internalValue !== undefined && items.some((item) => item.id === internalValue)
+      ? internalValue
+      : items[0]?.id;
+  const selected = value !== undefined ? value : uncontrolledSelected;
   const segmented = variant === "segmented";
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(selected, { enabled: segmented });
+
+  const handleSelect = (id: string) => {
+    if (value === undefined) setInternalValue(id);
+    onChange?.(id);
+  };
 
   return (
     <fieldset
@@ -42,11 +57,19 @@ export const ButtonGroup = ({
       className={cx(
         "m-0 inline-flex min-w-0",
         segmented
-          ? "flex-wrap items-center gap-xxs rounded-lg border-0 bg-quaternary p-xxs dark:bg-secondary"
+          ? "comma-segmented-track flex-wrap items-center gap-xxs rounded-lg border-0 bg-quaternary p-xxs dark:bg-secondary"
           : "overflow-hidden rounded-md border border-primary p-0 shadow-xs",
         className
       )}
+      data-segmented-ready={segmented && ready ? "true" : undefined}
+      ref={segmented ? containerRef : undefined}
     >
+      {segmented ? (
+        <SegmentedIndicator
+          className="rounded-md bg-primary shadow-xs dark:bg-quaternary"
+          indicatorRef={indicatorRef}
+        />
+      ) : null}
       {items.map((item) => {
         const isCurrent = item.id === selected;
 
@@ -56,7 +79,7 @@ export const ButtonGroup = ({
             type="button"
             disabled={item.disabled}
             aria-pressed={isCurrent}
-            onClick={() => onChange?.(item.id)}
+            onClick={() => handleSelect(item.id)}
             className={cx(
               "inline-flex items-center justify-center gap-2 text-sm transition-colors",
               size === "sm"
@@ -67,7 +90,9 @@ export const ButtonGroup = ({
                 ? cx(
                     "rounded-md border-0 whitespace-nowrap",
                     isCurrent
-                      ? "bg-primary text-primary shadow-xs dark:bg-quaternary"
+                      ? ready
+                        ? "bg-transparent text-primary"
+                        : "bg-primary text-primary shadow-xs dark:bg-quaternary"
                       : "bg-transparent text-tertiary hover:text-primary"
                   )
                 : cx(

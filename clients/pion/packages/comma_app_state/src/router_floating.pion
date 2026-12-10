@@ -1,20 +1,11 @@
-// The floating Comma Router (packages/app router-floating/RouterChatFloatingContext.tsx, FloatingRouterChat.tsx,
-// home/floatingLayoutPreference.ts): Router Chat in a window of its own over every page's bottom-right corner, its
-// 44px launcher beside it. Whether it is open is kept in memory only (a cold start opens collapsed, so Home and the
-// Router chat are never both made at launch); whether it is expanded is this device's preference. With the floating
-// layout turned off (`floating_layout_pref`), Router Chat lives in Home as before and nothing floats.
+// The floating Comma Router (packages/app router-floating/RouterChatFloatingContext.tsx, FloatingRouterChat.tsx):
+// on Home, Router Chat is embedded in the center column of the three-column layout (no floating launcher); on every
+// other signed-in page, Router Chat floats in a window of its own over the bottom-right corner with its 44px launcher
+// beside it. Whether it is open is kept in memory only (a cold start opens collapsed); whether it is expanded is this
+// device's preference.
 
 import "json"
 import "signals"
-
-///|
-/// The preference that turns the floating layout off on this device (`comma.layout.floating-router.v1`: on unless
-/// `"false"` or legacy `"0"`).
-pub let floating_layout_pref : String = "floatingLayout"
-
-///|
-/// Legacy web/Electron preference key for the floating layout flag (`"0"` disables).
-pub let floating_layout_legacy_pref : String = "comma.layout.floating-router.v1"
 
 ///|
 /// The preference that keeps the floating Router expanded (RouterChatFloatingContext.tsx `isExpanded`, kept).
@@ -38,20 +29,21 @@ pub let router_compact_size : (Double, Double) = (420.0, 620.0)
 pub let router_expanded_size : (Double, Double) = (740.0, 860.0)
 
 ///|
-/// Whether the floating layout is on (AppLayout.tsx `floatingRouterEnabled`): Router Chat floats, Home is the
-/// Decision Desk. Off for guest sessions and when disabled by `floatingLayout` or legacy `comma.layout.floating-router.v1="0"`.
+/// Whether the floating Router capability is active for this session (signed in).
 pub fn AppModel::floating_router_on(self : AppModel) -> Bool {
-  if self.login.get() != LoginStage::SignedIn {
-    return false
-  }
-  if self.pref(floating_layout_legacy_pref, "") == "0" {
-    return false
-  }
-  self.pref_on(floating_layout_pref, true)
+  self.login.get() == LoginStage::SignedIn
 }
 
 ///|
-/// Whether the floating Router's window is open now.
+/// Whether the bottom-right floating Router launcher/window is shown on the current route:
+/// signed in and NOT on Home (Home embeds Router Chat directly in its center column).
+pub fn AppModel::floating_router_visible(self : AppModel) -> Bool {
+  self.login.get() == LoginStage::SignedIn && self.route.get() != Route::Home
+}
+
+///|
+/// Whether the floating Router's window is open now (only on non-Home signed-in routes; navigation to Home and
+/// sign-out clear `ui.router_open` synchronously so callers do not each subscribe to `self.route`).
 pub fn AppModel::router_open(self : AppModel) -> Bool {
   self.ui.router_open.get() && self.floating_router_on()
 }
@@ -87,14 +79,10 @@ pub fn AppModel::router_expanded(self : AppModel) -> Bool {
 }
 
 ///|
-/// Whether Router Chat is in front of the person now, so its unread replies are read (useHomeTabUnreadCount's
-/// `isOpen && !settingsOpen`): the floating window open with Settings closed; with the floating layout off, Home shown.
+/// Whether Router Chat is in front of the person now, so its unread replies are read:
+/// either on Home (embedded center column) or in the open floating window on another route, with Settings closed.
 pub fn AppModel::router_chat_shown(self : AppModel) -> Bool {
-  if self.floating_router_on() {
-    self.ui.router_open.get() && self.settings.get() == None
-  } else {
-    self.route.get() == Route::Home
-  }
+  self.settings.get() == None && (self.route.get() == Route::Home || self.router_open())
 }
 
 ///|
@@ -121,16 +109,17 @@ pub fn router_badge_text(n : Int64) -> String {
   }
 }
 
-// (the window opened or closed: `actions.open` / `actions.close`; none while the floating layout is off)
+// (the window opened or closed: `actions.open` / `actions.close`; on Home, focuses the embedded composer without opening a floating window)
 fn AppModel::set_router_open(self : AppModel, on : Bool) -> Unit {
+  let signed_in = signals::untracked(fn() { self.floating_router_on() })
+  let on_home = signals::untracked(fn() { self.route.get() }) == Route::Home
   let now = signals::untracked(fn() { self.ui.router_open.get() })
-  let next = on && signals::untracked(fn() { self.floating_router_on() })
+  let next = on && signed_in && !on_home
   if now != next {
     self.ui.router_open.set(next)
   }
-  if next {
-    // (re-focus the composer even when already open, and clear the local unread badge synchronously so an offline
-    // close-immediately cycle never resurrects the old count)
+  if on && signed_in {
+    // (re-focus the composer on Home or in the floating window, and clear the local unread badge synchronously)
     self.ui.router_focus_req.set(signals::untracked(fn() { self.ui.router_focus_req.get() }) + 1)
     self.ui.router_interact_rev.set(signals::untracked(fn() { self.ui.router_interact_rev.get() }) + 1)
     if signals::untracked(fn() { self.settings.get() }) == None && signals::untracked(fn() { self.router_unread.get() }) > 0L {

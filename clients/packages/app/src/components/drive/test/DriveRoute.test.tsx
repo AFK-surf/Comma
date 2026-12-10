@@ -862,3 +862,52 @@ it("tells the user to select the file again when retrying an evicted upload", as
   await waitFor(() => expect(core.sentTo("drive.retryTransfer")).toHaveLength(1));
   expect(await screen.findByText(/select the file again/i)).toBeInTheDocument();
 });
+
+it("shows node error banner with Retry and hides local sync status when node fails beside System Files", async () => {
+  const drive: DriveValue = {
+    ...deviceDrive(),
+    node: { status: "ready" },
+    spaces: [{ id: "comma-system-files", name: "", remote: true, writable: false }],
+    files: [system("Instructions.md", false, "i1")],
+  };
+  const { core, user } = renderDrive(drive);
+  expect(
+    await screen.findByTestId("drive-file-system:Instructions.md")
+  ).toBeInTheDocument();
+  expect(screen.getByTestId("drive-sync-trigger")).toBeInTheDocument();
+  expect(screen.getByTestId("drive-filter-trigger")).toBeInTheDocument();
+  expect(screen.queryByTestId("drive-node-state")).not.toBeInTheDocument();
+
+  drive.node = { status: "error", reason: "synch daemon start timed out" };
+  core.changed("drive");
+
+  const banner = await screen.findByTestId("drive-node-state");
+  expect(banner).toHaveAttribute("data-node-status", "error");
+  expect(banner).toHaveTextContent("synch daemon start timed out");
+  expect(screen.getByTestId("drive-file-system:Instructions.md")).toBeInTheDocument();
+  expect(screen.getByTestId("drive-filter-trigger")).toBeInTheDocument();
+  expect(screen.queryByTestId("drive-sync-trigger")).not.toBeInTheDocument();
+
+  await user.click(within(banner).getByTestId("drive-node-retry"));
+  await waitFor(() => expect(core.sentTo("drive.restart")).toHaveLength(1));
+});
+
+it("shows node starting banner without Retry and hides local sync status beside System Files", async () => {
+  const drive: DriveValue = {
+    ...deviceDrive(),
+    node: { status: "starting" },
+    spaces: [{ id: "comma-system-files", name: "", remote: true, writable: false }],
+    files: [system("Instructions.md", false, "i1")],
+  };
+
+  renderDrive(drive);
+
+  expect(
+    await screen.findByTestId("drive-file-system:Instructions.md")
+  ).toBeInTheDocument();
+  const banner = await screen.findByTestId("drive-node-state");
+  expect(banner).toHaveAttribute("data-node-status", "starting");
+  expect(within(banner).queryByTestId("drive-node-retry")).not.toBeInTheDocument();
+  expect(screen.getByTestId("drive-filter-trigger")).toBeInTheDocument();
+  expect(screen.queryByTestId("drive-sync-trigger")).not.toBeInTheDocument();
+});

@@ -36,12 +36,12 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReaderTest do
              "reaction_count" => 1
            }
 
-    assert_receive {:read_thread,
-                    %{
-                      "tenant_id" => "tenant-1",
-                      "workspace_id" => "T1",
-                      "channel_id" => "C1"
-                    }, "100.000001", [limit: 200, max_bytes: 1_048_576]}
+    assert_received {:read_thread,
+                     %{
+                       "tenant_id" => "tenant-1",
+                       "workspace_id" => "T1",
+                       "channel_id" => "C1"
+                     }, "100.000001", [limit: 200, max_bytes: 1_048_576]}
   end
 
   test "reads adjacent channel context with root_thread_ts when source_window is supplied for a thread authority" do
@@ -117,7 +117,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReaderTest do
                }
              )
 
-    assert_receive {:read_thread, _scope, "100.000001", _opts}
+    assert_received {:read_thread, _scope, "100.000001", _opts}
 
     assert {:error, :invalid_triage_follow_up_target} =
              TriageFollowUpThreadReader.read(authority(), connect(), %{
@@ -125,7 +125,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReaderTest do
                "thread_ts" => "100.000001"
              })
 
-    refute_receive {:read_thread, _scope, _root_ts, _opts}
+    refute_received {:read_thread, _scope, _root_ts, _opts}
   end
 
   defp assert_snapshot_keys(message) do

@@ -136,10 +136,12 @@ defmodule SalixAgent.Decide do
     """
   end
 
-  # The Condensed Workspace check has its own budget and never waits for it:
-  # a round must not stall on admission, and a refused check means `good`.
-  defp admit(ctx, _deadline, :condensed_workspace),
-    do: SalixAgent.Decide.Limits.admit_scope(ctx.tenant_id, ctx.group_id, :condensed_workspace)
+  # The Condensed Workspace check and the Proactive file recommendation each
+  # have their own budget and never wait for it: a round must not stall on
+  # admission (a refused check means `good`), and a late recommendation is
+  # useless (the client drops it).
+  defp admit(ctx, _deadline, profile) when profile in [:condensed_workspace, :proactive_file],
+    do: SalixAgent.Decide.Limits.admit_scope(ctx.tenant_id, ctx.group_id, profile)
 
   defp admit(ctx, nil, _profile), do: SalixAgent.Decide.Limits.admit(ctx.tenant_id, ctx.group_id)
 
@@ -239,14 +241,49 @@ defmodule SalixAgent.Decide do
     )
   end
 
+  @doc """
+  The Proactive file recommendation of a signed-in member
+  (`POST /v1/comma/proactive/file-decide`). `opts` takes `:deadline`
+  (monotonic ms) or `:remaining_budget_ms`. With less than
+  `proactive_file_min_budget_ms/0` left, here or when the provider request
+  would start, it returns `{:error, "budget_exhausted"}` without contacting
+  the provider; it never extends the caller's budget. It uses its own
+  per-Group budget without waiting (`"rate_limited"`), and yields
+  (`"yielded"`) instead of taking a Tenant's `:llm` capacity from foreground
+  rounds when that capacity is tight. Recorded with `settlement: "record"`.
+  """
+  def proactive_file_decide_call(args, ctx, opts) do
+    deadline =
+      case {opts[:deadline], opts[:remaining_budget_ms]} do
+        {deadline, _} when is_integer(deadline) ->
+          deadline
+
+        {_, remaining} when is_integer(remaining) ->
+          SystemsClock.monotonic_time(:millisecond) + remaining
+      end
+
+    run(args, ctx, deadline,
+      entrypoint: "proactive_file",
+      actor_type: "user",
+      settlement: "record",
+      profile: :proactive_file,
+      deadline: deadline
+    )
+  end
+
+  @doc "The least remaining budget for which a Proactive file request contacts the provider."
+  def proactive_file_min_budget_ms, do: 150
+
   defp run(args, ctx, deadline, metering) do
     started = SystemsClock.monotonic_time()
 
     result =
-      with :ok <- validate(args, metering[:profile]),
+      with :ok <- budget_left(metering),
+           :ok <- validate(args, metering[:profile]),
            {:ok, config} <- config(),
            {:ok, ctx} <- context(ctx),
-           :ok <- admit(ctx, deadline, metering[:profile]) do
+           :ok <- admit(ctx, deadline, metering[:profile]),
+           :ok <- budget_left(metering) do
         SalixAgent.LLM.decide(
           args,
           config
@@ -264,6 +301,7 @@ defmodule SalixAgent.Decide do
         {:error, :rate_limited} -> "over_budget"
         {:error, %{decide_error: :timeout}} -> "timeout"
         {:error, %{decide_error: :rate_limited}} -> "over_budget"
+        {:error, reason} when reason in [:yielded, :budget_exhausted] -> "over_budget"
         {:error, _} -> "error"
       end
 
@@ -279,6 +317,15 @@ defmodule SalixAgent.Decide do
       {:ok, answer, _meta} -> {:ok, answer}
       {:error, reason} -> {:error, error_code(reason, metering[:profile])}
     end
+  end
+
+  # Checked on entry and again after the context read and admission.
+  defp budget_left(metering) do
+    if metering[:profile] == :proactive_file and
+         metering[:deadline] - SystemsClock.monotonic_time(:millisecond) <
+           proactive_file_min_budget_ms(),
+       do: {:error, :budget_exhausted},
+       else: :ok
   end
 
   defp error_code({:billing_unavailable, %{reason: reason} = decision}, :task_model_selection)
@@ -306,7 +353,9 @@ defmodule SalixAgent.Decide do
               :timeout,
               :provider_error,
               :invalid_response,
-              :result_too_large
+              :result_too_large,
+              :yielded,
+              :budget_exhausted
             ],
        do: Atom.to_string(code)
 

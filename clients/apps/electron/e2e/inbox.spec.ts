@@ -19,6 +19,7 @@ import {
 } from "../../../e2e/helpers/task-panel";
 import { findElectronWindowByRole } from "../src/test-support/electron-window";
 import { closeElectronTestApp } from "./close-electron-test-app";
+import { waitForFileCondition } from "./e2e-wait-helpers";
 
 const electronAppDir = resolve(process.cwd(), "apps/electron");
 const electronMain = resolve(electronAppDir, ".vite/build/main.js");
@@ -90,55 +91,60 @@ test(
 
       const lease = await currentProductLease(appWindow);
       // The client core's list shows the Task in its status's column.
-      await expect.poll(() => taskColumn(appWindow)).toBe("Needs Review");
+      await expect(taskBoardColumnLabel(appWindow)).toHaveText("Needs Review");
 
       await task.click();
-      await expect
-        .poll(() =>
-          nativeTaskConversation(
-            appWindow,
-            lease,
-            chatSmokeWorkspace.group_id,
-            chatSmokeTaskConversation.id
-          )
+      await expect(
+        waitForNativeTaskConversation(
+          appWindow,
+          lease,
+          chatSmokeWorkspace.group_id,
+          chatSmokeTaskConversation.id,
+          { reviewVersion: 2, status: "ready_for_review" }
         )
-        .toMatchObject({
-          reviewVersion: 2,
-          status: "ready_for_review",
-        });
+      ).resolves.toMatchObject({
+        reviewVersion: 2,
+        status: "ready_for_review",
+      });
 
-      await expect.poll(() => stub.activeTaskListEventStreams).toBeGreaterThan(0);
-      await expect
-        .poll(() => stub.conversationListRequestCount)
-        .toBeGreaterThanOrEqual(2);
+      await stub.waitForActiveTaskListEventStreams((count) => count > 0);
+      expect(stub.activeTaskListEventStreams).toBeGreaterThan(0);
+      await stub.waitForConversationListRequestCount(2);
+      expect(stub.conversationListRequestCount).toBeGreaterThanOrEqual(2);
       const activeTaskListEventStreamsBeforeFailure = stub.activeTaskListEventStreams;
       const taskListEventStreamsBeforeFailure = stub.taskListEventStreamRequestCount;
       stub.failNextConversationListRead();
       await chooseTaskStatus(await openTaskDetails(appWindow), "Done");
       await closeTaskDetails(appWindow);
-      await expect.poll(() => stub.taskStatusRequestCount).toBe(1);
+      await stub.waitForTaskStatusRequestCount(1);
+      expect(stub.taskStatusRequestCount).toBe(1);
       await stub.waitForFailedConversationListRead();
 
-      await expect
-        .poll(() =>
-          nativeTaskConversation(
-            appWindow,
-            lease,
-            chatSmokeWorkspace.group_id,
-            chatSmokeTaskConversation.id
-          )
+      await expect(
+        waitForNativeTaskConversation(
+          appWindow,
+          lease,
+          chatSmokeWorkspace.group_id,
+          chatSmokeTaskConversation.id,
+          { status: "completed" }
         )
-        .toEqual(expect.objectContaining({ status: "completed" }));
+      ).resolves.toEqual(expect.objectContaining({ status: "completed" }));
 
       // Back on the Tasks board, the client core's list shows the Task done.
       await appWindow.getByRole("link", { name: "Tasks" }).click();
-      await expect.poll(() => taskColumn(appWindow)).toBe("Done");
-      await expect
-        .poll(() => stub.taskListEventStreamRequestCount)
-        .toBeGreaterThan(taskListEventStreamsBeforeFailure);
-      await expect
-        .poll(() => stub.activeTaskListEventStreams)
-        .toBe(activeTaskListEventStreamsBeforeFailure);
+      await expect(taskBoardColumnLabel(appWindow)).toHaveText("Done");
+      await stub.waitForTaskListEventStreamRequestCount(
+        taskListEventStreamsBeforeFailure + 1
+      );
+      expect(stub.taskListEventStreamRequestCount).toBeGreaterThan(
+        taskListEventStreamsBeforeFailure
+      );
+      await stub.waitForActiveTaskListEventStreams(
+        (count) => count === activeTaskListEventStreamsBeforeFailure
+      );
+      expect(stub.activeTaskListEventStreams).toBe(
+        activeTaskListEventStreamsBeforeFailure
+      );
     } finally {
       await closeElectronTestApp(app);
       await stub.close();
@@ -221,7 +227,13 @@ test(
       // The Settings row shows the chord the renderer publishes for the app menu.
       const settingsAccelerator = async () =>
         (await menuRows()).find((row) => row.id === "settings")?.accelerator;
-      await expect.poll(settingsAccelerator).toBe("Super+,");
+      expect(
+        await waitForFileCondition(
+          menuFilePath,
+          settingsAccelerator,
+          (accelerator) => accelerator === "Super+,"
+        )
+      ).toBe("Super+,");
 
       await appWindow.evaluate(() =>
         window.commaNative!.appPreferences.update({
@@ -233,9 +245,13 @@ test(
           },
         })
       );
-      await expect
-        .poll(async () => (await menuRows())[0]?.accelerator)
-        .toBe("Control+Alt+Shift+7");
+      expect(
+        await waitForFileCondition(
+          menuFilePath,
+          async () => (await menuRows())[0]?.accelerator,
+          (accelerator) => accelerator === "Control+Alt+Shift+7"
+        )
+      ).toBe("Control+Alt+Shift+7");
 
       await appWindow.evaluate(() =>
         window.commaNative!.appPreferences.update({
@@ -252,11 +268,14 @@ test(
           },
         })
       );
-      await expect
-        .poll(async () =>
-          (await menuRows()).some((row) => row.accelerator === "Super+Alt+J")
+      expect(
+        await waitForFileCondition(
+          menuFilePath,
+          async () =>
+            (await menuRows()).some((row) => row.accelerator === "Super+Alt+J"),
+          Boolean
         )
-        .toBe(true);
+      ).toBe(true);
     } finally {
       await closeElectronTestApp(app);
       await stub.close();
@@ -281,14 +300,20 @@ function currentProductLease(appWindow: import("@playwright/test").Page) {
   });
 }
 
-function nativeTaskConversation(
+function waitForNativeTaskConversation(
   appWindow: import("@playwright/test").Page,
   session: SessionProductLease,
   groupId: string,
-  conversationId: string
+  conversationId: string,
+  expected: { reviewVersion?: number; status?: string }
 ) {
   return appWindow.evaluate(
-    async ({ expectedSession, targetConversationId, targetGroupId }) => {
+    async ({
+      expectedFields,
+      expectedSession,
+      targetConversationId,
+      targetGroupId,
+    }) => {
       const scope = window as unknown as {
         commaCore: {
           subscribe(
@@ -299,28 +324,48 @@ function nativeTaskConversation(
         };
         commaNative: CommaNativeBridge;
       };
-      // The core's chat as this window sees it, once.
-      const { session: shown, snapshot } = await new Promise<{
-        session: { sessionId: string } | null;
-        snapshot: ChatRuntimeSnapshot;
-      }>((settle, fail) => {
+      // Subscribe to the core's chat topic until the conversation reaches the expected state.
+      return new Promise<
+        ChatRuntimeSnapshot["sessions"][number]["state"]["conversation"]
+      >((settle, fail) => {
+        let settled = false;
         const stop = scope.commaCore.subscribe(
           { topic: "chat", surface: scope.commaNative.self.windowId },
           (value) => {
-            settle(value as never);
+            if (settled) return;
+            const { session: shown, snapshot } = value as {
+              session: { sessionId: string } | null;
+              snapshot: ChatRuntimeSnapshot;
+            };
+            if (shown?.sessionId !== expectedSession.sessionId) return;
+            const conversation = snapshot.sessions.find(
+              (candidate) =>
+                candidate.groupId === targetGroupId &&
+                candidate.conversationId === targetConversationId
+            )?.state.conversation;
+            if (!conversation) return;
+            if (
+              expectedFields.reviewVersion !== undefined &&
+              conversation.reviewVersion !== expectedFields.reviewVersion
+            ) {
+              return;
+            }
+            if (
+              expectedFields.status !== undefined &&
+              conversation.status !== expectedFields.status
+            ) {
+              return;
+            }
+            settled = true;
+            settle(conversation);
             queueMicrotask(() => stop());
           },
           fail
         );
       });
-      if (shown?.sessionId !== expectedSession.sessionId) return undefined;
-      return snapshot.sessions.find(
-        (candidate) =>
-          candidate.groupId === targetGroupId &&
-          candidate.conversationId === targetConversationId
-      )?.state.conversation;
     },
     {
+      expectedFields: expected,
       expectedSession: session,
       targetConversationId: conversationId,
       targetGroupId: groupId,
@@ -328,14 +373,13 @@ function nativeTaskConversation(
   );
 }
 
-/** The board column the smoke Task shows in, as the Tasks route draws the client core's list. */
-async function taskColumn(appWindow: import("@playwright/test").Page) {
-  const column = appWindow
+/** The board column label for the smoke Task, as the Tasks route draws the client core's list. */
+function taskBoardColumnLabel(appWindow: import("@playwright/test").Page) {
+  return appWindow
     .getByTestId("tasks-route")
     .locator('[data-slot="task-board-column"]')
     .filter({
       has: appWindow.getByRole("button", { name: chatSmokeTaskConversation.title }),
-    });
-  if ((await column.count()) !== 1) return undefined;
-  return column.locator('[data-slot="task-board-column-label"]').textContent();
+    })
+    .locator('[data-slot="task-board-column-label"]');
 }

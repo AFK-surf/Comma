@@ -1,0 +1,351 @@
+// Home rail collapse/expand/resize handle geometry, styling, and visibility state machine tests
+// (HomeRailHandle.tsx, shell-layout.css `.comma-home-rail-handle`, home-rail-handles.css).
+
+fn rh_page(m : comma_app_state::AppModel) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+  ui::set_pointing(None)
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 400.0))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.run_shown(250.0)
+  t
+}
+
+fn rh_find_pill(t : ui::Tester, h : (Double, Double, Double, Double)) -> Option[(Double, Double, Double, Double, Int64)] {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.ground != 0L && (d.w - comma_tokens::space_xs).abs() <= 0.6 && d.x >= h.0 - 0.5 && d.x + d.w <= h.0 + h.2 + 0.5 && d.y >= h.1 - 0.5 && d.y + d.h <= h.1 + h.3 + 0.5 {
+      return Some((d.x, d.y, d.w, d.h, d.ground))
+    }
+  }
+  None
+}
+
+fn rh_has_hairline(t : ui::Tester, h : (Double, Double, Double, Double)) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && (d.w - 1.0).abs() <= 0.5 && d.h >= 100.0 && d.x >= h.0 && d.x <= h.0 + h.2 && d.y >= h.1 && d.y + d.h <= h.1 + h.3 + 1.0 {
+      return true
+    }
+  }
+  false
+}
+
+fn rh_has_button_bg(t : ui::Tester, h : (Double, Double, Double, Double)) -> Bool {
+  let bg = comma_tokens::light.bg_secondary_hover
+  for d in t.drawn() {
+    if d.alpha > 0.05 && d.ground == bg && d.x >= h.0 - 1.0 && d.x + d.w <= h.0 + h.2 + 1.0 && d.y >= h.1 - 1.0 && d.y + d.h <= h.1 + h.3 + 1.0 {
+      return true
+    }
+  }
+  false
+}
+
+test "home rail handle: collapsed left and right handles span full height, center pill at 50%, grow 24->48 on hover, zero gray background, idle fades out" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = rh_page(m)
+  let c = comma_tokens::light
+
+  // Collapse right rail (Decisions)
+  let right_collapse = msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
+  t.click(view::Role::Button, label=right_collapse)
+  t.run_shown(250.0)
+
+  let right_expand = msg("home_expand_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
+  let rh = t.get(view::Role::Button, label=right_expand).rect
+  debug_assert(rh.2 >= 15.5 && rh.2 <= 16.5, "right collapsed handle width is 16px: got \{rh.2}")
+  debug_assert(rh.3 >= 500.0, "right collapsed handle spans full panel height (not stuck at top): got h=\{rh.3}")
+
+  // Right after collapse (within 1s mouse-active window), 24pt pill is strictly vertically centered at 50%
+  match rh_find_pill(t, rh) {
+    Some((_px, py, _pw, ph, ink)) => {
+      let pill_cy = py + ph / 2.0
+      let handle_cy = rh.1 + rh.3 / 2.0
+      debug_assert((pill_cy - handle_cy).abs() <= 1.0, "right collapsed pill centered at 50%: pill_cy=\{pill_cy}, handle_cy=\{handle_cy}")
+      debug_assert(py > 100.0, "right collapsed pill is NOT stuck at top y < 100: py=\{py}")
+      debug_assert((ph - comma_tokens::space_3xl).abs() <= 1.0, "right collapsed pill rest height is 24pt: got \{ph}")
+      debug_assert(ink == c.fg_quinary, "right collapsed pill uses fg_quinary")
+    }
+    None => debug_assert(false, "right collapsed pill visible immediately after collapse")
+  }
+  debug_assert(!rh_has_hairline(t, rh), "collapsed handle has no 1px hairline")
+
+  // Hovering collapsed handle grows pill to 48pt, keeps fg_quinary, Pointer cursor, zero gray hover background
+  let rx = rh.0 + rh.2 / 2.0
+  let ry = rh.1 + rh.3 / 2.0
+  t.move_to(rx, ry)
+  t.run_shown(250.0)
+  debug_assert(t.cursor() == view::Cursor::Hand, "collapsed handle uses Hand (pointer) cursor")
+  debug_assert(!rh_has_button_bg(t, rh), "collapsed handle has zero gray button hover background")
+  match rh_find_pill(t, rh) {
+    Some((_px, py, _pw, ph, ink)) => {
+      let pill_cy = py + ph / 2.0
+      let handle_cy = rh.1 + rh.3 / 2.0
+      debug_assert((pill_cy - handle_cy).abs() <= 1.0, "right collapsed hovered pill stays centered at 50%: pill_cy=\{pill_cy}, handle_cy=\{handle_cy}")
+      debug_assert((ph - comma_tokens::space_6xl).abs() <= 1.0, "right collapsed hovered pill grows to 48pt: got \{ph}")
+      debug_assert(ink == c.fg_quinary, "right collapsed hovered pill stays fg_quinary (not darkened)")
+    }
+    None => debug_assert(false, "right collapsed hovered pill visible")
+  }
+
+  // Wait > 1000ms idle + 180ms fade-out: pill fades completely to 0 (Idle 0 FPS)
+  t.run_shown(1350.0)
+  debug_assert(rh_find_pill(t, rh) is None, "collapsed pill fades out completely after 1s mouse idle")
+
+  // Moving mouse anywhere in Home window reveals 24pt pill again, then fades out after 1s
+  t.move_to(720.0, 450.0)
+  t.run_shown(200.0)
+  match rh_find_pill(t, rh) {
+    Some((_px, _py, _pw, ph, ink)) => {
+      debug_assert((ph - comma_tokens::space_3xl).abs() <= 1.0, "window mouse move reveals 24pt pill: got \{ph}")
+      debug_assert(ink == c.fg_quinary, "revealed pill uses fg_quinary")
+    }
+    None => debug_assert(false, "window mouse move reveals collapsed pill")
+  }
+  t.run_shown(1350.0)
+  debug_assert(rh_find_pill(t, rh) is None, "collapsed pill returns to idle after 1s")
+
+  // Collapse left rail (Greeting) and check same full-height & 50% vertical centering
+  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
+  t.click(view::Role::Button, label=left_collapse)
+  t.run_shown(250.0)
+  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
+  let lh = t.get(view::Role::Button, label=left_expand).rect
+  debug_assert(lh.2 >= 15.5 && lh.2 <= 16.5, "left collapsed handle width is 16px: got \{lh.2}")
+  debug_assert(lh.3 >= 500.0, "left collapsed handle spans full panel height: got h=\{lh.3}")
+  match rh_find_pill(t, lh) {
+    Some((_px, py, _pw, ph, ink)) => {
+      let pill_cy = py + ph / 2.0
+      let handle_cy = lh.1 + lh.3 / 2.0
+      debug_assert((pill_cy - handle_cy).abs() <= 1.0, "left collapsed pill centered at 50%: pill_cy=\{pill_cy}, handle_cy=\{handle_cy}")
+      debug_assert(py > 100.0, "left collapsed pill is NOT stuck at top y < 100: py=\{py}")
+      debug_assert((ph - comma_tokens::space_3xl).abs() <= 1.0, "left collapsed pill height is 24pt: got \{ph}")
+      debug_assert(ink == c.fg_quinary, "left collapsed pill uses fg_quinary")
+    }
+    None => debug_assert(false, "left collapsed pill visible immediately after collapse")
+  }
+  t.dispose()
+}
+
+test "home rail handle: expanded left and right handles show 3s region hint on rail hover, 1px hairline + 48pt fg_quinary on hover, fg_quinary_hover on press" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = rh_page(m)
+  let c = comma_tokens::light
+
+  let left_label = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
+  let right_label = msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
+  let lh = t.get(view::Role::Button, label=left_label).rect
+  let rh = t.get(view::Role::Button, label=right_label).rect
+  debug_assert(lh.3 >= 500.0 && rh.3 >= 500.0, "both expanded handles span full height: lh=\{lh.3}, rh=\{rh.3}")
+
+  // Clean canvas at rest: neither pill nor hairline drawn
+  debug_assert(rh_find_pill(t, lh) is None && !rh_has_hairline(t, lh), "left expanded handle hidden at rest")
+  debug_assert(rh_find_pill(t, rh) is None && !rh_has_hairline(t, rh), "right expanded handle hidden at rest")
+
+  // Hover left rail content: 3s region-hint shows 24pt fg_quinary pill (no hairline), then fades out after 3s
+  let greet = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  t.move_to(greet.0 + greet.2 / 2.0, greet.1 + 120.0)
+  t.run_shown(200.0)
+  match rh_find_pill(t, lh) {
+    Some((_px, py, _pw, ph, ink)) => {
+      let pill_cy = py + ph / 2.0
+      let handle_cy = lh.1 + lh.3 / 2.0
+      debug_assert((pill_cy - handle_cy).abs() <= 1.0, "region-hint pill centered at 50%")
+      debug_assert((ph - comma_tokens::space_3xl).abs() <= 1.0, "region-hint pill is 24pt: got \{ph}")
+      debug_assert(ink == c.fg_quinary, "region-hint pill is fg_quinary")
+    }
+    None => debug_assert(false, "region-hint pill shown on rail enter")
+  }
+  debug_assert(!rh_has_hairline(t, lh), "region-hint alone does not show 1px hairline")
+  // Clicking inside the rail content immediately cancels the 3s region hint
+  t.tap(greet.0 + greet.2 / 2.0, greet.1 + 120.0)
+  t.run_shown(250.0)
+  debug_assert(rh_find_pill(t, lh) is None, "clicking inside rail immediately cancels region-hint")
+  // Leave rail and re-enter: fresh 3s region-hint appears and fades out after 3s
+  t.move_to(720.0, 450.0)
+  t.run_shown(100.0)
+  t.move_to(greet.0 + greet.2 / 2.0, greet.1 + 120.0)
+  t.run_shown(200.0)
+  debug_assert(rh_find_pill(t, lh) is Some(_), "re-entering rail shows fresh region-hint")
+  t.run_shown(3300.0)
+  debug_assert(rh_find_pill(t, lh) is None, "region-hint fades out completely after 3s")
+
+  // Direct hover on left expanded handle: ResizeX cursor, 1px hairline, 48pt fg_quinary pill
+  let lx = lh.0 + lh.2 / 2.0
+  let ly = lh.1 + lh.3 / 2.0
+  t.move_to(lx, ly)
+  t.run_shown(250.0)
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "left expanded handle uses ResizeX cursor")
+  debug_assert(rh_has_hairline(t, lh), "left expanded handle shows 1px vertical hairline on hover")
+  match rh_find_pill(t, lh) {
+    Some((_px, py, _pw, ph, ink)) => {
+      debug_assert(((py + ph / 2.0) - ly).abs() <= 1.0, "left expanded hovered pill centered at 50%")
+      debug_assert((ph - comma_tokens::space_6xl).abs() <= 1.0, "left expanded hovered pill grows to 48pt: got \{ph}")
+      debug_assert(ink == c.fg_quinary, "left expanded hovered pill stays fg_quinary")
+    }
+    None => debug_assert(false, "left expanded hovered pill visible")
+  }
+
+  // Pressing down (active) darkens pill to fg_quinary_hover
+  t.button_down(lx, ly, 1)
+  t.run_shown(120.0)
+  match rh_find_pill(t, lh) {
+    Some((_px, _py, _pw, _ph, ink)) => {
+      debug_assert(ink == c.fg_quinary_hover, "active/pressed pill darkens to fg_quinary_hover")
+    }
+    None => debug_assert(false, "pressed pill visible")
+  }
+  t.button_up(lx, ly, 1)
+  t.run_shown(250.0)
+  // Re-expand left rail (since press < 3px collapsed it) to verify right expanded handle symmetry
+  t.click(view::Role::Button, label=msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))]))
+  t.run_shown(250.0)
+
+  // Direct hover on right expanded handle: ResizeX cursor, 1px hairline, 48pt fg_quinary pill
+  let rh2 = t.get(view::Role::Button, label=right_label).rect
+  let rx = rh2.0 + rh2.2 / 2.0
+  let ry = rh2.1 + rh2.3 / 2.0
+  t.move_to(rx, ry)
+  t.run_shown(250.0)
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "right expanded handle uses ResizeX cursor")
+  debug_assert(rh_has_hairline(t, rh2), "right expanded handle shows 1px vertical hairline on hover")
+  match rh_find_pill(t, rh2) {
+    Some((_px, py, _pw, ph, ink)) => {
+      debug_assert(((py + ph / 2.0) - ry).abs() <= 1.0, "right expanded hovered pill centered at 50%")
+      debug_assert((ph - comma_tokens::space_6xl).abs() <= 1.0, "right expanded hovered pill grows to 48pt: got \{ph}")
+      debug_assert(ink == c.fg_quinary, "right expanded hovered pill stays fg_quinary")
+    }
+    None => debug_assert(false, "right expanded hovered pill visible")
+  }
+  t.dispose()
+}
+
+test "home rail handle: window-edge pointer move wakes collapsed handle, drag past min width collapses (Home key clamps), and Command Palette clears region-hint" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = rh_page(m)
+  let c = comma_tokens::light
+
+  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
+  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
+  let right_collapse = msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
+  let right_expand = msg("home_expand_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
+
+  // 1) Window-edge pointer move (5,5) -> (6,6) wakes collapsed Decisions handle after 1.4s idle
+  t.click(view::Role::Button, label=right_collapse)
+  t.run_shown(1400.0)
+  let rh = t.get(view::Role::Button, label=right_expand).rect
+  debug_assert(rh_find_pill(t, rh) is None, "collapsed Decisions pill faded out after 1.4s idle")
+  t.move_to(5.0, 5.0)
+  t.run_shown(16.0)
+  t.move_to(6.0, 6.0)
+  t.run_shown(220.0)
+  match rh_find_pill(t, rh) {
+    Some((_px, _py, _pw, ph, ink)) => {
+      debug_assert((ph - comma_tokens::space_3xl).abs() <= 1.0, "window-edge move reveals 24pt pill: got \{ph}")
+      debug_assert(ink == c.fg_quinary, "revealed pill uses fg_quinary")
+    }
+    None => debug_assert(false, "window-edge (5,5)->(6,6) pointer move must wake collapsed Decisions handle")
+  }
+  // Re-expand Decisions
+  t.click(view::Role::Button, label=right_expand)
+  t.run_shown(250.0)
+
+  // 2) Dragging Greet handle below min width (to x=2) collapses Greet rail; dragging Decisions past right edge (x=1438) collapses Decisions
+  let lh = t.get(view::Role::Button, label=left_collapse).rect
+  t.drag(lh.0 + lh.2 / 2.0, lh.1 + lh.3 / 2.0, 2.0, lh.1 + lh.3 / 2.0, steps=8)
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=left_expand) is Some(_) && t.query(view::Role::Button, label=left_collapse) is None, "dragging Greet below min width collapses Greet rail")
+
+  // Re-expand Greet, Tab-focus Greet handle, widen via ArrowRight, then press Home key: resets to home_rail_min_width WITHOUT collapsing
+  t.click(view::Role::Button, label=left_expand)
+  t.run_shown(250.0)
+  let mut focused_left = false
+  for _i in 0..<80 {
+    t.key(ui::key_tab)
+    focused_left = match t.focused() { Some(n) => n.label == left_collapse; None => false }
+    if focused_left {
+      break
+    }
+  }
+  debug_assert(focused_left, "Tab reaches left expanded rail handle")
+  // Keyboard Home jumps the rail width in one step, shifting the focus tooltip anchored beside the handle.
+  ui::sizes_across_known([("", 4)])
+  t.key(ui::key_code_right)
+  t.run_shown(50.0)
+  let widened = t.get(view::Role::Group, label=msg("home_greet_panel")).rect.2
+  t.key(ui::key_code_home)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label=left_collapse) is Some(_), "Home key does not collapse Greet rail")
+  let at_min = t.get(view::Role::Group, label=msg("home_greet_panel")).rect.2
+  debug_assert(widened > at_min && (at_min - comma_app_state::home_rail_min_width).abs() <= 1.5, "Home key clamps Greet to min width: widened=\{widened}, at_min=\{at_min}")
+
+  let r_exp = t.get(view::Role::Button, label=right_collapse).rect
+  t.drag(r_exp.0 + r_exp.2 / 2.0, r_exp.1 + r_exp.3 / 2.0, 1438.0, r_exp.1 + r_exp.3 / 2.0, steps=8)
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=right_expand) is Some(_) && t.query(view::Role::Button, label=right_collapse) is None, "dragging Decisions below min width collapses Decisions rail")
+
+  // 3) Opening Command Palette clears expanded region-hint within 400ms
+  let greet = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  let lh3 = t.get(view::Role::Button, label=left_collapse).rect
+  t.move_to(greet.0 + greet.2 / 2.0, greet.1 + 120.0)
+  t.run_shown(200.0)
+  debug_assert(rh_find_pill(t, lh3) is Some(_), "region-hint visible before opening Command Palette")
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_shown(400.0)
+  debug_assert(rh_find_pill(t, lh3) is None, "opening Command Palette clears region-hint")
+  t.dispose()
+}
+
+test "home rail handle: drag widening then reversing past min width commits last previewed width before collapsing" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = rh_page(m)
+  let left_collapse = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
+  let left_expand = msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))])
+
+  let lh = t.get(view::Role::Button, label=left_collapse).rect
+  let sx = lh.0 + lh.2 / 2.0
+  let sy = lh.1 + lh.3 / 2.0
+  // Hold down at 300pt, preview widen to 340pt (+40px), then reverse past min width to x=2 without releasing
+  t.button_down(sx, sy, 1)
+  t.move_to(sx + 40.0, sy)
+  t.run_shown(50.0)
+  let previewed_w = t.get(view::Role::Group, label=msg("home_greet_panel")).rect.2
+  debug_assert((previewed_w - 340.0).abs() <= 2.0, "Greet widened to ~340pt during drag: got \{previewed_w}")
+  t.move_to(2.0, sy)
+  t.button_up(2.0, sy, 1)
+  t.run_shown(250.0)
+
+  debug_assert(t.query(view::Role::Button, label=left_expand) is Some(_) && t.query(view::Role::Button, label=left_collapse) is None, "Greet collapsed on reverse drag past min width")
+  let saved = m.pref("homeGreetWidth", "").to_int()
+  debug_assert(saved is Some(v) && (v.to_double() - previewed_w).abs() <= 2.0, "homeGreetWidth persisted last previewed width (~340pt) before collapse: saved=\{m.pref("homeGreetWidth", "")}, previewed=\{previewed_w}")
+  t.dispose()
+}
+
+test "home rail handle: with the Chat Sidebar open Home lays out its rails as in a window of the same route card, the gap before the sidebar's card counted" {
+  // (Home's three columns in the route's card `w` wide: Router Chat's composer and the deck's handle)
+  let lay = fn(win : Double, side_open : Bool) -> (Double, Double, Double) {
+    let m = comma_app_state::AppModel::new(tasks=[], w=win, h=900.0)
+    if side_open {
+      m.act(comma_app_state::AppAction::ToggleRightSidebar)
+    }
+    set_locale(comma_i18n::Locale::En)
+    comma_ui::set_dark(Some(false))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    ui::set_pointing(None)
+    let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=win, h=900.0, theme=comma_ui::ui_theme)
+    t.run_shown(250.0)
+    let card = if side_open {
+      let cards = split_cards(t)
+      debug_assert(cards.length() == 2, "the route's card and the sidebar's: \{cards.length()}")
+      cards[0].2
+    } else {
+      m.route_width()
+    }
+    let c = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+    t.dispose()
+    (card, c.0, c.2)
+  }
+  let (card, beside_x, beside_w) = lay(1640.0, true)
+  let (alone_card, alone_x, alone_w) = lay(card + comma_app_state::left_rail_width + comma_tokens::space_xs, false)
+  debug_assert(alone_card == card, "the same route card: \{alone_card} and \{card}")
+  debug_assert(beside_w == alone_w && beside_x == alone_x, "Router Chat's composer as wide beside the sidebar (\{beside_x} +\{beside_w}) as alone (\{alone_x} +\{alone_w})")
+}

@@ -778,7 +778,7 @@ defmodule SalixLlm.TranscribeTest do
         {:ok, "[00:01] Speaker: eventually"}
       end
 
-      started = System.monotonic_time(:millisecond)
+      started = SystemsClock.monotonic_time(:millisecond)
 
       assert {:error, :asr_batch_timeout} =
                Transcribe.transcribe_chunks(%{}, chunks, "prompt",
@@ -787,7 +787,7 @@ defmodule SalixLlm.TranscribeTest do
                  batch_timeout_ms: 20
                )
 
-      assert System.monotonic_time(:millisecond) - started < 150
+      assert SystemsClock.monotonic_time(:millisecond) - started < 150
     end
   end
 
@@ -885,9 +885,9 @@ defmodule SalixLlm.TranscribeTest do
                  batch_timeout_ms: 10
                )
 
-      assert_receive {:chunker_deadline, deadline_ms}
+      assert_received {:chunker_deadline, deadline_ms}
       assert is_integer(deadline_ms)
-      refute_receive :chunk_asr_started_after_deadline
+      refute_received :chunk_asr_started_after_deadline
     end
 
     test "streams the workspace artifact into preprocessing under the whole-job deadline" do
@@ -918,7 +918,7 @@ defmodule SalixLlm.TranscribeTest do
                  transcribe_fun: transcribe
                )
 
-      assert_receive {:streaming_chunker_input, 14, 14, deadline_ms}
+      assert_received {:streaming_chunker_input, 14, 14, deadline_ms}
       assert is_integer(deadline_ms)
     end
   end

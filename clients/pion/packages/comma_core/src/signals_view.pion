@@ -27,9 +27,11 @@ pub struct CoreSignals {
   pub suggestions_version : signals::Signal[Int]
   // Home's Routines, and the devices a new Task can run on.
   pub recommendations : signals::Signal[RecommendationsView]
+  pub upcoming_meetings : signals::Signal[UpcomingMeetingsView]
   pub task_devices : signals::Signal[TaskDevicesView]
   mut seen_suggestions : Int
   mut seen_recommendations : Int
+  mut seen_upcoming : Int
   mut seen_devices : Int
   mut seen_session : Int
   mut seen_account : Int
@@ -63,9 +65,11 @@ pub fn CoreSignals::new(core : Core) -> CoreSignals {
     cards_version: signals::signal(core.version_cards() + core.version_chats()),
     suggestions_version: signals::signal(core.version_suggestions()),
     recommendations: signals::signal_ref(core.recommendations()),
+    upcoming_meetings: signals::signal_ref(core.upcoming_meetings()),
     task_devices: signals::signal_ref(core.task_devices()),
     seen_suggestions: core.version_suggestions(),
     seen_recommendations: core.version_recommendations(),
+    seen_upcoming: core.version_upcoming_meetings(),
     seen_devices: core.version_task_devices(),
     seen_session: core.version_session(),
     seen_account: core.version_account(),
@@ -148,6 +152,11 @@ pub fn CoreSignals::apply(self : CoreSignals, core : Core) -> Int {
     if core.version_recommendations() != self.seen_recommendations {
       self.seen_recommendations = core.version_recommendations()
       self.recommendations.set(core.recommendations())
+      n = n + 1
+    }
+    if core.version_upcoming_meetings() != self.seen_upcoming {
+      self.seen_upcoming = core.version_upcoming_meetings()
+      self.upcoming_meetings.set(core.upcoming_meetings())
       n = n + 1
     }
     if core.version_task_devices() != self.seen_devices {

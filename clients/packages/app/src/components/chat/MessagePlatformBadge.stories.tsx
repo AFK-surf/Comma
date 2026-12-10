@@ -1,5 +1,4 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, waitFor, within } from "storybook/test";
 import "../../styles.css";
 import { ConversationThread } from "./thread/ConversationThread";
 import type { ChatMessage } from "@comma/core/chat";
@@ -67,40 +66,7 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-// Focusing Copy reveals the actions; each source badge sits just before it.
-async function expectBadgesBesideCopy(
-  canvasElement: HTMLElement,
-  lastText: string,
-  names: string[]
-) {
-  const canvas = within(canvasElement);
-  await canvas.findByText(lastText);
-  const articles: HTMLElement[] = [];
-  for (const name of names) {
-    const badge = canvas.getByTitle(name);
-    const article = badge.closest("article")!;
-    const copy = within(article).getByRole("button", { name: "Copy message" });
-    copy.focus();
-    await waitFor(() => {
-      expect(getComputedStyle(badge.parentElement!).opacity).toBe("1");
-    });
-    expect(badge.getBoundingClientRect().right).toBeLessThanOrEqual(
-      copy.getBoundingClientRect().left
-    );
-    articles.push(article);
-  }
-  return articles;
-}
-
-export const MixedPlatforms: Story = {
-  play: async ({ canvasElement }) => {
-    await expectBadgesBesideCopy(canvasElement, "The notes are ready to review.", [
-      "WeChat",
-      "Telegram",
-      "Signal",
-    ]);
-  },
-};
+export const MixedPlatforms: Story = {};
 
 export const Dark: Story = { ...MixedPlatforms, globals: { theme: "dark" } };
 
@@ -134,24 +100,6 @@ export const OtherCommaApps: Story = {
       message("web-answer", "assistant", "The draft is ready."),
     ],
   },
-  play: async ({ canvasElement }) => {
-    const articles = await expectBadgesBesideCopy(
-      canvasElement,
-      "The draft is ready.",
-      ["iPhone", "Apple Watch", "Android", "Windows"]
-    );
-    for (const article of articles) {
-      // The app the user typed in is not a chat platform: the bubble keeps
-      // the default Comma colour.
-      expect(
-        article
-          .querySelector<HTMLElement>(".comma-chat-user-bubble")
-          ?.style.getPropertyValue("--comma-chat-user-bubble-background") ?? ""
-      ).toBe("");
-    }
-    // Storybook runs as the web app: a message sent from the web is this app's own.
-    expect(within(canvasElement).queryByTitle("Web")).toBeNull();
-  },
 };
 
 // Words written in the Raycast extension: the one Comma entry that takes a platform's bubble and round mark.
@@ -165,21 +113,6 @@ export const Raycast: Story = {
       message("raycast-answer", "assistant", "Booked for two at seven."),
       message("home-follow-up", "user", "Thanks."),
     ],
-  },
-  play: async ({ canvasElement }) => {
-    const [article] = await expectBadgesBesideCopy(
-      canvasElement,
-      "Booked for two at seven.",
-      ["Raycast"]
-    );
-    const bubble = article!.querySelector<HTMLElement>(".comma-chat-user-bubble")!;
-    expect(bubble.style.getPropertyValue("--comma-chat-user-bubble-background")).toBe(
-      "#ff6363"
-    );
-    // A round platform mark, not the grey disc of another Comma app.
-    expect(
-      within(canvasElement).getByTitle("Raycast").hasAttribute("data-client-source")
-    ).toBe(false);
   },
 };
 

@@ -11,7 +11,7 @@ import "ui"
 import "view"
 
 test "New Task model chip tracks active vendor dynamically across Comma, Opus, Codex, Gemini, DeepSeek, Kimi, Cursor" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let cloud_models = [
     comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "", family: "", efforts: [], explicit: false, default: true },
     comma_app_state::NewTaskModel::{ id: "anthropic/claude-opus-4-6", name: "Opus 4.6", vendor: "anthropic", family: "Claude", efforts: [], explicit: false, default: false },
@@ -40,13 +40,13 @@ test "New Task model chip tracks active vendor dynamically across Comma, Opus, C
   }
   // Mount the live New Task dialog and verify the model chip & dropdown switch cleanly without crashing
   let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="icon_vendor_parity:new_task")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // Open model menu from chip and pick Opus 4.6
   t.click(view::Role::Button, label=msg("station_task_builtin_model"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Opus 4.6") && shows(t, "DeepSeek R1") && shows(t, "Kimi K2"), "New Task cloud model menu lists all vendor models")
   t.click(view::Role::MenuItem, label="Opus 4.6")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(task_model_vendor(m) == "anthropic", "clicking Opus 4.6 switches chip vendor to anthropic")
   debug_assert(t.query(view::Role::Button, label="Opus 4.6") is Some(_), "chip updates label to Opus 4.6")
   t.dispose()
@@ -89,7 +89,7 @@ test "Chat @ mention menu resolves 23+ vendors with proper display names and ded
     profiles.push(comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: pid, name: v.1, source: v.0, models: [mid] })
     catalog.push(comma_app_state::PickModel::{ id: mid, name: v.1 + " 1", family: v.1, vendor: v.0, efforts: [], serving: [pid] })
   }
-  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")])
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
     models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, profiles, models: catalog }),
@@ -109,10 +109,10 @@ test "Chat @ mention menu resolves 23+ vendors with proper display names and ded
 }
 
 test "New Task empty model list renders disabled Model chip with 0 icons and never opens Settings" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   m.act(comma_app_state::AppAction::OpenNewTask)
   let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="icon_vendor_parity:empty_new_task")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let chip = t.get(view::Role::Button, label=msg("station_task_model"))
   debug_assert(chip.disabled, "empty cloud model list disables Model button")
   debug_assert(!shows(t, msg("station_task_builtin_model")), "does not show Comma built-in when empty")
@@ -121,7 +121,7 @@ test "New Task empty model list renders disabled Model chip with 0 icons and nev
 }
 
 test "Chat @ mention menu groups OpenRouter-served Claude by model vendor (anthropic), not serving provider account" {
-  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")])
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
   let or_profile = comma_app_state::ProfileRow::{
     ..comma_app_state::profile_row_empty,
     id: "p-or",
@@ -163,7 +163,7 @@ test "Chat @ mention menu groups OpenRouter-served Claude by model vendor (anthr
 }
 
 test "Chat @ mention menu hides models when profiles arrive before catalog (catalog not ready)" {
-  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")])
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
   let or_profile = comma_app_state::ProfileRow::{
     ..comma_app_state::profile_row_empty,
     id: "p-or",
@@ -182,34 +182,40 @@ test "Chat @ mention menu hides models when profiles arrive before catalog (cata
   }
 }
 
-test "New Task online Mac (TargetComputer) stays honestly disabled and connected still.fail workspace (TargetStation) groups cross-brand models by model brand" {
+test "New Task online Mac (TargetComputer) waits for its station's runs and connected still.fail workspace (TargetStation) groups cross-brand models by model brand" {
   let src = nt_source([])
   src.machines.set((true, [NewTaskMachine::{ id: "st_mac", name: "MacBook Pro", online: true }], []))
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   m.act(comma_app_state::AppAction::NewTaskDevicesLoaded([
     comma_app_state::NewTaskDevice::{ id: "sf-empty", name: "Plain workspace", own_station: "s0", stations: [("s0", "gt0")], task_models: [] },
     comma_app_state::NewTaskDevice::{ id: "sf-1", name: "Example workspace", own_station: "s1", stations: [("s1", "gt1")], task_models: [("codex", ["gpt-a", "claude-b"])] },
   ]))
   m.act(comma_app_state::AppAction::OpenNewTask)
   let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="icon_vendor_parity:online_and_stillfail")
-  t.run_shown(300.0)
-  // 1. Honest TargetComputer boundary (until P1-121 Mesh): both Model button and Create button are disabled
+  t.run_for(300.0)
+  // 1. TargetComputer: Model and Create wait for its station's runs (over the mesh); one it cannot reach says so
   t.click(view::Role::Button, label=msg("station_task_cloud"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, label="MacBook Pro")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::TextField, label=msg("station_task_first_message"))
   t.type_text("Run local test")
-  t.run_shown(100.0)
-  debug_assert(t.get(view::Role::Button, label=msg("station_task_model")).disabled, "TargetComputer keeps Model disabled until Mesh lands")
-  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "TargetComputer keeps Create disabled until Mesh lands")
-  debug_assert(shows(t, msg("compute_workload_problem_host_unreachable")), "TargetComputer shows unreachable notice")
+  t.run_for(100.0)
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_model")).disabled, "TargetComputer: Model waits for the station's runs")
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "TargetComputer: Create waits for the station's runs")
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_mac", loading: false, failed: "machine_offline", runs: [] }))
+  t.run_for(100.0)
+  debug_assert(shows(t, msg("compute_workload_problem_host_unreachable")), "TargetComputer its station could not reach shows the unreachable notice")
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_mac", loading: false, failed: "", runs: [comma_app_state::NewTaskComputerRun::{ key: "p\tgpt-5", profile: "p", profile_name: "P", runtime: "codex", model: "gpt-5" }] }))
+  t.run_for(100.0)
+  debug_assert(!t.get(view::Role::Button, label="gpt-5").disabled && task_model_vendor(m) == "openai", "its station's run, Codex's mark")
+  debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Create enabled on a run")
   // 2. Connected still.fail workspace with no explicit models -> Monoid default + StillfailProviderLogo
   debug_assert(place_icon(comma_app_state::NewTaskTarget::TargetStation("sf-empty", "s0")) == "StillfailProviderLogo", "still.fail place uses StillfailProviderLogo")
   t.click(view::Role::Button, label="MacBook Pro")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, label="Plain workspace")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let sf_plain = t.get(view::Role::Button, label=msg("station_task_monoid_default_model"))
   debug_assert(!sf_plain.disabled, "connected still.fail workspace without task_models enables Monoid default")
   // 3. Connected still.fail workspace with Codex serving [gpt-a, claude-b] -> cold-start picks gpt-a,
@@ -217,20 +223,20 @@ test "New Task online Mac (TargetComputer) stays honestly disabled and connected
   debug_assert(stillfail_model_brand("gpt-a", "codex") == ("OpenAI", "openai"), "gpt-a under codex -> OpenAI/openai")
   debug_assert(stillfail_model_brand("claude-b", "codex") == ("Claude", "anthropic"), "claude-b under codex -> Claude/anthropic")
   t.click(view::Role::Button, label="Plain workspace")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, label="Example workspace")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label="gpt-a") is Some(_), "cold-start still.fail shows first reported model gpt-a")
   debug_assert(task_model_vendor(m) == "openai", "gpt-a chip vendor is openai")
   t.click(view::Role::Button, label="gpt-a")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("session_timeline_runtime")) && shows(t, msg("coding_runtime_codex")), "still.fail menu has Runtime section + Codex submenu")
   let codex_r = t.get(view::Role::MenuItem, label=msg("coding_runtime_codex")).rect
   t.tap(codex_r.0 + codex_r.2 / 2.0, codex_r.1 + codex_r.3 / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "OpenAI") && shows(t, "Claude") && shows(t, "gpt-a") && shows(t, "claude-b"), "Codex submenu groups cross-brand models under OpenAI and Claude headings")
   t.click(view::Role::MenuItem, label="claude-b")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label="claude-b") is Some(_), "selecting claude-b updates Model chip")
   debug_assert(task_model_vendor(m) == "anthropic", "selected claude-b chip vendor is anthropic (Claude), not openai")
   debug_assert(m.stillfail_run_now("sf-1") == ("codex", "claude-b"), "single source of truth in AppModel holds (codex, claude-b)")
@@ -239,7 +245,7 @@ test "New Task online Mac (TargetComputer) stays honestly disabled and connected
 }
 
 test "New Task cloud model menu groups multi-version families into submenus and keeps exact 8px gap between attach and model" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
     comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
     comma_app_state::NewTaskModel::{ id: "anthropic/claude-sonnet-4-5", name: "Claude Sonnet 4.5", vendor: "anthropic", family: "Claude", efforts: [], explicit: false, default: false },
@@ -247,7 +253,7 @@ test "New Task cloud model menu groups multi-version families into submenus and 
   ]))
   m.act(comma_app_state::AppAction::OpenNewTask)
   let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="icon_vendor_parity:family_and_gap")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // Verify exact 8px (`space_md`) gap between paperclip attach button and model chip in Cloud mode (no empty repo slot)
   let attach_r = t.get(view::Role::Button, label=msg("chat_add_attachment")).rect
   let model_r = t.get(view::Role::Button, label=msg("station_task_builtin_model")).rect
@@ -255,21 +261,22 @@ test "New Task cloud model menu groups multi-version families into submenus and 
   debug_assert(gap_px >= 7.5 && gap_px <= 8.5, "Cloud New Task attach-to-model gap must be 8px (got \{gap_px})")
   // Verify family submenu grouping in cloud model menu
   t.click(view::Role::Button, label=msg("station_task_builtin_model"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("station_task_workspace_default")), "built-in shows Workspace default subtitle")
   debug_assert(shows(t, "Claude") && !shows(t, "Claude Opus 4.6"), "multi-version Claude models collapse under Claude submenu")
   let claude_r = t.get(view::Role::MenuItem, label="Claude").rect
   t.tap(claude_r.0 + claude_r.2 / 2.0, claude_r.1 + claude_r.3 / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Claude Opus 4.6") && shows(t, "Claude Sonnet 4.5"), "expanding Claude submenu reveals Opus & Sonnet")
   t.click(view::Role::MenuItem, label="Claude Opus 4.6")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label="Claude Opus 4.6") is Some(_), "picking from family submenu selects Claude Opus 4.6")
   t.dispose()
 }
 
 test "Inbox waiting request disables Model chip with 0 icons on empty cloud list without fabricating Comma built-in" {
   let req = comma_app_state::IncomingRequestRow::{
+    avatar: "",
     id: "rq-empty",
     sender_id: "",
     task: "",
@@ -290,14 +297,14 @@ test "Inbox waiting request disables Model chip with 0 icons on empty cloud list
   })))
   m.act(comma_app_state::AppAction::NewTaskModelsLoaded([]))
   let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="icon_vendor_parity:inbox_empty_cloud")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label="Review doc")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // Switch request run target from Workspace default -> Cloud
   t.click(view::Role::Button, label=msg("station_task_workspace_default"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("station_task_cloud"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let chip = t.get(view::Role::Button, label=msg("station_task_model"))
   debug_assert(chip.disabled, "Inbox request in Cloud with empty cloud models disables Model button")
   debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Inbox request in Cloud with empty cloud models disables Create task button")
@@ -307,11 +314,11 @@ test "Inbox waiting request disables Model chip with 0 icons on empty cloud list
   m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
     comma_app_state::NewTaskModel::{ id: "claude-b", name: "Claude B", vendor: "anthropic", family: "Claude", efforts: [], explicit: false, default: true },
   ]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label="Claude B") is Some(_), "Inbox request shows Claude B")
   debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Inbox Create enabled when Claude B is available")
   t.click(view::Role::Button, label=msg("station_task_create"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(
     fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-empty", comma_app_state::RequestPlace::RequestCloud("claude-b", "")))),
     "Inbox direct Create sends RequestCloud(claude-b), never RequestCloud(\"\")",
@@ -371,5 +378,42 @@ test "Tasks run_vendor, model_mark, worker_vendor, and origin_mark cover all ven
   t.finish_all()
   t.frame(ms=16.0)
   debug_assert(t.image_loads().length() >= 20, "all origins and multi-vendor WorkerModelMark discs render")
+  t.dispose()
+}
+
+// (pictures drawn inside `r`: a chip's leading mark)
+fn marks_in(t : ui::Tester, r : (Double, Double, Double, Double)) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.image is Some(_) && d.alpha > 0.5 && d.x >= r.0 - 0.5 && d.y >= r.1 - 0.5 && d.x + d.w <= r.0 + r.2 + 0.5 && d.y + d.h <= r.1 + r.3 + 0.5 {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "New Task model chip: spins while the cloud models are read, then names the Workspace's default with its vendor's mark" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::NewTaskModelsLoading(true))
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="icon_vendor_parity:new_task_loading")
+  t.run_for(300.0)
+  // (NewStationTaskDialog.tsx PropertyChip `loading && !shown`: `LoadingCircleIcon` in place of the mark, the chip
+  // disabled with no choices yet)
+  let loading = t.get(view::Role::Button, label=msg("station_task_model"))
+  debug_assert(loading.disabled && marks_in(t, loading.rect) == 1, "loading: disabled Model with its spinner (\{marks_in(t, loading.rect)})")
+  // (a read that failed with nothing to show: disabled, no spinner)
+  m.act(comma_app_state::AppAction::NewTaskModelsLoading(false))
+  t.run_for(300.0)
+  let failed = t.get(view::Role::Button, label=msg("station_task_model"))
+  debug_assert(failed.disabled && marks_in(t, failed.rect) == 0, "not loading, none: disabled Model, no mark (\{marks_in(t, failed.rect)})")
+  // (read: `cloudModels[0]`, the Workspace's own choice, with `ModelVendorIcon vendor={m.vendor}`)
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "claude-opus-5-5", name: "Opus 5.5", vendor: "anthropic", family: "Opus", efforts: [], explicit: false, default: true },
+    comma_app_state::NewTaskModel::{ id: "gpt-6-1", name: "GPT-6.1", vendor: "openai", family: "", efforts: [], explicit: false, default: false },
+  ]))
+  t.run_for(300.0)
+  let chip = t.get(view::Role::Button, label="Opus 5.5")
+  debug_assert(!chip.disabled && marks_in(t, chip.rect) == 1 && task_model_vendor(m) == "anthropic", "Opus 5.5 with the Anthropic mark (\{marks_in(t, chip.rect)}, \{task_model_vendor(m)})")
   t.dispose()
 }

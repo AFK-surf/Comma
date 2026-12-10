@@ -1040,7 +1040,8 @@ export function useModelsCategory(enabled: boolean): {
    */
   const pickerModels = (chosen: string | undefined): ModelPickerModel[] => {
     const served = models.filter(
-      (model) => model.id === chosen || model.serving.length > 0
+      (model) =>
+        model.id === chosen || (model.serving.length > 0 && model.listed !== false)
     );
     const families = [...new Set(served.map((model) => familyKey(model)))];
     return families.flatMap((key) =>
@@ -2490,13 +2491,26 @@ export function useModelsCategory(enabled: boolean): {
       const entry = presetById(account.preset);
       const problem = profileProblem(account);
       const busy = checking.has(account.id) || account.status === "checking";
-      // Every model the profile can serve, in the picker's families: catalog
-      // order, the newest model of each first. Only those left on reach it.
+      const turnedOff = (id: string) => !!account.disabled_models?.includes(id);
+      const activeChosen = new Set(
+        [
+          agents?.agents?.router?.selection?.kind === "catalog"
+            ? agents.agents.router.selection.model
+            : undefined,
+          agents?.task_model?.selection?.kind === "catalog"
+            ? agents.task_model.selection.model
+            : undefined,
+        ].filter((id): id is string => !!id)
+      );
+      // Every listed model the profile can serve (plus any older model still chosen or turned off),
+      // in the picker's families: catalog order, the newest model of each first.
       const servable = account.servable.flatMap(({ model: id, request }) => {
         const model = modelById.get(id);
-        return model ? [{ model, request }] : [];
+        return model &&
+          (model.listed !== false || activeChosen.has(id) || turnedOff(id))
+          ? [{ model, request }]
+          : [];
       });
-      const turnedOff = (id: string) => !!account.disabled_models?.includes(id);
       const onCount = servable.filter(({ model }) => !turnedOff(model.id)).length;
       const allOn = onCount === servable.length;
       const noneOn = onCount === 0;

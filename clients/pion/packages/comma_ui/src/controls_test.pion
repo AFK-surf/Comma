@@ -230,6 +230,33 @@ test "checkbox: sm/md sizing, indeterminate mixed state, hint and disabled guard
   t.dispose()
 }
 
+test "checkbox lazy_look preserves pre-hover semantics and mounts check_look on reveal or click" {
+  let on = signals::signal(false)
+  let reveal = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = check_node(p, fn() { on.get() }, fn(v : Bool) { on.set(v) }, fn() { "Lazy item" }, lazy_look=Some(fn() { reveal.get() }))
+  })
+  t.run_shown(200.0)
+  let pre = t.get(view::Role::Checkbox, label="Lazy item")
+  let (_, _, w, h) = pre.rect
+  debug_assert((w - 16.0).abs() < 0.01 && (h - 16.0).abs() < 0.01, "lazy_look keeps exact 16x16 bounds pre-reveal: \{w}x\{h}")
+  debug_assert(pre.check == Some(view::Check::Off), "lazy_look exposes Check::Off pre-reveal")
+  debug_assert(!t.wanted_after().is_finite(), "lazy_look starts idle: \{t.wanted_why()}")
+  // Click directly before reveal: toggles on and mounts check_look with brand fill + checkmark glyph
+  t.click(view::Role::Checkbox, label="Lazy item")
+  t.run_shown(400.0)
+  debug_assert(on.get() && t.get(view::Role::Checkbox, label="Lazy item").check == Some(view::Check::On), "lazy_look toggles to Check::On on click")
+  let mut saw_brand = false
+  for d in t.drawn() {
+    if d.ground == colors().bg_brand_solid {
+      saw_brand = true
+    }
+  }
+  debug_assert(saw_brand, "lazy_look renders brand fill once checked")
+  debug_assert(!t.wanted_after().is_finite(), "lazy_look settles to 0 FPS idle: \{t.wanted_why()}")
+  t.dispose()
+}
+
 test "checkbox group and radio group: independent checks, vertical arrow nav and lone radio" {
   let checks = signals::signal([false, true, false])
   let lone = signals::signal(false)
@@ -365,5 +392,120 @@ test "icon nodes: product mark and labeled glyphs are read out as images" {
   })
   debug_assert(t.query(view::Role::Image, label="Comma Brand") is Some(_), "product_mark_node exposes Image role")
   debug_assert(t.query(view::Role::Image, label="Done glyph") is Some(_), "labeled icon_node exposes Image role")
+  t.dispose()
+}
+
+test "face single-node direct path, multi-layer/spread shadows, lazy plain_button hover, and lazy press_scale" {
+  let show_xs = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(flat : view::View) -> Unit {
+      let _ = flat.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(28.0)))
+      face(flat, fn() { comma_tokens::radius_md }, fn() { colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) })
+      let _ = text_node(flat, fn() { "FlatFace" })
+    })
+    let _ = p.box(fn(xs : view::View) -> Unit {
+      let _ = xs.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(28.0)))
+      face(xs, fn() { comma_tokens::radius_xl }, fn() { colors().bg_primary }, shadow=fn() { if show_xs.get() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
+      let _ = text_node(xs, fn() { "DynXsFace" })
+    })
+    let _ = p.box(fn(multi : view::View) -> Unit {
+      let _ = multi.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(28.0)))
+      face(multi, fn() { comma_tokens::radius_xl }, fn() { colors().bg_popup_secondary }, shadow=fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+      let _ = text_node(multi, fn() { "MultiFace" })
+    })
+    let _ = plain_button_node(p, fn() { "PlainHover" }, fn() { () }, fn(b : view::View) {
+      let _ = b.width(view::Live::Is(Some(90.0))).height(view::Live::Is(Some(28.0)))
+      press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+      let _ = text_node(b, fn() { "PlainHover" })
+    })
+  })
+  t.run_shown(200.0)
+  let mut flat_ok = false
+  let mut multi_ok = false
+  for d in t.drawn() {
+    if d.ground == colors().bg_secondary && d.edge == (comma_tokens::border_width_default, colors().border_primary) {
+      flat_ok = true
+    }
+    if d.ground == colors().bg_popup_secondary {
+      multi_ok = true
+    }
+  }
+  debug_assert(flat_ok, "direct single-node face draws ground and edge")
+  debug_assert(multi_ok, "multi-layer shadow face draws ground")
+  show_xs.set(true)
+  t.run_shown(200.0)
+  let mut dyn_xs_ok = false
+  for d in t.drawn() {
+    if d.ground == colors().bg_primary && (d.w - 80.0).abs() < 0.5 && (d.h - 28.0).abs() < 0.5 {
+      dyn_xs_ok = true
+    }
+  }
+  debug_assert(dyn_xs_ok, "dynamic [] -> shadow_xs face renders cleanly on single node")
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "PlainHover")
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(300.0)
+  let mut hover_lit = false
+  for d in t.drawn() {
+    if d.ground == colors().bg_secondary_hover {
+      hover_lit = true
+    }
+  }
+  debug_assert(hover_lit, "lazy plain_button_node hover_ground lights up on pointer hover")
+  t.tap(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(300.0)
+  t.dispose()
+}
+
+test "Cycle 16 parity: lazy disabled_cursor_overlay, flattened button_node & check_node, static face radius, and icon_svg cache" {
+  let plain_clicks = signals::ref_new(0)
+  let dyn_clicks = signals::ref_new(0)
+  let is_off = signals::signal(false)
+  let checked = signals::signal(false)
+  let hover_check = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = button_node(p, fn() { "PlainSave" }, fn() { plain_clicks.v += 1 }, hierarchy=Hierarchy::Primary)
+    let _ = button_node(p, fn() { "DynAction" }, fn() { dyn_clicks.v += 1 }, hierarchy=Hierarchy::SecondaryGray, disabled=fn() { is_off.get() })
+    let _ = check_node(p, fn() { checked.get() }, fn(v : Bool) { checked.set(v) }, fn() { "RowCheck" }, lazy_look=Some(fn() { hover_check.get() }))
+    let _ = p.box(fn(f : view::View) -> Unit {
+      let _ = f.width(view::Live::Is(Some(64.0))).height(view::Live::Is(Some(24.0)))
+      face(f, fn() { comma_tokens::radius_md }, fn() { colors().bg_secondary }, radius=comma_tokens::radius_md, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) })
+    })
+  })
+  t.run_shown(200.0)
+  // 1. Button without `disabled` works and skips outer wrapper.
+  let (px, py, pw, ph) = rect_of(t, view::Role::Button, "PlainSave")
+  t.tap(px + pw * 0.5, py + ph * 0.5)
+  t.run_shown(150.0)
+  debug_assert(plain_clicks.v == 1, "flattened button_node without disabled fires click: \{plain_clicks.v}")
+  // 2. Dynamic disabled button lazily mounts disabled_cursor_overlay only when disabled flips true.
+  let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "DynAction")
+  t.tap(dx + dw * 0.5, dy + dh * 0.5)
+  t.run_shown(150.0)
+  debug_assert(dyn_clicks.v == 1, "enabled dynamic button fires click: \{dyn_clicks.v}")
+  is_off.set(true)
+  t.run_shown(250.0)
+  debug_assert(t.get(view::Role::Button, label="DynAction").disabled, "dynamic button reports disabled")
+  t.tap(dx + dw * 0.5, dy + dh * 0.5)
+  t.run_shown(150.0)
+  debug_assert(dyn_clicks.v == 1, "disabled button blocks click after lazy overlay mount: \{dyn_clicks.v}")
+  is_off.set(false)
+  t.run_shown(250.0)
+  t.tap(dx + dw * 0.5, dy + dh * 0.5)
+  t.run_shown(150.0)
+  debug_assert(dyn_clicks.v == 2, "re-enabled dynamic button fires click again: \{dyn_clicks.v}")
+  // 3. Flattened check_node(lazy_look=Some(...)) keeps exact 16x16 Checkbox rect and toggles cleanly.
+  let (cx, cy, cw, ch) = rect_of(t, view::Role::Checkbox, "RowCheck")
+  debug_assert((cw - 16.0).abs() < 0.5 && (ch - 16.0).abs() < 0.5, "flattened lazy check_node keeps 16x16 rect: \{cw}x\{ch}")
+  hover_check.set(true)
+  t.run_shown(150.0)
+  t.tap(cx + cw * 0.5, cy + ch * 0.5)
+  t.run_shown(200.0)
+  debug_assert(checked.get() && t.get(view::Role::Checkbox, label="RowCheck").check == Some(view::Check::On), "flattened lazy check_node toggles on tap")
+  // 4. Flipped icon_svg_cache and scale_dasharray_attr fast-path return identical deterministic SVGs.
+  let s1 = icon_svg(comma_icons::outlined_checkmark_1, 18.0)
+  let s2 = icon_svg(comma_icons::outlined_checkmark_1, 18.0)
+  let s3 = icon_svg(comma_icons::outlined_checkmark_1, 24.0)
+  debug_assert(s1 == s2 && s1.length() > 0 && s3.length() > 0, "icon_svg flipped size-outer cache returns deterministic SVGs")
+  debug_assert(!t.wanted_after().is_finite(), "Cycle 16 controls settle to 0 FPS: why=\{t.wanted_why()}")
   t.dispose()
 }

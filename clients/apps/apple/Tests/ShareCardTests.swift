@@ -135,7 +135,9 @@ import XCTest
         XCTAssertTrue(short.showsPreview)
         XCTAssertFalse(short.isScrollable)
         XCTAssertEqual(short.contentHeight, short.cardFrame.height, accuracy: 1)
-        XCTAssertGreaterThanOrEqual(short.cardFrame.minY, short.clipTop + 18)
+        XCTAssertEqual(short.slit.edge, .top)
+        XCTAssertEqual(short.slit.center, phone.width / 2, "The card comes out of the island's middle")
+        XCTAssertGreaterThanOrEqual(short.cardFrame.minY, short.slit.depth + 18)
         XCTAssertLessThanOrEqual(short.cardFrame.maxY, 446 - 16)
         XCTAssertGreaterThanOrEqual(short.cardFrame.width, 228)
         XCTAssertLessThan(short.neckWidth, 95)
@@ -173,11 +175,13 @@ import XCTest
 
         let ipad = ShareCardPreviewLayout.compute(
             containerSize: CGSize(width: 1024, height: 1366), safeAreaTop: 24, safeAreaBottom: 20,
-            isRegularWidth: true, sheetTopY: nil, cardSize: CGSize(width: 440, height: 1200)
+            isRegularWidth: true, occlusionRect: CGRect(x: 0, y: 0, width: 1024, height: 24),
+            sheetTopY: nil, cardSize: CGSize(width: 440, height: 1200)
         )
         XCTAssertTrue(ipad.showsPreview)
-        XCTAssertEqual(ipad.clipTop, 0)
+        XCTAssertEqual(ipad.slit, ShareCardGenieSlit(edge: .top, depth: 0, center: ipad.cardFrame.midX), "The status bar is no housing: out of the top edge over the card")
         XCTAssertNil(ipad.islandBaseRect)
+        XCTAssertNil(ipad.housingBaseRect)
         XCTAssertGreaterThanOrEqual(ipad.cardFrame.width, 260)
         if case .sideBySide(let anchor) = ipad.popoverPlacement {
             XCTAssertGreaterThan(anchor.x, ipad.cardFrame.maxX)
@@ -185,16 +189,31 @@ import XCTest
             XCTFail("Wide iPad layout should place card and share popover side by side")
         }
 
-        // iPhone Duo Cover Screen Portrait (466×678, trailing vertical bar, compact width, no Dynamic Island).
+        // iPhone Duo Cover Screen Portrait as its simulator measures it (466×678, trailing vertical bar, compact width,
+        // no Dynamic Island): the camera's housing is a 37 pt circle at the top of the status column, beside the card.
+        let duoHousing = CGRect(x: 399.67, y: 29.33, width: 37, height: 37)
         let duoCoverTrailing = ShareCardPreviewLayout.compute(
-            containerSize: CGSize(width: 466, height: 678), safeAreaTop: 16, safeAreaBottom: 21,
+            containerSize: CGSize(width: 466, height: 678), safeAreaTop: 0, safeAreaBottom: 34,
             safeAreaLeft: 0, safeAreaRight: 84, isRegularWidth: false, hasVerticalBar: true,
-            sheetTopY: 380, cardSize: CGSize(width: 440, height: 1200)
+            occlusionRect: duoHousing, sheetTopY: 380, cardSize: CGSize(width: 440, height: 1200)
         )
         XCTAssertTrue(duoCoverTrailing.showsPreview)
         XCTAssertTrue(duoCoverTrailing.isScrollable)
         XCTAssertNil(duoCoverTrailing.islandBaseRect, "iPhone Duo cover screen has no top Dynamic Island pill")
-        XCTAssertEqual(duoCoverTrailing.clipTop, 0)
+        XCTAssertEqual(duoCoverTrailing.housingBaseRect, duoHousing, "iPhone Duo cover screen pulses the circular camera housing")
+        XCTAssertEqual(duoCoverTrailing.slit.edge, .right, "The card comes out of the housing beside it, not the top edge")
+        XCTAssertEqual(duoCoverTrailing.slit.depth, 466 - duoHousing.midX, accuracy: 0.5)
+        XCTAssertEqual(duoCoverTrailing.slit.center, duoHousing.midY, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(duoCoverTrailing.neckWidth, duoHousing.height, "The ribbon is no wider than the housing")
+        // Beside a sensor housing, the card uses curved diagonal suction directly between the housing and its resting
+        // frame, anchored at its top-center so it never overshoots the top edge.
+        let duoPose = duoCoverTrailing.slit.pose(card: duoCoverTrailing.cardFrame, in: CGSize(width: 466, height: 678))
+        XCTAssertEqual(duoPose.angle, .pi / 2)
+        XCTAssertEqual(duoPose.slitPoint.x, duoHousing.midX, accuracy: 0.5)
+        XCTAssertEqual(duoPose.slitPoint.y, duoHousing.midY, accuracy: 0.5)
+        XCTAssertEqual(duoPose.pivotAnchor, CGPoint(x: 0.5, y: 0))
+        XCTAssertEqual(ShareCardGenieState.hidden.turn, 0, "In the housing the card is retracted")
+        XCTAssertEqual(ShareCardGenieState.settled.turn, 1, "At rest it is settled")
         XCTAssertLessThanOrEqual(duoCoverTrailing.cardFrame.maxX, 466 - 84, "Card stays clear of Duo trailing status column")
         XCTAssertEqual(duoCoverTrailing.popoverPlacement, .compactSheet)
 
@@ -202,9 +221,22 @@ import XCTest
         let duoCoverLeading = ShareCardPreviewLayout.compute(
             containerSize: CGSize(width: 466, height: 678), safeAreaTop: 59, safeAreaBottom: 21,
             safeAreaLeft: 84, safeAreaRight: 0, isRegularWidth: false, hasVerticalBar: false,
+            occlusionRect: CGRect(x: 29.33, y: 29.33, width: 37, height: 37),
             sheetTopY: 380, cardSize: CGSize(width: 440, height: 560)
         )
         XCTAssertTrue(duoCoverLeading.showsPreview)
+        XCTAssertEqual(duoCoverLeading.slit.edge, .left)
+        let duoLeadingPose = duoCoverLeading.slit.pose(card: duoCoverLeading.cardFrame, in: CGSize(width: 466, height: 678))
+        XCTAssertEqual(duoLeadingPose.angle, -.pi / 2)
+        XCTAssertEqual(duoLeadingPose.pivotAnchor, CGPoint(x: 0.5, y: 0))
+
+        // A housing over the card sends it straight down, from the housing's middle.
+        let housingAbove = ShareCardPreviewLayout.compute(
+            containerSize: CGSize(width: 466, height: 678), safeAreaTop: 40, safeAreaBottom: 21,
+            isRegularWidth: false, occlusionRect: CGRect(x: 200, y: 4, width: 37, height: 37),
+            sheetTopY: 380, cardSize: CGSize(width: 440, height: 560)
+        )
+        XCTAssertEqual(housingAbove.slit, ShareCardGenieSlit(edge: .top, depth: 22.5, center: 218.5))
         XCTAssertGreaterThanOrEqual(duoCoverLeading.cardFrame.minX, 84, "Card stays clear of Duo leading status column")
         XCTAssertNil(duoCoverLeading.islandBaseRect)
 
@@ -415,10 +447,10 @@ import XCTest
         }
     }
 
-    /// The runtime-compiled genie Metal shader builds cleanly without a build-time Metal Toolchain, matches its 64-byte
+    /// The runtime-compiled genie Metal shader builds cleanly without a build-time Metal Toolchain, matches its 80-byte
     /// uniform ABI, and uploads a rendered card snapshot into a Metal texture.
     func testGenieMetalShaderCompilesAndUploadsTexture() throws {
-        XCTAssertEqual(MemoryLayout<ShareCardGenieRenderer.Uniforms>.stride, 64)
+        XCTAssertEqual(MemoryLayout<ShareCardGenieRenderer.Uniforms>.stride, 80)
         guard MTLCreateSystemDefaultDevice() != nil else {
             throw XCTSkip("No Metal device available")
         }
@@ -683,20 +715,22 @@ import XCTest
         )
 
         // Switch live to regular×regular (iPad Split View expansion / iPhone Duo unfold): must swap to the native
-        // popover UIActivityViewController and restore the scrollable floating card.
+        // popover and restore the scrollable floating card.
         root.traitOverrides.horizontalSizeClass = .regular
         overlay.traitOverrides.horizontalSizeClass = .regular
         let swapDeadline = Date().addingTimeInterval(4.0)
         while Date() < swapDeadline {
-            if let next = overlay.presentedViewController, next !== compactSheet, next is UIActivityViewController {
+            if let next = overlay.presentedViewController, next !== compactSheet, next.modalPresentationStyle == .popover {
                 break
             }
             try await Task.sleep(for: .milliseconds(50))
         }
         try await Task.sleep(for: .milliseconds(450))
 
-        let regularSheet = try XCTUnwrap(overlay.presentedViewController as? UIActivityViewController,
-                                         "Switching live to regular×regular must swap to the native popover UIActivityViewController")
+        let regularSheet = try XCTUnwrap(overlay.presentedViewController, "Switching live to regular×regular must swap the share sheet")
+        XCTAssertEqual(regularSheet.modalPresentationStyle, .popover,
+                       "The share sheet is a popover at its anchor beside the card, not the system's own in the middle")
+        XCTAssertFalse(regularSheet is UIActivityViewController)
         let scrollAfter = try XCTUnwrap(findScrollView(in: window))
         if isPad {
             let centerAfter = scrollAfter.convert(CGPoint(x: scrollAfter.bounds.midX, y: scrollAfter.bounds.midY), to: window)
@@ -792,12 +826,12 @@ import XCTest
         secondaryModal.dismiss(animated: false)
         let reconcileDeadline = Date().addingTimeInterval(4.0)
         while Date() < reconcileDeadline {
-            if let next = overlay.presentedViewController, next !== compactSheet, next is UIActivityViewController {
+            if let next = overlay.presentedViewController, next !== compactSheet, next.modalPresentationStyle == .popover {
                 break
             }
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertTrue(overlay.presentedViewController is UIActivityViewController,
+        XCTAssertEqual(overlay.presentedViewController?.modalPresentationStyle, .popover,
                       "Once the secondary modal returns to the idle action list, the deferred swap reconciles to popover")
     }
 }

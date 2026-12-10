@@ -7,7 +7,10 @@
 // again) or the read failed: the next preview or save of it reads it again, never the old bytes nor a past failure.
 //
 // Bounds: one load at a time (a newer one makes an older one's answers stale); the Task files in at most 5 pages of
-// 200; one read in flight per file.
+// 200; one read in flight per file, its answer taken only while that read is the one waited on; the reads, in flight or
+// done, kept at most `DRIVE_READS_KEPT` files and the done ones `DRIVE_READS_KEPT_BYTES` bytes, the least recently asked
+// let go first (driveStore.ts `KEPT_READS`); a file's read let go as its preview closes. Who still needs one let go (a
+// save under way, the preview shown) reads it again.
 
 import "comma_protocol"
 import "json"
@@ -58,6 +61,15 @@ pub fn Core::drive(self : Core) -> DriveView {
   }
 }
 
+///|
+/// How many files' reads Drive keeps (driveStore.ts `KEPT_READS`).
+pub let DRIVE_READS_KEPT : Int = 64
+
+///|
+/// How many bytes Drive's reads keep all together: past it the least recently read go, the latest always kept (a
+/// file is at most `DRIVE_HOSTED_READ_MAX`, 10 MB).
+pub let DRIVE_READS_KEPT_BYTES : Int = 134217728
+
 pub fn Core::drive_read(self : Core, file_id : String) -> Option[DriveRead] {
   self.live.drive.reads.get(file_id)
 }
@@ -105,6 +117,8 @@ fn Core::refresh_drive(self : Core) -> Unit {
     d.task_rows = []
     d.truncated = false
     d.reads.clear()
+    d.read_order.clear()
+    d.read_seq.clear()
     d.writes.clear()
     d.group = w.group_id
   }
@@ -176,7 +190,7 @@ fn Core::on_drive_tree(self : Core, epoch : Int, cursor : String, r : Result[jso
         }
         d.loading_tree = false
         d.hosted_writable = writable
-        forget_changed_reads(d.reads, d.hosted, d.hosted_rows)
+        forget_changed_reads(d, d.hosted, d.hosted_rows)
         d.hosted = d.hosted_rows
         d.hosted_rows = []
         d.truncated = truncated
@@ -185,7 +199,7 @@ fn Core::on_drive_tree(self : Core, epoch : Int, cursor : String, r : Result[jso
         d.loading_tree = false
         d.hosted_writable = false
         d.hosted_rows = []
-        forget_changed_reads(d.reads, d.hosted, [])
+        forget_changed_reads(d, d.hosted, [])
         d.hosted = []
         d.error = Some("bad_response: " + e.to_string())
       }
@@ -195,7 +209,7 @@ fn Core::on_drive_tree(self : Core, epoch : Int, cursor : String, r : Result[jso
       d.loading_tree = false
       d.hosted_writable = false
       d.hosted_rows = []
-      forget_changed_reads(d.reads, d.hosted, [])
+      forget_changed_reads(d, d.hosted, [])
       d.hosted = []
       d.error = Some(code)
     }
@@ -233,7 +247,7 @@ fn Core::on_task_files(self : Core, epoch : Int, page : Int, r : Result[json::Js
         }
         d.loading_tasks = false
         let tasks = task_drive_files(d.task_rows)
-        forget_changed_reads(d.reads, d.tasks, tasks)
+        forget_changed_reads(d, d.tasks, tasks)
         d.tasks = tasks
       }
       Err(e) => fail("bad_response: " + e.to_string())
@@ -246,15 +260,15 @@ fn Core::on_task_files(self : Core, epoch : Int, page : Int, r : Result[json::Js
 // The reads of the files listed `before` that `after` lists changed (another modified time or size) or no more: let
 // go, so the next preview or save reads the file as it is now. One in flight is let go too: its late answer is dropped
 // (`on_drive_read` takes only what it still waits on).
-fn forget_changed_reads(reads : Map[String, DriveRead], before : Array[DriveFile], after : Array[DriveFile]) -> Unit {
+fn forget_changed_reads(d : DriveState, before : Array[DriveFile], after : Array[DriveFile]) -> Unit {
   let now : Map[String, (Int64, Int64)] = Map::new()
   for f in after {
     now.set(f.id, (f.modified_at, f.size))
   }
   for f in before {
     match now.get(f.id) {
-      Some(stamp) => if stamp != (f.modified_at, f.size) { reads.remove(f.id) }
-      None => reads.remove(f.id)
+      Some(stamp) => if stamp != (f.modified_at, f.size) { drop_read(d, f.id) }
+      None => drop_read(d, f.id)
     }
   }
 }
@@ -331,33 +345,120 @@ fn Core::read_drive_file(self : Core, id : String) -> Unit {
     Some(DriveRead::Reading) => return
     _ => ()
   }
+  // (a file the listing no longer has (deleted meanwhile) fails, said: whoever asked ends on it, never waits)
   let f = match self.drive_file(id) {
     Some(f) => f
-    None => return
+    None => {
+      d.reads.set(id, DriveRead::ReadFailed("not_found"))
+      keep_read(d, id)
+      self.bump_drive()
+      return
+    }
   }
   if f.size > comma_protocol::DRIVE_HOSTED_READ_MAX.to_int64() {
     d.reads.set(id, DriveRead::ReadFailed("too_large"))
+    keep_read(d, id)
     self.bump_drive()
     return
   }
   let path = match f.source {
     DriveSource::Hosted(p) => comma_protocol::drive_file_path(d.group, p)
+    // (a station's file is never asked of the server's conversation (`comma_protocol::attachment_owner`))
+    DriveSource::TaskFile(conv, _, _) if comma_protocol::attachment_owner(conv) != comma_protocol::AttachmentOwner::CommaServer => {
+      d.reads.set(id, DriveRead::ReadFailed(comma_protocol::STATION_MESH_UNAVAILABLE))
+      keep_read(d, id)
+      self.bump_drive()
+      return
+    }
     DriveSource::TaskFile(conv, msg, index) => comma_protocol::message_attachment_path(d.group, conv, msg, index.to_int())
   }
-  if self.live_request("GET", path, None, LiveReq::DriveRead(id)) {
+  let seq = d.read_next
+  d.read_next = seq + 1
+  d.read_seq.set(id, seq)
+  if self.live_request("GET", path, None, LiveReq::DriveRead(id, seq)) {
     d.reads.set(id, DriveRead::Reading)
   } else {
     d.reads.set(id, DriveRead::ReadFailed("signed_out"))
   }
+  keep_read(d, id)
   self.bump_drive()
 }
 
-fn Core::on_drive_read(self : Core, id : String, r : Result[Bytes, String]) -> Unit {
+// (`id` the latest kept; then the least recently kept let go, past `DRIVE_READS_KEPT` files (in flight too: its late
+// answer then dropped) or `DRIVE_READS_KEPT_BYTES` bytes, never the latest: an id `reads` no more has (let go as its
+// file changed) leaves the order)
+fn keep_read(d : DriveState, id : String) -> Unit {
+  let order : Array[String] = []
+  for x in d.read_order {
+    if x != id && d.reads.contains(x) {
+      order.push(x)
+    }
+  }
+  if d.reads.contains(id) {
+    order.push(id)
+  }
+  let mut files = order.length()
+  let mut bytes = 0
+  for x in order {
+    match d.reads.get(x) {
+      Some(DriveRead::Read(b, _)) => bytes = bytes + b.length()
+      _ => ()
+    }
+  }
+  d.read_order.clear()
+  for i, x in order {
+    let last = i == order.length() - 1
+    if !last && (files > DRIVE_READS_KEPT || bytes > DRIVE_READS_KEPT_BYTES) {
+      match d.reads.get(x) {
+        Some(DriveRead::Read(b, _)) => {
+          drop_read(d, x)
+          files = files - 1
+          bytes = bytes - b.length()
+          continue
+        }
+        // (one in flight or failed holds no bytes: let go only for the count)
+        _ =>
+          if files > DRIVE_READS_KEPT {
+            drop_read(d, x)
+            files = files - 1
+            continue
+          }
+      }
+    }
+    d.read_order.push(x)
+  }
+}
+
+// (a file's read let go: its state and the number of the read it waited on, so no late answer is taken and nothing of
+// it stays)
+fn drop_read(d : DriveState, id : String) -> Unit {
+  d.reads.remove(id)
+  d.read_seq.remove(id)
+}
+
+///|
+/// A file's read let go (its preview closed: CoreCmd::ForgetDriveFile): its bytes, or a read in flight, whose late
+/// answer is dropped (`on_drive_read` takes only what it still waits on); the next preview or save reads it again.
+fn Core::forget_drive_file(self : Core, id : String) -> Unit {
+  let d = self.live.drive
+  if d.reads.contains(id) {
+    drop_read(d, id)
+    keep_read(d, "")
+    self.bump_drive()
+  }
+}
+
+fn Core::on_drive_read(self : Core, id : String, seq : Int, r : Result[Bytes, String]) -> Unit {
   let d = self.live.drive
   match d.reads.get(id) {
     Some(DriveRead::Reading) => ()
     _ => return
   }
+  // (an answer to a read let go since, the file read again: the read waited on now is another)
+  if d.read_seq.get(id) != Some(seq) {
+    return
+  }
+  d.read_seq.remove(id)
   match r {
     Ok(b) =>
     if b.length() > comma_protocol::DRIVE_HOSTED_READ_MAX {
@@ -371,6 +472,7 @@ fn Core::on_drive_read(self : Core, id : String, r : Result[Bytes, String]) -> U
     }
     Err(code) => d.reads.set(id, DriveRead::ReadFailed(code))
   }
+  keep_read(d, id)
   self.bump_drive()
 }
 

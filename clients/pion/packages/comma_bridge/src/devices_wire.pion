@@ -22,12 +22,13 @@ pub struct DevicesBridge {
   mut local : String
   mut local_resolving : Bool
   mut local_scope : Option[(String, String) -> Result[Unit, String]]
+  mut local_scope_async : Option[(String, String) -> Unit]
   mut local_access_err : String
   mut local_access_ws : String
 }
 
 pub fn DevicesBridge::new() -> DevicesBridge {
-  DevicesBridge::{ seen: -1, open: false, ws: "", local: "", local_resolving: false, local_scope: None, local_access_err: "", local_access_ws: "" }
+  DevicesBridge::{ seen: -1, open: false, ws: "", local: "", local_resolving: false, local_scope: None, local_scope_async: None, local_access_err: "", local_access_ws: "" }
 }
 
 fn DevicesBridge::forget(self : DevicesBridge) -> Unit {
@@ -55,6 +56,38 @@ pub fn Bridge::set_local_device_resolving(self : Bridge, resolving : Bool) -> Un
 /// with 0 remote PUTs).
 pub fn Bridge::on_local_connector_scope(self : Bridge, f : (String, String) -> Result[Unit, String]) -> Unit {
   self.extra.devices.local_scope = Some(f)
+  self.extra.devices.local_scope_async = None
+}
+
+///|
+/// Register an asynchronous local Connector `setScope(workspace_id, scope)` handler for desktop hosts so the
+/// up-to-12s station status wait runs off the render thread; complete with `Bridge::local_connector_scope_done`.
+pub fn Bridge::on_local_connector_scope_async(self : Bridge, f : (String, String) -> Unit) -> Unit {
+  self.extra.devices.local_scope_async = Some(f)
+}
+
+///|
+/// Deliver the result of an asynchronous local Connector `setScope(ws, scope)` call back to the model.
+pub fn Bridge::local_connector_scope_done(self : Bridge, ws : String, access_scope : String, res : Result[Unit, String]) -> Unit {
+  let x = self.extra.devices
+  let cur_ws = self.ports.core.current_workspace().unwrap_or("")
+  if ws != "" && cur_ws != "" && ws != cur_ws {
+    return
+  }
+  match res {
+    Ok(_) => {
+      x.local_access_err = ""
+      x.local_access_ws = ""
+      let access = if access_scope == "" { "full" } else { "read" }
+      self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult(x.local, access, "")))
+    }
+    Err(reason) => {
+      let err = if reason == "" { "local_connector_unavailable" } else { reason }
+      x.local_access_err = err
+      x.local_access_ws = ws
+      self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult(x.local, "", err)))
+    }
+  }
 }
 
 ///|
@@ -190,24 +223,18 @@ fn Bridge::devices_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> Un
   match c {
     comma_app_state::SettingsCmd::SetLocalConnectorScope(sc) => {
       let ws = self.ports.core.current_workspace().unwrap_or("")
+      match x.local_scope_async {
+        Some(f) => {
+          f(ws, sc)
+          return
+        }
+        None => ()
+      }
       let res = match x.local_scope {
         Some(f) => f(ws, sc)
         None => Err("local_connector_unavailable")
       }
-      match res {
-        Ok(_) => {
-          x.local_access_err = ""
-          x.local_access_ws = ""
-          let access = if sc == "" { "full" } else { "read" }
-          self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult(x.local, access, "")))
-        }
-        Err(reason) => {
-          let err = if reason == "" { "local_connector_unavailable" } else { reason }
-          x.local_access_err = err
-          x.local_access_ws = ws
-          self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult(x.local, "", err)))
-        }
-      }
+      self.local_connector_scope_done(ws, sc, res)
       return
     }
     comma_app_state::SettingsCmd::SetDeviceAccess(_, _) => {

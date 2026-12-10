@@ -444,6 +444,27 @@ defmodule SalixStore.AgentVMMProviderTest do
     assert Repo.get!(Compute.Allocation, allocation.id).status == "released"
   end
 
+  test "registration_workspace_authorized?/1 fails closed for Team registrations when compute authority module is unavailable" do
+    SystemsRuntime.Test.put_env(
+      :salix_store,
+      :compute_authority_mod,
+      :r5_nonexistent_compute_authority_module
+    )
+
+    team_reg = %SalixStore.AgentVMM.Registration{
+      surface: "comma",
+      workspace_binding_version: 2
+    }
+
+    personal_reg = %SalixStore.AgentVMM.Registration{
+      surface: "comma",
+      workspace_binding_version: nil
+    }
+
+    refute AgentVMM.registration_workspace_authorized?(team_reg)
+    assert AgentVMM.registration_workspace_authorized?(personal_reg)
+  end
+
   defp make_registration_available(registration_id, epoch) do
     assert {:ok, :ok} =
              AgentVMM.observe_registration(registration_id, "bootstrap-gateway", %{

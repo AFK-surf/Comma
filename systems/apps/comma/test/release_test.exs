@@ -161,6 +161,19 @@ defmodule Comma.ReleaseTest do
 
     [_, body] = Regex.run(~r/COMMA_AGENT_TRANSFER_RESULT:(\{[^\n]+\})/, output)
     assert %{"processed" => 0, "next_cursor" => workspace_cursor} = Jason.decode!(body)
+    assert %{"stage" => "group_ownership_markers"} = decode_transfer_cursor(workspace_cursor)
+
+    markers_output =
+      capture_io(fn ->
+        assert :ok = Comma.Release.transfer_agent_configuration_page(workspace_cursor)
+      end)
+
+    assert %{"next_cursor" => workspace_cursor} =
+             markers_output
+             |> String.trim()
+             |> String.replace_prefix("COMMA_AGENT_TRANSFER_RESULT:", "")
+             |> Jason.decode!()
+
     assert %{"stage" => "workspace_provisioning"} = decode_transfer_cursor(workspace_cursor)
 
     output =
@@ -169,7 +182,12 @@ defmodule Comma.ReleaseTest do
       end)
 
     [_, body] = Regex.run(~r/COMMA_AGENT_TRANSFER_RESULT:(\{[^\n]+\})/, output)
-    assert Jason.decode!(body) == %{"processed" => 0, "next_cursor" => nil}
+
+    assert Jason.decode!(body) == %{
+             "processed" => 0,
+             "next_cursor" => nil,
+             "cmft_protocol_activation_required" => true
+           }
 
     assert {:ok, rec} = SalixStore.Compute.group_workload(group)
     assert get_in(rec, ["provider_spec", "profile_key"]) == "cf-standard-2"

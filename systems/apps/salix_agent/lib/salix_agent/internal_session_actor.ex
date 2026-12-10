@@ -1601,8 +1601,9 @@ defmodule SalixAgent.InternalSessionActor do
     %{agent_id: agent_id, session_id: session_id} = ctx.data
 
     case SessionDriver.commit(agent_id, session_id, ctx.rev, driver, step) do
-      {:ok, revision, driver} ->
-        answer(%{ctx | rev: revision}, driver, :ok)
+      {:ok, revision, next} ->
+        count_round_cut(agent_id, driver, ctx.rev, revision, step)
+        answer(%{ctx | rev: revision}, next, :ok)
 
       {:rerouted, revision, driver, effect} ->
         perform(%{ctx | rev: revision}, revision.state, driver, effect)
@@ -1613,6 +1614,62 @@ defmodule SalixAgent.InternalSessionActor do
         )
 
         answer(ctx, driver, error)
+    end
+  end
+
+  # `salix.sessions.round_cut.total` (`Salix.Telemetry`): crash repair took a
+  # Session stored `active` back to idle, so the round that its previous owner
+  # ran was cut. A live round never reaches crash repair: its owner holds it.
+  defp count_round_cut(
+         agent_id,
+         %{"phase" => "repair_commit"},
+         %Revision{state: before},
+         %Revision{state: after_repair},
+         {events, _opts, _mode}
+       ) do
+    if InternalSession.status(before) == :active and
+         InternalSession.status(after_repair) != :active do
+      SystemsRuntime.Telemetry.execute([:salix, :session, :round_cut], %{count: 1}, %{
+        kind: agent_role(agent_id),
+        phase: round_cut_phase(events)
+      })
+    end
+
+    :ok
+  end
+
+  defp count_round_cut(_agent_id, _driver, _before, _after, _step), do: :ok
+
+  # A label only: a failed read never changes the repair.
+  defp agent_role(agent_id) do
+    case SalixAgent.Control.get(agent_id) do
+      {:ok, %{"role" => role}} when role in ["router", "worker"] -> role
+      _ -> "other"
+    end
+  catch
+    _kind, _reason -> "other"
+  end
+
+  # What the round had in flight, from the notices crash repair queued for
+  # the model (`VerifiedKernel.Session.Restart`).
+  defp round_cut_phase(events) do
+    payloads =
+      for %{"type" => "queue_append", "payload" => %{"type" => "runtime_recovered"} = p} <-
+            events,
+          do: p
+
+    cond do
+      Enum.any?(payloads, &Map.has_key?(&1, "failed_llm_call")) ->
+        "llm_call"
+
+      Enum.any?(payloads, fn p ->
+        p["failed_tool_calls"] not in [nil, []] or
+            p["pending_external_callback_tool_calls"] not in [nil, []]
+      end) ->
+        "tool_call"
+
+      true ->
+        "other"
     end
   end
 
@@ -2040,7 +2097,7 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   # The events of a lost model call have landed, or could not.
-  defp round_lost(%{lost: %{pending: pending, reason: reason}} = ctx, driver, committed) do
+  defp round_lost(%{lost: %{pending: pending, reason: reason} = lost} = ctx, driver, committed) do
     data = ctx.data
 
     if committed do
@@ -2056,7 +2113,12 @@ defmodule SalixAgent.InternalSessionActor do
         })
       )
 
-      _ = Round.report_lost_call(round_context(ctx), pending, lost_call_detail(reason))
+      _ =
+        Round.report_lost_call(
+          round_context(ctx),
+          pending,
+          lost_call_detail(reason, lost[:progress])
+        )
     end
 
     activity_scope = pending[:visible_reply_scope]
@@ -2074,12 +2136,26 @@ defmodule SalixAgent.InternalSessionActor do
     answer(%{ctx | data: reply_direct_round_waiter(data, {:error, reason})}, driver, :ok)
   end
 
-  # What a Worker's Task is told about a lost call: only that the model did
-  # not answer in time. Any other cause is the runtime's own.
-  defp lost_call_detail({:dependency_timeout, _kind}),
-    do: %{"message" => "the model did not answer in time"}
+  # What a Worker's Task is told about a lost call that the request time limit
+  # ended: whether the model sent nothing, or was still producing output (an
+  # answer or reasoning longer than the limit allows). The killed attempt's
+  # stream progress tells them apart. Any other cause is the runtime's own.
+  defp lost_call_detail({:dependency_timeout, _kind}, progress) do
+    if producing_output?(progress),
+      do: %{
+        "message" =>
+          "the model was still producing output (its answer or reasoning) " <>
+            "when the time limit for one request ended it"
+      },
+      else: %{"message" => "the model did not answer in time"}
+  end
 
-  defp lost_call_detail(_reason), do: nil
+  defp lost_call_detail(_reason, _progress), do: nil
+
+  defp producing_output?(%{in_flight: true, content_deltas: deltas}),
+    do: is_integer(deltas) and deltas > 0
+
+  defp producing_output?(_progress), do: false
 
   # ---- model calls ----
 
@@ -2157,7 +2233,7 @@ defmodule SalixAgent.InternalSessionActor do
     }
 
     data
-    |> driven(revision, :lost, %{lost: %{pending: pending, reason: reason}})
+    |> driven(revision, :lost, %{lost: %{pending: pending, reason: reason, progress: progress}})
     |> run(pending.driver, {:model_lost, facts})
     |> conclude()
   end
@@ -3843,8 +3919,8 @@ defmodule SalixAgent.InternalSessionActor do
         streak = InternalSession.consecutive_repeated_tool_results(session)
 
         Logger.error(
-          "internal session #{data.agent_id}/#{pending.session_id} received #{streak} " <>
-            "identical background results in a row from #{tool}; ending model continuation"
+          "internal session #{data.agent_id}/#{pending.session_id} received an identical " <>
+            "background result from #{tool} in #{streak} model rounds in a row; ending model continuation"
         )
 
         CommaLog.log("session_repeated_tool_result_parked", %{

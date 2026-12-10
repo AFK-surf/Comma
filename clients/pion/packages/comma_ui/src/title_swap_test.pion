@@ -1,0 +1,64 @@
+// TitleSwap held to TitleSwap.tsx: a rename for the same identity swaps the titles, the old leaving as the new arrives,
+// then only the new one stays; a title for another identity shows at once.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn ts_case(text : signals::Signal[String], identity : signals::Signal[String]) -> ui::Tester {
+  case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(260.0)))
+      let _ = title_swap_node(w, fn() { text.get() }, fn() { words_in(comma_tokens::type_small, max_lines=1) }, fn() { colors().text_primary }, identity=fn() { identity.get() })
+    })
+  })
+}
+
+fn ts_seen(t : ui::Tester, w : String) -> Double {
+  let mut most = -1.0
+  for d in t.drawn() {
+    if d.words == w && d.alpha > most {
+      most = d.alpha
+    }
+  }
+  most
+}
+
+// React: TitleSwap.tsx `renamed` (same identity): both layers, the old `data-motion="exit"`, the new "enter", settled
+// after `titleSwapFallbackMs`
+test "title swap: a rename for the same identity crossfades, then only the new title stays" {
+  let text = signals::signal("Draft launch notes")
+  let identity = signals::signal("t1")
+  let t = ts_case(text, identity)
+  text.set("Launch checklist")
+  let mut both = false
+  let mut steps = 0
+  while steps < 20 {
+    t.frame(ms=16.0)
+    if ts_seen(t, "Draft launch notes") > 0.01 && ts_seen(t, "Launch checklist") >= 0.0 {
+      both = true
+    }
+    steps += 1
+  }
+  debug_assert(both, "the old title leaves while the new one is there")
+  t.run_shown(400.0)
+  debug_assert(ts_seen(t, "Draft launch notes") < 0.0, "the old title let go")
+  debug_assert(ts_seen(t, "Launch checklist") > 0.99, "the new one at rest")
+  t.dispose()
+}
+
+// React: TitleSwap.tsx (a host reused for another thing shows its title at once: `leaving: []`)
+test "title swap: another identity's title shows at once" {
+  let text = signals::signal("Draft launch notes")
+  let identity = signals::signal("t1")
+  let t = ts_case(text, identity)
+  signals::batch(fn() {
+    identity.set("t2")
+    text.set("Nightly run")
+  })
+  t.frame(ms=16.0)
+  debug_assert(ts_seen(t, "Draft launch notes") < 0.0, "no old title left over")
+  debug_assert(ts_seen(t, "Nightly run") > 0.99, "the new title at once")
+  t.dispose()
+}

@@ -62,7 +62,8 @@ defmodule SalixEnv.ConnectorTokens do
          {:ok, expires_at} <- connector_token_expires_at(scope, attrs["expires_in_seconds"]),
          {:ok, registration_expires_at} <-
            connector_token_expires_at(nil, attrs["registration_expires_in_seconds"]),
-         meta = connector_token_meta(attrs["meta"]),
+         {:ok, raw_meta} <- validate_station_enrollment_meta(connector_token_meta(attrs["meta"])),
+         {:ok, meta} <- prepare_mint_meta(owner, tenant_id, group_id, raw_meta),
          {:ok, device_id} <-
            credential_device(owner, group_id, tenant_id, meta, attrs["stable_device_id"]) do
       raw = "salix_conn_" <> random_id()
@@ -241,13 +242,189 @@ defmodule SalixEnv.ConnectorTokens do
 
   def credential_active?(_token_hash), do: false
 
-  defp credential_generation_active?(%{
-         "tenant_id" => tenant_id,
-         "group_id" => group_id,
-         "device_id" => device_id,
-         "connector_id" => connector_id,
-         "credential_generation" => generation
-       }) do
+  @doc """
+  Authoritative live check for Connector credentials covering:
+  1. Station enrollment roster liveness & exact enrollment generation (`enrolled_station_id` / `enrolled_station_at`)
+  2. Team Workspace live binding status, `binding_version`, and owner account status
+  """
+  @spec credential_live_authorized?(map()) :: boolean()
+  def credential_live_authorized?(%{"tenant_id" => tenant_id, "group_id" => group_id} = record)
+      when is_binary(tenant_id) and is_binary(group_id) do
+    meta = if is_map(record["meta"]), do: record["meta"], else: %{}
+
+    station_enrollment_live_authorized?(tenant_id, group_id, meta) and
+      team_workspace_live_authorized?(tenant_id, group_id, meta)
+  end
+
+  def credential_live_authorized?(_record), do: false
+
+  @doc """
+  Server-authoritative classification evaluated once at socket admission and
+  credential renewal.
+
+  Returns `true` for:
+  1. Post-upgrade enrolled Stations (`enrolled_station_id`),
+  2. Team Workspace credentials stamped with `workspace_binding_version`, and
+  3. Any credential (including pre-upgrade unversioned or `device_kind` tokens)
+     belonging to a Team Workspace group (`kind == "team"`).
+
+  Returns `false` for Personal Workspace Desktop Connectors and non-Station
+  Personal credentials so they incur zero Postgres queries for the lifetime of
+  the socket.
+  """
+  def live_authority_gated?(%{"tenant_id" => tenant_id, "group_id" => group_id} = record)
+      when is_binary(tenant_id) and is_binary(group_id) do
+    meta = if is_map(record["meta"]), do: record["meta"], else: %{}
+
+    station_enrollment_claim(meta) != :none or
+      not is_nil(meta["workspace_binding_version"]) or
+      team_workspace_group?(tenant_id, group_id)
+  end
+
+  def live_authority_gated?(_record), do: false
+
+  defp station_enrollment_claim(meta) when is_map(meta) do
+    station_id = trim(meta["enrolled_station_id"])
+    enrolled_at = Map.get(meta, "enrolled_station_at")
+
+    cond do
+      station_id == "" and is_nil(enrolled_at) ->
+        :none
+
+      station_id != "" and is_integer(enrolled_at) and enrolled_at > 0 ->
+        {:ok, station_id, enrolled_at}
+
+      true ->
+        :invalid
+    end
+  end
+
+  defp station_enrollment_claim(_meta), do: :none
+
+  defp station_enrollment_live_authorized?(tenant_id, group_id, meta)
+       when is_binary(tenant_id) and is_binary(group_id) and is_map(meta) do
+    case station_enrollment_claim(meta) do
+      :none ->
+        true
+
+      :invalid ->
+        false
+
+      {:ok, station_id, enrolled_at_us} ->
+        try do
+          SalixStore.Stations.active_enrollment?(tenant_id, group_id, station_id, enrolled_at_us)
+        rescue
+          _ -> false
+        end
+    end
+  end
+
+  defp station_enrollment_live_authorized?(_tenant_id, _group_id, _meta), do: true
+
+  defp validate_station_enrollment_meta(meta) when is_map(meta) do
+    case station_enrollment_claim(meta) do
+      :none ->
+        {:ok, meta}
+
+      {:ok, _station_id, _enrolled_at} ->
+        {:ok, meta}
+
+      :invalid ->
+        if trim(meta["enrolled_station_id"]) != "" do
+          {:error,
+           {:bad_request, "enrolled_station_id requires positive integer enrolled_station_at"}}
+        else
+          {:error, {:bad_request, "enrolled_station_at requires enrolled_station_id"}}
+        end
+    end
+  end
+
+  defp team_workspace_group?(tenant_id, group_id) do
+    team_ws_mod =
+      SystemsRuntime.get_env(:salix_env, :team_workspaces_mod, :"Elixir.Comma.TeamWorkspaces")
+
+    cond do
+      Code.ensure_loaded?(team_ws_mod) and
+          function_exported?(team_ws_mod, :team_workspace_group_status, 2) ->
+        try do
+          apply(team_ws_mod, :team_workspace_group_status, [tenant_id, group_id]) != :no
+        rescue
+          DBConnection.OwnershipError -> false
+          _ -> true
+        catch
+          :exit, _ -> true
+        end
+
+      Code.ensure_loaded?(team_ws_mod) and
+          function_exported?(team_ws_mod, :team_workspace_group?, 2) ->
+        try do
+          apply(team_ws_mod, :team_workspace_group?, [tenant_id, group_id]) == true
+        rescue
+          DBConnection.OwnershipError -> false
+          _ -> true
+        catch
+          :exit, _ -> true
+        end
+
+      true ->
+        false
+    end
+  end
+
+  defp prepare_mint_meta(:user, tenant_id, group_id, meta) do
+    team_ws_mod =
+      SystemsRuntime.get_env(:salix_env, :team_workspaces_mod, :"Elixir.Comma.TeamWorkspaces")
+
+    if Code.ensure_loaded?(team_ws_mod) and
+         function_exported?(team_ws_mod, :prepare_connector_mint_meta, 3) do
+      try do
+        apply(team_ws_mod, :prepare_connector_mint_meta, [tenant_id, group_id, meta])
+      rescue
+        DBConnection.OwnershipError -> {:ok, meta}
+        _ -> {:error, :unavailable}
+      catch
+        :exit, _ -> {:error, :unavailable}
+      end
+    else
+      {:ok, meta}
+    end
+  end
+
+  defp prepare_mint_meta(_owner, _tenant_id, _group_id, meta), do: {:ok, meta}
+
+  defp team_workspace_live_authorized?(tenant_id, group_id, meta) do
+    team_ws_mod =
+      SystemsRuntime.get_env(:salix_env, :team_workspaces_mod, :"Elixir.Comma.TeamWorkspaces")
+
+    cond do
+      Code.ensure_loaded?(team_ws_mod) and
+          function_exported?(team_ws_mod, :connector_credential_authorized?, 3) ->
+        try do
+          apply(team_ws_mod, :connector_credential_authorized?, [tenant_id, group_id, meta]) ==
+            true
+        rescue
+          _ -> false
+        catch
+          :exit, _ -> false
+        end
+
+      is_integer(meta["workspace_binding_version"]) ->
+        false
+
+      true ->
+        true
+    end
+  end
+
+  defp credential_generation_active?(
+         %{
+           "tenant_id" => tenant_id,
+           "group_id" => group_id,
+           "device_id" => device_id,
+           "connector_id" => connector_id,
+           "credential_generation" => generation
+         } = record
+       ) do
     case Registry.connector_credential_active?(
            tenant_id,
            group_id,
@@ -255,7 +432,8 @@ defmodule SalixEnv.ConnectorTokens do
            connector_id,
            generation
          ) do
-      {:ok, active?} -> active?
+      {:ok, true} -> credential_live_authorized?(record)
+      {:ok, false} -> false
       {:error, _} -> false
     end
   end
@@ -265,19 +443,22 @@ defmodule SalixEnv.ConnectorTokens do
   # old record would make revocation fail open at both admission and read time.
   defp credential_generation_active?(%{"scope" => @scope_local_file_read}), do: false
 
-  defp credential_generation_active?(%{
-         "tenant_id" => tenant_id,
-         "group_id" => group_id,
-         "device_id" => device_id,
-         "connector_id" => connector_id
-       }) do
+  defp credential_generation_active?(
+         %{
+           "tenant_id" => tenant_id,
+           "group_id" => group_id,
+           "device_id" => device_id,
+           "connector_id" => connector_id
+         } = record
+       ) do
     case Registry.legacy_connector_credential_active?(
            tenant_id,
            group_id,
            device_id,
            connector_id
          ) do
-      {:ok, active?} -> active?
+      {:ok, true} -> credential_live_authorized?(record)
+      {:ok, false} -> false
       {:error, _} -> false
     end
   end
@@ -318,49 +499,225 @@ defmodule SalixEnv.ConnectorTokens do
   pending stop targets stay as the retry handle. Token records are named only
   by their hash, so they stay behind as rows that can no longer connect.
   """
-  @spec revoke_device_credentials(map()) :: :ok | {:error, term()}
-  def revoke_device_credentials(device) when is_map(device) do
-    scope = {device["tenant_id"], device["group_id"], device["device_id"]}
+  @spec revoke_device_credentials(map(), keyword()) :: :ok | {:error, term()}
+  def revoke_device_credentials(device, opts \\ []) when is_map(device) and is_list(opts) do
+    case managed_compute_workload_status(device) do
+      :managed_compute ->
+        :ok
 
-    (pending_device_credentials(device) ++
-       [
-         {device["connector_id"],
-          device["status"] == "connected" && device["credential_generation"]},
-         {device["active_connector_id"], device["latest_credential_generation"]}
-       ])
+      {:error, _} = error ->
+        error
+
+      :user_connector ->
+        do_revoke_device_credentials(device, opts)
+    end
+  end
+
+  @doc """
+  Best-effort Registry cleanup for connector devices provably attributed to
+  `station_id` (`meta["enrolled_station_id"] == station_id`) in
+  `(tenant_id, group_id)` within `max_enrolled_at_us`.
+
+  Never revokes unattributed independent Desktop Connectors that happened to
+  register a relay for `station_id`, and never deletes `StationDeviceLookup`
+  rows of existing Registry devices (so delayed cleanup cannot wipe out a
+  concurrent re-enrollment's stable `device_id` mapping).
+
+  Authoritative denial for enrolled Stations is guaranteed atomically at
+  Postgres commit time via `SalixStore.Stations.active_enrollment?/4`.
+  """
+  @spec revoke_station_devices(String.t(), String.t(), String.t(), integer() | nil) :: :ok
+  def revoke_station_devices(tenant_id, group_id, station_id, max_enrolled_at_us \\ nil)
+
+  def revoke_station_devices(tenant_id, group_id, station_id, max_enrolled_at_us)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(station_id) do
+    tenant_id
+    |> SalixStore.StationDeviceLookup.devices_of_station(group_id, station_id)
+    |> Enum.each(fn device_id ->
+      case Registry.get_device(tenant_id, group_id, device_id) do
+        {:ok, %{"meta" => %{"enrolled_station_id" => ^station_id} = meta} = device} ->
+          enrolled_at_us = meta["enrolled_station_at"]
+
+          within_fence? =
+            is_nil(max_enrolled_at_us) or
+              (is_integer(enrolled_at_us) and enrolled_at_us <= max_enrolled_at_us)
+
+          if within_fence? do
+            _ = revoke_device_credentials(device)
+          end
+
+        {:error, :not_found} ->
+          _ = SalixStore.StationDeviceLookup.remove(tenant_id, group_id, device_id)
+
+        _ ->
+          :ok
+      end
+    end)
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  def revoke_station_devices(_, _, _, _), do: :ok
+
+  defp managed_compute_workload_status(device) do
+    tenant_id = device["tenant_id"]
+    group_id = device["group_id"]
+    device_id = device["device_id"]
+
+    managed_candidate? =
+      (is_binary(device_id) and String.starts_with?(device_id, "dev-station-")) or
+        if(is_map(device["meta"]), do: device["meta"]["managed_compute"]) == true
+
+    if managed_candidate? and nonblank?(tenant_id) and nonblank?(group_id) and
+         nonblank?(device_id) do
+      case SalixStore.ComputeGroupStation.device_owner(tenant_id, group_id, device_id) do
+        {:workload, _record} ->
+          :managed_compute
+
+        {:group_default, _record} ->
+          :managed_compute
+
+        {:error, :vmm_station_not_authorized} ->
+          # Orphaned or revoked `dev-station-*` workload: owned by Compute/AgentVMM,
+          # never a user Connector credential (SalixWeb.Connect already rejects it).
+          :managed_compute
+
+        {:error, :group_workload_unavailable} ->
+          {:error, :group_workload_unavailable}
+
+        :unmanaged ->
+          :user_connector
+      end
+    else
+      :user_connector
+    end
+  end
+
+  defp do_revoke_device_credentials(device, opts) do
+    scope = {device["tenant_id"], device["group_id"], device["device_id"]}
+    max_binding_version = Keyword.get(opts, :max_binding_version)
+
+    connected_creds =
+      if device["status"] == "connected" and
+           binding_version_within?(connected_binding_version(device), max_binding_version) do
+        if positive?(device["credential_generation"]) do
+          [{device["connector_id"], device["credential_generation"]}]
+        else
+          [{:legacy, device["connector_id"]}]
+        end
+      else
+        []
+      end
+
+    offline_legacy_creds =
+      if device["status"] != "connected" and
+           nonblank?(device["connector_id"]) and
+           not positive?(device["credential_generation"]) and
+           device["connector_id"] not in List.wrap(device["revoked_legacy_connector_ids"]) and
+           binding_version_within?(connected_binding_version(device), max_binding_version) do
+        [{:legacy, device["connector_id"]}]
+      else
+        []
+      end
+
+    active_creds =
+      if binding_version_within?(device["active_credential_binding_version"], max_binding_version) do
+        [{device["active_connector_id"], device["latest_credential_generation"]}]
+      else
+        []
+      end
+
+    (pending_device_credentials(device, max_binding_version) ++
+       connected_creds ++ offline_legacy_creds ++ active_creds)
     |> Enum.filter(fn
       {:legacy, connector_id} -> nonblank?(connector_id)
+      {:stop_pending_legacy, connector_id, targets} -> nonblank?(connector_id) and targets != []
+      {:stop_pending_generation, generation, targets} -> positive?(generation) and targets != []
       {connector_id, generation} -> nonblank?(connector_id) and positive?(generation)
     end)
     |> Enum.uniq()
-    |> Enum.reduce_while(:ok, fn credential, :ok ->
+    |> Enum.reduce(:ok, fn credential, acc ->
       case revoke_device_credential(scope, credential) do
-        :ok -> {:cont, :ok}
-        {:error, _} = error -> {:halt, error}
+        :ok -> acc
+        {:error, _} = error -> if(acc == :ok, do: error, else: acc)
       end
     end)
   end
 
-  defp pending_device_credentials(%{"pending_connector_revocations" => pending})
+  defp connected_binding_version(device) do
+    cond do
+      is_integer(device["connected_credential_binding_version"]) ->
+        device["connected_credential_binding_version"]
+
+      positive?(device["credential_generation"]) and
+          device["credential_generation"] == device["active_credential_generation"] ->
+        device["active_credential_binding_version"]
+
+      true ->
+        nil
+    end
+  end
+
+  defp binding_version_within?(_credential_version, nil), do: true
+
+  defp binding_version_within?(credential_version, max_binding_version)
+       when is_integer(max_binding_version) do
+    (credential_version || 0) <= max_binding_version
+  end
+
+  defp pending_device_credentials(
+         %{"pending_connector_revocations" => pending},
+         max_binding_version
+       )
        when is_map(pending) do
     pending
     |> Enum.sort()
     |> Enum.flat_map(fn
-      {"legacy:" <> connector_id, _targets} ->
-        [{:legacy, connector_id}]
+      {"legacy:" <> connector_id, raw_targets} ->
+        eligible = eligible_pending_targets(raw_targets, max_binding_version)
+        {superseded, revoked} = Enum.split_with(eligible, &(&1["reason"] == "superseded"))
 
-      {generation, targets} ->
-        connector_id =
-          targets |> List.wrap() |> Enum.find_value(&(is_map(&1) && &1["connector_id"]))
+        cond do
+          revoked != [] -> [{:legacy, connector_id}]
+          superseded != [] -> [{:stop_pending_legacy, connector_id, superseded}]
+          true -> []
+        end
+
+      {generation, raw_targets} ->
+        eligible = eligible_pending_targets(raw_targets, max_binding_version)
+        {superseded, revoked} = Enum.split_with(eligible, &(&1["reason"] == "superseded"))
 
         case Integer.parse(generation) do
-          {generation, ""} -> [{connector_id, generation}]
-          _ -> []
+          {gen, ""} when gen > 0 ->
+            revoked_ops =
+              case Enum.find_value(revoked, & &1["connector_id"]) do
+                cid when is_binary(cid) and cid != "" -> [{cid, gen}]
+                _ -> []
+              end
+
+            superseded_ops =
+              if superseded != [], do: [{:stop_pending_generation, gen, superseded}], else: []
+
+            revoked_ops ++ superseded_ops
+
+          _ ->
+            []
         end
     end)
   end
 
-  defp pending_device_credentials(_device), do: []
+  defp pending_device_credentials(_device, _max_binding_version), do: []
+
+  defp eligible_pending_targets(raw_targets, max_binding_version) do
+    raw_targets
+    |> List.wrap()
+    |> Enum.filter(fn target ->
+      is_map(target) and
+        binding_version_within?(target["workspace_binding_version"], max_binding_version)
+    end)
+  end
 
   defp revoke_device_credential({tenant_id, group_id, device_id}, {:legacy, connector_id}) do
     with {:ok, _device, stop_targets} <-
@@ -373,6 +730,52 @@ defmodule SalixEnv.ConnectorTokens do
          :ok <- stop_revoked_owners(stop_targets) do
       Registry.confirm_legacy_connector_revocation(tenant_id, group_id, device_id, connector_id)
     end
+  end
+
+  defp revoke_device_credential(
+         {tenant_id, group_id, device_id},
+         {:stop_pending_legacy, connector_id, targets}
+       ) do
+    Enum.reduce(targets, :ok, fn target, acc ->
+      res =
+        with :ok <- stop_revoked_owners([target]) do
+          Registry.confirm_legacy_connector_owner_stop(
+            tenant_id,
+            group_id,
+            device_id,
+            connector_id,
+            target
+          )
+        end
+
+      case res do
+        :ok -> acc
+        {:error, _} = err -> if(acc == :ok, do: err, else: acc)
+      end
+    end)
+  end
+
+  defp revoke_device_credential(
+         {tenant_id, group_id, device_id},
+         {:stop_pending_generation, generation, targets}
+       ) do
+    Enum.reduce(targets, :ok, fn target, acc ->
+      res =
+        with :ok <- stop_revoked_owners([target]) do
+          Registry.confirm_connector_owner_stop(
+            tenant_id,
+            group_id,
+            device_id,
+            generation,
+            target
+          )
+        end
+
+      case res do
+        :ok -> acc
+        {:error, _} = err -> if(acc == :ok, do: err, else: acc)
+      end
+    end)
   end
 
   defp revoke_device_credential({tenant_id, group_id, device_id}, {connector_id, generation}),
@@ -712,11 +1115,15 @@ defmodule SalixEnv.ConnectorTokens do
     meta
     |> stringify_keys()
     |> Map.take([
+      "credential_origin",
       "device_kind",
+      "enrolled_station_at",
+      "enrolled_station_id",
       "owner_user_id",
       "provision_request_id",
       "provisioner_id",
       "surface",
+      "workspace_binding_version",
       "workspace_id"
     ])
   end
@@ -753,20 +1160,35 @@ defmodule SalixEnv.ConnectorTokens do
   defp connector_token_device(group_id, tenant_id, meta, stable_device_id)
        when is_binary(stable_device_id) do
     requested_owner = trim(meta["owner_user_id"])
+    requested_station = trim(meta["enrolled_station_id"])
 
-    if requested_owner == "" do
+    if requested_owner == "" and requested_station == "" do
       {:error, {:bad_request, "owner metadata is required to reuse a stable device"}}
     else
       # The permanent refusal is reserved for the two provable cases: the
       # registry has no record of the device, or the record belongs to a
-      # different owner. A transient registry failure (timeout, store error)
-      # propagates as retryable so the client keeps its durable identity —
-      # committed routes depend on it, and a blip must never rotate it.
+      # different owner (or, for group-enrolled BFT stations with no user owner,
+      # a different proven station key). A transient registry failure propagates
+      # as retryable so the client keeps its durable identity.
       case Registry.get_device(tenant_id, group_id, stable_device_id) do
         {:ok, device} ->
           device_meta = if is_map(device["meta"]), do: device["meta"], else: %{}
 
-          if trim(device_meta["owner_user_id"]) == requested_owner,
+          device_owner = trim(device_meta["owner_user_id"])
+          device_station = trim(device_meta["enrolled_station_id"])
+
+          # Keep independent Desktop Connectors (`enrolled_station_id == ""`) and
+          # Station enrollment devices (`enrolled_station_id == station_id`)
+          # strictly disjoint so neither can inherit the other's revocation scope.
+          identity_matches? =
+            if requested_owner != "" do
+              device_owner == requested_owner and device_station == requested_station
+            else
+              device_owner == "" and requested_station != "" and
+                device_station == requested_station
+            end
+
+          if identity_matches?,
             do: {:ok, stable_device_id},
             else: {:error, :stable_device_unavailable}
 

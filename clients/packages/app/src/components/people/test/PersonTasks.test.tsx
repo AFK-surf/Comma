@@ -142,6 +142,7 @@ function renderPersonTasks(
     tasks?: ProductInboxItem[];
     collaborations?: Collaboration[];
     sidebar?: boolean;
+    calls?: (method: string, params: unknown) => unknown;
   } = {}
 ) {
   const core = createScriptedCore({
@@ -172,7 +173,7 @@ function renderPersonTasks(
       }
       return undefined;
     },
-    calls: () => null,
+    calls: options.calls ?? (() => null),
   });
 
   const root = createRootRoute({
@@ -581,5 +582,120 @@ describe("PersonTasks", () => {
       "taskRequests.updateSent",
       { request: "trq_replied", action: "archive", workspace: "w_me" },
     ]);
+  });
+
+  it("leaves a member collaboration after confirmation, hides it, closes its right-sidebar tab, and shows it again on same-id re-invite", async () => {
+    const activeCollab = memberCollab({
+      id: "col_active",
+      title: "Build Linux together",
+      status: "active",
+      task: { id: "cnv_member_1", group_id: "g_cat", workspace_id: "w_cat" },
+    });
+    const invitedCollab = memberCollab({
+      id: "col_invited",
+      title: "Pending invite",
+      status: "invited",
+      task: { id: "cnv_invited_1", group_id: "g_cat", workspace_id: "w_cat" },
+    });
+    let resolveLeave!: () => void;
+    const { core } = renderPersonTasks([], {
+      sidebar: true,
+      collaborations: [activeCollab, invitedCollab],
+      calls: (method) => {
+        if (method === "collaborations.answer") {
+          return new Promise<null>((resolve) => {
+            resolveLeave = () => {
+              core.emit("collaborations", { items: [invitedCollab] });
+              resolve(null);
+            };
+          });
+        }
+        return null;
+      },
+    });
+    await flush();
+
+    // Pending invite does not get a row action button.
+    expect(screen.getAllByTestId("person-task-actions")).toHaveLength(1);
+
+    // Open the active member collaboration in the right sidebar first.
+    await user().click(screen.getByText("Build Linux together"));
+    await flush();
+    expect(screen.getByTestId("sidebar-chats")).toHaveTextContent("cnv_member_1");
+
+    const row = screen
+      .getByText("Build Linux together")
+      .closest("[data-testid='person-task']");
+    expect(row).toBeTruthy();
+
+    fireEvent.contextMenu(row!);
+    await flush();
+    await user().click(screen.getByRole("menuitem", { name: "Leave task" }));
+    await flush();
+    expect(screen.getByText("Leave this task?")).toBeTruthy();
+    expect(core.sent).not.toContainEqual([
+      "collaborations.answer",
+      { id: "col_active", answer: "leave" },
+    ]);
+
+    await user().click(screen.getByRole("button", { name: "Leave" }));
+    await flush();
+
+    // Hidden immediately while the leave call is in flight.
+    expect(core.sent).toContainEqual([
+      "collaborations.answer",
+      { id: "col_active", answer: "leave" },
+    ]);
+    expect(screen.queryByText("Build Linux together")).toBeNull();
+
+    // Once confirmed, authoritative list omits it and the right-sidebar tab closes.
+    resolveLeave();
+    await flush();
+    expect(screen.queryByText("Build Linux together")).toBeNull();
+    expect(screen.getByTestId("sidebar-chats")).toHaveTextContent("");
+
+    // Host re-invites with the same id on the same mounted page: row reappears as invited, then active.
+    core.emit("collaborations", {
+      items: [{ ...activeCollab, status: "invited" }, invitedCollab],
+    });
+    await flush();
+    expect(screen.getByText("Build Linux together")).toBeTruthy();
+    expect(screen.queryAllByTestId("person-task-actions")).toHaveLength(0);
+
+    core.emit("collaborations", {
+      items: [activeCollab, invitedCollab],
+    });
+    await flush();
+    expect(screen.getByText("Build Linux together")).toBeTruthy();
+    expect(screen.getAllByTestId("person-task-actions")).toHaveLength(1);
+  });
+
+  it("restores a member collaboration row when leaving fails", async () => {
+    renderPersonTasks([], {
+      collaborations: [
+        memberCollab({
+          id: "col_fail",
+          title: "Unleavable task",
+          status: "active",
+          task: { id: "cnv_fail", group_id: "g_cat", workspace_id: "w_cat" },
+        }),
+      ],
+      calls: (method) => {
+        if (method === "collaborations.answer") {
+          return Promise.reject(new Error("boom"));
+        }
+        return null;
+      },
+    });
+    await flush();
+
+    await user().click(screen.getByTestId("person-task-actions"));
+    await flush();
+    await user().click(screen.getByRole("menuitem", { name: "Leave task" }));
+    await flush();
+    await user().click(screen.getByRole("button", { name: "Leave" }));
+    await flush();
+
+    expect(screen.getByText("Unleavable task")).toBeTruthy();
   });
 });

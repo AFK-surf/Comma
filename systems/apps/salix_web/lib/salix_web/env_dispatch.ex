@@ -774,17 +774,27 @@ defmodule SalixWeb.EnvDispatch do
   # A retired Cloud VM (`SalixAgent.Sandboxes.cloud_vm_retired?/1`) is not
   # made again: the command is told so, once, and does not wait.
   defp request_cloud_vm_start(agent_id, group_id, environment_id) do
-    with false <- SalixAgent.Sandboxes.cloud_vm_retired?(group_id),
+    with {:ok, false} <- SalixAgent.Sandboxes.cloud_vm_retired_status(group_id),
          {:ok, %{"group_id" => ^group_id} = agent} <- SalixAgent.Control.get_record(agent_id),
          true <- SalixAgent.CloudVM.allowed?(agent),
          {:ok, %{"status" => "creating"}} <-
            SalixWeb.ComputeProviders.Cloudflare.ensure_provisioning(agent) do
       {:error, {:vm_waking, %{"retry_after_ms" => 1_000, "env_id" => environment_id}}}
     else
-      {:ok, _} -> {:error, SalixWeb.ComputeProviders.Cloudflare.unavailable_error(group_id)}
-      {:error, %{"error_class" => _}} = error -> error
-      true -> {:error, SalixWeb.GroupStationLifecycle.retired_error(environment_id)}
-      _ -> {:error, :no_environment}
+      {:ok, true} ->
+        {:error, SalixWeb.GroupStationLifecycle.retired_error(environment_id)}
+
+      {:ok, _} ->
+        {:error, SalixWeb.ComputeProviders.Cloudflare.unavailable_error(group_id)}
+
+      {:error, :unavailable} ->
+        {:error, SalixWeb.ComputeProviders.Cloudflare.unavailable_error(group_id)}
+
+      {:error, %{"error_class" => _}} = error ->
+        error
+
+      _ ->
+        {:error, :no_environment}
     end
   end
 

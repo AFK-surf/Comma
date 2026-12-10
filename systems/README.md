@@ -28,6 +28,19 @@ COMMA_SUBSYSTEMS=bridge_for_teams,salix bin/comma start
 An unknown subsystem name stops startup. The selection applies only to the
 release. `mix run` and `mix test` start all umbrella apps.
 
+When a single deployment splits `comma_product` and `bridge_for_teams` across
+separate pods, also set `COMMA_DEPLOYED_SUBSYSTEMS` (e.g.
+`COMMA_DEPLOYED_SUBSYSTEMS=comma_product,bridge_for_teams,salix`) on every pod
+so each node knows which peer subsystems exist in the cluster and fails closed
+(rather than skipping) when a peer owner pod is temporarily unreachable.
+
+When upgrading split deployments across CMFT station-generation protocol
+changes, upgrade `:comma_product` pods before `:bridge_for_teams` (or drain
+in-flight `/v1/comma/stations/enroll` requests) and run
+`comma-release finish-agent-configuration`, which verifies every serving pod
+and declared product role supports `cmft_generation_protocol_v1` before
+activating the gate (and deactivates/reconciles it on rollback).
+
 ---
 
 ## Salix

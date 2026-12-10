@@ -376,7 +376,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
     )
     |> Enum.flat_map(fn
       {:ok, %{"id" => thread, "messages" => [_ | _] = messages}} when is_binary(thread) ->
-        latest = Enum.max_by(messages, &internal_ms/1)
+        latest = latest_non_draft_message(messages)
         labels = if is_map(latest), do: latest["labelIds"], else: nil
 
         with true <- is_list(labels) and valid_id?(latest["id"]),
@@ -437,7 +437,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
     )
     |> Enum.flat_map(fn
       {:ok, %{"id" => thread, "messages" => [_ | _] = messages}} when is_binary(thread) ->
-        latest = Enum.max_by(messages, &internal_ms/1)
+        latest = latest_non_draft_message(messages)
         labels = if is_map(latest), do: latest["labelIds"], else: nil
 
         with true <- is_list(labels) and valid_id?(latest["id"]),
@@ -465,7 +465,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   # The thread's latest message decides: one the member sent closes the thread.
   defp awaiting(%{"id" => thread, "messages" => [_ | _] = messages}, email)
        when is_binary(thread) do
-    latest = Enum.max_by(messages, &internal_ms/1)
+    latest = latest_non_draft_message(messages)
     labels = if is_map(latest), do: latest["labelIds"], else: nil
 
     cond do
@@ -483,6 +483,19 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   end
 
   defp awaiting(_thread, _email), do: :missing
+
+  defp latest_non_draft_message(messages) when is_list(messages) do
+    non_draft =
+      Enum.reject(messages, fn msg ->
+        labels = if is_map(msg), do: msg["labelIds"] || [], else: []
+        "DRAFT" in labels or "TRASH" in labels
+      end)
+
+    case non_draft do
+      [_ | _] = list -> Enum.max_by(list, &internal_ms/1)
+      [] -> Enum.max_by(messages, &internal_ms/1)
+    end
+  end
 
   defp mail_item(message, thread, email, folder) do
     headers =
@@ -616,8 +629,8 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
                  "startModifiedTime" => since,
                  "pageSize" => 20,
                  "fields" =>
-                   "comments(id,content,htmlContent,resolved,modifiedTime,author(me)," <>
-                     "replies(content,htmlContent,modifiedTime,author(me)))"
+                   "comments(id,content,htmlContent,resolved,modifiedTime,author(me,displayName,photoLink)," <>
+                     "replies(content,htmlContent,modifiedTime,author(me,displayName,photoLink)))"
                }),
              []
            )}

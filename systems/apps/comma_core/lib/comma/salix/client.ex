@@ -756,6 +756,12 @@ defmodule Comma.Salix.Client do
   def suspend_workspace_scope(workspace),
     do: call_optional(:suspend_workspace_scope, [workspace])
 
+  def revoke_group_device_credentials(group_id, opts \\ []),
+    do: call_optional(:revoke_group_device_credentials, [group_id, opts])
+
+  def revoke_group_agent_vmm_registrations(tenant_id, group_id, opts \\ []),
+    do: call_optional(:revoke_group_agent_vmm_registrations, [tenant_id, group_id, opts])
+
   def resume_workspace_scope(workspace),
     do: call_optional(:resume_workspace_scope, [workspace])
 

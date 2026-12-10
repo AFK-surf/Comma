@@ -114,7 +114,11 @@ import { DockedAgentBrowser } from "../chat/conversation/browser/DockedAgentBrow
 import { setAgentBrowserPlace } from "../chat/conversation/browser/agentBrowserPlace";
 import { MailPreviewPanel } from "./MailPreviewPanel";
 import { LinkProviderIcon, providerFromHref } from "../links/linkPreviewCards";
-import { isMailPreviewLink, isStillfailChatLink } from "../links/useLinkPreview";
+import {
+  isMailPreviewLink,
+  isStillfailChatLink,
+  parseSystemFileLink,
+} from "../links/useLinkPreview";
 
 const nativeBrowserUnavailable =
   "The embedded browser is unavailable here. Open the link in your browser instead.";
@@ -252,6 +256,7 @@ export function ChatSidebarSurface({
     nativeBrowserStates,
     openBrowser,
     openChat,
+    openDrivePreview,
     openStillfailPreview,
     openMailPreview,
     recordNativeBrowserState,
@@ -1134,6 +1139,14 @@ export function ChatSidebarSurface({
               key={chatSidebarHostKey(activeChat)}
               onOpenPage={expandChat}
               onOpenBrowser={(url) => {
+                const systemFile = parseSystemFileLink(url);
+                if (systemFile) {
+                  openDrivePreview(displayedHost, {
+                    id: systemFile.driveFileId,
+                    name: systemFile.name,
+                  });
+                  return;
+                }
                 if (isStillfailChatLink(url)) {
                   openStillfailPreview(displayedHost, {
                     id: url.trim(),

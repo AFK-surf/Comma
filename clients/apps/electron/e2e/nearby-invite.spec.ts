@@ -131,7 +131,7 @@ async function launchReceivingComma() {
     const launched = app;
     const main = await loadedMainWindow(launched);
     // Signed in: the receiver runs under this session's name.
-    await expect(main.getByTestId("floating-router-button")).toBeVisible();
+    await expect(main.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
     const port = await electronWait(
       launched,
       "Main's AirDrop receiver to listen",

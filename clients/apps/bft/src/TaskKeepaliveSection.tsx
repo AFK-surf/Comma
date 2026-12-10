@@ -1,5 +1,6 @@
 import { Button } from "@comma/ui/components/Button";
 import { ChoiceList } from "@comma/ui/components/choice-list";
+import { CloudIcon } from "@comma/ui/components/icons";
 import { useEffect, useId, useRef, useState } from "react";
 import { BftApiError, type BftTaskKeepalive } from "./api";
 import { formatDateTime } from "./format";
@@ -74,54 +75,81 @@ export function TaskKeepaliveSection({
   const canEnable = status?.eligible && !noQuota;
 
   return (
-    <section aria-labelledby={titleId} className="bft-rail-section bft-task-section">
-      <div className="bft-task-section-head">
-        <h3 id={titleId}>{t.taskTitle}</h3>
-        {status?.can_manage ? (
-          <Button
-            disabled={!canEnable}
-            hierarchy="secondary-gray"
-            onPress={() => {
-              setEditing(true);
-              refresh();
-            }}
-            size="xs"
-          >
-            {active ? t.renew : t.enable}
-          </Button>
-        ) : null}
-      </div>
+    <section aria-labelledby={titleId} className="bft-td-section">
+      <h3 className="bft-td-section-heading" id={titleId}>
+        {t.taskTitle}
+      </h3>
       {status ? (
-        <>
-          <p className="bft-quiet-inline bft-task-note">
-            {active ? t.expires(formatDateTime(expiresAt)) : t.inactive}
-          </p>
+        <div className="bft-td-schedule-body">
+          {active ? (
+            <>
+              <div className="bft-td-row">
+                <span className="bft-td-pill">
+                  <CloudIcon aria-hidden className="bft-td-prop-icon" />
+                  <span>{t.expires(formatDateTime(expiresAt))}</span>
+                </span>
+              </div>
+              {status.can_manage ? (
+                <div className="bft-td-inline-actions">
+                  <button
+                    className="bft-td-inline-action"
+                    disabled={!canEnable}
+                    onClick={() => {
+                      setEditing(true);
+                      refresh();
+                    }}
+                    type="button"
+                  >
+                    {t.renew}
+                  </button>
+                  <button
+                    className="bft-td-inline-action bft-td-inline-action-danger"
+                    onClick={() =>
+                      confirm.ask({
+                        title: t.confirmRelease,
+                        description: t.releaseTask,
+                        confirmLabel: t.release,
+                        action: () =>
+                          api.releaseTaskKeepalive(org, project, task).then(refresh),
+                      })
+                    }
+                    type="button"
+                  >
+                    {t.release}
+                  </button>
+                </div>
+              ) : null}
+            </>
+          ) : status.can_manage ? (
+            <div className="bft-td-row">
+              <button
+                className="bft-td-pill bft-td-pill-interactive bft-td-pill-secondary"
+                disabled={!canEnable}
+                onClick={() => {
+                  setEditing(true);
+                  refresh();
+                }}
+                type="button"
+              >
+                <CloudIcon aria-hidden className="bft-td-prop-icon" />
+                <span>{t.enable}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="bft-td-row">
+              <span className="bft-td-pill bft-td-pill-secondary">
+                <CloudIcon aria-hidden className="bft-td-prop-icon" />
+                <span>{t.inactive}</span>
+              </span>
+            </div>
+          )}
           {status.can_manage && (noQuota || !status.eligible) ? (
-            <p className="bft-quiet-inline bft-task-note">
-              {noQuota ? t.noQuota : t.noSandbox}
-            </p>
+            <p className="bft-td-muted-note">{noQuota ? t.noQuota : t.noSandbox}</p>
           ) : null}
-          {status.can_manage && active ? (
-            <button
-              className="bft-link bft-link-button bft-link-danger"
-              onClick={() =>
-                confirm.ask({
-                  title: t.confirmRelease,
-                  description: t.releaseTask,
-                  confirmLabel: t.release,
-                  action: () =>
-                    api.releaseTaskKeepalive(org, project, task).then(refresh),
-                })
-              }
-              type="button"
-            >
-              {t.release}
-            </button>
-          ) : null}
-        </>
+        </div>
       ) : (
         <div className="bft-quiet-row bft-quiet-row-flush">
-          <p className="bft-quiet-inline bft-task-note">{t.unavailable}</p>
+          <p className="bft-td-muted-note">{t.unavailable}</p>
           <Button hierarchy="secondary-gray" onPress={retry} size="xs">
             {messages.states.retry}
           </Button>

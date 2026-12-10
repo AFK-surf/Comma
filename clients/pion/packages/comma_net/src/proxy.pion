@@ -230,6 +230,9 @@ fn same_prefix(a : Array[Int], b : Array[Int], bits : Int) -> Bool {
 
 // Whether the host (lower case, no brackets) is this machine: localhost (and *.localhost), 127.0.0.0/8, ::1.
 pub fn is_loopback_name(host : String) -> Bool {
+  if host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" {
+    return true
+  }
   let h = strip_brackets(comma_protocol::ascii_lower(host))
   if h == "localhost" || h.ends_with(".localhost") {
     return true

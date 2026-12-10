@@ -18,6 +18,7 @@ pub let FILE_READ_MAX : Int = 10000000
 pub let FILE_READ_TIMEOUT_MS : Int64 = 600000L
 
 // A chat file by where it is (`fileSourceSchema`, files.ts:52), the sources a client without a station reads.
+#derive(Eq, Debug)
 pub enum FileSource {
   // group, conversation, message, attachment index
   Attachment(String, String, String, Int)
@@ -25,10 +26,20 @@ pub enum FileSource {
   GroupFile(String, String, String)
   // the person's own avatar by its revision
   Avatar(String)
+  // a request's sender, read for the workspace it waits in: workspace, request, revision (files.ts `sender-avatar`)
+  SenderAvatar(String, String, String)
+  // a sent request's recipient: request, revision, the workspace the account reads it from ("" none) (files.ts
+  // `recipient-avatar`)
+  RecipientAvatar(String, String, String)
   // group, task, user, revision
   CollaborationAvatar(String, String, String, String)
   // workspace, colleague, revision
   ColleagueAvatar(String, String, String)
+  // a request target's owner, read through the target's grant the account holds: grant, revision, the workspace the
+  // account reads it from ("" none)
+  TargetAvatar(String, String, String)
+  // a grantee of the workspace's grant: workspace, grant, revision
+  GrantAvatar(String, String, String)
   // workspace, revision
   TeamIcon(String, String)
   OrgIcon(String, String)
@@ -43,6 +54,36 @@ pub enum FileSource {
 
 fn id_ok(s : String) -> Bool {
   s != "" && s.length() <= 160
+}
+
+// Who keeps a message's attachment, decided here for every read of one: Comma's server, or the station that hosts its
+// Task (a `station:<station>:<thread>` conversation, `station-tasks.ts` `hostedChat`), whose files are read from that
+// station and never from the server's conversation (files.ts `hostedAttachment`, `StationConversations.owns`).
+#derive(Eq, Debug)
+pub enum AttachmentOwner {
+  CommaServer
+  // the station's id
+  HostStation(String)
+}
+
+// Why a read of a file a station keeps is refused here: this client has no channel to its station.
+pub let STATION_MESH_UNAVAILABLE : String = "station_mesh_unavailable"
+
+// The keeper of the attachments of conversation `conversation`.
+pub fn attachment_owner(conversation : String) -> AttachmentOwner {
+  if !is_station_hosted_task_id(conversation) {
+    return AttachmentOwner::CommaServer
+  }
+  let rest = conversation.slice(8, conversation.length())
+  AttachmentOwner::HostStation(rest.slice(0, rest.index_of(":")).to_string())
+}
+
+// The keeper of `src`: a message's attachment's as its conversation's; any other source is the server's.
+pub fn file_source_owner(src : FileSource) -> AttachmentOwner {
+  match src {
+    FileSource::Attachment(_, c, _, _) => attachment_owner(c)
+    _ => AttachmentOwner::CommaServer
+  }
 }
 
 fn is_word_unit(c : Int) -> Bool {
@@ -150,7 +191,8 @@ pub fn collaboration_task_path(group : String, task : String) -> String {
 pub fn file_source_path(src : FileSource, member : Bool) -> Option[String] {
   match src {
     FileSource::Attachment(g, c, m, i) => {
-      if !id_ok(g) || !id_ok(c) || !id_ok(m) || i < 0 {
+      // (a station's file has no route on the server)
+      if !id_ok(g) || !id_ok(c) || !id_ok(m) || i < 0 || attachment_owner(c) != AttachmentOwner::CommaServer {
         return None
       }
       let base = if member { collaboration_task_path(g, c) } else { conversation_path(g, c) }
@@ -177,6 +219,19 @@ pub fn file_source_path(src : FileSource, member : Bool) -> Option[String] {
       }
     }
     FileSource::Avatar(r) => if id_ok(r) { Some("/v1/comma/me/avatar/" + enc(r)) } else { None }
+    FileSource::SenderAvatar(w, q, r) =>
+      if id_ok(w) && id_ok(q) && id_ok(r) {
+        Some("/v1/comma/workspaces/" + enc(w) + "/task-requests/" + enc(q) + "/sender-avatar/" + enc(r))
+      } else {
+        None
+      }
+    // (its workspace as `?workspace_id=` where one is known)
+    FileSource::RecipientAvatar(q, r, w) =>
+      if id_ok(q) && id_ok(r) && (w == "" || id_ok(w)) {
+        Some("/v1/comma/sent-task-requests/" + enc(q) + "/recipient-avatar/" + enc(r) + (if w == "" { "" } else { "?workspace_id=" + enc(w) }))
+      } else {
+        None
+      }
     FileSource::CollaborationAvatar(g, t, u, r) =>
       if id_ok(g) && id_ok(t) && id_ok(u) && id_ok(r) {
         Some(collaboration_task_path(g, t) + "/members/" + enc(u) + "/avatar/" + enc(r))
@@ -186,6 +241,19 @@ pub fn file_source_path(src : FileSource, member : Bool) -> Option[String] {
     FileSource::ColleagueAvatar(w, c, r) =>
       if id_ok(w) && id_ok(c) && id_ok(r) {
         Some("/v1/comma/workspaces/" + enc(w) + "/team-colleagues/" + enc(c) + "/avatar/" + enc(r))
+      } else {
+        None
+      }
+    // (files.ts `target-avatar`, its workspace as `?workspace_id=` where one is known)
+    FileSource::TargetAvatar(g, r, w) =>
+      if id_ok(g) && id_ok(r) && (w == "" || id_ok(w)) {
+        Some("/v1/comma/task-request-targets/" + enc(g) + "/avatar/" + enc(r) + (if w == "" { "" } else { "?workspace_id=" + enc(w) }))
+      } else {
+        None
+      }
+    FileSource::GrantAvatar(w, g, r) =>
+      if id_ok(w) && id_ok(g) && id_ok(r) {
+        Some("/v1/comma/workspaces/" + enc(w) + "/task-request-grants/" + enc(g) + "/avatar/" + enc(r))
       } else {
         None
       }
@@ -208,8 +276,12 @@ pub fn file_source_key(src : FileSource) -> String {
     FileSource::Attachment(g, c, m, i) => "attachment\u{0}" + g + "\u{0}" + c + "\u{0}" + m + "\u{0}" + i.to_string()
     FileSource::GroupFile(g, t, p) => "group-file\u{0}" + g + "\u{0}" + t + "\u{0}" + p
     FileSource::Avatar(r) => "avatar\u{0}" + r
+    FileSource::SenderAvatar(w, q, r) => "sender-avatar\u{0}" + w + "\u{0}" + q + "\u{0}" + r
+    FileSource::RecipientAvatar(q, r, w) => "recipient-avatar\u{0}" + q + "\u{0}" + r + "\u{0}" + w
     FileSource::CollaborationAvatar(g, t, u, r) => "collaboration-avatar\u{0}" + g + "\u{0}" + t + "\u{0}" + u + "\u{0}" + r
     FileSource::ColleagueAvatar(w, c, r) => "colleague-avatar\u{0}" + w + "\u{0}" + c + "\u{0}" + r
+    FileSource::TargetAvatar(g, r, w) => "target-avatar\u{0}" + g + "\u{0}" + r + "\u{0}" + w
+    FileSource::GrantAvatar(w, g, r) => "grant-avatar\u{0}" + w + "\u{0}" + g + "\u{0}" + r
     FileSource::TeamIcon(w, r) => "team-icon\u{0}" + w + "\u{0}" + r
     FileSource::OrgIcon(w, r) => "org-icon\u{0}" + w + "\u{0}" + r
     FileSource::LinkPreviewAvatar(r) => "link-preview-avatar\u{0}" + r
@@ -1532,6 +1604,43 @@ pub fn decode_task_worker(v : json::Json, path : String) -> Result[TaskWorker, D
     }
   }
   Ok(TaskWorker::{ group, conversation: conv, participant, active })
+}
+
+///|
+/// The one status a Task's line shows from its `task_participant_statuses` snapshot (ActivityLine.tsx
+/// `taskPresentations`, on a line of one): a stop first (its notice is that participant's), then the bound Worker at work,
+/// then any participant at work; else the first (a stopped one shows nothing); None when no participant reports (the feed
+/// leaves a waiting one out).
+pub fn decode_task_line_status(v : json::Json, path : String) -> Result[Option[ParticipantStatus], DecodeError] {
+  let w = decode_task_worker(v, path)?
+  let all : Array[ParticipantStatus] = []
+  match v.get_array("participants") {
+    Some(xs) => {
+      for x in xs {
+        match decode_participant_status(x) {
+          Some(ps) => all.push(ps)
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  for ps in all {
+    if ps.state == "error" {
+      return Ok(Some(ps))
+    }
+  }
+  for ps in all {
+    if w.participant != "" && ps.participant_id == w.participant && ps.state == "active" {
+      return Ok(Some(ps))
+    }
+  }
+  for ps in all {
+    if ps.state == "active" {
+      return Ok(Some(ps))
+    }
+  }
+  Ok(if all.length() > 0 { Some(all[0]) } else { None })
 }
 
 // A Task's participant feed (task-workers.ts `#follow`): one long read of the group's conversation events for it alone.

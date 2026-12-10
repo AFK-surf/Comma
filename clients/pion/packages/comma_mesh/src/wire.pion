@@ -1,0 +1,259 @@
+// The mesh protocol, `comma/mesh/1` (`clients/packages/mesh/src/wire.ts`, README "Protocol"), both directions, as
+// bytes in and frames out: no IO. Every frame is a 4-byte big-endian length and that many bytes of UTF-8 JSON, at
+// most 64 KiB. The first stream a client opens is the control stream (`hello` → `welcome` | `refused`; later
+// `credential` → `renewed` | `refused`); each further stream is one request (`request` frame and the body, then
+// `response` and its body, or one `error` frame).
+
+import "json"
+
+pub let MESH_ALPN : String = "comma/mesh/1"
+/// The largest frame either side accepts.
+pub let MESH_MAX_FRAME_BYTES : Int = 65536
+/// The path a client asks to learn whether the peer is still there: answered at once with 204.
+pub let MESH_PING_PATH : String = "/.mesh/ping"
+/// Application codes a connection closes with.
+pub let MESH_CLOSE_DONE : Int = 0
+pub let MESH_CLOSE_UNAUTHORIZED : Int = 1
+pub let MESH_CLOSE_PROTOCOL : Int = 2
+/// Application codes a stream is reset or stopped with.
+pub let MESH_STREAM_CANCELLED : Int = 1
+pub let MESH_STREAM_PROTOCOL : Int = 2
+
+///|
+/// What went wrong, as the mesh says it: `code` is stable (`unauthorized`, `credential_expired`, `internal`,
+/// `protocol`, `frame_too_large`, `unreachable`, `disconnected`, `cancelled`, `closed`), `message` is for people.
+#derive(Eq, Debug)
+pub struct MeshError {
+  pub code : String
+  pub message : String
+}
+
+pub fn MeshError::new(code : String, message : String) -> MeshError {
+  MeshError::{ code, message }
+}
+
+///|
+/// One frame's bytes.
+pub fn mesh_encode_frame(frame : json::Json) -> Result[Bytes, MeshError] {
+  let text = match json::stringify(frame) {
+    Ok(s) => s
+    Err(_) => return Err(MeshError::new("protocol", "A frame is not JSON."))
+  }
+  let body = text.to_bytes()
+  let n = body.length()
+  if n > MESH_MAX_FRAME_BYTES {
+    return Err(MeshError::new("frame_too_large", "A frame of " + n.to_string() + " bytes is over the limit."))
+  }
+  let out = Bytes::new(4 + n)
+  out[0] = ((n >> 24) & 0xFF).to_byte()
+  out[1] = ((n >> 16) & 0xFF).to_byte()
+  out[2] = ((n >> 8) & 0xFF).to_byte()
+  out[3] = (n & 0xFF).to_byte()
+  for i in 0..<n {
+    out[4 + i] = body[i]
+  }
+  Ok(out)
+}
+
+///|
+/// Frames, then the body, from a stream's bytes as they arrive (`FrameReader`): `feed` what was read, `end` once the
+/// stream ended, then `next_frame` until it says more bytes are needed.
+pub struct MeshFrameReader {
+  mut buf : Bytes
+  mut ended : Bool
+}
+
+pub fn MeshFrameReader::new() -> MeshFrameReader {
+  MeshFrameReader::{ buf: Bytes::new(0), ended: false }
+}
+
+pub fn MeshFrameReader::feed(self : MeshFrameReader, chunk : Bytes) -> Unit {
+  if chunk.length() > 0 {
+    self.buf = if self.buf.length() == 0 { chunk } else { self.buf.concat(chunk) }
+  }
+}
+
+pub fn MeshFrameReader::end(self : MeshFrameReader) -> Unit {
+  self.ended = true
+}
+
+pub fn MeshFrameReader::ended(self : MeshFrameReader) -> Bool {
+  self.ended
+}
+
+///|
+/// A step of reading frames: one frame, more bytes needed, or the stream ended before a frame began.
+pub enum MeshRead {
+  Frame(json::Json)
+  NeedMore
+  Ended
+}
+
+///|
+/// The next frame: an object with a string `type`. A stream that ends inside a frame, a frame over the limit, or one
+/// that is not such JSON is a protocol error.
+pub fn MeshFrameReader::next_frame(self : MeshFrameReader) -> Result[MeshRead, MeshError] {
+  let have = self.buf.length()
+  if have < 4 {
+    if !self.ended {
+      return Ok(MeshRead::NeedMore)
+    }
+    if have == 0 {
+      return Ok(MeshRead::Ended)
+    }
+    return Err(MeshError::new("protocol", "The stream ended inside a frame."))
+  }
+  let n = (self.buf[0].to_int() << 24) | (self.buf[1].to_int() << 16) | (self.buf[2].to_int() << 8) | self.buf[3].to_int()
+  if n < 0 || n > MESH_MAX_FRAME_BYTES {
+    return Err(MeshError::new("frame_too_large", "A frame is over the limit."))
+  }
+  if have < 4 + n {
+    if self.ended {
+      return Err(MeshError::new("protocol", "The stream ended inside a frame."))
+    }
+    return Ok(MeshRead::NeedMore)
+  }
+  let body = self.buf.slice(4, 4 + n)
+  self.buf = self.buf.slice(4 + n, have)
+  let v = match json::parse_bytes(body) {
+    Ok(v) => v
+    Err(_) => return Err(MeshError::new("protocol", "A frame is not JSON."))
+  }
+  match v.get("type") {
+    Some(json::Json::Str(_)) => Ok(MeshRead::Frame(v))
+    _ => Err(MeshError::new("protocol", "A frame has no type."))
+  }
+}
+
+///|
+/// What follows the frames that was read already (the start of a body): taken once.
+pub fn MeshFrameReader::take_rest(self : MeshFrameReader) -> Bytes {
+  let rest = self.buf
+  self.buf = Bytes::new(0)
+  rest
+}
+
+///|
+/// A control frame (the control stream, both directions).
+#derive(Eq, Debug)
+pub enum MeshControl {
+  Hello(String)
+  Credential(String)
+  Welcome
+  Renewed
+  Refused(String, String)
+}
+
+fn mesh_str(v : json::Json, key : String) -> Option[String] {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn mesh_int(v : json::Json, key : String) -> Option[Int64] {
+  match v.get(key) {
+    Some(json::Json::Int(n)) => Some(n)
+    _ => None
+  }
+}
+
+pub fn mesh_control_frame(v : json::Json) -> Result[MeshControl, MeshError] {
+  match (mesh_str(v, "type"), mesh_int(v, "version"), mesh_str(v, "credential"), mesh_str(v, "code"), mesh_str(v, "message")) {
+    (Some("hello"), Some(v), Some(c), _, _) if v == 1L => Ok(MeshControl::Hello(c))
+    (Some("credential"), _, Some(c), _, _) => Ok(MeshControl::Credential(c))
+    (Some("welcome"), _, _, _, _) => Ok(MeshControl::Welcome)
+    (Some("renewed"), _, _, _, _) => Ok(MeshControl::Renewed)
+    (Some("refused"), _, _, Some(code), Some(message)) => Ok(MeshControl::Refused(code, message))
+    _ => Err(MeshError::new("protocol", "Not a control frame."))
+  }
+}
+
+pub fn mesh_control_json(c : MeshControl) -> json::Json {
+  match c {
+    MeshControl::Hello(cred) => json::Json::obj([("type", json::Json::Str("hello")), ("version", json::Json::Int(1L)), ("credential", json::Json::Str(cred))])
+    MeshControl::Credential(cred) => json::Json::obj([("type", json::Json::Str("credential")), ("credential", json::Json::Str(cred))])
+    MeshControl::Welcome => json::Json::obj([("type", json::Json::Str("welcome"))])
+    MeshControl::Renewed => json::Json::obj([("type", json::Json::Str("renewed"))])
+    MeshControl::Refused(code, message) => json::Json::obj([("type", json::Json::Str("refused")), ("code", json::Json::Str(code)), ("message", json::Json::Str(message))])
+  }
+}
+
+fn mesh_headers_json(headers : Array[(String, String)]) -> json::Json {
+  let out : Array[json::Json] = []
+  for h in headers {
+    out.push(json::Json::Array([json::Json::Str(h.0), json::Json::Str(h.1)]))
+  }
+  json::Json::Array(out)
+}
+
+/// Headers as the wire has them: at most 128 pairs of strings.
+fn mesh_headers_of(v : json::Json) -> Option[Array[(String, String)]] {
+  match v.get("headers") {
+    Some(json::Json::Array(items)) => {
+      if items.length() > 128 {
+        return None
+      }
+      let out : Array[(String, String)] = []
+      for item in items {
+        match item {
+          json::Json::Array(pair) => {
+            if pair.length() != 2 {
+              return None
+            }
+            match (pair[0], pair[1]) {
+              (json::Json::Str(k), json::Json::Str(x)) => out.push((k, x))
+              _ => return None
+            }
+          }
+          _ => return None
+        }
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+///|
+/// A request stream's first frame.
+#derive(Eq, Debug)
+pub struct MeshRequest {
+  pub method : String
+  pub path : String
+  pub headers : Array[(String, String)]
+}
+
+pub fn mesh_request_json(r : MeshRequest) -> json::Json {
+  json::Json::obj([("type", json::Json::Str("request")), ("method", json::Json::Str(r.method)), ("path", json::Json::Str(r.path)), ("headers", mesh_headers_json(r.headers))])
+}
+
+pub fn mesh_request_frame(v : json::Json) -> Result[MeshRequest, MeshError] {
+  match (mesh_str(v, "type"), mesh_str(v, "method"), mesh_str(v, "path"), mesh_headers_of(v)) {
+    (Some("request"), Some(m), Some(p), Some(h)) if m.length() <= 16 && p.starts_with("/") => Ok(MeshRequest::{ method: m, path: p, headers: h })
+    _ => Err(MeshError::new("protocol", "Not a request frame."))
+  }
+}
+
+///|
+/// The answer's first frame on a request stream: a response (its body follows), or an error.
+#derive(Eq, Debug)
+pub enum MeshReply {
+  Response(Int, Array[(String, String)])
+  Failed(MeshError)
+}
+
+pub fn mesh_reply_frame(v : json::Json) -> Result[MeshReply, MeshError] {
+  match (mesh_str(v, "type"), mesh_int(v, "status"), mesh_headers_of(v), mesh_str(v, "code"), mesh_str(v, "message")) {
+    (Some("response"), Some(s), Some(h), _, _) if s >= 100L && s <= 599L => Ok(MeshReply::Response(s.to_int(), h))
+    (Some("error"), _, _, Some(code), Some(message)) => Ok(MeshReply::Failed(MeshError::new(code, message)))
+    _ => Err(MeshError::new("protocol", "Not a reply frame."))
+  }
+}
+
+pub fn mesh_reply_json(r : MeshReply) -> json::Json {
+  match r {
+    MeshReply::Response(status, headers) => json::Json::obj([("type", json::Json::Str("response")), ("status", json::Json::Int(status.to_int64())), ("headers", mesh_headers_json(headers))])
+    MeshReply::Failed(e) => json::Json::obj([("type", json::Json::Str("error")), ("code", json::Json::Str(e.code)), ("message", json::Json::Str(e.message))])
+  }
+}

@@ -408,3 +408,49 @@ test "tooltip_node: lazy Layer holder opens on hover, dismisses on Escape and le
   ui::set_pointing(None)
   t.dispose()
 }
+
+test "context_menu_node and hover_card_node: lazy Layer holders stay idle before open, open cleanly, and settle to 0 FPS on dismiss" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let cm = ContextMenu::new()
+  let picked = signals::ref_new(0)
+  let t = case(fn(p : view::View) {
+    let layer = Layer::new()
+    let _ = p.box(fn(root : view::View) {
+      let _ = root.width(view::Live::Is(Some(480.0))).height(view::Live::Is(Some(260.0))).padding(view::Live::Is((32.0, 32.0, 32.0, 32.0))).gap(view::Live::Is(16.0))
+      let menu_anchor = button_node(root, fn() { "Menu target" }, fn() { () })
+      context_menu_node(layer, menu_anchor, cm, fn() {
+        [context_row(menu_item("Archive item", fn() { picked.v = picked.v + 1 }))]
+      }, label="Row actions")
+      let hc_anchor = button_node(root, fn() { "Card target" }, fn() { () })
+      hover_card_node(layer, hc_anchor, fn(c : view::View) {
+        let _ = text_node(c, fn() { "Lazy card body" })
+      }, label="Details", delay=20.0, close_delay=20.0)
+      layer_node(root, layer)
+    })
+  })
+  t.run_shown(200.0)
+  debug_assert(drawn_word_x(t, "Archive item") < 0.0 && drawn_word_x(t, "Lazy card body") < 0.0, "lazy overlays absent before first open")
+  debug_assert(!t.wanted_after().is_finite(), "unopened lazy context_menu and hover_card want 0 frames (0 FPS idle)")
+
+  // Open context menu via ContextMenu handle -> renders, Escape dismisses, settles to 0 FPS
+  cause(fn() { cm.open_at(20.0, 20.0) })
+  t.run_shown(250.0)
+  debug_assert(drawn_word_alpha(t, "Archive item") >= 0.9, "lazy context_menu opens visibly")
+  t.key(ui::key_escape)
+  t.run_shown(250.0)
+  debug_assert(drawn_word_x(t, "Archive item") < 0.0, "Escape closes lazy context_menu")
+  debug_assert(!t.wanted_after().is_finite(), "closed context_menu settles to 0 FPS")
+
+  // Open hover card on pointer hover -> renders, Escape dismisses, settles to 0 FPS
+  let (hx, hy, hw, hh) = rect_of(t, view::Role::Button, "Card target")
+  t.move_to(hx + hw * 0.5, hy + hh * 0.5)
+  t.run_shown(250.0)
+  debug_assert(drawn_word_alpha(t, "Lazy card body") >= 0.9, "lazy hover_card opens visibly on hover")
+  t.key(ui::key_escape)
+  t.move_to(2.0, 2.0)
+  t.run_shown(250.0)
+  debug_assert(drawn_word_x(t, "Lazy card body") < 0.0, "Escape closes lazy hover_card")
+  debug_assert(!t.wanted_after().is_finite(), "closed hover_card settles to 0 FPS")
+  ui::set_pointing(None)
+  t.dispose()
+}

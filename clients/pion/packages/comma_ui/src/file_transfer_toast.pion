@@ -1,0 +1,337 @@
+// A toast card for files arriving from another device (components/toast/FileTransferToast.tsx, styles.ts,
+// ToastActions.tsx): `toastShellVariant.action` (`w-toast-action gap-md rounded-xl px-xl py-lg shadow-md`, border-0-5
+// border-primary, bg-popup-primary); its status glyph (`size-2xl`: AirDrop for an offer, the loading circle turning
+// while it arrives, the filled check or cross once done) before its title (`text-sm font-medium text-primary`) and
+// description (`text-sm text-toast-text-secondary`), its close button; under them, indented as far as its words
+// (`toastContentRow`): the files (one with a preview shows it at a readable size, one without its name beside its
+// kind's chip, several ride one horizontal strip: images as square tiles, other files as named chips, every item its
+// final size from the start), the progress bar while it arrives, and its actions (secondary, or tertiary like Decline).
+// The owner keeps the card while the pointer or focus is on it (`hold`).
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// A file of a transfer as the toast shows it: its kind (image, video, document, archive, folder, file), its name, and
+/// its preview where one was rendered (an image source, its width and height; "" none).
+#derive(Eq, Debug)
+pub struct TransferFile {
+  pub kind : String
+  pub name : String
+  pub preview : String
+  pub preview_w : Int
+  pub preview_h : Int
+}
+
+///|
+/// What a transfer's toast says (FileTransferToastProps): its status (`offer`, `progress`, `success`, `error`), title,
+/// description ("" none), files, the fraction arrived while in progress (when known), whether it has a close button.
+#derive(Eq, Debug)
+pub struct TransferSaid {
+  pub status : String
+  pub title : String
+  pub description : String
+  pub files : Array[TransferFile]
+  pub progress : Option[Double]
+  pub closable : Bool
+}
+
+///|
+/// A transfer toast's button (ToastAction): its words, whether it is tertiary (`toastTertiaryAction`), what it does.
+pub struct TransferAction {
+  pub label : String
+  pub tertiary : Bool
+  pub press : () -> Unit
+}
+
+///|
+/// The glyph of a file's kind (FileTransferToast.tsx `kindIcons`).
+pub fn transfer_kind_glyph(kind : String) -> comma_icons::Icon {
+  let name = match kind {
+    "archive" => "ArchiveIcon"
+    "document" => "FileTextIcon"
+    "folder" => "Folder1Icon"
+    "image" => "ImageIcon"
+    "video" => "VideoIcon"
+    _ => "FileIcon"
+  }
+  comma_icons::icon_named(name).unwrap_or(comma_icons::outlined_file_text)
+}
+
+// (the indent of what is under the title: the status glyph and the row's gap (`pl-[calc(var(--spacing-2xl)+
+// var(--spacing-md))]`), `w-toast-actions-row`)
+fn content_row(v : view::View) -> Unit {
+  let _ = v.width(view::Live::Is(Some(comma_tokens::toast_width_actions_row))).max_width(view::Live::Is(Some(comma_tokens::toast_width_actions_row)), within=true).padding(view::Live::Is((comma_tokens::space_2xl + comma_tokens::space_md, 0.0, 0.0, 0.0)))
+}
+
+///|
+/// A transfer's card in `card` saying what `said` says now; `close` its close button's, `hold` told whether the pointer
+/// or focus is on it (on change only, and false as it goes), `holds` told each control that takes the focus.
+pub fn file_transfer_look(card : view::View, said : () -> TransferSaid, actions : () -> Array[TransferAction], close : () -> Unit, hold : (Bool) -> Unit, holds : (view::View) -> Unit) -> Unit {
+  let _ = card.box(fn(shell : view::View) -> Unit {
+    let _ = shell
+    .width(view::Live::Is(Some(comma_tokens::toast_width_action)))
+    .max_width(view::Live::Is(Some(comma_tokens::toast_width_action)), within=true)
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=said().title)) }))
+    face(shell, fn() { comma_tokens::radius_xl }, fn() { colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
+    // (the pointer or the focus on the card: one flag, told on change only, and let go as it goes (`useHold`))
+    let held : signals::Ref[Bool] = signals::ref_new(false)
+    shell.reacts(fn() { lit(shell, fn() { true }) || shell.has_focus_within() }, fn(on : Bool) {
+      if on != held.v {
+        held.v = on
+        hold(on)
+      }
+    }, at_start=false)
+    let _ = shell.owns(fn() {
+      if held.v {
+        held.v = false
+        hold(false)
+      }
+    })
+    let _ = shell.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md))
+      r.switch_by(fn() { said().status }, fn(g : view::View, status : String) -> Unit {
+        let _ = g.shrink(view::Live::Is(0.0))
+        match status {
+          "success" => { let _ = icon_node(g, comma_icons::filled_circle_check, comma_tokens::space_2xl, fn() { colors().fg_success_primary }) }
+          "error" => { let _ = icon_node(g, comma_icons::filled_circle_x, comma_tokens::space_2xl, fn() { colors().fg_error_primary }) }
+          "progress" => {
+            let spin = icon_node(g, comma_icons::outlined_loading_circle, comma_tokens::space_2xl, fn() { colors().toast_icon_primary })
+            // (`animate-spin`: a whole turn a second, linear; still where motion is reduced)
+            let _ = spin.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * spin.cycle(1000.0) } }))
+          }
+          _ => { let _ = icon_node(g, comma_icons::icon_named("AirDropIcon").unwrap_or(comma_icons::outlined_airdrop), comma_tokens::space_2xl, fn() { colors().toast_icon_primary }) }
+        }
+      })
+      let _ = r.box(fn(col : view::View) -> Unit {
+        let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = col.box(fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::By(fn() { said().title }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, wrap=true)).ink(view::Live::By(fn() { colors().text_primary }))
+        })
+        col.show(fn() { said().description != "" }, at_once=true, fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::By(fn() { said().description }), look=words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { colors().toast_text_secondary }))
+        })
+      })
+      r.show(fn() { said().closable }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.shrink(view::Live::Is(0.0))
+        toast_close_button(slot, close, holds)
+      })
+    })
+    shell.switch_by(fn() { said().files }, fn(fr : view::View, files : Array[TransferFile]) -> Unit { transfer_files(fr, files) })
+    shell.show(fn() { let s = said(); s.status == "progress" && s.progress is Some(_) }, at_once=true, fn(pr : view::View) -> Unit {
+      content_row(pr)
+      let _ = pr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let frac = fn() {
+        let v = said().progress.unwrap_or(0.0)
+        if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+      }
+      // (the bar's fill moves over `--motion-duration-progress-fill`, `ease-linear`)
+      let shown = Eased::new(signals::untracked(frac))
+      pr.reacts(frac, fn(v : Double) { shown.go(pr, v, comma_tokens::ms_progress_fill, comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }) }, at_start=false)
+      let _ = pr.box(fn(track : view::View) -> Unit {
+        let _ = track
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .height(view::Live::Is(Some(comma_tokens::space_sm)))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .clips(view::Live::Is(true))
+        .ground(view::Live::By(fn() { colors().bg_tertiary }))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::ProgressBar, label=said().title)) }))
+        let _ = track.box(fn(fill : view::View) -> Unit {
+          let _ = fill
+          .width_share(view::Live::By(fn() { if ui::reduced_motion() { frac() } else { shown.shown(fill) } }))
+          .height(view::Live::Is(Some(comma_tokens::space_sm)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .ground(view::Live::By(fn() { colors().bg_brand_solid }))
+        })
+      })
+      let _ = pr.box(fn(pct : view::View) -> Unit {
+        let _ = pct
+        .shrink(view::Live::Is(0.0))
+        .words(view::Live::By(fn() { "\{(frac() * 100.0).round().to_int()}%" }), look={ ..words_in(comma_tokens::type_mini), tabular: Some(true) })
+        .ink(view::Live::By(fn() { colors().toast_text_secondary }))
+      })
+    })
+    shell.switch_by(fn() {
+      let out : Array[(String, Bool)] = []
+      for a in actions() {
+        out.push((a.label, a.tertiary))
+      }
+      out
+    }, fn(row : view::View, labels : Array[(String, Bool)]) -> Unit {
+      if labels.length() == 0 {
+        return
+      }
+      content_row(row)
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      for i, l in labels {
+        let at = i
+        let b = button_node(row, fn() { l.0 }, fn() {
+          let acts = signals::untracked(actions)
+          if at < acts.length() {
+            (acts[at].press)()
+          }
+        }, hierarchy=if l.1 { Hierarchy::TertiaryGray } else { Hierarchy::SecondaryGray }, size=Size::Xs)
+        holds(b)
+      }
+    })
+  })
+}
+
+// (ToastActions.tsx ToastCloseButton: `size-3xl rounded-sm text-toast-icon-primary hover:bg-quaternary
+// hover:text-primary`, XIcon `size-2xl`)
+fn toast_close_button(parent : view::View, close : () -> Unit, holds : (view::View) -> Unit) -> Unit {
+  let _ = headless::button(parent, fn() { "Dismiss notification" }, fn(_v : view::View) { close() }, fn(x : view::View, _b : headless::Button) -> Unit {
+    holds(x)
+    let hand = eased_by(x, fn() { lit(x, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let _ = x
+    .width(view::Live::Is(Some(comma_tokens::space_3xl)))
+    .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_sm))
+    .ground(view::Live::By(fn() { alpha(colors().bg_quaternary, hand.shown(x)) }))
+    let _ = icon_node(x, comma_icons::outlined_cross_small, comma_tokens::space_2xl, fn() { let c = colors(); mix(c.text_primary, hand.shown(x), c.toast_icon_primary) })
+    ring_node(x, ink=focus_ink_gray())
+  })
+}
+
+// (FileTransferFiles: a single file with a preview shows it; without one its name; several ride one strip)
+fn transfer_files(fr : view::View, files : Array[TransferFile]) -> Unit {
+  if files.length() == 0 {
+    return
+  }
+  content_row(fr)
+  let first = files[0]
+  if files.length() == 1 && first.preview != "" {
+    // (`flex-col items-start gap-xs`: the picture at most half the row wide and `--spacing-8xl` tall, in its own
+    // ratio, `rounded-md border-0-5 border-primary object-cover`; its name under it, `text-xs`, cut short)
+    let _ = fr.gap(view::Live::Is(comma_tokens::space_xs)).lines_up(view::Live::Is(Some(view::Along::Start)))
+    let ratio = first.preview_w.to_double() / (if first.preview_h > 0 { first.preview_h.to_double() } else { 1.0 })
+    let half = comma_tokens::toast_width_actions_row - comma_tokens::space_2xl - comma_tokens::space_md
+    let w0 = comma_tokens::space_8xl * ratio
+    let w = if w0 < half / 2.0 { w0 } else { half / 2.0 }
+    let _ = fr.box(fn(img : view::View) -> Unit {
+      let _ = img
+      .width(view::Live::Is(Some(w)))
+      .height(view::Live::Is(Some(w / ratio)))
+      .radius(view::Live::Is(comma_tokens::radius_md))
+      .clips(view::Live::Is(true))
+      .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().border_primary) }))
+      .image(view::Live::Is(Some((first.preview, "", 0))))
+      .image_covers(view::Live::Is(true))
+      .says(view::Live::Is(Some(view::said(view::Role::Image, label=first.name))))
+    })
+    let _ = fr.box(fn(cap : view::View) -> Unit {
+      let _ = cap.width(view::Live::Is(Some(half))).words(view::Live::Is(first.name), look=words_in(comma_tokens::type_mini, max_lines=1)).allow_ellipsis(view::Live::Is(true)).ink(view::Live::By(fn() { colors().toast_text_secondary }))
+    })
+    return
+  }
+  if files.length() == 1 {
+    // (`items-center gap-md`: the kind's chip `size-3xl rounded-xs bg-panel-bg-file`, its glyph `size-lg`; the name
+    // `text-sm text-toast-text-primary`, cut short)
+    let _ = fr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+    kind_chip(fr, first.kind, comma_tokens::space_3xl, comma_tokens::radius_xs, comma_tokens::space_lg)
+    let _ = fr.box(fn(nm : view::View) -> Unit {
+      let _ = nm.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(first.name), look=words_in(comma_tokens::type_small, max_lines=1)).allow_ellipsis(view::Live::Is(true)).ink(view::Live::By(fn() { colors().toast_text_primary }))
+    })
+    return
+  }
+  // (one horizontal strip, `gap-md`, its edges masked 24px, no scrollbar: images `size-6xl` tiles, others `h-6xl
+  // w-11xl` chips `gap-sm rounded-md border-0-5 border-primary bg-popup-primary p-sm`)
+  let _ = fr.box(fn(viewport : view::View) -> Unit {
+    let _ = viewport.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=comma_i18n_files_label()))))
+    let scroll = view::Scroll::across()
+    let _ = viewport.fades(view::Live::By(fn() {
+      let at = scroll.drawn(viewport.tree)
+      let reach = scroll.reach()
+      // (edgeMask `size: 24`)
+      let left = if at <= 0.0 { 0.0 } else { 24.0 }
+      let right = if reach - at <= 0.0 { 0.0 } else { 24.0 }
+      (left, 0.0, right, 0.0)
+    }))
+    let _ = viewport.scrolls(scroll, fn(strip : view::View) -> Unit {
+      let _ = strip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+      for f in files {
+        if f.kind == "image" {
+          let _ = strip.box(fn(tile : view::View) -> Unit {
+            let _ = tile
+            .width(view::Live::Is(Some(comma_tokens::space_6xl)))
+            .height(view::Live::Is(Some(comma_tokens::space_6xl)))
+            .shrink(view::Live::Is(0.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .radius(view::Live::Is(comma_tokens::radius_md))
+            .clips(view::Live::Is(true))
+            .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().border_primary) }))
+            .ground(view::Live::By(fn() { colors().panel_bg_file }))
+            .says(view::Live::Is(Some(view::said(view::Role::Image, label=f.name))))
+            if f.preview != "" {
+              let _ = tile.image(view::Live::Is(Some((f.preview, "", 0)))).image_covers(view::Live::Is(true))
+            } else {
+              let _ = icon_node(tile, transfer_kind_glyph(f.kind), comma_tokens::space_2xl, fn() { colors().toast_icon_primary })
+            }
+          })
+        } else {
+          let _ = strip.box(fn(chip : view::View) -> Unit {
+            let _ = chip
+            .row(view::Live::Is(true))
+            .width(view::Live::Is(Some(comma_tokens::space_11xl)))
+            .height(view::Live::Is(Some(comma_tokens::space_6xl)))
+            .shrink(view::Live::Is(0.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(comma_tokens::space_sm))
+            .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+            .radius(view::Live::Is(comma_tokens::radius_md))
+            .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().border_primary) }))
+            .ground(view::Live::By(fn() { colors().bg_popup_primary }))
+            .says(view::Live::Is(Some(view::said(view::Role::Group, label=f.name))))
+            // (`aspect-square self-stretch rounded-xs bg-panel-bg-file`: the chip's height less its padding)
+            let side = comma_tokens::space_6xl - 2.0 * comma_tokens::space_sm
+            if f.preview != "" {
+              let _ = chip.box(fn(p : view::View) -> Unit {
+                let _ = p.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xs)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { colors().panel_bg_file })).image(view::Live::Is(Some((f.preview, "", 0))))
+              })
+            } else {
+              kind_chip(chip, f.kind, side, comma_tokens::radius_xs, comma_tokens::space_lg)
+            }
+            let _ = chip.box(fn(nm : view::View) -> Unit {
+              let _ = nm.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(f.name), look=words_in(comma_tokens::type_mini, max_lines=1)).allow_ellipsis(view::Live::Is(true)).ink(view::Live::By(fn() { colors().toast_text_primary }))
+            })
+          })
+        }
+      }
+    }, slop=ui::touch_slop(), fill=false)
+  })
+}
+
+fn kind_chip(parent : view::View, kind : String, side : Double, corner : Double, glyph : Double) -> Unit {
+  let _ = parent.box(fn(chip : view::View) -> Unit {
+    let _ = chip
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(corner))
+    .ground(view::Live::By(fn() { colors().panel_bg_file }))
+    let _ = icon_node(chip, transfer_kind_glyph(kind), glyph, fn() { colors().toast_icon_primary })
+  })
+}
+
+// (`ui_file_transfer_files`: the strip's name, read out)
+fn comma_i18n_files_label() -> String {
+  transfer_files_label.v
+}
+
+///|
+/// What the strip of several files is read out as (`ui_file_transfer_files`), set by the app in its language.
+pub let transfer_files_label : signals::Ref[String] = signals::ref_new("Files")

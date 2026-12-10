@@ -1,0 +1,252 @@
+// Drive's preview as the Chat Sidebar's tabs (sidebar_tabs.pion `SideTab::Drive`, drive.pion `drive_preview_tab`):
+// its width dragged and kept, each file a tab keeping where it was scrolled, `+` beside them, a picture's Copy image, a
+// text past 256 KB, read or failing, and the pictures the window holds let go of as previews close.
+
+import "comma_app_state"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn dpt_md(id : String, name : String, size : Int64, body : String) -> comma_app_state::DriveFile {
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body }
+}
+
+fn dpt_png(id : String, name : String) -> comma_app_state::DriveFile {
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size: 4096L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "" }
+}
+
+fn dpt_drive(files : Array[comma_app_state::DriveFile]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let all = m.files.get().copy()
+  for f in files {
+    all.push(f)
+  }
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), all))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+fn dpt_long_md(paras : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("# Long notes\n\n")
+  for i in 0..<paras {
+    sb.write_string("Paragraph \{i} of the long notes, written out so the page scrolls well past its panel.\n\n")
+  }
+  sb.to_string()
+}
+
+test "P2-111 Drive preview: its left edge dragged 120 to the left makes it 560 wide, the list 120 narrower; closed and opened again it is 560" {
+  let (m, _fx, t) = dpt_drive([])
+  ui::sizes_across_known([("", 16)])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-brief")))
+  t.run_shown(400.0)
+  let side = t.get(view::Role::Group, label=msg("settings_toggle_right_sidebar")).rect
+  debug_assert((side.2 - 440.0).abs() <= 1.0, "440 at first: \{side.2}")
+  let list_before = drive_list_width(m)
+  // (old: the preview was 440 wide whatever was done to its edge)
+  t.drag(side.0 - 2.0, 450.0, side.0 - 122.0, 450.0)
+  t.run_shown(200.0)
+  let wide = t.get(view::Role::Group, label=msg("settings_toggle_right_sidebar")).rect
+  debug_assert((wide.2 - 560.0).abs() <= 1.0 && (m.clamped_sidebar_width() - 560.0).abs() <= 1.0, "560 wide: \{wide.2}")
+  debug_assert((list_before - drive_list_width(m) - 120.0).abs() <= 1.0, "the list 120 narrower: \{list_before} → \{drive_list_width(m)}")
+  m.act(comma_app_state::AppAction::PreviewFile(None))
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-greet")))
+  t.run_shown(400.0)
+  let again = t.get(view::Role::Group, label=msg("settings_toggle_right_sidebar")).rect
+  debug_assert((again.2 - 560.0).abs() <= 1.0, "opened again: still 560: \{again.2}")
+  // (no wider than the most the sidebar takes, nor narrower than its least)
+  t.drag(again.0 - 2.0, 450.0, 0.0, 450.0)
+  t.run_shown(200.0)
+  debug_assert(m.sidebar_width.get() <= comma_app_state::chat_sidebar_max_width && drive_list_width(m) > 0.0, "kept within its most: \{m.sidebar_width.get()}")
+  t.dispose()
+}
+
+test "P2-196 Drive preview: a.md then b.png two tabs; a.md chosen again where it was scrolled; b.png closed shows a.md; + keeps a.md's tab" {
+  let a = dpt_md("p-a", "a.md", 9000L, dpt_long_md(120))
+  let b = dpt_png("p-b", "b.png")
+  let (m, _fx, t) = dpt_drive([a, b])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-a")))
+  t.run_for(500.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("drive_preview_sidebar")).rect
+  t.wheel(area.0 + area.2 / 2.0, area.1 + area.3 / 2.0, 600.0)
+  t.run_for(500.0)
+  let scrolled = match t.drawn_of("Long notes") { Some((_x, y)) => y; None => 0.0 }
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-b")))
+  t.run_for(500.0)
+  // (old: b.png took a.md's place)
+  debug_assert(t.query(view::Role::Tab, label="a.md") is Some(_) && t.query(view::Role::Tab, label="b.png") is Some(_), "two tabs")
+  t.click(view::Role::Tab, label="a.md")
+  t.run_for(500.0)
+  let back = match t.drawn_of("Long notes") { Some((_x, y)) => y; None => 0.0 }
+  debug_assert(m.drive.get().preview == Some("p-a") && (back - scrolled).abs() <= 1.0, "a.md back where it was scrolled: \{scrolled} → \{back}")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("drive:p-b")))
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("drive:p-b")))
+  t.run_for(500.0)
+  debug_assert(m.drive.get().preview == Some("p-a") && t.query(view::Role::Tab, label="b.png") is None && shows(t, "Long notes"), "a.md shown after b.png closed")
+  // (old: + closed the preview)
+  t.click(view::Role::Button, label=msg("chat_browser_new_tab"))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Tab, label="a.md") is Some(_) && t.query(view::Role::Tab, label=msg("chat_browser_new_tab")) is Some(_), "a.md's tab kept beside the new page")
+  t.dispose()
+}
+
+test "P2-197 Drive preview: a PNG's toolbar has Copy image; pressed, the PNG's bytes go on the clipboard and its check shows 1.4 s" {
+  let pic = dpt_png("p-pic", "shot.png")
+  let png = png_of(8, 6, fn(_x : Int, _y : Int) { 0x3366CC })
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { if id == "p-pic" { Some(Ok(png)) } else { None } }))
+  let (m, _fx, t) = dpt_drive([pic])
+  // (the system's clipboard as the host has it: what is put on it as a picture)
+  let put : Array[Bytes] = []
+  let refuses = signals::ref_new(false)
+  let was = hostapi::host().clipboard_set_image_then
+  hostapi::host().clipboard_set_image_then = Some(fn(b : Bytes, done : (Bool) -> Unit) {
+    if refuses.v {
+      done(false)
+    } else {
+      put.push(b)
+      done(true)
+    }
+  })
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-pic")))
+  t.run_for(500.0)
+  // (old: none in the toolbar; only the picture's own menu copied it)
+  t.click(view::Role::Button, label=msg("drive_preview_copy_image"))
+  t.run_for(100.0)
+  debug_assert(put.length() == 1 && put[0] == png, "the PNG's bytes on the clipboard: \{put.length()}")
+  debug_assert(t.query(view::Role::Button, label=msg("drive_preview_copied")) is Some(_), "its check")
+  let ink = comma_ui::colors().fg_success_primary
+  let mut green = false
+  for d in t.drawn() {
+    if d.ink == ink || d.tint == ink {
+      green = true
+    }
+  }
+  debug_assert(green, "the check in fg-success-primary")
+  t.run_for(1200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("drive_preview_copied")) is Some(_), "still at 1.3 s")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("drive_preview_copy_image")) is Some(_), "back to Copy image after 1.4 s")
+  // (#7042 P2-3: a clipboard that refuses it (another program holding it): said failed, no check)
+  refuses.v = true
+  t.click(view::Role::Button, label=msg("drive_preview_copy_image"))
+  t.run_for(100.0)
+  debug_assert(put.length() == 1 && t.query(view::Role::Button, label=msg("drive_preview_copied")) is None, "refused: no check")
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == msg("drive_preview_copy_failed_title"), "refused: said failed (\{n.title})")
+    None => debug_assert(false, "refused: said")
+  }
+  // (Astra's copy-again: pressed again 100 ms after a confirmed write, while its check still shows, and refused: the
+  // earlier check let go of at once, no check)
+  refuses.v = false
+  t.click(view::Role::Button, label=msg("drive_preview_copy_image"))
+  t.run_for(100.0)
+  debug_assert(put.length() == 2 && t.query(view::Role::Button, label=msg("drive_preview_copied")) is Some(_), "copied again: its check")
+  refuses.v = true
+  t.click(view::Role::Button, label=msg("drive_preview_copied"))
+  t.run_for(100.0)
+  debug_assert(put.length() == 2 && t.query(view::Role::Button, label=msg("drive_preview_copied")) is None, "pressed again and refused: the first check gone")
+  // (two presses answered out of order: the first press's late yes never shows a check over the second's no)
+  let later : Array[(Bool) -> Unit] = []
+  hostapi::host().clipboard_set_image_then = Some(fn(_b : Bytes, done : (Bool) -> Unit) { later.push(done) })
+  t.click(view::Role::Button, label=msg("drive_preview_copy_image"))
+  t.click(view::Role::Button, label=msg("drive_preview_copy_image"))
+  debug_assert(later.length() == 2, "two writes asked")
+  later[1](false)
+  later[0](true)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("drive_preview_copied")) is None, "the later press refused: no check from the earlier one's late answer")
+  hostapi::host().clipboard_set_image_then = was
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "P2-317 Drive preview: a 600 KB Markdown file shows its first 256 KB said cut short; reading shows loading; a failed read says so with Retry" {
+  let big = dpt_md("p-big", "big.md", 614400L, "")
+  let slow = dpt_md("p-slow", "slow.md", 2000L, "")
+  let bad = dpt_md("p-bad", "bad.md", 2000L, "")
+  let text = StringBuilder::new()
+  text.write_string("# Big notes\n\n")
+  while text.to_string().length() < 614400 {
+    text.write_string("A long line of the big notes, again and again, to pass six hundred kilobytes.\n\n")
+  }
+  let bytes : Map[String, Result[Bytes, String]] = Map::new()
+  bytes.set("p-big", Ok(text.to_string().to_bytes()))
+  bytes.set("p-bad", Err("http_500"))
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { bytes.get(id) }))
+  let (m, fx, t) = dpt_drive([big, slow, bad])
+  // (old: an empty panel: the listing carries no text past 512 KB)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-big")))
+  t.run_for(500.0)
+  debug_assert(shows(t, "Big notes") && shows(t, msg("file_preview_text_truncated")), "its start, said cut short")
+  // (a read that hangs: loading)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-slow")))
+  t.run_for(500.0)
+  debug_assert(shows(t, msg("file_preview_loading")), "loading while it is read")
+  // (a read the server failed: said, with Retry, which reads it again)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-bad")))
+  t.run_for(500.0)
+  debug_assert(shows(t, msg("file_preview_failed")) && t.query(view::Role::Group, label="file-preview-error") is Some(_), "the failure said")
+  let before = fx.length()
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_for(100.0)
+  let mut asked = false
+  for i, e in fx {
+    if i >= before && e == comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::ReadFile("p-bad")) {
+      asked = true
+    }
+  }
+  debug_assert(asked, "Retry reads it again")
+  bytes.set("p-bad", Ok("# Fixed now".to_bytes()))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Fixed now") && !shows(t, msg("file_preview_failed")), "read: its words")
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "P2-390 Drive preview: 100 pictures previewed and closed in turn leave no picture held and let each file go" {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<100 {
+    files.push(dpt_png("p-\{i}", "pic-\{i}.png"))
+  }
+  let png = png_of(4, 4, fn(_x : Int, _y : Int) { 0x3366CC })
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { if id.starts_with("p-") { Some(Ok(png)) } else { None } }))
+  let (m, fx, t) = dpt_drive(files)
+  // (the thumbnails of the rows in sight are held as they are drawn; the list scrolls to the file opened)
+  let held0 = drive_images_held()
+  let mut most = 0
+  let mut open_last = 0
+  let mut closed_last = 0
+  for i in 0..<100 {
+    m.act(comma_app_state::AppAction::PreviewFile(Some("p-\{i}")))
+    t.run_for(120.0)
+    open_last = drive_images_held()
+    if open_last > most {
+      most = open_last
+    }
+    m.act(comma_app_state::AppAction::PreviewFile(None))
+    t.run_for(120.0)
+  }
+  // (the sidebar's way out over, the last preview gone)
+  t.run_for(800.0)
+  closed_last = drive_images_held()
+  let mut forgot = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::ForgetFile(id)) => if id.starts_with("p-") { forgot += 1 }
+      _ => ()
+    }
+  }
+  // (old: every picture's decode kept under its key until the window closed; no file's bytes ever let go)
+  debug_assert(forgot == 100, "each closed preview lets its file go: \{forgot}")
+  debug_assert(open_last == closed_last + 1, "the preview's picture let go as it closed: \{open_last} → \{closed_last}")
+  debug_assert(most <= held0 + 12 && closed_last <= held0 + 12, "only the rows in sight and the one shown held, not 100: most \{most}, last \{closed_last}, first \{held0}")
+  set_file_reader(None)
+  t.dispose()
+}

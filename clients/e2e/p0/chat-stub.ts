@@ -335,6 +335,26 @@ export async function startChatSmokeStub({
   // Where the Task runs and its model, as the Task status stream sends them.
   let taskRun: Record<string, unknown> | null = null;
   const taskStatusStreams = new Set<ServerResponse>();
+  const taskStatusStreamObservers = new Set<() => void>();
+  const notifyTaskStatusStreamObservers = () => {
+    for (const observe of taskStatusStreamObservers) observe();
+  };
+  const taskListObservers = new Set<() => void>();
+  const notifyTaskListObservers = () => {
+    for (const observe of taskListObservers) observe();
+  };
+  const waitForTaskListCondition = (predicate: () => boolean) => {
+    if (predicate()) return Promise.resolve();
+    return new Promise<void>((done) => {
+      const observe = () => {
+        if (!predicate()) return;
+        taskListObservers.delete(observe);
+        done();
+      };
+      taskListObservers.add(observe);
+      observe();
+    });
+  };
   const thinkingTimers = new Set<ReturnType<typeof setInterval>>();
   let clientRequestId = "";
   let conversationListRequestCount = 0;
@@ -620,6 +640,7 @@ export async function startChatSmokeStub({
       path === `/v1/comma/groups/${chatSmokeWorkspace.group_id}/conversations`
     ) {
       conversationListRequestCount += 1;
+      notifyTaskListObservers();
       notifyInitialInboxList?.();
       notifyInitialInboxList = undefined;
       if (failNextConversationListRead) {
@@ -713,17 +734,25 @@ export async function startChatSmokeStub({
     ) {
       taskListEventStreamRequestCount += 1;
       taskListEventStreams.add(res);
-      res.once("close", () => taskListEventStreams.delete(res));
+      res.once("close", () => {
+        taskListEventStreams.delete(res);
+        notifyTaskListObservers();
+      });
       res.writeHead(200, {
         "cache-control": "no-cache",
         connection: "keep-alive",
         "content-type": "text/event-stream",
       });
       res.write(taskListInvalidationFrame());
+      notifyTaskListObservers();
       if (url.searchParams.get("conversation_id") === chatSmokeTaskConversation.id) {
         taskStatusStreamRequestCount += 1;
         taskStatusStreams.add(res);
-        res.once("close", () => taskStatusStreams.delete(res));
+        notifyTaskStatusStreamObservers();
+        res.once("close", () => {
+          taskStatusStreams.delete(res);
+          notifyTaskStatusStreamObservers();
+        });
         res.write(taskParticipantFrame());
       }
       return;
@@ -927,6 +956,7 @@ export async function startChatSmokeStub({
     ) {
       if (url.searchParams.has("message_limit")) {
         taskPreparationRequestCount += 1;
+        notifyTaskListObservers();
         if (taskPreparationDelayMs > 0)
           await new Promise((resolve) => setTimeout(resolve, taskPreparationDelayMs));
         if (taskPreparationUnavailable) {
@@ -1198,6 +1228,7 @@ export async function startChatSmokeStub({
         status?: string;
       };
       taskStatusRequestCount += 1;
+      notifyTaskListObservers();
       if (
         !["completed", "cancelled"].includes(body.status ?? "") ||
         body.expected_updated_at !== currentTaskUpdatedAt ||
@@ -1371,6 +1402,7 @@ export async function startChatSmokeStub({
       if (streamAssistantReply && streamingReplyStarted && !assistantCommitted) {
         streamingReplyResponse = res;
         streamingReconnectCount += 1;
+        notifyTaskListObservers();
         const draft = {
           conversation_id: chatSmokeWorkspaceChat.id,
           draft_id: "draft-smoke-stream",
@@ -1545,6 +1577,16 @@ export async function startChatSmokeStub({
     /** Task Participant feeds for the smoke Task, opened and still open. */
     taskStatusStreamRequestCount: number;
     openTaskStatusStreamCount: number;
+    waitForActiveTaskListEventStreams: (
+      predicate: (count: number) => boolean
+    ) => Promise<void>;
+    waitForConversationListRequestCount: (minCount: number) => Promise<void>;
+    waitForStreamingReconnectCount: (minCount: number) => Promise<void>;
+    waitForTaskListEventStreamRequestCount: (minCount: number) => Promise<void>;
+    waitForTaskPreparationRequestCount: (minCount: number) => Promise<void>;
+    waitForTaskStatusRequestCount: (minCount: number) => Promise<void>;
+    waitForTaskStatusStreamRequestCount: (minCount: number) => Promise<void>;
+    waitForOpenTaskStatusStreamCount: (count: number) => Promise<void>;
     uploads: {
       auth: string | undefined;
       filename: string;
@@ -1790,6 +1832,38 @@ export async function startChatSmokeStub({
         get openTaskStatusStreamCount() {
           return taskStatusStreams.size;
         },
+        waitForActiveTaskListEventStreams: (predicate) =>
+          waitForTaskListCondition(() => predicate(taskListEventStreams.size)),
+        waitForConversationListRequestCount: (minCount) =>
+          waitForTaskListCondition(() => conversationListRequestCount >= minCount),
+        waitForStreamingReconnectCount: (minCount) =>
+          waitForTaskListCondition(() => streamingReconnectCount >= minCount),
+        waitForTaskListEventStreamRequestCount: (minCount) =>
+          waitForTaskListCondition(() => taskListEventStreamRequestCount >= minCount),
+        waitForTaskPreparationRequestCount: (minCount) =>
+          waitForTaskListCondition(() => taskPreparationRequestCount >= minCount),
+        waitForTaskStatusRequestCount: (minCount) =>
+          waitForTaskListCondition(() => taskStatusRequestCount >= minCount),
+        waitForTaskStatusStreamRequestCount: (minCount) =>
+          new Promise<void>((done) => {
+            const observe = () => {
+              if (taskStatusStreamRequestCount < minCount) return;
+              taskStatusStreamObservers.delete(observe);
+              done();
+            };
+            taskStatusStreamObservers.add(observe);
+            observe();
+          }),
+        waitForOpenTaskStatusStreamCount: (count) =>
+          new Promise<void>((done) => {
+            const observe = () => {
+              if (taskStatusStreams.size !== count) return;
+              taskStatusStreamObservers.delete(observe);
+              done();
+            };
+            taskStatusStreamObservers.add(observe);
+            observe();
+          }),
         uploads,
         storedAttachments,
         attachmentReads,

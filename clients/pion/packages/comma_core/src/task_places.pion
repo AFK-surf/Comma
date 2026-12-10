@@ -28,6 +28,7 @@ struct DevicesState {
   mut devices : Array[comma_protocol::TaskDevice]
   mut loading : Bool
   mut error : Option[String]
+  mut stillfail_catalog_gen : Int
   mut ver : Int
   // The cloud Task models' read: its workspace, its three answers as they come (a refused one `Some` empty, or None
   // for the catalog and the Agents), how many are out, and what they make.
@@ -38,6 +39,8 @@ struct DevicesState {
   mut models_out : Int
   mut models : Array[comma_protocol::CloudTaskModel]
   mut models_failed : Bool
+  // (a read of `models_ws` has answered, taken or refused: the model chip no longer spins)
+  mut models_done : Bool
   // What runs a coding session, made with the cloud models from the same reads (the runtimes the workspace lends
   // its sandboxes from the Agents' read), and whether the catalog was read for it (new_task_reads.pion).
   mut sandbox_lent : Option[Array[String]]
@@ -60,10 +63,9 @@ struct DevicesState {
   mut branches_for : String
   mut branches : Option[Array[String]]
   mut branches_epoch : Int
-  // The account's machines in the workspace: its workspace, the enrolled stations and the Devices list (each None
-  // until answered; a refused read answers empty), and how many of the two reads are out.
+  // The account's machines in the workspace: its workspace and the Devices list (None until answered; a refused read
+  // answers empty), and whether that read is out. Its enrolled stations are the workspace's held list.
   mut machines_ws : String
-  mut enrolled : Option[Array[comma_protocol::EnrolledStation]]
   mut computers : Option[Array[comma_protocol::WorkspaceComputer]]
   mut machines_out : Int
 }
@@ -74,6 +76,7 @@ fn new_devices_state() -> DevicesState {
     devices: [],
     loading: false,
     error: None,
+    stillfail_catalog_gen: 0,
     ver: 0,
     models_ws: "",
     catalog: None,
@@ -82,6 +85,7 @@ fn new_devices_state() -> DevicesState {
     models_out: 0,
     models: [],
     models_failed: false,
+    models_done: false,
     sandbox_lent: None,
     sandbox_runs: comma_protocol::sandbox_task_runs(None, [], None),
     sandbox_known: false,
@@ -98,7 +102,6 @@ fn new_devices_state() -> DevicesState {
     branches: None,
     branches_epoch: 0,
     machines_ws: "",
-    enrolled: None,
     computers: None,
     machines_out: 0,
   }
@@ -130,15 +133,17 @@ fn Core::list_task_devices(self : Core, plugin : String) -> Unit {
     self.devices.devices = []
   }
   self.devices.workspace = ws
-  if self.live_request("GET", comma_protocol::plugin_stations_path(ws, plugin), None, LiveReq::TaskDevices(ws)) {
+  self.devices.stillfail_catalog_gen = self.devices.stillfail_catalog_gen + 1
+  let catalog_gen = self.devices.stillfail_catalog_gen
+  if self.live_request("GET", comma_protocol::plugin_stations_path(ws, plugin), None, LiveReq::TaskDevices(ws, catalog_gen)) {
     self.devices.loading = true
     self.devices.error = None
   }
   self.devices.ver = self.devices.ver + 1
 }
 
-fn Core::on_task_devices(self : Core, gen : Int, ws : String, r : HttpResult, timed_out : Bool) -> Unit {
-  if ws != self.devices.workspace {
+fn Core::on_task_devices(self : Core, gen : Int, ws : String, catalog_gen : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  if catalog_gen != self.devices.stillfail_catalog_gen || ws != self.devices.workspace {
     return
   }
   self.devices.loading = false
@@ -156,7 +161,9 @@ fn Core::on_task_devices(self : Core, gen : Int, ws : String, r : HttpResult, ti
 
 fn Core::forget_task_devices(self : Core) -> Unit {
   let ver = self.devices.ver
+  let catalog_gen = self.devices.stillfail_catalog_gen + 1
   self.devices = new_devices_state()
+  self.devices.stillfail_catalog_gen = catalog_gen
   self.devices.ver = ver + 1
   // (and what the Tasks' details knew: the lease that read it closed)
   let edits = self.task_edits.ver
@@ -182,7 +189,10 @@ fn Core::read_task_models(self : Core) -> Unit {
     return
   }
   if self.devices.models_ws != ws {
-    self.devices.models = []
+    // (the list last made in the workspace, kept on the device, shows while it is read again: models.ts starts the
+    // topic from the account's `models:<ws>` doc)
+    self.devices.models = self.kept_task_models(ws)
+    self.devices.models_done = false
   }
   self.devices.models_ws = ws
   self.devices.catalog = None
@@ -239,10 +249,84 @@ fn Core::on_task_models(self : Core, gen : Int, ws : String, which : String, r :
     (Some(c), Some(a)) => {
       self.devices.models = comma_protocol::cloud_task_models(c, self.devices.profiles, a)
       self.devices.models_failed = false
+      self.keep_task_models(ws, self.devices.models)
     }
     _ => self.devices.models_failed = true
   }
+  self.devices.models_done = true
   self.devices.ver = self.devices.ver + 1
+}
+
+///|
+/// Whether the cloud Task models are still being read with none to show yet: the model chip spins in place of its
+/// mark (NewStationTaskDialog.tsx `loading={!shownModels?.catalog && !shownModels?.error}`, PropertyChip's
+/// `LoadingCircleIcon`). A list kept from before is shown instead, and a read that answered stops it.
+pub fn Core::task_models_loading(self : Core) -> Bool {
+  if self.task_models().length() > 0 {
+    return false
+  }
+  let ws = self.current_workspace.unwrap_or("")
+  ws != "" && !(self.devices.models_ws == ws && self.devices.models_done)
+}
+
+// (the list made in `ws` last, kept on the device for the account, as models.ts keeps its `models:<ws>` doc)
+fn Core::keep_task_models(self : Core, ws : String, models : Array[comma_protocol::CloudTaskModel]) -> Unit {
+  if ws == "" || ws.length() > 256 {
+    return
+  }
+  let items : Array[json::Json] = []
+  for m in models {
+    let efforts : Array[json::Json] = []
+    for e in m.efforts {
+      efforts.push(comma_protocol::jstr(e))
+    }
+    items.push(comma_protocol::jobj([
+      ("id", comma_protocol::jstr(m.id)),
+      ("name", comma_protocol::jstr(m.name)),
+      ("vendor", comma_protocol::jstr(m.vendor)),
+      ("family", comma_protocol::jstr(m.family)),
+      ("efforts", json::Json::Array(efforts)),
+      ("explicit", json::Json::Bool(m.explicit)),
+      ("default", json::Json::Bool(m.default)),
+    ]))
+  }
+  self.put_kept("task_models:" + ws, json::Json::Array(items))
+}
+
+fn Core::kept_task_models(self : Core, ws : String) -> Array[comma_protocol::CloudTaskModel] {
+  let out : Array[comma_protocol::CloudTaskModel] = []
+  let xs = match self.kept_json("task_models:" + ws) {
+    Some(json::Json::Array(xs)) => xs
+    _ => return out
+  }
+  for x in xs {
+    match (x.get_str("id"), x.get_str("name"), x.get_str("vendor")) {
+      (Some(id), Some(name), Some(vendor)) => {
+        let efforts : Array[String] = []
+        let es = match x.get("efforts") {
+          Some(json::Json::Array(es)) => es
+          _ => []
+        }
+        for e in es {
+          match e {
+            json::Json::Str(t) => efforts.push(t)
+            _ => ()
+          }
+        }
+        out.push(comma_protocol::CloudTaskModel::{
+          id,
+          name,
+          vendor,
+          family: x.get_str("family").unwrap_or(""),
+          efforts,
+          explicit: x.get_bool("explicit").unwrap_or(false),
+          default: x.get_bool("default").unwrap_or(false),
+        })
+      }
+      _ => ()
+    }
+  }
+  out
 }
 
 // --- A Task request from the New task window -----------------------------------------------------------------------
@@ -682,7 +766,9 @@ pub fn task_review_result_text(messages : Array[comma_protocol::SalixMessage]) -
   let mut i = messages.length() - 1
   while i >= 0 {
     let m = messages[i]
-    let is_router = match m.role_label { Some(r) => r == "router"; None => false }
+    // (`actorRole === "router"`: the Task's Agent the server labels `delegator` (conversationChannel.ts
+    // `messageActorRole`))
+    let is_router = m.actor_type == "agent" && m.role_label == Some("delegator")
     if m.actor_type != "user" && m.actor_type != "system" && !is_router {
       let clean = comma_protocol::strip_comma_protocol_markers(m.text()).trim().to_string()
       if clean != "" && !is_agent_protocol_text(clean) {
@@ -1004,10 +1090,28 @@ fn Core::put_listed_task(self : Core, t : comma_protocol::TaskConversation) -> U
   }
 }
 
-// (a Task's answer read back into the list and its run)
-fn Core::took_task_answer(self : Core, conv : String, v : json::Json) -> Unit {
+// (a Task's answer read back into the list and its run; only its conversation's read (`read`) says what an open Task
+// shows (`read_revs`): a write's answer is no read of it, as labels.ts drops a PATCH's summary)
+fn Core::took_task_answer(self : Core, conv : String, v : json::Json, read~ : Bool = false) -> Unit {
   match comma_protocol::decode_task(v, "$") {
-    Ok(t) => if t.id == conv { self.put_listed_task(t) }
+    Ok(t) =>
+    if t.id == conv {
+      let at = t.updated_at.unwrap_or(0.0)
+      if read {
+        self.work.read_revs.set(conv, at)
+      }
+      // (an answer older than the list's row came late: the row stays as the list has it, newer)
+      let older = match self.listed_task(conv) {
+        Some(row) => at < row.updated_at.unwrap_or(0.0)
+        None => false
+      }
+      if !older {
+        self.put_listed_task(t)
+      } else {
+        // (what reads the Tasks hears the read came: an open Task's newer revision is read again)
+        self.ver_tasks = self.ver_tasks + 1
+      }
+    }
     Err(_) => ()
   }
   match comma_protocol::conversation_run(v) {
@@ -1097,7 +1201,8 @@ fn Core::on_task_labels_set(self : Core, gen : Int, conv : String, serial : Int,
 }
 
 fn Core::set_task_run(self : Core, conv : String, choice : comma_protocol::TaskRunChoice) -> Unit {
-  if self.task_edit(conv).switching {
+  // (a Task its station hosts runs where its station says: never a Salix route for its id, as its status and labels)
+  if comma_protocol::is_station_hosted_task_id(conv) || self.task_edit(conv).switching {
     return
   }
   let t = match self.listed_task(conv) { Some(t) => t; None => return }
@@ -1200,15 +1305,25 @@ pub fn Core::task_turn_failed(self : Core, conv : String) -> Option[(String, com
 }
 
 ///|
+/// Where reading Task `conv`'s history before its transcript stands for its Activity (`ChatTaskActivity.earlier`):
+/// "reading", "unread" (stopped short of its first message: a press reads on), or "" (none to read, or read).
+pub fn Core::task_activity_earlier(self : Core, conv : String) -> String {
+  match self.chats.get(conv) {
+    Some(c) => c.activity_earlier
+    None => ""
+  }
+}
+
+///|
 /// A group of a Task's Activity (taskActivity.ts ChatTaskActivityGroup): what it followed (`brief` the Task's brief,
 /// `follow_up` a later word of a person or a request the Router handed in, with its first line; `""` none), when, and
-/// its milestones' titles with when each was reached.
+/// its milestones' titles with when each was reached and the message each was recorded in (`messageId`).
 #derive(Eq, Debug)
 pub struct TaskActivityGroup {
   pub request : String
   pub request_text : String
   pub at_ms : Int64
-  pub entries : Array[(String, Int64)]
+  pub entries : Array[(String, Int64, String)]
 }
 
 // (the first line of `text` with words on it)
@@ -1236,26 +1351,65 @@ pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGrou
   let c = match self.chats.get(conv) { Some(c) => c; None => return [] }
   let groups : Array[TaskActivityGroup] = []
   let mut any = false
-  for m in c.messages {
+  // (taskActivity.ts `readActivity`: the last message the transcript shows, and the milestones whose Agent has not
+  // shown its result yet: (group, entry, its author, its participant))
+  let mut last_shown = ""
+  let awaiting : Array[(Int, Int, String, String)] = []
+  // (the history read for it before what the transcript holds, then what it holds (conversationChannel.ts
+  // `withActivityHistory`))
+  for m in with_activity_history(c) {
+    // (no message of the conversation's: a runtime notice, a Worker's input)
+    if m.is_runtime_hidden() {
+      continue
+    }
+    let (titles, standalone) = comma_protocol::agent_milestones(m)
+    let shown = !standalone
     let mt = comma_protocol::message_type(m)
     // (conversationChannel.ts isBrief: a Task's command or a meeting's recording, or the message that delegated it)
     let brief = mt == Some("task_command") || mt == Some("meeting_recording") || m.client_request_id == Some("delegate-task-" + conv)
-    // (routerRequest: a request the Router handed in; else a person's word, every person's message read from the server)
-    let router_request = m.role_label == Some("router") && (match m.raw.get("metadata") { Some(md) => match md.get("task_request") { Some(json::Json::Bool(true)) => true; _ => false }; None => false })
+    // (routerRequest: a request the Router handed in, the Router being the Task's Agent the server labels `delegator`
+    // (conversationChannel.ts `messageActorRole`); else a person's word, every person's message read from the server)
+    let router_request = m.actor_type == "agent" && m.role_label == Some("delegator") && (match m.raw.get("metadata") { Some(md) => match md.get("task_request") { Some(json::Json::Bool(true)) => true; _ => false }; None => false })
     let from_person = m.actor_type == "user"
     if brief || router_request || from_person {
       let first = first_line(m.text())
       groups.push(TaskActivityGroup::{ request: if brief { "brief" } else { "follow_up" }, request_text: if brief { "" } else { first }, at_ms: at_ms_of(m.created_at), entries: [] })
+      awaiting.clear()
     }
-    let (titles, _) = comma_protocol::message_milestones(m)
+    let author = if m.actor_type == "agent" { m.agent_id.unwrap_or("") } else { "" }
+    let participant = m.raw.get_str("participant_id").unwrap_or("")
+    if shown {
+      // (a milestone opens the result its Agent shows next: the same participant where both say one, else the same
+      // Agent)
+      let left : Array[(Int, Int, String, String)] = []
+      for a in awaiting {
+        let (gi, ei, a_author, a_part) = a
+        let same = if a_part != "" && participant != "" { participant == a_part } else { author == a_author }
+        if m.actor_type != "agent" || !same {
+          left.push(a)
+        } else {
+          let (t, at, _) = groups[gi].entries[ei]
+          groups[gi].entries[ei] = (t, at, m.message_id)
+        }
+      }
+      awaiting.clear()
+      for a in left {
+        awaiting.push(a)
+      }
+      last_shown = m.message_id
+    }
     if titles.length() == 0 {
       continue
     }
     if groups.length() == 0 {
       groups.push(TaskActivityGroup::{ request: "", request_text: "", at_ms: 0L, entries: [] })
     }
+    let gi = groups.length() - 1
     for t in titles {
-      groups[groups.length() - 1].entries.push((t, at_ms_of(m.created_at)))
+      groups[gi].entries.push((t, at_ms_of(m.created_at), last_shown))
+      if !shown {
+        awaiting.push((gi, groups[gi].entries.length() - 1, author, participant))
+      }
       any = true
     }
   }

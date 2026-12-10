@@ -33,8 +33,9 @@ defmodule SalixAgent.AttemptTelemetry do
   an operator with the key goes for it.
 
   `http_status` is the status of the failure's class. An OpenAI protocol can
-  report overload, a rate limit or a server fault inside an HTTP 200 answer,
-  and the kernel gives that failure the status of its class (529, 429, 500).
+  report overload, a rate limit, a server fault or an unavailable service
+  inside an HTTP 200 answer, and the kernel gives that failure the status of
+  its class (529, 429, 500, 503).
   `reason` then has the word `failed`: the provider did not send that status.
 
   ## The attempt killed at the deadline
@@ -68,7 +69,7 @@ defmodule SalixAgent.AttemptTelemetry do
     not_found_error server_error api_error overloaded_error request_too_large
     billing_error insufficient_quota rate_limit_exceeded invalid_api_key
     context_length_exceeded model_not_found content_filter server_overloaded
-    server_is_overloaded
+    server_is_overloaded service_unavailable_error
     RESOURCE_EXHAUSTED INVALID_ARGUMENT PERMISSION_DENIED UNAUTHENTICATED NOT_FOUND
     INTERNAL UNAVAILABLE DEADLINE_EXCEEDED FAILED_PRECONDITION ABORTED CANCELLED UNKNOWN
   )

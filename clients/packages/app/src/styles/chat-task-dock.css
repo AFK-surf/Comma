@@ -30,6 +30,11 @@
   font-variant-numeric: tabular-nums;
 }
 
+.comma-chat-dock-pill-labels {
+  display: inline-flex;
+  gap: var(--spacing-md);
+}
+
 .comma-chat-dock-focus-wrap {
   position: relative;
   flex: 1 1 auto;

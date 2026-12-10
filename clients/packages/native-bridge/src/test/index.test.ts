@@ -561,7 +561,10 @@ describe("peer channel bridge", () => {
     }
 
     const [leftPort, rightPort] = createLinkedPeerPorts();
-    const seen = vi.fn();
+    const seenCalled = Promise.withResolvers<{ message: string }>();
+    const seen = vi.fn((input: { message: string }) => {
+      seenCalled.resolve(input);
+    });
     const rightConnection = createNativePeerAsyncCall<LeftApi, RightApi>({
       channelId: "peer_1",
       localApi: {
@@ -583,9 +586,8 @@ describe("peer channel bridge", () => {
       reply: "pong:hello",
     });
     await rightConnection.notify.seen({ message: "fire-and-forget" });
-    await vi.waitFor(() => {
-      expect(seen).toHaveBeenCalledWith({ message: "fire-and-forget" });
-    });
+    await seenCalled.promise;
+    expect(seen).toHaveBeenCalledWith({ message: "fire-and-forget" });
   });
 });
 
@@ -688,6 +690,7 @@ describe("native bridge contracts", () => {
       "audioCapture.transcriptionFailed",
       "voiceCall.audio",
       "meetingPresence.state.changed",
+      "proactivity.state.changed",
       "surfaces.windowResizeSettled",
       "airDrop.state.changed",
       "nearby.state.changed",
@@ -826,6 +829,12 @@ describe("native bridge contracts", () => {
         target: { type: "all" },
       },
       {
+        channel: "comma:proactivity:state-changed",
+        id: "proactivity.state.changed",
+        permission: "proactivity.read",
+        target: { type: "all" },
+      },
+      {
         channel: "comma:surfaces:window-resize-settled",
         id: "surfaces.windowResizeSettled",
         permission: "surfaces.state.read",
@@ -889,6 +898,7 @@ describe("native bridge contracts", () => {
       "computeNode.state",
       "audioCapture.state",
       "meetingPresence.state",
+      "proactivity.state",
       "airDrop.state",
       "nearby.state",
     ]);
@@ -1123,6 +1133,24 @@ describe("native bridge contracts", () => {
           channel: "comma:meeting-presence:state-changed",
           id: "meetingPresence.state.changed",
           permission: "meeting-presence.read",
+          target: { type: "all" },
+        },
+      },
+      {
+        bridge: { method: "state", namespace: "proactivity" },
+        get: {
+          channel: "comma:proactivity:state",
+          id: "proactivity.state",
+          permission: "proactivity.read",
+          sessionAdmission: "local_only",
+          sessionAdmissionRationale:
+            "Reads this device's sensor status, mutes and daily counters; no Session state or screen text.",
+        },
+        id: "proactivity.state",
+        subscribe: {
+          channel: "comma:proactivity:state-changed",
+          id: "proactivity.state.changed",
+          permission: "proactivity.read",
           target: { type: "all" },
         },
       },
@@ -1566,16 +1594,27 @@ class TestPeerPort implements NativePeerMessagePort {
 }
 
 describe("external application URLs", () => {
-  it("admits Messages compose links while rejecting executable and multi-recipient URLs", () => {
+  it("admits Messages and mail compose links while rejecting executable and multi-recipient URLs", () => {
     expect(
       shellOpenExternalInputSchema.parse({
         url: "sms:comma%40example.test&body=bridgebot%20connect%20LOCAL-CODE",
       }).url
     ).toContain("sms:");
+    expect(
+      shellOpenExternalInputSchema.parse({
+        url: "mailto:support@example.test?subject=Hello%20there&body=I'd%20use%20(e.g.%20iCloud)%3A%0A",
+      }).url
+    ).toContain("mailto:");
+    expect(
+      shellOpenExternalInputSchema.parse({ url: "mailto:support@example.test" }).url
+    ).toContain("mailto:");
     for (const url of [
       "javascript:alert(1)",
       "file:///etc/passwd",
       "sms:alice%2Cbob&body=hello",
+      "mailto:alice@example.test,bob@example.test",
+      "mailto:alice@example.test?cc=bob@example.test",
+      "mailto:alice@example.test?subject=hi&attach=/etc/passwd",
     ]) {
       expect(shellOpenExternalInputSchema.safeParse({ url }).success).toBe(false);
     }

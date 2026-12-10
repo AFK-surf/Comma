@@ -267,6 +267,7 @@ defmodule SalixAgent.Tools do
       SalixAgent.Tools.Proactive.defs() ++
       SalixAgent.Tools.Recommendations.defs() ++
       SalixAgent.Tools.TaskRequests.defs() ++
+      SalixAgent.Tools.Collaborations.defs() ++
       requiring_workspace(SalixAgent.Tools.CftBridge.defs(), :cft_swarms) ++
       requiring_workspace(SalixAgent.Tools.TeamWorkspaceAdmin.defs(), :team_admin) ++
       SalixAgent.Tools.ChannelLink.defs() ++

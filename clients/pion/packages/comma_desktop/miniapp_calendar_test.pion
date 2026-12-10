@@ -1,0 +1,127 @@
+// A Mini App's calendar.read on this Mac as the Electron app's `MacAppsService.calendarEvents` answers it.
+
+import "comma_host"
+import "comma_protocol"
+import "json"
+import "ui"
+
+fn cal_result(text : String) -> Result[json::Json, String] {
+  match json::parse(text) {
+    Ok(v) => Ok(v)
+    Err(_) => Err("not JSON")
+  }
+}
+
+fn events_of(r : comma_host::CalendarRead) -> Array[json::Json] {
+  match r {
+    comma_host::CalendarRead::CalendarEvents(v) => v.as_array().unwrap_or([])
+    _ => []
+  }
+}
+
+test "mini app P1-187: calendar.read asks the Mac apps' calendar_list_events for the range, at most 200" {
+  let call = mini_calendar_call("2026-12-10T00:00:00.000Z", "2026-12-11T00:00:00.000Z")
+  debug_assert(call.get_str("name") == Some("calendar_list_events"), "the Agents' tool")
+  let args = call.get("arguments").unwrap_or(json::Json::Null)
+  debug_assert(args.get_str("start") == Some("2026-12-10T00:00:00.000Z") && args.get_str("end") == Some("2026-12-11T00:00:00.000Z"), "the range")
+  debug_assert(comma_protocol::encode(args.get("limit").unwrap_or(json::Json::Null)) == "200", "at most 200")
+}
+
+test "mini app P1-187: an app sees an event's title, times, all day and place, nothing more" {
+  let text = "{\"structuredContent\":{\"events\":[" +
+    "{\"id\":\"e1\",\"title\":\"Standup\",\"start\":\"2026-12-10T09:00:00Z\",\"end\":\"2026-12-10T09:15:00Z\",\"all_day\":false,\"location\":\"Room 2\",\"attendees\":[\"lin@example.com\"],\"notes\":\"secret\"}," +
+    "{\"title\":\"Holiday\",\"start\":\"2026-12-24\",\"end\":\"2026-12-25\",\"all_day\":true}," +
+    "{\"title\":\"No end\",\"start\":\"2026-12-10T10:00:00Z\"}]}}"
+  let got = events_of(mini_calendar_read(true, cal_result(text)))
+  debug_assert(got.length() == 2, "one without an end left out")
+  debug_assert(comma_protocol::encode(got[0]) == "{\"title\":\"Standup\",\"start\":\"2026-12-10T09:00:00Z\",\"end\":\"2026-12-10T09:15:00Z\",\"allDay\":false,\"location\":\"Room 2\"}", "no id, attendees or notes")
+  debug_assert(got[1].get_bool("allDay") == Some(true) && got[1].get("location").is_none(), "all day, no place")
+  let many = StringBuilder::new()
+  many.write_string("{\"structuredContent\":{\"events\":[")
+  for i in 0..<250 {
+    if i > 0 {
+      many.write_string(",")
+    }
+    many.write_string("{\"title\":\"e\",\"start\":\"s\",\"end\":\"e\"}")
+  }
+  many.write_string("]}}")
+  debug_assert(events_of(mini_calendar_read(true, cal_result(many.to_string()))).length() == 200, "at most 200")
+}
+
+test "mini app P1-187: Calendar off, macOS's permission missing, a tool error and a failed call answer as Electron's" {
+  let ok = "{\"structuredContent\":{\"events\":[]}}"
+  debug_assert(mini_calendar_read(false, cal_result(ok)) is comma_host::CalendarRead::CalendarOff, "Calendar off in Comma: off, the tool not asked")
+  let denied = "{\"isError\":true,\"structuredContent\":{\"error\":{\"code\":\"permission_required\",\"message\":\"x\"}}}"
+  debug_assert(mini_calendar_read(true, cal_result(denied)) is comma_host::CalendarRead::CalendarDenied, "no permission: denied")
+  let other = "{\"isError\":true,\"structuredContent\":{\"error\":{\"code\":\"timeout\"}}}"
+  debug_assert(mini_calendar_read(true, cal_result(other)) is comma_host::CalendarRead::CalendarUnavailable, "another tool error: unavailable")
+  debug_assert(mini_calendar_read(true, Err("the helper did not answer tools/call")) is comma_host::CalendarRead::CalendarFailed(_), "no answer: failed")
+  debug_assert(events_of(mini_calendar_read(true, cal_result("{}"))).length() == 0, "no events said: none")
+}
+
+test "mini app P1-187: an event with an empty start or end is left out, as Electron's `!start || !end`" {
+  let text = "{\"structuredContent\":{\"events\":[{\"title\":\"a\",\"start\":\"\",\"end\":\"2026-12-10T10:00:00Z\"},{\"title\":\"b\",\"start\":\"2026-12-10T09:00:00Z\",\"end\":\"\"},{\"title\":\"c\",\"start\":\"2026-12-10T09:00:00Z\",\"end\":\"2026-12-10T10:00:00Z\",\"location\":\"\"}]}}"
+  let got = events_of(mini_calendar_read(true, cal_result(text)))
+  debug_assert(got.length() == 1 && got[0].get_str("title") == Some("c") && got[0].get("location").is_none(), "only the one with both times, no empty place")
+}
+
+test "mini app P1-187: a calendar read is one of this Mac's recent calls, its outcome the tool's" {
+  let b = signed_in_bridge()
+  let (worker, _ctx) : (ui::Worker[MacCmd, MacEv], ui::WorkerCtx[MacCmd, MacEv]) = ui::Worker::pair()
+  let mac = MacAppsHost::new(b, worker, "", true)
+  mac.record("calendar", "calendar_list_events", comma_protocol::jobj([("structuredContent", comma_protocol::jobj([("events", json::Json::Array([]))]))]), 1796735100000L)
+  let denied = match json::parse("{\"isError\":true,\"structuredContent\":{\"error\":{\"code\":\"permission_required\"}}}") {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  mac.record("calendar", "calendar_list_events", denied, 1796735160000L)
+  mac.record("calendar", "calendar_list_events", comma_protocol::jobj([("isError", json::Json::Bool(true))]), 1796735220000L)
+  let recent = mac.recent()
+  debug_assert(recent.length() == 3, "each read kept")
+  debug_assert(recent[0].outcome == "error" && recent[1].outcome == "permission_required" && recent[2].outcome == "ok", "newest first: an error without a code, the tool's code, ok")
+  debug_assert(recent[2].at == "2026-12-08T13:05:00.000Z" && recent[2].at_ms == 1796735100000L && recent[2].app == "calendar" && recent[2].tool == "calendar_list_events", "when, which app, which tool")
+  for i in 0..<60 {
+    mac.record("calendar", "calendar_list_events", json::Json::Null, 1796735300000L + i.to_int64())
+  }
+  debug_assert(mac.recent().length() == mac_activity_limit, "at most 50 kept")
+  worker.close()
+}
+
+test "mini app P1-187: a read asked before an App Reset is not kept in the recent calls after it" {
+  let b = signed_in_bridge()
+  let (worker, _ctx) : (ui::Worker[MacCmd, MacEv], ui::WorkerCtx[MacCmd, MacEv]) = ui::Worker::pair()
+  let (cal, _cal_ctx) : (ui::Worker[CalCmd, CalEv], ui::WorkerCtx[CalCmd, CalEv]) = ui::Worker::pair()
+  let mac = MacAppsHost::new(b, worker, "", true)
+  mac.program = "/fixture/MacAppsHost"
+  let c = MiniCalendar::{ mac, worker: cal, waiting: Map::new(), next: 0 }
+  let told : Array[comma_host::CalendarRead] = []
+  let ok = "{\"structuredContent\":{\"events\":[]}}"
+  c.read("2026-12-10T00:00:00.000Z", "2026-12-11T00:00:00.000Z", fn(r : comma_host::CalendarRead) { told.push(r) })
+  mac.begin_reset()
+  c.heard(CalEv::CalReadDone(1, true, true, ok, 1796735100000L))
+  debug_assert(told.length() == 1 && mac.recent().length() == 0, "answered, not kept: it was asked before the reset")
+  c.read("2026-12-10T00:00:00.000Z", "2026-12-11T00:00:00.000Z", fn(r : comma_host::CalendarRead) { told.push(r) })
+  c.heard(CalEv::CalReadDone(2, true, true, ok, 1796735160000L))
+  debug_assert(told.length() == 2 && mac.recent().length() == 1, "one asked after it is kept")
+  worker.close()
+  cal.close()
+}
+
+test "mini app P1-187: a late calendar read never says a Mac apps snapshot that is no longer so" {
+  let b = signed_in_bridge()
+  let (worker, _ctx) : (ui::Worker[MacCmd, MacEv], ui::WorkerCtx[MacCmd, MacEv]) = ui::Worker::pair()
+  let mac = MacAppsHost::new(b, worker, "", true)
+  mac.heard(MacEv::MacReadDone("{\"enabled\":[\"calendar\"]}", true, "{\"tools\":[]}", true, "{}", 0))
+  match mac.last {
+    Some(s) => debug_assert(s.status == "ready", "ready once read")
+    None => debug_assert(false, "read")
+  }
+  // (MacAppsHost no longer found)
+  mac.probed("[]")
+  mac.record("calendar", "calendar_list_events", comma_protocol::jobj([]), 1796735100000L)
+  match mac.last {
+    Some(s) => debug_assert(s.status == "unavailable" && s.activity.length() == 1, "still unavailable, with the call")
+    None => debug_assert(false, "a snapshot")
+  }
+  worker.close()
+}

@@ -70,14 +70,14 @@ fn ob_same(a : Double, b : Double) -> Bool {
 
 test "Onboarding: the card's place and height and Next's middle hold from tip to tip, in English and in Chinese (P2-046)" {
   for zh in [false, true] {
-    let m = comma_app_state::AppModel::new()
+    let m = comma_app_state::AppModel::new(tasks=[])
     let t = ob_page(m, zh~, reduced=true)
     ob_open(m, t, reduced=true)
     let card0 = ob_rect(t, view::Role::Group, msg("web_intro_label"))
     let next0 = ob_primary(t)
     for step in 1..<3 {
       t.click(view::Role::Button, label=msg("web_intro_next"))
-      t.run_shown(100.0)
+      t.run_for(100.0)
       let card = ob_rect(t, view::Role::Group, msg("web_intro_label"))
       let next = ob_primary(t)
       debug_assert(ob_same(card.1, card0.1) && ob_same(card.3, card0.3), "zh=\{zh} tip \{step}: the card's y \{card.1} and height \{card.3}, as on the first (\{card0.1}, \{card0.3})")
@@ -91,13 +91,13 @@ test "Onboarding: the card's place and height and Next's middle hold from tip to
 }
 
 test "Onboarding: finishing is recorded for the account signed in, not for this device (P2-331)" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = ob_page(m, reduced=true)
   let a = signals::untracked(fn() { m.account.get() })
   debug_assert(!onboarding_completed(m), "not done before it runs")
   ob_open(m, t, reduced=true)
   t.click(view::Role::Button, label=msg("web_intro_close"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(onboarding_completed(m), "A closed it: done for A")
   m.act(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..a, email: "kai@example.com" }))
   debug_assert(!onboarding_completed(m), "B signed in on the same device: not done for B")
@@ -110,31 +110,31 @@ test "Onboarding: finishing is recorded for the account signed in, not for this 
 }
 
 test "Onboarding: the desktop app never offers to download itself; the web does on its last tip (P2-332)" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = ob_page(m, reduced=true)
   ob_open(m, t, reduced=true)
   for step in 0..<3 {
     debug_assert(t.query(view::Role::Button, label=msg("desktop_app_get")) is None, "desktop, tip \{step}: no Download the desktop app")
     if step < 2 {
       t.click(view::Role::Button, label=msg("web_intro_next"))
-      t.run_shown(100.0)
+      t.run_for(100.0)
     }
   }
   t.set_reduce_motion(false)
   t.dispose()
-  let w = comma_app_state::AppModel::new()
+  let w = comma_app_state::AppModel::new(tasks=[])
   w.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
   let tw = ob_page(w)
   ob_open(w, tw)
   debug_assert(tw.query(view::Role::Button, label=msg("desktop_app_get")) is None, "web, first tip: not yet")
   tw.click(view::Role::Button, label=msg("web_intro_desktop_title"))
-  tw.run_shown(350.0)
+  tw.run_for(350.0)
   debug_assert(tw.query(view::Role::Button, label=msg("desktop_app_get")) is Some(_), "web, last tip: Download the desktop app")
   tw.dispose()
 }
 
 test "Onboarding: a replay after finishing starts again from the first tip (P2-333)" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = ob_page(m)
   ob_open(m, t)
   t.click(view::Role::Button, label=msg("web_intro_next"))
@@ -152,7 +152,7 @@ test "Onboarding: a replay after finishing starts again from the first tip (P2-3
 }
 
 test "Onboarding: each scene's pieces come in order and rest; a step forward slides left, back slides right; all of it ends (P2-409)" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = ob_page(m)
   ob_open(m, t)
   let rest_x = ob_x(t, msg("web_intro_router_title"))
@@ -196,7 +196,7 @@ test "Onboarding: each scene's pieces come in order and rest; a step forward sli
 }
 
 test "Onboarding: with motion reduced, each scene shows its end at once (P2-409)" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = ob_page(m)
   // (the app's own Reduce motion, as Settings sets it)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))

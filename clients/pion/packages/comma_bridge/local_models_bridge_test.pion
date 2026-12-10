@@ -1,0 +1,407 @@
+// Bridge & Core tests for P1-118 (Local model servers), P1-098 (async offline local connector scope),
+// and P1-301 (HostRpc strict local-file-refs response validation + real desktop attach_paths -> send hook).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "local models bridge refresh set_endpoint disable and async local connector scope" {
+  let r = signed_in()
+  r.b.set_local_models_available(true)
+  debug_assert(signals::untracked(fn() { r.b.model.local_models.get().available }), "local models available")
+
+  let calls : Array[String] = []
+  r.b.on_local_models_refresh(fn(ws : String) { calls.push("refresh:" + ws) })
+  r.b.on_local_models_set_endpoint(fn(ws : String, rt : String, url : String, key : String) {
+    calls.push("set:" + ws + ":" + rt + ":" + url + ":" + key)
+  })
+  r.b.on_local_models_disable(fn(ws : String, rt : String) { calls.push("disable:" + ws + ":" + rt) })
+
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RefreshLocalModels)))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLocalModelEndpoint("codex", "http://127.0.0.1:11434/v1", "sk-1"))))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::DisableLocalModel("codex"))))
+  debug_assert(calls.length() == 3, "3 local model bridge calls")
+  debug_assert(calls[0].starts_with("refresh:"), "refresh dispatched")
+  debug_assert(calls[1].contains(":codex:http://127.0.0.1:11434/v1:sk-1"), "set endpoint dispatched without dead model param")
+  debug_assert(calls[2].ends_with(":codex"), "disable dispatched")
+
+  // Read-only discovered models list populates LocalModelsFeed
+  r.b.local_models_loaded(comma_app_state::LocalModelsFeed::{
+    available: true,
+    loading: false,
+    saving: false,
+    error: "",
+    action_error: "",
+    runtimes: [
+      comma_app_state::LocalModelRuntimeView::{
+        runtime: "codex",
+        source: "endpoint",
+        local: Some(comma_app_state::LocalModelEndpointView::{
+          base_url: "http://127.0.0.1:11434/v1",
+          has_api_key: true,
+          models: ["qwen2.5-coder:32b", "llama3.3:70b"].to_imm(),
+          status: "ok",
+          error: "",
+          checked_at: "",
+        }),
+      },
+    ].to_imm(),
+  })
+  let loaded_models = match signals::untracked(fn() { r.b.model.local_models.get().runtimes[0].local }) {
+    Some(ep) => ep.models.to_array()
+    None => []
+  }
+  debug_assert(loaded_models == ["qwen2.5-coder:32b", "llama3.3:70b"], "discovered models list preserved read-only")
+
+  // Async local connector scope (P1-098)
+  let scope_calls : Array[(String, String)] = []
+  r.b.on_local_connector_scope_async(fn(ws : String, sc : String) { scope_calls.push((ws, sc)) })
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLocalConnectorScope("local_file_read"))))
+  debug_assert(scope_calls.length() == 1 && scope_calls[0].1 == "local_file_read", "async scope handler called")
+  r.b.local_connector_scope_done(scope_calls[0].0, "local_file_read", Ok(()))
+  debug_assert(!signals::untracked(fn() { r.b.model.devices.get().access_failed }), "scope success clears error")
+  r.b.local_connector_scope_done(scope_calls[0].0, "", Err("connector_scope_timeout"))
+  debug_assert(signals::untracked(fn() { r.b.model.devices.get().access_failed }), "scope timeout surfaces error")
+}
+
+test "host rpc connector token strict local-file-refs validation and desktop local-file send hook" {
+  let r = signed_in()
+  let got : Array[String] = []
+  r.b.on_host_rpc(fn(res : comma_core::HostRpcResult) {
+    match res {
+      comma_core::HostRpcResult::ConnectorTokenCreated(id, Ok(tok)) => got.push("tok:" + id.to_string() + ":" + tok.token)
+      comma_core::HostRpcResult::LocalFileRefRegistered(id, Ok(_)) => got.push("reg_ok:" + id.to_string())
+      comma_core::HostRpcResult::LocalFileRefRegistered(id, Err((_, code))) => got.push("reg_err:" + id.to_string() + ":" + code)
+      _ => got.push("other")
+    }
+  })
+
+  r.b.dispatch_host_rpc(comma_core::HostRpcCmd::CreateConnectorToken(11, "ws_1", Some("My Mac"), Some(7200L), Some("dev_1")))
+  let ok1 = r.app.host.respond("POST", "/v1/comma/workspaces/ws_1/connector-token", 200, "{\"token\":\"ct_abc\",\"server\":\"wss://api.comma.surf\",\"device_id\":\"dev_1\",\"expires_at\":7200}")
+  debug_assert(ok1, "connector token POST answered")
+  r.app.settle()
+  r.b.sync()
+  debug_assert(got == ["tok:11:ct_abc"], "connector token created via core lease")
+
+  // Valid strict local-file-refs response
+  let ref_id = "lfi1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  debug_assert(comma_protocol::is_valid_local_file_ref(ref_id), "valid lfi1_ ref")
+  r.b.dispatch_host_rpc(comma_core::HostRpcCmd::RegisterLocalFileRef(12, "ws_1", "run_1", ref_id, "dev_1"))
+  let ok2 = r.app.host.respond("POST", "/v1/comma/workspaces/ws_1/local-file-refs", 200, "{\"local_file_ref\":\"" + ref_id + "\",\"state\":\"registered\"}")
+  debug_assert(ok2, "local file refs POST answered")
+  r.app.settle()
+  r.b.sync()
+  debug_assert(got.length() == 2 && got[1] == "reg_ok:12", "local file ref registered with matching ref+state")
+
+  // Empty `{}` or mismatched ref response must fail with bad_response
+  r.b.dispatch_host_rpc(comma_core::HostRpcCmd::RegisterLocalFileRef(13, "ws_1", "run_1", ref_id, "dev_1"))
+  let ok3 = r.app.host.respond("POST", "/v1/comma/workspaces/ws_1/local-file-refs", 200, "{}")
+  debug_assert(ok3, "empty local-file-refs response answered")
+  r.app.settle()
+  r.b.sync()
+  debug_assert(got.length() == 3 && got[2] == "reg_err:13:bad_response", "empty response rejected")
+
+  // Real chat composer submit E2E: local-staged file NEVER leaks host path into message text or POST body,
+  // and failure preserves the staged attachment + notifies user so retry succeeds cleanly.
+  let sent_local : Array[(Int, String, String, String, Int)] = []
+  r.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, files : Array[(String, String, String)]) {
+      sent_local.push((req_id, ws, conv, text, files.length()))
+    },
+  )
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b); install_keys(root, r.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(450.0)
+  let before_uploads = sent(r, "UploadGroupFilePath")
+  let secret_host_path = "/Users/alice/private-vault/report.pdf"
+  r.b.attach_paths("home", [("lp_1", "report.pdf", secret_host_path, 1234L)])
+  debug_assert(sent(r, "UploadGroupFilePath") == before_uploads, "staged local snapshot skips UploadGroupFilePath")
+  debug_assert(
+    signals::untracked(fn() { r.b.model.pasted_for("home").items[0].status }) == comma_app_state::AttachmentStatus::LocalStaged,
+    "local snapshot attachment uses LocalStaged (never Uploaded(host_path))",
+  )
+  t.run_shown(200.0)
+  debug_assert(
+    match t.query(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder")) { Some(_) => true; None => false },
+    "real Home Router composer mounted",
+  )
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.frame()
+  t.type_text("please inspect")
+  t.frame()
+  t.key(ui::key_enter)
+  t.frame()
+  debug_assert(sent_local.length() == 1, "real composer submit routed staged local file to snapshot_and_send")
+  debug_assert(sent_local[0].3 == "please inspect", "composer kept exact user text without host path: " + sent_local[0].3)
+  debug_assert(!sent_local[0].3.contains("/Users/alice") && !sent_local[0].3.contains("workspace file:"), "zero host path leak in composer text")
+
+  // Simulate snapshot/register failure -> attachment restored as LocalStaged + failure notice shown
+  let conv_id = sent_local[0].2
+  r.b.local_files_failed(sent_local[0].0, conv_id, "connector_not_ready")
+  debug_assert(
+    signals::untracked(fn() { r.b.model.pasted_for("home").items.length() }) == 1 &&
+    signals::untracked(fn() { r.b.model.pasted_for("home").items[0].status }) == comma_app_state::AttachmentStatus::LocalStaged,
+    "failed snapshot restores attachment for retry",
+  )
+  debug_assert(
+    match signals::untracked(fn() { r.b.model.ui.notice.get() }) {
+      Some(n) => n.tone == comma_app_state::NoticeTone::NoticeFailed
+      None => false
+    },
+    "failed snapshot surfaces visible NoticeFailed toast",
+  )
+
+  // Retry submit from composer -> host completes registration and sends opaque lfi1_ ref
+  t.frame()
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.frame()
+  t.type_text("retry inspect")
+  t.frame()
+  t.key(ui::key_enter)
+  t.frame()
+  debug_assert(sent_local.length() == 2 && sent_local[1].3 == "retry inspect", "retry submit re-invokes snapshot_and_send")
+  r.b.send_local_files(sent_local[1].0, conv_id, sent_local[1].3, [(ref_id, "report.pdf", "application/pdf", 1234L)])
+  r.app.settle()
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { r.b.model.pasted_for("home").items.length() }) == 0, "attachment chip cleared after successful send")
+  let mut post_body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.contains("/conversations/" + conv_id + "/messages") {
+      post_body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(post_body.contains("retry inspect"), "POST body preserves user text: " + post_body)
+  debug_assert(post_body.contains(ref_id), "POST body carries opaque lfi1_ ref: " + post_body)
+  debug_assert(!post_body.contains("/Users/alice") && !post_body.contains("private-vault") && !post_body.contains("workspace file:"), "POST body leaks zero host path: " + post_body)
+  t.dispose()
+}
+
+fn mixed_attach_run() -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      match c {
+        comma_core::CoreCmd::UploadGroupFile(_, _, _)
+        | comma_core::CoreCmd::UploadGroupFilePath(_, _, _, _, _)
+        | comma_core::CoreCmd::CancelGroupUpload(_)
+        | comma_core::CoreCmd::SetComposer(_, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+test "local-file snapshot SendReply preserves reply_to_message_id and mixed cloud+local upload sends without deadlock" {
+  let r = signed_in()
+  let ref_reply = "lfi1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  let ref_mixed = "lfi1_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+  let sent_local : Array[(Int, String, String, String, Int)] = []
+  r.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, files : Array[(String, String, String)]) {
+      sent_local.push((req_id, ws, conv, text, files.length()))
+    },
+  )
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b); install_keys(root, r.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(450.0)
+  debug_assert(
+    match t.query(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder")) { Some(_) => true; None => false },
+    "real Home Router composer mounted",
+  )
+
+  // 1. SendReply with local PDF from real composer -> POST carries reply_to_message_id + lfi1_ ref + text + zero host path
+  r.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ message_id: "m-parent-42", thread: "home", from: "Worker", excerpt: "earlier note" }))
+  r.b.attach_paths("home", [("lp_reply", "reply-doc.pdf", "/Users/alice/private-vault/reply-doc.pdf", 2048L)])
+  t.run_shown(150.0)
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.frame()
+  t.type_text("reply with local pdf")
+  t.frame()
+  t.key(ui::key_enter)
+  t.frame()
+  debug_assert(sent_local.length() == 1 && sent_local[0].3 == "reply with local pdf", "SendReply routed staged local PDF")
+  let conv_id = sent_local[0].2
+  r.b.send_local_files(sent_local[0].0, conv_id, sent_local[0].3, [(ref_reply, "reply-doc.pdf", "application/pdf", 2048L)])
+  r.app.settle()
+  r.b.sync()
+  let mut reply_body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.contains("/conversations/" + conv_id + "/messages") {
+      reply_body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(reply_body.contains("\"reply_to_message_id\":\"m-parent-42\""), "POST preserves reply_to_message_id: " + reply_body)
+  debug_assert(reply_body.contains("reply with local pdf") && reply_body.contains(ref_reply), "POST preserves text and lfi1_ ref: " + reply_body)
+  debug_assert(!reply_body.contains("/Users/alice") && !reply_body.contains("private-vault"), "SendReply leaks zero host path: " + reply_body)
+  t.dispose()
+
+  // 2. Mixed send with genuinely in-flight cloud image upload (`mixed_attach_run()` holds POST /files pending across SetComposer)
+  let r2 = mixed_attach_run()
+  let sent_mixed : Array[(Int, String, String, String, Int)] = []
+  r2.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, files : Array[(String, String, String)]) {
+      sent_mixed.push((req_id, ws, conv, text, files.length()))
+    },
+  )
+  r2.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  let t2 = ui::Tester::tree(fn(root : view::View) { render_app(root, r2.b); install_keys(root, r2.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_shown(450.0)
+  t2.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t2.frame()
+  t2.type_text("mixed send")
+  t2.frame()
+  r2.b.attach_paths("home", [("lp_mixed", "mixed-doc.pdf", "/Users/alice/private-vault/mixed-doc.pdf", 4096L)])
+  r2.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("img_1", "photo.png", "PNG-BYTES".to_bytes())], true))))
+  let items2 = signals::untracked(fn() { r2.b.model.pasted_for("home").items })
+  debug_assert(
+    items2.length() == 2 &&
+    items2[0].status == comma_app_state::AttachmentStatus::LocalStaged &&
+    items2[1].status == comma_app_state::AttachmentStatus::Uploading,
+    "local PDF is LocalStaged while cloud image is genuinely Uploading",
+  )
+  t2.frame()
+  t2.key(ui::key_enter)
+  t2.frame()
+  debug_assert(sent_mixed.length() == 1 && sent_mixed[0].3 == "mixed send" && r2.b.extra.local_models.mixed_sends.length() == 1, "mixed send started local snapshot while cloud image still uploading")
+  let conv2 = sent_mixed[0].2
+  let before_posts = asked(r2, "POST", "/v1/comma/groups/g_demo/conversations/" + conv2 + "/messages")
+  // Local snapshot completes first while cloud image is still uploading -> holds until cloud upload finishes
+  r2.b.send_local_files(sent_mixed[0].0, conv2, sent_mixed[0].3, [(ref_mixed, "mixed-doc.pdf", "application/pdf", 4096L)])
+  r2.b.sync()
+  debug_assert(asked(r2, "POST", "/v1/comma/groups/g_demo/conversations/" + conv2 + "/messages") == before_posts, "waits for in-flight cloud image upload before posting")
+  // Now cloud image upload completes -> merged message posts immediately with BOTH cloud image AND lfi1_ PDF ref
+  attach_answer(r2, 201, "{\"path\":\"/uploads/photo.png\",\"name\":\"photo.png\",\"size\":9}")
+  debug_assert(asked(r2, "POST", "/v1/comma/groups/g_demo/conversations/" + conv2 + "/messages") == before_posts + 1, "merged message posted once both cloud image and local snapshot finished")
+  let mut mixed_body = ""
+  for s in r2.app.host.sent {
+    if s.req.method == "POST" && s.req.path.contains("/conversations/" + conv2 + "/messages") {
+      mixed_body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(mixed_body.contains("mixed send"), "mixed POST preserves user text: " + mixed_body)
+  debug_assert(mixed_body.contains("photo.png (workspace file: /uploads/photo.png)"), "mixed POST includes uploaded cloud image: " + mixed_body)
+  debug_assert(mixed_body.contains(ref_mixed), "mixed POST includes opaque lfi1_ PDF ref: " + mixed_body)
+  debug_assert(!mixed_body.contains("/Users/alice") && !mixed_body.contains("private-vault"), "mixed POST leaks zero host path: " + mixed_body)
+  debug_assert(signals::untracked(fn() { r2.b.model.pasted_for("home").items.length() }) == 0, "all composer chips cleared after mixed send")
+  t2.dispose()
+}
+
+test "mixed send partial failure late callbacks never post partial message and retry sends both attachments" {
+  let r = mixed_attach_run()
+  let ref_a = "lfi1_DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+  let ref_retry = "lfi1_EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+  let sent_local : Array[(Int, String, String, String, Int)] = []
+  r.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, files : Array[(String, String, String)]) {
+      sent_local.push((req_id, ws, conv, text, files.length()))
+    },
+  )
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b); install_keys(root, r.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(450.0)
+  let msg_path = "/v1/comma/groups/g_demo/conversations/r-demo/messages"
+
+  // Order A: cloud image fails HTTP 400 FIRST -> late local PDF registration succeeds -> MUST post 0 messages and keep PDF retryable
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.frame()
+  t.type_text("order A mixed")
+  t.frame()
+  r.b.attach_paths("home", [("lp_a", "doc-a.pdf", "/Users/alice/private-vault/doc-a.pdf", 2048L)])
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("img_a", "pic-a.png", "PNG-A".to_bytes())], true))))
+  t.frame()
+  t.key(ui::key_enter)
+  t.frame()
+  debug_assert(sent_local.length() == 1, "Order A started local snapshot")
+  let req_a = sent_local[0].0
+  let conv_a = sent_local[0].2
+  attach_answer(r, 400, "{\"error\":\"bad_image\"}")
+  debug_assert(asked(r, "POST", msg_path) == 0, "Order A: 0 POSTs after cloud 400")
+  debug_assert(
+    signals::untracked(fn() { r.b.model.pasted_for("home").items.length() }) == 1 &&
+    signals::untracked(fn() { r.b.model.pasted_for("home").items[0].status }) == comma_app_state::AttachmentStatus::LocalStaged,
+    "Order A: local PDF restored as LocalStaged",
+  )
+  // Late PDF registration callback arrives for cancelled req_a -> MUST be ignored (0 partial POSTs!)
+  r.b.send_local_files(req_a, conv_a, "order A mixed", [(ref_a, "doc-a.pdf", "application/pdf", 2048L)])
+  r.b.sync()
+  debug_assert(asked(r, "POST", msg_path) == 0, "Order A: late PDF success callback for cancelled mixed send MUST emit 0 POSTs")
+  debug_assert(
+    signals::untracked(fn() { r.b.model.pasted_for("home").items.length() }) == 1 &&
+    signals::untracked(fn() { r.b.model.pasted_for("home").items[0].status }) == comma_app_state::AttachmentStatus::LocalStaged,
+    "Order A: local PDF stays staged for retry after stale callback",
+  )
+
+  // Order B: local PDF fails FIRST -> late cloud image upload succeeds HTTP 201 -> MUST post 0 messages
+  t.run_shown(400.0)
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.frame()
+  t.type_text("order B mixed")
+  t.frame()
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("img_b", "pic-b.png", "PNG-B".to_bytes())], true))))
+  t.frame()
+  t.key(ui::key_enter)
+  t.frame()
+  debug_assert(sent_local.length() == 2, "Order B started local snapshot")
+  let req_b = sent_local[1].0
+  r.b.local_files_failed(req_b, conv_a, "snapshot_read_error")
+  debug_assert(asked(r, "POST", msg_path) == 0, "Order B: 0 POSTs after local PDF failure")
+  // Late cloud upload succeeds -> MUST NOT post partial message
+  attach_answer(r, 201, "{\"path\":\"/uploads/pic-b.png\",\"name\":\"pic-b.png\",\"size\":5}")
+  debug_assert(asked(r, "POST", msg_path) == 0, "Order B: late cloud 201 after local PDF failure MUST emit 0 POSTs")
+
+  // Retry: user re-attaches cloud image with restored local PDF, both succeed -> exactly 1 complete POST
+  t.run_shown(400.0)
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.frame()
+  t.type_text("retry full mixed")
+  t.frame()
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("img_c", "pic-c.png", "PNG-C".to_bytes())], true))))
+  t.frame()
+  t.key(ui::key_enter)
+  t.frame()
+  debug_assert(sent_local.length() == 3, "Retry started local snapshot")
+  let req_c = sent_local[2].0
+  r.b.send_local_files(req_c, conv_a, sent_local[2].3, [(ref_retry, "doc-a.pdf", "application/pdf", 2048L)])
+  r.b.sync()
+  debug_assert(asked(r, "POST", msg_path) == 0, "Retry waits for pic-c.png upload")
+  attach_answer(r, 201, "{\"path\":\"/uploads/pic-c.png\",\"name\":\"pic-c.png\",\"size\":5}")
+  debug_assert(asked(r, "POST", msg_path) == 1, "Retry emits exactly 1 complete POST when both succeed")
+  let mut retry_body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.contains("/conversations/" + conv_a + "/messages") {
+      retry_body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(retry_body.contains("retry full mixed"), "Retry POST preserves user text: " + retry_body)
+  debug_assert(retry_body.contains("pic-c.png (workspace file: /uploads/pic-c.png)"), "Retry POST includes uploaded image: " + retry_body)
+  debug_assert(retry_body.contains(ref_retry), "Retry POST includes opaque lfi1_ PDF ref: " + retry_body)
+  debug_assert(!retry_body.contains("/Users/alice") && !retry_body.contains("private-vault"), "Retry POST leaks zero host path: " + retry_body)
+  t.dispose()
+}

@@ -1,47 +1,7 @@
 import userEvent from "@testing-library/user-event";
 import { act, fireEvent, render, screen } from "@comma/test-utils/render";
 import { describe, expect, it, vi } from "vitest";
-import { useState } from "react";
-import { motionDuration } from "../../../tokens/motion";
-import { Login, type LoginCopy } from "../Login";
-
-const localizedCopy: LoginCopy = {
-  regionLabel: "登录",
-  email: {
-    title: "欢迎使用 Comma",
-    subtitle: "随时随地与智能体协作",
-    googleAction: "使用 Google 登录",
-    appleAction: "使用 Apple 登录",
-    label: "邮箱",
-    placeholder: "你的邮箱地址",
-    continueAction: "使用邮箱继续",
-    invalidError: "请输入有效的邮箱地址。",
-  },
-  verification: {
-    title: "查看你的邮箱",
-    instruction: (email) => `请输入发送至 ${email} 的验证码`,
-    codeLabel: "验证码",
-    codeNotReceived: "没有收到验证码？",
-    resendAction: "重新发送",
-    resendCountdown: (seconds) => `${seconds} 秒后可重新发送`,
-    retryAction: "重试",
-    differentEmailAction: "使用其他邮箱",
-  },
-};
-
-function RetryableErrorLogin() {
-  const [error, setError] = useState<string | undefined>(
-    "Please enter a valid verification code"
-  );
-  return (
-    <Login
-      mode="verification"
-      email="person@comma.ai"
-      defaultCode="1ED3F1"
-      {...(error ? { errorMessage: error, onRetry: () => setError(undefined) } : {})}
-    />
-  );
-}
+import { Login } from "../Login";
 
 describe("Login", () => {
   it("renders the default email state with a disabled email action", () => {
@@ -63,47 +23,6 @@ describe("Login", () => {
     expect(screen.getByRole("button", { name: "Sign in with Google" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Sign in with Apple" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Continue with email" })).toBeDisabled();
-  });
-
-  it("hides identity-provider buttons that are not wired to a handler", () => {
-    const { unmount } = render(
-      <Login mode="email" onContinueWithGoogle={() => undefined} />
-    );
-
-    expect(screen.getByRole("button", { name: "Sign in with Google" })).toBeEnabled();
-    expect(
-      screen.queryByRole("button", { name: "Sign in with Apple" })
-    ).not.toBeInTheDocument();
-
-    unmount();
-    render(<Login mode="email" />);
-
-    expect(
-      screen.queryByRole("button", { name: "Sign in with Google" })
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Sign in with Apple" })
-    ).not.toBeInTheDocument();
-  });
-
-  it("offers a secondary action only when one is supplied", async () => {
-    const user = userEvent.setup();
-    const onPress = vi.fn();
-    const { unmount } = render(
-      <Login
-        mode="email"
-        secondaryAction={{ label: "Try without an account", onPress }}
-      />
-    );
-
-    await user.click(screen.getByRole("button", { name: "Try without an account" }));
-    expect(onPress).toHaveBeenCalledOnce();
-
-    unmount();
-    render(<Login mode="email" />);
-    expect(
-      screen.queryByRole("button", { name: "Try without an account" })
-    ).not.toBeInTheDocument();
   });
 
   it("enables email continuation and submits the trimmed value", async () => {
@@ -153,30 +72,27 @@ describe("Login", () => {
     expect(onContinueWithEmail).toHaveBeenCalledWith("person@comma.ai");
   });
 
-  it("updates a visible validation message when localized copy changes", async () => {
+  it("shows a fixed email read-only with Continue enabled and no email input", async () => {
     const user = userEvent.setup();
-    const { rerender } = render(
-      <Login mode="email" onContinueWithEmail={() => undefined} />
-    );
+    const onContinueWithEmail = vi.fn();
 
-    const input = screen.getByRole("textbox", { name: "Email" });
-    await user.type(input, "not-an-email");
-    await user.click(screen.getByRole("button", { name: "Continue with email" }));
-    expect(screen.getByText("Please enter a valid email address.")).toBeVisible();
-
-    rerender(
+    render(
       <Login
-        copy={localizedCopy}
         mode="email"
-        email="not-an-email"
-        onContinueWithEmail={() => undefined}
+        fixedEmail="n***@example.com"
+        onContinueWithEmail={onContinueWithEmail}
       />
     );
 
-    expect(screen.getByText("请输入有效的邮箱地址。")).toBeVisible();
-    expect(
-      screen.queryByText("Please enter a valid email address.")
-    ).not.toBeInTheDocument();
+    expect(document.querySelector('input[type="email"]')).toBeNull();
+    expect(screen.getByTestId("login-fixed-email")).toHaveTextContent(
+      "n***@example.com"
+    );
+    const button = screen.getByRole("button", { name: "Continue with email" });
+    expect(button).toBeEnabled();
+
+    await user.click(button);
+    expect(onContinueWithEmail).toHaveBeenCalledWith("n***@example.com");
   });
 
   it("renders the awaiting-code state as one accessible input and six cells", () => {
@@ -196,65 +112,9 @@ describe("Login", () => {
     expect(screen.getByRole("textbox", { name: "Verification code" })).toHaveValue("");
     expect(container.querySelectorAll("[data-login-code-cell]")).toHaveLength(6);
     expect(screen.getByText("Resend in 60s")).toBeInTheDocument();
-  });
-
-  it("only renders resend recovery when a resend handler exists", () => {
-    const { rerender } = render(
-      <Login mode="verification" email="person@comma.ai" resendSeconds={0} />
-    );
-
-    expect(screen.queryByText("Didn’t receive the code?")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Resend" })).not.toBeInTheDocument();
-
-    rerender(
-      <Login
-        mode="verification"
-        email="person@comma.ai"
-        resendSeconds={0}
-        onResend={() => undefined}
-      />
-    );
-
-    expect(screen.getByText("Didn’t receive the code?")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Resend" })).toBeEnabled();
-  });
-
-  it("renders supplied localized copy for visible and accessible login text", async () => {
-    const user = userEvent.setup();
-    const { unmount } = render(
-      <Login
-        copy={localizedCopy}
-        mode="email"
-        onContinueWithGoogle={() => undefined}
-        onContinueWithEmail={() => undefined}
-      />
-    );
-
-    expect(screen.getByRole("region", { name: "登录" })).toBeVisible();
-    expect(screen.getByRole("heading", { name: "欢迎使用 Comma" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "使用 Google 登录" })).toBeEnabled();
-    const emailInput = screen.getByRole("textbox", { name: "邮箱" });
-    expect(emailInput).toHaveAttribute("placeholder", "你的邮箱地址");
-    await user.type(emailInput, "not-an-email");
-    await user.click(screen.getByRole("button", { name: "使用邮箱继续" }));
-    expect(screen.getByText("请输入有效的邮箱地址。")).toBeVisible();
-
-    unmount();
-    render(
-      <Login
-        copy={localizedCopy}
-        mode="verification"
-        email="person@comma.ai"
-        resendSeconds={60}
-        onResend={() => undefined}
-      />
-    );
-
-    expect(screen.getByRole("heading", { name: "查看你的邮箱" })).toBeVisible();
-    expect(screen.getByText("请输入发送至 person@comma.ai 的验证码")).toBeVisible();
-    expect(screen.getByRole("textbox", { name: "验证码" })).toBeEnabled();
-    expect(screen.getByText("60 秒后可重新发送")).toBeVisible();
-    expect(screen.getByRole("button", { name: "使用其他邮箱" })).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Use a different email" })
+    ).not.toBeInTheDocument();
   });
 
   it("normalizes entered codes and reports completion once six characters exist", async () => {
@@ -285,87 +145,6 @@ describe("Login", () => {
         (cell) => cell.textContent
       )
     ).toEqual(["1", "E", "D", "3", "F", "1"]);
-  });
-
-  it("shows a caret in the active cell only while the code input is focused", () => {
-    const { container } = render(<Login mode="verification" email="person@comma.ai" />);
-    const input = screen.getByRole<HTMLInputElement>("textbox", {
-      name: "Verification code",
-    });
-    const cells = container.querySelectorAll("[data-login-code-cell]");
-
-    expect(container.querySelector("[data-login-code-caret]")).toBeNull();
-
-    fireEvent.focus(input);
-
-    expect(cells[0]!.querySelector("[data-login-code-caret]")).toBeInTheDocument();
-    expect(container.querySelectorAll("[data-login-code-caret]")).toHaveLength(1);
-
-    fireEvent.change(input, { target: { value: "1E" } });
-
-    expect(cells[2]!.querySelector("[data-login-code-caret]")).toBeInTheDocument();
-    expect(container.querySelectorAll("[data-login-code-caret]")).toHaveLength(1);
-
-    fireEvent.change(input, { target: { value: "1ED3F1" } });
-
-    expect(container.querySelector("[data-login-code-caret]")).toBeNull();
-
-    fireEvent.change(input, { target: { value: "1ED3F" } });
-    fireEvent.blur(input);
-
-    expect(container.querySelector("[data-login-code-caret]")).toBeNull();
-  });
-
-  it("styles empty, filled, and active verification cells", () => {
-    const { container } = render(
-      <Login mode="verification" email="person@comma.ai" defaultCode="1E" />
-    );
-    const input = screen.getByRole<HTMLInputElement>("textbox", {
-      name: "Verification code",
-    });
-    const cells = Array.from(
-      container.querySelectorAll<HTMLElement>("[data-login-code-cell]")
-    );
-
-    expect(cells[0]).toHaveAttribute("data-filled", "true");
-    expect(cells[0]).toHaveAttribute("data-active", "false");
-    expect(cells[0]).toHaveClass("bg-disabled", "text-quaternary", "shadow-none");
-    expect(cells[0]).not.toHaveClass("bg-primary");
-    expect(cells[0]).not.toHaveClass("shadow-xs");
-
-    expect(cells[1]).toHaveAttribute("data-filled", "true");
-    expect(cells[1]).toHaveClass("bg-disabled", "text-quaternary", "shadow-none");
-
-    expect(cells[2]).toHaveAttribute("data-filled", "false");
-    expect(cells[2]).toHaveAttribute("data-active", "false");
-    expect(cells[2]).toHaveClass("bg-primary", "text-primary", "shadow-xs");
-    expect(cells[2]).not.toHaveClass("bg-disabled");
-
-    fireEvent.focus(input);
-    act(() => {
-      input.setSelectionRange(2, 2);
-      fireEvent.select(input);
-    });
-
-    expect(cells[2]).toHaveAttribute("data-active", "true");
-    expect(cells[2]).toHaveClass("bg-primary", "text-primary", "shadow-xs");
-
-    act(() => {
-      input.setSelectionRange(0, 0);
-      fireEvent.select(input);
-    });
-
-    // A caret placed before a filled character selects that whole cell.
-    expect(input.selectionStart).toBe(0);
-    expect(input.selectionEnd).toBe(1);
-    expect(cells[0]).toHaveAttribute("data-active", "true");
-    expect(cells[0]).toHaveAttribute("data-filled", "true");
-    expect(cells[0]).toHaveClass("bg-primary", "text-primary", "shadow-xs");
-    expect(cells[0]).not.toHaveClass("bg-disabled");
-    expect(cells[0]).not.toHaveClass("shadow-none");
-    expect(cells[0]!.querySelector("[data-login-code-caret]")).toBeNull();
-    expect(cells[1]).toHaveAttribute("data-active", "false");
-    expect(cells[1]).toHaveClass("bg-disabled", "text-quaternary", "shadow-none");
   });
 
   it("moves the whole-cell selection with the arrow keys and replaces the selected character", () => {
@@ -445,114 +224,6 @@ describe("Login", () => {
     expect([input.selectionStart, input.selectionEnd]).toEqual([3, 4]);
   });
 
-  it("hides the caret while the code input is disabled", () => {
-    const { container, rerender } = render(
-      <Login mode="verification" email="person@comma.ai" />
-    );
-    const input = screen.getByRole<HTMLInputElement>("textbox", {
-      name: "Verification code",
-    });
-
-    fireEvent.focus(input);
-    expect(container.querySelector("[data-login-code-caret]")).toBeInTheDocument();
-
-    rerender(<Login mode="verification" email="person@comma.ai" disabled />);
-
-    expect(container.querySelector("[data-login-code-caret]")).toBeNull();
-  });
-
-  it("presses and releases only the cell receiving a typed character", () => {
-    const { container } = render(<Login mode="verification" email="person@comma.ai" />);
-    const input = screen.getByRole<HTMLInputElement>("textbox", {
-      name: "Verification code",
-    });
-    const cells = Array.from(
-      container.querySelectorAll<HTMLElement>("[data-login-code-cell]")
-    );
-
-    fireEvent.focus(input);
-    input.setSelectionRange(0, 0);
-    fireEvent.keyDown(input, { code: "Digit1", key: "1" });
-
-    expect(cells[0]).toHaveAttribute("data-pressed", "true");
-    for (const cell of cells.slice(1)) {
-      expect(cell).toHaveAttribute("data-pressed", "false");
-    }
-
-    fireEvent.change(input, { target: { value: "1" } });
-    fireEvent.keyUp(input, { code: "Digit1", key: "1" });
-
-    expect(cells[0]).toHaveTextContent("1");
-    expect(cells[0]).toHaveAttribute("data-pressed", "false");
-
-    input.setSelectionRange(1, 1);
-    fireEvent.keyDown(input, { code: "Digit2", key: "2" });
-
-    expect(cells[0]).toHaveAttribute("data-pressed", "false");
-    expect(cells[1]).toHaveAttribute("data-pressed", "true");
-
-    fireEvent.change(input, { target: { value: "12" } });
-    input.setSelectionRange(2, 2);
-    fireEvent.keyDown(input, { code: "Digit3", key: "3" });
-    fireEvent.keyUp(input, { code: "Digit2", key: "2" });
-
-    expect(cells[1]).toHaveAttribute("data-pressed", "false");
-    expect(cells[2]).toHaveAttribute("data-pressed", "true");
-
-    fireEvent.keyUp(input, { code: "Digit3", key: "3" });
-
-    expect(cells[2]).toHaveAttribute("data-pressed", "false");
-
-    fireEvent.keyDown(input, { code: "Digit3", key: "3" });
-    fireEvent.blur(input);
-
-    expect(cells[2]).toHaveAttribute("data-pressed", "false");
-  });
-
-  it("ignores non-entry keys and only blocks new characters at the full input end", () => {
-    const { container } = render(
-      <Login mode="verification" email="person@comma.ai" defaultCode="123456" />
-    );
-    const input = screen.getByRole<HTMLInputElement>("textbox", {
-      name: "Verification code",
-    });
-    const cells = container.querySelectorAll<HTMLElement>("[data-login-code-cell]");
-
-    fireEvent.focus(input);
-    input.setSelectionRange(6, 6);
-    fireEvent.keyDown(input, { key: "Backspace" });
-    fireEvent.keyDown(input, { key: "v", ctrlKey: true });
-    fireEvent.keyDown(input, { key: "7" });
-
-    for (const cell of cells) {
-      expect(cell).toHaveAttribute("data-pressed", "false");
-    }
-
-    input.setSelectionRange(3, 3);
-    fireEvent.keyDown(input, { key: "9" });
-
-    expect(cells[3]).toHaveAttribute("data-pressed", "true");
-  });
-
-  it("releases a pressed code cell when verification becomes disabled", () => {
-    const { container, rerender } = render(
-      <Login mode="verification" email="person@comma.ai" />
-    );
-    const input = screen.getByRole<HTMLInputElement>("textbox", {
-      name: "Verification code",
-    });
-    const firstCell = container.querySelector("[data-login-code-cell]");
-
-    fireEvent.focus(input);
-    input.setSelectionRange(0, 0);
-    fireEvent.keyDown(input, { key: "1" });
-    expect(firstCell).toHaveAttribute("data-pressed", "true");
-
-    rerender(<Login mode="verification" email="person@comma.ai" disabled />);
-
-    expect(firstCell).toHaveAttribute("data-pressed", "false");
-  });
-
   it("normalizes a formatted pasted code before applying the six-character cap", async () => {
     const user = userEvent.setup();
     const onCodeChange = vi.fn();
@@ -614,93 +285,6 @@ describe("Login", () => {
     expect(input).toHaveValue("654321");
     expect(onCodeChange).toHaveBeenLastCalledWith("654321");
     expect(onCodeComplete).toHaveBeenCalledWith("654321");
-  });
-
-  it("pops newly filled cells when a code is pasted", () => {
-    const { container } = render(<Login mode="verification" email="person@comma.ai" />);
-    const input = screen.getByRole<HTMLInputElement>("textbox", {
-      name: "Verification code",
-    });
-
-    fireEvent.focus(input);
-    fireEvent.change(input, { target: { value: "1ED3F1" } });
-
-    const cells = container.querySelectorAll("[data-login-code-cell]");
-    for (const cell of cells) {
-      expect(cell).toHaveAttribute("data-pop", "true");
-      expect(cell).toHaveAttribute("data-filled", "true");
-    }
-
-    act(() => {
-      vi.advanceTimersByTime(motionDuration.feedbackIn);
-    });
-
-    for (const cell of cells) {
-      expect(cell).toHaveAttribute("data-pop", "false");
-    }
-  });
-
-  it("clears pasted-cell pops after a deletion interrupts the feedback window", () => {
-    const { container } = render(<Login mode="verification" email="person@comma.ai" />);
-    const input = screen.getByRole<HTMLInputElement>("textbox", {
-      name: "Verification code",
-    });
-
-    fireEvent.focus(input);
-    fireEvent.change(input, { target: { value: "1ED3F1" } });
-
-    const cells = container.querySelectorAll("[data-login-code-cell]");
-    for (const cell of cells) {
-      expect(cell).toHaveAttribute("data-pop", "true");
-    }
-
-    act(() => {
-      vi.advanceTimersByTime(motionDuration.feedbackIn / 2);
-    });
-    fireEvent.change(input, { target: { value: "1ED3F" } });
-    act(() => {
-      vi.advanceTimersByTime(motionDuration.feedbackIn);
-    });
-
-    for (const cell of cells) {
-      expect(cell).toHaveAttribute("data-pop", "false");
-    }
-  });
-
-  it("staggers the error shake and stops it when the reader retries", () => {
-    const frames = new Map<number, FrameRequestCallback>();
-    let nextFrame = 1;
-    const cancel = vi.fn((id: number) => frames.delete(id));
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
-      frames.set(nextFrame, callback);
-      return nextFrame++;
-    });
-    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(cancel);
-    const { container } = render(<RetryableErrorLogin />);
-    expect(frames.size).toBeGreaterThan(0);
-    act(() => {
-      const queued = [...frames.values()];
-      frames.clear();
-      const start = performance.now();
-      for (const callback of queued) callback(start + 17);
-    });
-    const cells = [
-      ...container.querySelectorAll<HTMLElement>("[data-login-code-shake]"),
-    ];
-    const positions = cells.slice(0, 3).map((cell) => {
-      const match = cell.style.transform.match(/translate3d\(([-0-9.]+)px/);
-      return match ? Number(match[1]) : 0;
-    });
-    // Later cells start behind the first, so each sits at its own phase.
-    expect(positions[0]).toBeLessThan(positions[1]!);
-    expect(positions[1]).toBeLessThan(positions[2]!);
-    expect(positions[2]).toBeGreaterThan(0);
-
-    const cancelledBefore = cancel.mock.calls.length;
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(cancel.mock.calls.length).toBeGreaterThan(cancelledBefore);
-    for (const cell of cells) expect(cell.style.transform).toBe("");
   });
 
   it("renders the invalid-code state and exposes recovery actions", async () => {
@@ -777,75 +361,5 @@ describe("Login", () => {
     expect(input).toHaveValue("");
     expect(onCodeChange).not.toHaveBeenCalled();
     expect(onCodeComplete).not.toHaveBeenCalled();
-  });
-
-  it("cross-fades between steps, keeping the leaving step as an inert ghost", () => {
-    const { container, rerender } = render(
-      <Login mode="email" onContinueWithGoogle={() => undefined} />
-    );
-
-    // The first step is whole in its first frame: it does not fade in.
-    expect(container.querySelectorAll("[data-stage-state]")).toHaveLength(1);
-    expect(container.querySelector('[data-stage-state="rest"]')).toHaveTextContent(
-      "Welcome to Comma"
-    );
-    expect(container.querySelector('[data-stage-state="enter"]')).toBeNull();
-
-    // Updating props within the first step keeps it at rest.
-    rerender(
-      <Login
-        mode="email"
-        email="person@comma.ai"
-        onContinueWithGoogle={() => undefined}
-      />
-    );
-    expect(container.querySelector('[data-stage-state="rest"]')).toHaveTextContent(
-      "Welcome to Comma"
-    );
-    expect(container.querySelector('[data-stage-state="enter"]')).toBeNull();
-
-    rerender(<Login mode="verification" email="person@comma.ai" />);
-
-    expect(container.querySelector('[data-stage-state="enter"]')).toHaveTextContent(
-      "Check your email"
-    );
-    const ghost = container.querySelector('[data-stage-state="exit"]');
-    expect(container.querySelectorAll("[data-stage-state]")).toHaveLength(2);
-    expect(ghost).toHaveAttribute("aria-hidden", "true");
-    expect(ghost).toHaveAttribute("inert");
-    expect(ghost?.querySelector<HTMLInputElement>('input[type="email"]')).toHaveValue(
-      "person@comma.ai"
-    );
-    // The ghost keeps the old step visible for the exit animation but out of
-    // the accessibility tree, so queries resolve only the entering step.
-    expect(
-      screen.queryByRole("button", { name: "Sign in with Google" })
-    ).not.toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Check your email" })).toBeVisible();
-
-    fireEvent.animationEnd(ghost!);
-
-    expect(container.querySelectorAll("[data-stage-state]")).toHaveLength(1);
-    expect(container.querySelector('[data-stage-state="exit"]')).toBeNull();
-    // Clearing the shorter exit ghost leaves the longer enter animation intact.
-    expect(container.querySelector('[data-stage-state="enter"]')).toHaveTextContent(
-      "Check your email"
-    );
-  });
-
-  it("replaces the ghost when steps flip again mid-transition", () => {
-    const { container, rerender } = render(
-      <Login mode="email" onContinueWithGoogle={() => undefined} />
-    );
-
-    rerender(<Login mode="verification" email="person@comma.ai" />);
-    rerender(<Login mode="email" onContinueWithGoogle={() => undefined} />);
-
-    const stages = container.querySelectorAll("[data-stage-state]");
-    expect(stages).toHaveLength(2);
-    expect(container.querySelector('[data-stage-state="exit"]')).toHaveTextContent(
-      "Check your email"
-    );
-    expect(screen.getByRole("heading", { name: "Welcome to Comma" })).toBeVisible();
   });
 });

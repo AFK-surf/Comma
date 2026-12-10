@@ -130,7 +130,8 @@ defmodule SalixIM.ModelMentionTask do
   mention in Home does, without the message in Home: `model_choice` runs it,
   or the Workspace's Task model when it is nil,
   `text` is its first Message, and the uploads `text` names are shared into it
-  first. Made once per `request_id` of `user_id`.
+  first. `work_device` (checked by the window) is the caller's computer its
+  Worker works on (`SalixIM.WorkDevice`). Made once per `request_id` of `user_id`.
   Answers the Task as soon as it is made, for the window to open it; the
   Router is told after, off the request and without a round of its own.
   """
@@ -166,7 +167,7 @@ defmodule SalixIM.ModelMentionTask do
              user_id,
              mention,
              "comma-window-task:" <> user_id <> ":" <> request_id,
-             %{"origin_agent_id" => router}
+             SalixIM.WorkDevice.put(%{"origin_agent_id" => router}, asked[:work_device])
            ) do
       tell_router_later(
         group_id,

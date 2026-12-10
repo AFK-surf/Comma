@@ -4,10 +4,18 @@
 //     <link>: a `comma://…` link the system opened the app with (Windows, Linux): the host says it to the app
 //   comma_desktop --smoke-test <url>   the whole chain against a scripted API, no window; JSON on stdout, exit 0 if it held
 //   comma_desktop --probe [<url>]      one unauthenticated HTTPS exchange with the API (TLS through the system trust store)
+//   comma_desktop --mesh-probe [<station id>@<ip:port>]
+//                                      the packaged mesh loaded and an endpoint bound; given a station, `hello` to it
 //   comma_desktop --shots <dir>        the app's pages drawn offscreen (the demo account), light and dark
 //   comma_desktop --version            this build's version, version code and channel (build.json: release.pion)
 //   comma_desktop --check-feed <file> [--from <code>]
 //                                      a release feed read as build <code> (default this build's) would read it
+//   comma_desktop --build-identity     what the program was packed as (release.pion `packed_identity_report`), asked by
+//                                      the packaging scripts before they write build.json's identity
+//   comma_desktop --veloapp-install|--veloapp-updated|--veloapp-obsolete|--veloapp-uninstall <version>
+//                                      Velopack's lifecycle hooks, run by its Update.exe around installing or replacing
+//                                      the app it manages (velopack src/bins/src/windows/util.rs `run_hook`: 15 s, then
+//                                      killed): answered at once with exit 0, before anything else starts
 //
 // Without --env the channel is the one the build was packed for (staging for a dev build).
 
@@ -19,10 +27,13 @@ pub enum Mode {
   Demo
   Smoke(String)
   Probe(String)
+  MeshProbe(String)
   Shots(String)
   Version
   // A release feed's file, and the version code it is read as (-1: this build's).
   CheckFeed(String, Int)
+  // A Velopack lifecycle hook (`--veloapp-updated` and the others): nothing to do, exit 0 at once.
+  VelopackHook(String)
   Help
   Bad(String)
 }
@@ -37,7 +48,19 @@ pub struct Opts {
   pub update_feed : String
 }
 
-pub let USAGE : String = "usage: comma_desktop [--env staging|prod] [--api-base <url>] [--demo] [--data-dir <dir>] [--update-feed <url>] [<link>]\n       comma_desktop --smoke-test <url> | --probe [<url>] | --shots <dir> | --version | --check-feed <file> [--from <code>]"
+pub let USAGE : String = "usage: comma_desktop [--env staging|prod] [--api-base <url>] [--demo] [--data-dir <dir>] [--update-feed <url>] [<link>]\n       comma_desktop --smoke-test <url> | --probe [<url>] | --mesh-probe [<id>@<ip:port>] | --shots <dir> | --version | --check-feed <file> [--from <code>]"
+
+// The Velopack lifecycle hook `args` (without the program's name) ask for, if any. Checked before anything else is
+// read or started: a hook makes no window, starts no station and opens no data.
+pub fn velopack_hook(args : Array[String]) -> Option[String] {
+  if args.length() == 0 {
+    return None
+  }
+  match args[0] {
+    "--veloapp-install" | "--veloapp-updated" | "--veloapp-obsolete" | "--veloapp-uninstall" => Some(args[0])
+    _ => None
+  }
+}
 
 // `args` without the program's name; `default_channel` the channel without --env (the build's own).
 pub fn parse_opts(args : Array[String], default_channel~ : comma_protocol::CommaChannel = comma_protocol::CommaChannel::Staging) -> Opts {
@@ -49,6 +72,10 @@ pub fn parse_opts(args : Array[String], default_channel~ : comma_protocol::Comma
   let mut update_feed = ""
   let mut i = 0
   let value = fn(at : Int) -> Option[String] { if at + 1 < args.length() { Some(args[at + 1]) } else { None } }
+  match velopack_hook(args) {
+    Some(h) => return Opts::{ mode: Mode::VelopackHook(h), channel, api_base, data_dir, update_feed }
+    None => ()
+  }
   while i < args.length() {
     let a = args[i]
     if a == "--env" {
@@ -105,6 +132,17 @@ pub fn parse_opts(args : Array[String], default_channel~ : comma_protocol::Comma
         }
         None => {
           mode = Mode::Probe("")
+          i = i + 1
+        }
+      }
+    } else if a == "--mesh-probe" {
+      match value(i) {
+        Some(v) if v.contains("@") => {
+          mode = Mode::MeshProbe(v)
+          i = i + 2
+        }
+        _ => {
+          mode = Mode::MeshProbe("")
           i = i + 1
         }
       }

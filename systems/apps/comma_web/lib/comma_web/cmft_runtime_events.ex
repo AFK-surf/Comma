@@ -30,6 +30,7 @@ defmodule CommaWeb.CmftRuntimeEvents do
 
   @type source ::
           {:station, String.t()}
+          | {:station, String.t(), integer() | nil}
           | {:workspace, %{tenant_id: String.t(), group_id: String.t(), device_id: String.t()}}
 
   @doc "Stores and archives one turn's usage counts."
@@ -188,10 +189,16 @@ defmodule CommaWeb.CmftRuntimeEvents do
   defp same_conversation?(_role, _conversation_id, _origin), do: true
 
   defp machine_id({:station, station_id}), do: station_id
+  defp machine_id({:station, station_id, _enrolled_at_us}), do: station_id
   defp machine_id({:workspace, %{device_id: device_id}}), do: device_id
 
   defp authorize({:station, station_id}, payload) when is_binary(station_id) do
-    with {:ok, ctx} <- CmftControl.station_mcp_context(station_id),
+    authorize({:station, station_id, nil}, payload)
+  end
+
+  defp authorize({:station, station_id, expected_enrolled_at_us}, payload)
+       when is_binary(station_id) do
+    with {:ok, ctx} <- CmftControl.station_mcp_context(station_id, expected_enrolled_at_us),
          true <- payload_project?(payload, ctx) || {:error, :cross_project_report} do
       {:ok, ctx, "station:" <> station_id}
     end

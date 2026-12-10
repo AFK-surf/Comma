@@ -10,13 +10,6 @@ import "signals"
 import "ui"
 import "view"
 
-// (Router Chat in Home, as a device with the floating layout turned off has it (floatingLayoutPreference.ts): the
-// pages' tests written for Router Chat in Home run so; floating_router_gate_test.pion and the shots cover the Decision
-// Desk and the floating window)
-fn router_in_home(m : comma_app_state::AppModel) -> Unit {
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::floating_layout_pref, "false"))))
-}
-
 fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0, reset_locale~ : Bool = true) -> ui::Tester {
   if reset_locale {
     set_locale(comma_i18n::Locale::En)
@@ -25,7 +18,6 @@ fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0
   // Align Invar's global `hand.pointing` signal with desktop Mouse before mounting 120-row trees so shard-first
   // tests do not trip a one-time startup transition from Finger -> Mouse on frame 1.
   ui::set_pointing(None)
-  router_in_home(m)
   ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
 }
 
@@ -77,37 +69,37 @@ test "highlighter: TypeScript, Bash, JSON, Python classes" {
 test "Home: the empty chat, To decide and the task panel's running popover; the deck folds below 681 (1024 keeps it)" {
   let m = comma_app_state::AppModel::new()
   let t = page(m)
-  t.run_shown(800.0)
+  t.run_for(800.0)
   debug_assert(shows(t, msg("chat_empty_title")), "the empty chat's words")
   debug_assert(shows(t, "To decide") && shows(t, "冒烟任务") && !shows(t, "Running"), "the deck holds To decide with no Running dock: \{joined(drawn_words(t))}")
   // (the Tasks Router Chat made run in the task panel's "N running" popover: ChatTaskDock's, never the workspace's)
-  debug_assert(!shows(t, "2 running"), "nothing made here yet: nothing running in its dock")
+  debug_assert(!shows(t, "2 in progress"), "nothing made here yet: nothing running in its dock")
   m.act(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "m-made", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskCard("t-q4"), comma_app_state::Part::TaskCard("t-trip")] }]))
-  t.run_shown(300.0)
-  t.tap_text("2 running")
-  t.run_shown(400.0)
+  t.run_for(300.0)
+  t.tap_text("2 in progress")
+  t.run_for(400.0)
   debug_assert(shows(t, "整理 Q4 季度报告"), "the running popover lists in-progress tasks: \{joined(drawn_words(t))}")
   // (the row in the popover, not the Task's card in the thread above it)
-  let (px, py, pw, ph) = t.get(view::Role::Region, label=msg("chat_dock_active_title", args=[("formattedCount", "2")])).rect
+  let (px, py, pw, ph) = t.get(view::Role::Region, label=msg("chat_dock_active_title")).rect
   for d in t.drawn() {
     if d.words == "整理 Q4 季度报告" && d.x >= px && d.y >= py && d.x < px + pw && d.y < py + ph {
       t.tap(d.x + d.w / 2.0, d.y + d.h / 2.0)
       break
     }
   }
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), "tapping a running task in the popover opens it")
   t.dispose()
-  let n = page(comma_app_state::AppModel::new(w=1024.0, h=700.0), w=1024.0, h=700.0)
-  n.run_shown(300.0)
-  debug_assert(shows(n, "To decide"), "1024 keeps the deck: \{joined(drawn_words(n))}")
+  let n = page(comma_app_state::AppModel::new(w=1100.0, h=700.0), w=1100.0, h=700.0)
+  n.run_for(300.0)
+  debug_assert(shows(n, "To decide"), "1100 keeps the deck in three-column Home: \{joined(drawn_words(n))}")
   n.dispose()
-  debug_assert(initial_deck_width(1440.0) == 564.0 && initial_deck_width(1024.0) == 420.0, "the deck's first width")
+  debug_assert(initial_deck_width(1440.0) == 417.0 && initial_deck_width(1024.0) == 400.0, "the deck's first width")
 }
 
 test "Chat: bubbles, code, table and chips on the fixture chat" {
   let t = page(comma_app_state::AppModel::new(chat=comma_app_state::fixture_home_chat()))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "帮我整理本周的发布计划，并创建一个跟进任务。"), "the person's bubble")
   debug_assert(shows(t, "ts") && shows(t, "模块") && shows(t, "Today 9:46 AM"), "code header, table, stamp: \{joined(drawn_words(t))}")
   t.dispose()
@@ -116,10 +108,10 @@ test "Chat: bubbles, code, table and chips on the fixture chat" {
 test "Tasks: the board's columns, a card opens its task" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("tasks_in_progress")) && shows(t, msg("tasks_needs_review")) && shows(t, msg("tasks_all")), "columns: \{joined(drawn_words(t))}")
   t.tap_text("冒烟任务")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), "the card opened its task")
   debug_assert(shows(t, "Worker") && shows(t, "bash"), "its conversation")
   t.dispose()
@@ -129,13 +121,13 @@ test "Settings: opens over the shell with its categories, Escape closes it" {
   let m = comma_app_state::AppModel::new()
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("settings_theme")) && shows(t, msg("settings_reduce_motion")) && shows(t, msg("settings_group_preferences")), "Appearance: \{joined(drawn_words(t))}")
   t.tap_text(msg("settings_models_title"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Models) && shows(t, msg("settings_providers_add_profile")), "Model & API")
   t.key(ui::key_escape)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.settings.get() == None, "Escape closes it")
   t.dispose()
 }
@@ -143,17 +135,17 @@ test "Settings: opens over the shell with its categories, Escape closes it" {
 test "Login: the address step, then the code step; the security check opens its dialog" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("auth_welcome_title")) && shows(t, msg("auth_sign_in_google")) && shows(t, msg("auth_continue_email")), "address step")
   m.act(comma_app_state::AppAction::CodeSent("lin@example.com"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("auth_check_email_title")), "code step")
   m.act(comma_app_state::AppAction::TypeCode("ab12"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, "A") && shows(t, "2"), "the typed cells")
   m.act(comma_app_state::AppAction::UseDifferentEmail)
   m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::SecurityCheck))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("auth_captcha_title")), "the security check")
   debug_assert(shake_offset(0, 0.0) == 0.0 && shake_offset(0, 5.0) > 0.0 && shake_offset(1, 5.0) == 0.0 && shake_offset(0, 2000.0) == 0.0, "the shake: staggered, then at rest")
   let _ = signals::untracked(fn() { 0 })
@@ -165,14 +157,14 @@ test "Login: real keyboard typing enables Continue and types the 6-digit OTP" {
   let effects : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { effects.push(e) })
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let _ = t.drive("tap Your email address\ntype lin@example.com\ntap Continue with email")
   debug_assert(m.email.get() == "lin@example.com", "email typed live into model: \{m.email.get()}")
   debug_assert(effects.contains(comma_app_state::Effect::RequestCode("lin@example.com")), "Continue button enabled and submitted")
   m.act(comma_app_state::AppAction::CodeSent("lin@example.com"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let _ = t.drive("type 424242")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(effects.contains(comma_app_state::Effect::VerifyCode("lin@example.com", "424242")), "6-digit OTP typed and verified")
   let _ = signals::untracked(fn() { 0 })
   t.dispose()
@@ -189,18 +181,18 @@ fn joined(xs : Array[String]) -> String {
 test "Inbox: the rows by day with the unread dot and times, a row opens its conversation, M steps on" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::parity_clock_ms)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("inbox_title")) && shows(t, "Jul 3") && shows(t, "561d") && shows(t, msg("inbox_no_selection")), "the rail and the empty pane: \{joined(drawn_words(t))}")
   t.tap_text("冒烟任务")
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t-smoke") && !m.unread("t-smoke"), "opened and read")
   debug_assert(shows(t, "Worker") && shows(t, "bash"), "its conversation: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyM"), 0.0, false))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t-q4"), "M steps to the next")
   t.dispose()
   let e = page(comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), tasks=[]))
-  e.run_shown(300.0)
+  e.run_for(300.0)
   debug_assert(shows(e, msg("inbox_empty")) && shows(e, msg("inbox_no_selection")), "empty: \{joined(drawn_words(e))}")
   e.dispose()
 }
@@ -226,7 +218,7 @@ test "Chat Sidebar and cards: the tabs, the question answered into its receipt, 
   let m = comma_app_state::AppModel::new(chat=comma_app_state::fixture_card_chat())
   let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Workers))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "这个版本要怎么发布？") && shows(t, msg("chat_question_recommended")) && shows(t, "release/1.4 发布进度") && shows(t, "外滩智选假日酒店") && shows(t, "Linear API key"), "the cards: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "整理 Q4 季度报告") && shows(t, "预订下周上海出差行程"), "the workers running")
   // (the conversation opens at its newest message: the question, above it, scrolled into sight first)
@@ -239,13 +231,13 @@ test "Chat Sidebar and cards: the tabs, the question answered into its receipt, 
     }
   }
   t.wheel(area.rect.0 + area.rect.2 * 0.5, area.rect.1 + area.rect.3 * 0.5, question_y - area.rect.1 - 48.0)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   t.tap_text("直接发布生产")
   t.tap_text(msg("chat_question_send"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.card_state(comma_app_state::sample_question).answer == comma_app_state::CardAnswer::Picked("now") && shows(t, "直接发布生产"), "the receipt")
   m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, "smoke-brief.md"), "the task's files")
   t.dispose()
 }
@@ -253,7 +245,7 @@ test "Chat Sidebar and cards: the tabs, the question answered into its receipt, 
 test "Drive, Plugins, Apps, People: their lists, a preview, a plugin's page, an app running, a person" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Smoke Workspace") && shows(t, "reports") && shows(t, "greet.ts") && shows(t, msg("drive_toolbar_add_files")), "Drive: \{joined(drawn_words(t))}")
   // (async file read: opening a preview with an empty body and later filling m.files renders the arrived body)
   let empty_files : Array[comma_app_state::DriveFile] = []
@@ -265,9 +257,9 @@ test "Drive, Plugins, Apps, People: their lists, a preview, a plugin's page, an 
     }
   }
   m.files.set(empty_files)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   t.tap_text("greet.ts")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let filled_files : Array[comma_app_state::DriveFile] = []
   for f in signals::untracked(fn() { m.files.get() }) {
     if f.name == "greet.ts" {
@@ -277,7 +269,7 @@ test "Drive, Plugins, Apps, People: their lists, a preview, a plugin's page, an 
     }
   }
   m.files.set(filled_files)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let mut saw_loaded = false
   for w in drawn_words(t) {
     if w.contains("liveLoaded") {
@@ -287,23 +279,23 @@ test "Drive, Plugins, Apps, People: their lists, a preview, a plugin's page, an 
   debug_assert(saw_loaded, "Drive preview body reacts when file content arrives: \{joined(drawn_words(t))}")
   debug_assert(m.drive.get().preview == Some("f-greet") && shows(t, msg("drive_preview_meta_path")) && shows(t, "ts"), "the code previewed")
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Slack") && shows(t, "Feishu / Lark") && shows(t, msg("plugins_installed")) && shows(t, "GitHub"), "Plugins: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::OpenPlugin(Some("telegram")))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(shows(t, msg("plugins_back")) && shows(t, msg("plugins_description")), "a plugin's page")
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Standup Board") && shows(t, msg("mini_apps_new")), "Apps: \{joined(drawn_words(t))}")
   t.tap_text("Standup Board")
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.app_running.get() == Some("a-standup"), "running")
   // (People offered on this device: Debug's choice, as a personal workspace needs it)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.tap_text("Kai")
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(shows(t, "kai@example.com") && shows(t, msg("people_task_together")) && shows(t, msg("people_detail_tasks")), "a person: \{joined(drawn_words(t))}")
   t.dispose()
 }
@@ -327,22 +319,24 @@ test "Inbox: 120 rows over a week, half unread, hold no signal past the fan-out 
     }
   }
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), tasks~, unread~)
-  let t = page(m, h=4800.0)
-  t.run_shown(300.0)
+  // (a tall window as a person has one (1600 high, the rows the windowed list makes for it, every running row's loader
+  // turning): no write wakes a reader for each of them)
+  let t = page(m, h=1600.0)
+  t.run_for(300.0)
   debug_assert(t.fanout_faults().length() == 0, "no fan-out past the limit: \{fanout_said(t)}")
-  debug_assert(shows(t, "Inbox row 0") && shows(t, "Inbox row 57"), "rows drawn: \{drawn_words(t).length()} words")
+  debug_assert(shows(t, "Inbox row 0") && shows(t, "Inbox row 15") && !shows(t, "Inbox row 100"), "the rows in sight drawn, not all 120: \{drawn_words(t).length()} words")
   t.tap_text("Inbox row 4")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t-many-4") && !m.unread("t-many-4") && m.unread("t-many-6"), "opened row 4 and read it alone")
   m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyM"), 0.0, false))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t-many-5"), "M steps to row 5")
   // (the clock moving on retells every row's time through one projection, not 120 subscriptions)
   m.act(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms + 3600000L))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.fanout_faults().length() == 0, "still none after a tick: \{fanout_said(t)}")
   m.act(comma_app_state::AppAction::MarkAllRead)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.inbox_unread.get().length() == 0 && t.fanout_faults().length() == 0, "all read")
   t.dispose()
 }
@@ -364,13 +358,13 @@ test "web view slots: the host mounts the security check, a running Mini App and
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
   let t = page(m)
   m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::SecurityCheck))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(asked.contains(WebSlot::CaptchaSlot) && shows(t, "host web view"), "the check's page in the dialog")
   t.dispose()
   let a = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
   a.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
   let ta = page(a)
-  ta.run_shown(300.0)
+  ta.run_for(300.0)
   debug_assert(asked.contains(WebSlot::MiniAppSlot("a-standup")), "the Mini App's view")
   // (the host's view spans the app's slot (the panel beside the gallery), never collapsed to its own width)
   match ta.query(view::Role::Group, label="host-web-view") {
@@ -381,14 +375,14 @@ test "web view slots: the host mounts the security check, a running Mini App and
   let d = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   d.act(comma_app_state::AppAction::PreviewFile(Some("f-plan")))
   let td = page(d)
-  td.run_shown(300.0)
+  td.run_for(300.0)
   debug_assert(asked.contains(WebSlot::DocumentSlot("f-plan")), "the document's view")
   td.dispose()
   set_web_views(None)
   let n = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
   n.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
   let tn = page(n)
-  tn.run_shown(300.0)
+  tn.run_for(300.0)
   debug_assert(shows(tn, en_zh("Runs in its own isolated web view", "运行在独立隔离的 Web 视图中")) && !shows(tn, "host web view"), "no host: the placeholder")
   tn.dispose()
 }
@@ -399,7 +393,7 @@ test "Settings › General: launch at login and the tray icon follow the model; 
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("settings_show_in_system_tray")) && !shows(t, msg("settings_about_check_updates")), "the tray row on Windows (About moved to System): \{joined(drawn_words(t))}")
   match t.query(view::Role::Switch, label=msg("settings_show_in_system_tray")) {
     Some(n) => {
@@ -408,17 +402,17 @@ test "Settings › General: launch at login and the tray icon follow the model; 
     }
     None => debug_assert(false, "the tray toggle is a switch")
   }
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(!m.desktop.get().in_menu_bar && fx.contains(comma_app_state::Effect::MenuBarIcon(false)), "turned off through the model")
   // About is its own System category on desktop.
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("settings_about_check_updates")) && shows(t, msg("settings_about_version")) && shows(t, "0.1.0"), "About category shows version and Check for Updates")
   t.act(view::Role::Button, view::Action::Activate, label=msg("settings_about_check_updates"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(fx.contains(comma_app_state::Effect::CheckUpdates) && shows(t, "Checking for updates…"), "checking")
   m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("update_restart_now")), "restart now")
   t.dispose()
 }
@@ -426,16 +420,16 @@ test "Settings › General: launch at login and the tray icon follow the model; 
 test "Apps: the search filters as it is typed; New app opens Router Chat with its prompt in the composer" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let _ = t.drive("tap " + msg("mini_apps_search") + "\ntype Release")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.apps_query.get() == "Release", "typed live: \{m.apps_query.get()}")
   debug_assert(shows(t, "Release Checklist") && !shows(t, "Standup Board"), "filtered: \{joined(drawn_words(t))}")
   let _ = t.drive("tap " + msg("mini_apps_new"))
-  t.run_shown(400.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Home, "Router Chat")
+  t.run_for(400.0)
+  debug_assert(m.router_open(), "Floating Router Chat opened in place")
   let _ = t.drive("tap " + msg("chat_composer_placeholder"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(t.field_words() == msg("mini_apps_new_prompt"), "the prompt in Router Chat's composer: \{t.field_words()}")
   t.dispose()
 }
@@ -540,7 +534,7 @@ test "route_page: retained route switching preserves active-only visibility, 0-F
   // Visit multiple routes + Tasks views, then return to Home so all visited subtrees are retained.
   let seq = [
     comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None),
-    comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None),
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None),
     comma_app_state::Route::Place(comma_app_state::Nav::Inbox),
     comma_app_state::Route::Place(comma_app_state::Nav::Drive),
     comma_app_state::Route::Place(comma_app_state::Nav::Plugins),

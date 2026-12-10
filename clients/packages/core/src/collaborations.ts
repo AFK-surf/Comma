@@ -187,6 +187,8 @@ export class Collaborations {
   readonly #members = new Map<string, CollaborationMember[]>();
   readonly #membership = new Map<string, CollaborationMembership>();
   #accountKey: string | null = null;
+  /** Bumped on every membership mutation or account switch so older in-flight GETs cannot overwrite newer state. */
+  #mutationEpoch = 0;
 
   constructor(ctx: Ctx, workspaces: Workspaces) {
     this.#ctx = ctx;
@@ -217,6 +219,7 @@ export class Collaborations {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
       this.#accountKey = key;
+      this.#mutationEpoch += 1;
       this.#shown.clear();
       this.#active = null;
       this.#awaitingWorkspace = false;
@@ -424,6 +427,14 @@ export class Collaborations {
                 z.object({ id: z.string(), status: z.string() }).strip()
               )
             ),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                this.#mutationEpoch += 1;
+                if (answer === "leave" || answer === "decline") {
+                  this.#drop(id);
+                }
+              })
+            ),
             Effect.tap(() => this.#load()),
             Effect.as(null)
           );
@@ -524,6 +535,29 @@ export class Collaborations {
     for (const topic of this.#topics()) this.#ctx.kernel.store.invalidate(topic);
   }
 
+  #drop(id: string): void {
+    let changed = false;
+    for (const [workspace, shown] of this.#shown) {
+      if (!shown.items?.some((item) => item.id === id)) continue;
+      this.#shown.set(
+        workspace,
+        share(shown, {
+          items: shown.items.filter((item) => item.id !== id),
+          error: shown.error,
+        })
+      );
+      changed = true;
+    }
+    if (this.#unscoped.some((item) => item.id === id)) {
+      this.#unscoped = this.#unscoped.filter((item) => item.id !== id);
+      changed = true;
+    }
+    if (changed) {
+      this.#noteMemberships();
+      this.#invalidate();
+    }
+  }
+
   /**
    * One read of the active workspace's list; a failed read keeps what that workspace had and says so. Without a
    * workspace (its list cannot be read) nothing is asked: the server's default domain is Personal's, which a Team
@@ -543,10 +577,11 @@ export class Collaborations {
         this.#awaitingWorkspace = true;
         return;
       }
+      const epoch = this.#mutationEpoch;
       const ok = yield* ctx.scheduler
         .ask(
           API_LANE,
-          `${account.value.dbName}:collaborations:${workspace}`,
+          `${account.value.dbName}:collaborations:${workspace}:${epoch}`,
           Priority.shown,
           ctx.api
             .request(
@@ -558,8 +593,12 @@ export class Collaborations {
             .pipe(
               Effect.tap((page) =>
                 Effect.sync(() => {
-                  // Another account signed in while the list was read: it is not this one's.
-                  if (ctx.session.accountKey() !== accountKey) return;
+                  // Another account signed in or a membership mutation landed while the list was read.
+                  if (
+                    ctx.session.accountKey() !== accountKey ||
+                    this.#mutationEpoch !== epoch
+                  )
+                    return;
                   const was = this.#shown.get(workspace) ?? empty;
                   // Read again whole: what did not change stays as it was (keep.ts).
                   this.#shown.set(
@@ -577,7 +616,12 @@ export class Collaborations {
           Effect.as(true),
           Effect.orElseSucceed(() => false)
         );
-      if (ok || ctx.session.accountKey() !== accountKey) return;
+      if (
+        ok ||
+        ctx.session.accountKey() !== accountKey ||
+        this.#mutationEpoch !== epoch
+      )
+        return;
       const was = this.#shown.get(workspace) ?? empty;
       this.#shown.set(workspace, share(was, { items: was.items, error: true }));
       this.#invalidate();
@@ -605,10 +649,11 @@ export class Collaborations {
       }
       if (!force && this.#unscopedKnown) return;
       const accountKey = ctx.session.accountKey();
+      const epoch = this.#mutationEpoch;
       yield* ctx.scheduler
         .ask(
           API_LANE,
-          `${account.value.dbName}:collaborations:unscoped`,
+          `${account.value.dbName}:collaborations:unscoped:${epoch}`,
           Priority.shown,
           ctx.api
             .request(
@@ -620,7 +665,11 @@ export class Collaborations {
             .pipe(
               Effect.tap((page) =>
                 Effect.sync(() => {
-                  if (ctx.session.accountKey() !== accountKey) return;
+                  if (
+                    ctx.session.accountKey() !== accountKey ||
+                    this.#mutationEpoch !== epoch
+                  )
+                    return;
                   this.#unscoped = page.data as Collaboration[];
                   this.#unscopedKnown = true;
                   this.#noteMemberships();

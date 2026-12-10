@@ -5,17 +5,28 @@
 # binary needs.
 #
 #   PIONC=<pionc2> [PION_QBE=… PION_RT_LIB=…] clients/pion/packages/comma_desktop/scripts/package.sh <out_dir>
-#     [--channel staging|prod] [--version <version>] [--version-code <n>] [--prebuilt <comma_desktop>]
+#     [--channel staging|prod] [--identity own|inherit] [--version <version>] [--version-code <n>] [--prebuilt <comma_desktop>]
 #
 # --channel (COMMA_CHANNEL, default staging): the app's name, bundle identifier, link scheme, icon
 #   (clients/apps/electron/build/icons/<channel>, or ICON_DIR) and release feed: a staging build and a production build
 #   are two apps side by side.
+# --identity (COMMA_IDENTITY, default own): `own` is the app beside the Electron app (`surf.comma.desktop.pion[.staging]`);
+#   `inherit` takes the Electron app's bundle identifier (`surf.comma.desktop[.staging]`,
+#   clients/apps/electron/src/release-config.ts) for the build that replaces it in place, with a data directory, a secret
+#   store entry and a feed of its own (src/release.pion). This script makes no disk image, zip or tar for it (and removes
+#   this channel and build number's, left by an earlier run in the folder; others' stay), only the app, whose path it
+#   prints last (`app <path>`). macOS only: the Electron app has no Linux build. build.json's identity is what the packed
+#   program says it is (`comma_desktop --build-identity`), never this option's word: a program that says otherwise is
+#   not packed.
 # --version-code (COMMA_VERSION_CODE, default 1): the build number the host updates by (CFBundleVersion; the VERSION
 #   file's last number on Linux). Each release's code is higher than the last.
 # --version (COMMA_VERSION, default 0.1.<code>): the version people see, <major>.<minor>.<patch>[-<suffix>].
 # COMMA_FEED_BASE: the public base URL of the release feeds (src/release.pion: `<base>/comma/pion/<channel>/<platform>/
 #   release.json`); without it the build asks no feed unless told one (--update-feed, COMMA_UPDATE_FEED).
 # --prebuilt: a release build of comma_desktop made already (this script then builds nothing).
+# --mesh-lib (COMMA_MESH_LIB): the clients' iroh the app reaches stations with (clients/pion/packages/comma_mesh), put in
+#   resources/native/<os>/<arch>/; without it, R2's prebuilt one (systems/station/scripts/native.ts fetch client-mesh)
+#   when there is one, else none, said so: that build reaches no station.
 #
 # The build's identity goes to `build.json` beside the fonts (src/release.pion reads it). The fonts are
 # clients/packages/ui/src/fonts' Inter and Geist Mono (WOFF2), made TrueType here (python3 with fontTools) unless
@@ -31,23 +42,45 @@ set -euo pipefail
 out=""
 prebuilt=""
 mac_apps_host="${COMMA_MAC_APPS_HOST:-}"
+synch_bin="${COMMA_SYNCH_BIN:-}"
+mesh_lib="${COMMA_MESH_LIB:-}"
+station_bundle_arg="${COMMA_STATION_BUNDLE:-}"
+opendropkit_bin="${COMMA_OPENDROPKIT:-}"
+sleep_guard_bin="${COMMA_SLEEP_GUARD_DAEMON:-}"
+sleep_guard_plist="${COMMA_SLEEP_GUARD_PLIST:-}"
+staging_full="${COMMA_STAGING_FULL:-0}"
 notarize_mode="${COMMA_MACOS_NOTARIZE_MODE:-single}"
 channel="${COMMA_CHANNEL:-staging}"
+identity="${COMMA_IDENTITY:-own}"
 version="${COMMA_VERSION:-}"
 code="${COMMA_VERSION_CODE:-1}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --channel) channel="${2:?--channel needs staging or prod}"; shift 2 ;;
+    --identity) identity="${2:?--identity needs own or inherit}"; shift 2 ;;
     --version) version="${2:?--version needs a value}"; shift 2 ;;
     --version-code) code="${2:?--version-code needs a number}"; shift 2 ;;
     --prebuilt) prebuilt="${2:?--prebuilt needs a file}"; shift 2 ;;
     --mac-apps-host) mac_apps_host="${2:?--mac-apps-host needs a file}"; shift 2 ;;
+    --synch) synch_bin="${2:?--synch needs a file}"; shift 2 ;;
+    --mesh-lib) mesh_lib="${2:?--mesh-lib needs a file}"; shift 2 ;;
+    --station-bundle) station_bundle_arg="${2:?--station-bundle needs a directory}"; shift 2 ;;
+    --opendropkit) opendropkit_bin="${2:?--opendropkit needs a file}"; shift 2 ;;
+    --sleep-guard) sleep_guard_bin="${2:?--sleep-guard needs a file}"; shift 2 ;;
+    --sleep-guard-plist) sleep_guard_plist="${2:?--sleep-guard-plist needs a file}"; shift 2 ;;
+    --staging-full) staging_full=1; shift ;;
     --notarize) notarize_mode="${2:?--notarize needs single or none}"; shift 2 ;;
     -*) echo "package.sh: unknown option $1" >&2; exit 2 ;;
     *) [ -z "$out" ] || { echo "package.sh: one output directory" >&2; exit 2; }; out="$1"; shift ;;
   esac
 done
-[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--mac-apps-host <exe>] [--notarize single|none]" >&2; exit 2; }
+[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--mac-apps-host <exe>] [--synch <exe>] [--mesh-lib <lib>] [--station-bundle <dir>] [--opendropkit <exe>] [--sleep-guard <exe>] [--sleep-guard-plist <plist>] [--staging-full] [--notarize single|none]" >&2; exit 2; }
+if [ "$staging_full" = "1" ]; then
+  COMMA_STATION_REQUIRED=1
+  COMMA_SYNCH_REQUIRED=1
+  COMMA_OPENDROPKIT_REQUIRED=1
+  COMMA_SLEEP_GUARD_REQUIRED=1
+fi
 case "$notarize_mode" in
   single | none) ;;
   *) echo "package.sh: --notarize must be single or none (got '$notarize_mode')" >&2; exit 2 ;;
@@ -68,9 +101,37 @@ case "$channel" in
     mac_stem="Comma"; linux_stem="comma-desktop" ;;
   *) echo "package.sh: --channel must be staging or prod (got '$channel')" >&2; exit 2 ;;
 esac
+own_bundle_id="$bundle_id"
+case "$channel" in staging) electron_bundle_id="surf.comma.desktop.staging" ;; *) electron_bundle_id="surf.comma.desktop" ;; esac
+case "$identity" in
+  own) ;;
+  # (the Electron app's: its name and link scheme are the same as an own build's)
+  inherit)
+    bundle_id="$electron_bundle_id"
+    [ "$(uname -s)" = "Darwin" ] || { echo "package.sh: --identity inherit is a macOS build (the Electron app has no Linux build)" >&2; exit 2; } ;;
+  *) echo "package.sh: --identity must be own or inherit (got '$identity')" >&2; exit 2 ;;
+esac
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
 clients="$(cd "$here/../../.." && pwd)"
+repo="$(cd "$clients/.." && pwd)"
+# Puts the clients' iroh for native.ts target $1 into directory $2 (--mesh-lib, else R2's prebuilt one), and says
+# where; nothing when there is none.
+bundle_mesh() {
+  local src="$mesh_lib" dir
+  if [ -z "$src" ] && command -v node > /dev/null 2>&1 && dir="$(node "$repo/systems/station/scripts/native.ts" fetch client-mesh "$1" 2> /dev/null)"; then
+    src="$(find "$dir" -maxdepth 1 -type f -name '*comma_mesh*' | head -1)"
+  fi
+  if [ -z "$src" ]; then
+    echo "package.sh: note: no mesh library for $1 (set --mesh-lib / COMMA_MESH_LIB): this build reaches no station" >&2
+    return 0
+  fi
+  [ -f "$src" ] || { echo "package.sh: mesh library not found at $src" >&2; exit 1; }
+  mkdir -p "$2"
+  cp "$src" "$2/$(basename "$src")"
+  mesh_dst="$2/$(basename "$src")"
+}
+mesh_dst=""
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 if [ -n "$prebuilt" ]; then
@@ -80,6 +141,18 @@ else
   "$PIONC" build --release -o "$out/comma_desktop.unstripped" "$here"
 fi
 cp "$out/comma_desktop.unstripped" "$out/comma_desktop"
+# Runs a program for at most $1 seconds (killed after; exit 142): perl's alarm, there on macOS and Linux alike.
+within() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
+# (Velopack's lifecycle hooks, `--veloapp-updated` and the others, answered with exit 0 at once: no data directory, no
+# window, no station; src/opts.pion `velopack_hook`. Velopack waits 15 s for one and kills it after; 5 s here.)
+hook_home="$(mktemp -d)"
+if ! HOME="$hook_home" XDG_DATA_HOME="$hook_home/data" within 5 "$out/comma_desktop" --veloapp-updated 0.0.0; then
+  echo "package.sh: comma_desktop --veloapp-updated did not exit 0 within 5 s" >&2; exit 1
+fi
+if [ -n "$(ls -A "$hook_home")" ]; then
+  echo "package.sh: comma_desktop --veloapp-updated wrote into its home: $(ls -A "$hook_home")" >&2; exit 1
+fi
+rm -rf "$hook_home"
 size_of() { wc -c < "$1" | tr -d ' '; }
 
 # Comma's fonts as TrueType, and their licence.
@@ -136,18 +209,44 @@ for n in intro click; do
 done
 icons="${ICON_DIR:-$clients/apps/electron/build/icons/$channel}"
 
-# The build's identity (src/release.pion), JSON-escaped by Node or Python, whichever is here.
-build_json="$out/build.json"
-if command -v node > /dev/null 2>&1; then
-  node -e 'const [v,c,ch,b,o]=process.argv.slice(1);require("fs").writeFileSync(o,JSON.stringify({version:v,versionCode:Number(c),channel:ch,feedBase:b},null,2)+"\n")' \
-    "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$build_json"
-else
-  python3 -c 'import json,sys;v,c,ch,b,o=sys.argv[1:];open(o,"w").write(json.dumps({"version":v,"versionCode":int(c),"channel":ch,"feedBase":b},indent=2)+"\n")' \
-    "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$build_json"
-fi
+# The build's identity (src/release.pion) into build.json $2, JSON-escaped by Node or Python, whichever is here: $1 the
+# identity the packed program said (packed_identity), never --identity's word.
+write_build_json() {
+  if command -v node > /dev/null 2>&1; then
+    node -e 'const [v,c,ch,b,id,o]=process.argv.slice(1);require("fs").writeFileSync(o,JSON.stringify({version:v,versionCode:Number(c),channel:ch,feedBase:b,identity:id},null,2)+"\n")' \
+      "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$1" "$2"
+  else
+    python3 -c 'import json,sys;v,c,ch,b,id,o=sys.argv[1:];open(o,"w").write(json.dumps({"version":v,"versionCode":int(c),"channel":ch,"feedBase":b,"identity":id},indent=2)+"\n")' \
+      "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$1" "$2"
+  fi
+}
+# The identity the program at $1 says it was packed with (`--build-identity`, src/release.pion packed_identity_report:
+# on macOS the identifier of the bundle it runs from), within 5 s: `own` or `inherit` for this channel's two
+# identifiers ("" for none: a Linux program), else the packing stops. It must be the one asked for.
+packed_identity() {
+  local said id home rc=0
+  home="$(mktemp -d)"
+  said="$(HOME="$home" XDG_DATA_HOME="$home/data" within 5 "$1" --build-identity)" || rc=$?
+  rm -rf "$home"
+  case "$rc" in
+    0) ;;
+    142) echo "package.sh: $1 --build-identity did not answer within 5 s" >&2; exit 1 ;;
+    *) echo "package.sh: $1 --build-identity exited with $rc" >&2; exit 1 ;;
+  esac
+  id="$(printf '%s\n' "$said" | sed -n 's/^app_id=//p' | head -1)"
+  case "$id" in
+    "$own_bundle_id" | "") packed="own" ;;
+    "$electron_bundle_id") packed="inherit" ;;
+    *) echo "package.sh: $1 was packed as '$id', neither $own_bundle_id nor $electron_bundle_id" >&2; exit 1 ;;
+  esac
+  if [ "$packed" != "$identity" ]; then
+    echo "package.sh: --identity $identity, but $1 says it is '$id' ($packed)" >&2; exit 1
+  fi
+}
+packed=""
 
 sizes() {
-  echo "== build $version ($code, $channel)"
+  echo "== build $version ($code, $channel, $packed)"
   echo "== sizes (bytes)"
   echo "unstripped $(size_of "$out/comma_desktop.unstripped")"
   echo "stripped $(size_of "$out/comma_desktop")"
@@ -193,12 +292,176 @@ case "$(uname -s)" in
     cp "$out/comma_desktop" "$app/Contents/MacOS/comma_desktop"
     cp -R "$fonts" "$app/Contents/Resources/fonts"
     cp -R "$sounds" "$app/Contents/Resources/sounds"
-    cp "$build_json" "$app/Contents/Resources/build.json"
     cp "$icons/icon.icns" "$app/Contents/Resources/AppIcon.icns"
     mac_apps_dst="$app/Contents/Resources/native/darwin/$mac_arch/MacAppsHost"
     mkdir -p "$(dirname "$mac_apps_dst")"
     cp "$mac_apps_host" "$mac_apps_dst"
     chmod 755 "$mac_apps_dst"
+    # Bundle comma-station (complete Station runtime bundle matching `systems/station/scripts/bundle.sh`:
+    # mesh/target/release/comma-station + node/bin/node + station/main.js). Fail closed on any incomplete bundle.
+    comma_station_bundle="$station_bundle_arg"
+    if [ -z "$comma_station_bundle" ] && [ -n "${COMMA_STATION_BIN:-}" ]; then
+      if [ ! -f "$COMMA_STATION_BIN" ]; then
+        echo "package.sh: COMMA_STATION_BIN not found at $COMMA_STATION_BIN" >&2
+        exit 1
+      fi
+      comma_station_bundle="$(cd "$(dirname "$COMMA_STATION_BIN")/../../.." 2>/dev/null && pwd || true)"
+    fi
+    if [ -z "$comma_station_bundle" ]; then
+      for cand_dir in \
+        "$repo/systems/station/dist-bundle" \
+        "$clients/apps/electron/resources"; do
+        if [ -f "$cand_dir/mesh/target/release/comma-station" ] && [ -f "$cand_dir/node/bin/node" ] && [ -f "$cand_dir/station/main.js" ]; then
+          comma_station_bundle="$cand_dir"
+          break
+        fi
+      done
+    fi
+    station_bytes=0
+    if [ -n "$comma_station_bundle" ]; then
+      if [ ! -f "$comma_station_bundle/mesh/target/release/comma-station" ] || [ ! -f "$comma_station_bundle/node/bin/node" ] || [ ! -f "$comma_station_bundle/station/main.js" ]; then
+        echo "package.sh: incomplete comma-station bundle at $comma_station_bundle (required: mesh/target/release/comma-station, node/bin/node, station/main.js)" >&2
+        exit 1
+      fi
+      mkdir -p "$app/Contents/Resources/mesh/target/release"
+      cp "$comma_station_bundle/mesh/target/release/comma-station" "$app/Contents/Resources/mesh/target/release/comma-station"
+      chmod 755 "$app/Contents/Resources/mesh/target/release/comma-station"
+      cp -R "$comma_station_bundle/node" "$app/Contents/Resources/node"
+      chmod 755 "$app/Contents/Resources/node/bin/node"
+      cp -R "$comma_station_bundle/station" "$app/Contents/Resources/station"
+      [ -f "$app/Contents/Resources/station/comma-runner" ] && chmod 755 "$app/Contents/Resources/station/comma-runner"
+      if [ -d "$comma_station_bundle/bin" ]; then
+        cp -R "$comma_station_bundle/bin" "$app/Contents/Resources/bin"
+        find "$app/Contents/Resources/bin" -type f -exec chmod 755 {} +
+      fi
+      [ -f "$comma_station_bundle/VERSION" ] && cp "$comma_station_bundle/VERSION" "$app/Contents/Resources/VERSION"
+      st_paths=("$app/Contents/Resources/mesh" "$app/Contents/Resources/node" "$app/Contents/Resources/station")
+      [ -d "$app/Contents/Resources/bin" ] && st_paths+=("$app/Contents/Resources/bin")
+      [ -f "$app/Contents/Resources/VERSION" ] && st_paths+=("$app/Contents/Resources/VERSION")
+      station_bytes="$(find "${st_paths[@]}" -type f -exec cat {} + | wc -c | tr -d ' ')"
+    elif [ "${COMMA_STATION_REQUIRED:-0}" = "1" ]; then
+      echo "package.sh: COMMA_STATION_REQUIRED=1 but complete comma-station bundle (mesh/target/release/comma-station, node/bin/node, station/main.js) was not found (set --station-bundle / COMMA_STATION_BUNDLE)" >&2
+      exit 1
+    else
+      echo "package.sh: note: no Station bundle found (set --station-bundle / COMMA_STATION_BUNDLE or COMMA_STATION_REQUIRED=1 to bundle Station)" >&2
+    fi
+    # Bundle headless background daemons (synch, opendropkit, CommaSleepGuard + LaunchDaemon plist).
+    # Never bundle legacy Swift UI NotchHost (Notch/Dynamic Island stays pure Invar).
+    synch_dst=""
+    if [ -z "$synch_bin" ] && [ -f "$clients/apps/electron/dist/native/darwin/$mac_arch/synch" ]; then
+      synch_bin="$clients/apps/electron/dist/native/darwin/$mac_arch/synch"
+    fi
+    if [ -n "$synch_bin" ]; then
+      if [ ! -f "$synch_bin" ]; then
+        echo "package.sh: synch binary not found at $synch_bin" >&2
+        exit 1
+      fi
+      synch_dst="$app/Contents/Resources/native/darwin/$mac_arch/synch"
+      mkdir -p "$(dirname "$synch_dst")"
+      cp "$synch_bin" "$synch_dst"
+      chmod 755 "$synch_dst"
+    elif [ "${COMMA_SYNCH_REQUIRED:-0}" = "1" ]; then
+      echo "package.sh: COMMA_SYNCH_REQUIRED=1 but synch binary was not found (set --synch / COMMA_SYNCH_BIN)" >&2
+      exit 1
+    fi
+    # (signed with the bundle's other Mach-O files below)
+    [ "$mac_arch" = "arm64" ] && bundle_mesh darwin-arm64 "$app/Contents/Resources/native/darwin/$mac_arch"
+    opendropkit_dst=""
+    if [ -z "$opendropkit_bin" ]; then
+      for cand_odk in \
+        "$clients/apps/electron/dist/native/darwin/$mac_arch/opendropkit" \
+        "$clients/apps/electron/dist/native/macos/opendropkit"; do
+        if [ -f "$cand_odk" ]; then
+          opendropkit_bin="$cand_odk"
+          break
+        fi
+      done
+    fi
+    if [ -n "$opendropkit_bin" ]; then
+      if [ ! -f "$opendropkit_bin" ]; then
+        echo "package.sh: opendropkit binary not found at $opendropkit_bin" >&2
+        exit 1
+      fi
+      opendropkit_dst="$app/Contents/Resources/native/darwin/$mac_arch/opendropkit"
+      mkdir -p "$(dirname "$opendropkit_dst")"
+      cp "$opendropkit_bin" "$opendropkit_dst"
+      chmod 755 "$opendropkit_dst"
+      odk_license="$(dirname "$opendropkit_bin")/OpenDropKit-LICENSE"
+      [ -f "$odk_license" ] && cp "$odk_license" "$(dirname "$opendropkit_dst")/OpenDropKit-LICENSE"
+    elif [ "${COMMA_OPENDROPKIT_REQUIRED:-0}" = "1" ]; then
+      echo "package.sh: COMMA_OPENDROPKIT_REQUIRED=1 but opendropkit binary was not found (set --opendropkit / COMMA_OPENDROPKIT)" >&2
+      exit 1
+    fi
+    sg_dst=""
+    if [ -z "$sleep_guard_bin" ]; then
+      for cand_sg in \
+        "$clients/apps/electron/native/macos/SleepGuard/.build/release/CommaSleepGuard" \
+        "$clients/apps/electron/dist/native/macos/CommaSleepGuard"; do
+        if [ -f "$cand_sg" ]; then
+          sleep_guard_bin="$cand_sg"
+          break
+        fi
+      done
+    fi
+    if [ -n "$sleep_guard_bin" ]; then
+      if [ ! -f "$sleep_guard_bin" ]; then
+        echo "package.sh: CommaSleepGuard binary not found at $sleep_guard_bin" >&2
+        exit 1
+      fi
+      mkdir -p "$app/Contents/Resources/native/macos" "$app/Contents/Library/LaunchDaemons"
+      sg_dst="$app/Contents/Resources/native/macos/CommaSleepGuard"
+      cp "$sleep_guard_bin" "$sg_dst"
+      chmod 755 "$sg_dst"
+      sg_plist_dst="$app/Contents/Library/LaunchDaemons/$bundle_id.sleep-guard.plist"
+      if [ -n "$sleep_guard_plist" ]; then
+        if [ ! -f "$sleep_guard_plist" ]; then
+          echo "package.sh: SleepGuard plist not found at $sleep_guard_plist" >&2
+          exit 1
+        fi
+        cp "$sleep_guard_plist" "$sg_plist_dst"
+      else
+        sg_label="$bundle_id.sleep-guard"
+        cat > "$sg_plist_dst" <<SGPLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$sg_label</string>
+  <key>BundleProgram</key>
+  <string>Contents/Resources/native/macos/CommaSleepGuard</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>MachServices</key>
+  <dict>
+    <key>$sg_label</key>
+    <true/>
+  </dict>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>$bundle_id</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>COMMA_SLEEP_GUARD_SERVICE</key>
+    <string>$sg_label</string>
+    <key>COMMA_SLEEP_GUARD_CLIENT</key>
+    <string>$bundle_id</string>
+  </dict>
+</dict>
+</plist>
+SGPLIST
+      fi
+      chmod 644 "$sg_plist_dst"
+      bundle_prog="$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$sg_plist_dst" 2>/dev/null || true)"
+      if [ -z "$bundle_prog" ] || [ ! -x "$app/$bundle_prog" ]; then
+        echo "package.sh: SleepGuard BundleProgram '$bundle_prog' missing or not executable in $app" >&2
+        exit 1
+      fi
+    elif [ "${COMMA_SLEEP_GUARD_REQUIRED:-0}" = "1" ]; then
+      echo "package.sh: COMMA_SLEEP_GUARD_REQUIRED=1 but CommaSleepGuard binary was not found (set --sleep-guard / COMMA_SLEEP_GUARD_DAEMON)" >&2
+      exit 1
+    fi
     cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -215,10 +478,22 @@ case "$(uname -s)" in
   <key>CFBundleVersion</key><string>$code</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <!-- what macOS says when it asks for the microphone, system audio and the camera (dictation, recordings, a page's call) -->
-  <key>NSMicrophoneUsageDescription</key><string>$app_name uses the microphone for dictation and recordings you start.</string>
-  <key>NSAudioCaptureUsageDescription</key><string>$app_name captures system audio to record meetings you start.</string>
-  <key>NSCameraUsageDescription</key><string>$app_name lets websites you allow use the camera.</string>
+  <!-- what macOS says when it asks for a permission: the Electron app's words, key for key (clients/apps/electron/forge.config.ts
+       extendInfo over Electron's own; package-bundle.test.mjs holds the two to it) -->
+  <key>NSMicrophoneUsageDescription</key><string>Comma uses your microphone for recording and for websites you allow, including meeting calls.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Comma records meeting audio playing on this Mac so it can transcribe and summarize it.</string>
+  <key>NSCameraUsageDescription</key><string>Websites you allow can use your camera for video meetings.</string>
+  <key>NSLocationUsageDescription</key><string>Comma shares your location with an Agent when you allow its request.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Comma shares your location with an Agent when you allow its request.</string>
+  <key>NSScreenCaptureUsageDescription</key><string>Comma lists the apps playing audio so a recording can be scoped to one of them.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Comma finds people with Comma open on the same Wi-Fi when you add someone nearby, and receives their invites.</string>
+  <key>NSBonjourServices</key><array><string>_comma-nearby._tcp</string></array>
+  <!-- (Electron's own Info.plist carries this one; the Electron app's has it from there) -->
+  <key>NSBluetoothPeripheralUsageDescription</key><string>This app needs access to Bluetooth</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>Comma uses Bluetooth to connect devices you choose in mini-apps, set up Comma devices, and sign in with a passkey from your phone.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Comma's Agent reads and edits files in your Documents folder when you ask it to work on them.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>Comma's Agent reads and edits files on your Desktop when you ask it to work on them.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Comma's Agent reads and edits files in your Downloads folder when you ask it to work on them.</string>
   <!-- the Mac apps plugins: MacAppsHost runs as Comma's child, so macOS attributes these permissions to Comma -->
   <key>NSCalendarsFullAccessUsageDescription</key><string>When you turn on Calendar in Plugins, Comma's Agent can read and create events for you.</string>
   <key>NSRemindersFullAccessUsageDescription</key><string>When you turn on Reminders in Plugins, Comma's Agent can read and create reminders for you.</string>
@@ -241,27 +516,85 @@ case "$(uname -s)" in
 </dict>
 </plist>
 PLIST
+    # (signed ad hoc first: macOS runs no arm64 program whose signature `strip` made invalid; the app is signed whole below)
+    codesign --force --sign - "$app/Contents/MacOS/comma_desktop" 2> /dev/null
+    packed_identity "$app/Contents/MacOS/comma_desktop"
+    write_build_json "$packed" "$app/Contents/Resources/build.json"
     ident="${APPLE_SIGN_IDENTITY:-${COMMA_MACOS_SIGN_IDENTITY:-}}"
     notary="${APPLE_NOTARY_PROFILE:-${COMMA_MACOS_NOTARY_PROFILE:-}}"
+    # V8 JIT in bundled node/bin/node requires allow-jit + allow-unsigned-executable-memory under hardened runtime.
+    node_entitlements="$out/node.entitlements.plist"
+    cat > "$node_entitlements" <<NODEENT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+</dict>
+</plist>
+NODEENT
+    # Discover every Mach-O executable, .node addon, and .dylib under Contents/Resources for inside-out signing.
+    nested_macho=()
+    while IFS= read -r -d '' cand; do
+      case "$(file -b "$cand" 2>/dev/null || true)" in
+        *Mach-O*) nested_macho+=("$cand") ;;
+      esac
+    done < <(find "$app/Contents/Resources" -type f -print0 | LC_ALL=C sort -z)
+    sign_macho() {
+      local target="$1" ent="${2:-}"
+      if [ -n "$ident" ]; then
+        if [ -n "$ent" ]; then
+          codesign --force --options runtime --timestamp --entitlements "$ent" --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$target"
+        else
+          codesign --force --options runtime --timestamp --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$target"
+        fi
+      else
+        if [ -n "$ent" ]; then
+          codesign --force --entitlements "$ent" --sign - "$target"
+        else
+          codesign --force --sign - "$target"
+        fi
+      fi
+      codesign --verify --strict --verbose=2 "$target"
+    }
+    if [ "${#nested_macho[@]}" -gt 0 ]; then
+      for mb in "${nested_macho[@]}"; do
+        case "$mb" in
+          "$mac_apps_dst") sign_macho "$mb" "$here/scripts/entitlements.mac.entitlements" ;;
+          */node/bin/node) sign_macho "$mb" "$node_entitlements" ;;
+          *) sign_macho "$mb" "" ;;
+        esac
+      done
+    fi
     if [ -n "$ident" ]; then
-      # Sign nested helpers inside-out before signing the outer .app bundle so hardened runtime & notarization succeed.
-      codesign --force --options runtime --timestamp --entitlements "$here/scripts/entitlements.mac.plist" --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$mac_apps_dst"
-      codesign --force --options runtime --timestamp --entitlements "$here/scripts/entitlements.mac.plist" --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$app"
-      codesign --verify --strict --verbose=2 "$mac_apps_dst"
+      codesign --force --options runtime --timestamp --entitlements "$here/scripts/entitlements.mac.entitlements" --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$app"
       codesign --verify --deep --strict --verbose=2 "$app"
       signed="Developer ID"
     else
-      codesign --force --entitlements "$here/scripts/entitlements.mac.plist" --sign - "$mac_apps_dst"
-      codesign --force --entitlements "$here/scripts/entitlements.mac.plist" --sign - "$app"
-      codesign --verify --strict --verbose=2 "$mac_apps_dst"
+      codesign --force --entitlements "$here/scripts/entitlements.mac.entitlements" --sign - "$app"
       codesign --verify --deep --strict --verbose=2 "$app"
       signed="ad hoc"
     fi
-    bash "$here/scripts/check-package-bundle.sh" "$app" --arch "$mac_arch"
+    check_args=("$app" --arch "$mac_arch")
+    [ "$staging_full" = "1" ] && check_args+=(--staging-full)
+    bash "$here/scripts/check-package-bundle.sh" "${check_args[@]}"
     zip="$out/$mac_stem-$code-arm64-mac.zip"
     tgz="$out/$mac_stem-$code-arm64-mac.tar.gz"
     dmg="$out/$mac_stem-$code-arm64-mac.dmg"
     rm -f "$zip" "$tgz" "$dmg"
+    if [ "$packed" = "inherit" ]; then
+      # (no installer, nothing notarized)
+      echo "== otool -L"
+      otool -L "$app/Contents/MacOS/comma_desktop"
+      sizes
+      echo "signed $signed"
+      echo "app_dir $(du -sk "$app" | cut -f1)KiB"
+      echo "app $app"
+      exit 0
+    fi
     hdiutil create -quiet -volname "$app_name" -srcfolder "$app" -format UDZO -ov "$dmg"
     if [ -n "$ident" ]; then
       codesign --force --timestamp --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$dmg"
@@ -294,6 +627,11 @@ PLIST
     sizes
     echo "signed $signed"
     echo "mac_apps_host $(size_of "$mac_apps_dst")"
+    [ -n "$synch_dst" ] && echo "synch $(size_of "$synch_dst")"
+    [ -n "$mesh_dst" ] && echo "mesh_lib $(size_of "$mesh_dst")"
+    [ -n "$opendropkit_dst" ] && echo "opendropkit $(size_of "$opendropkit_dst")"
+    [ -n "$sg_dst" ] && echo "sleep_guard $(size_of "$sg_dst")"
+    [ "$station_bytes" -gt 0 ] && echo "comma_station $station_bytes"
     echo "icon AppIcon.icns $(size_of "$app/Contents/Resources/AppIcon.icns")"
     echo "resources $(du -sk "$app/Contents/Resources" | cut -f1)KiB"
     echo "app_dir $(du -sk "$app" | cut -f1)KiB"
@@ -304,6 +642,11 @@ PLIST
     echo "release_file $zip"
     ;;
   Linux)
+    case "$(uname -m)" in
+      arm64 | aarch64) linux_arch="arm64" ;;
+      x86_64 | amd64) linux_arch="x64" ;;
+      *) linux_arch="$(uname -m)" ;;
+    esac
     strip "$out/comma_desktop"
     pkg="$out/$linux_stem"
     rm -rf "$pkg"
@@ -311,8 +654,73 @@ PLIST
     cp "$out/comma_desktop" "$pkg/comma_desktop"
     cp -R "$fonts" "$pkg/resources/fonts"
     cp -R "$sounds" "$pkg/resources/sounds"
-    cp "$build_json" "$pkg/resources/build.json"
+    packed_identity "$pkg/comma_desktop"
+    write_build_json "$packed" "$pkg/resources/build.json"
     cp "$icons/icon.png" "$pkg/resources/comma.png"
+    comma_station_bundle="$station_bundle_arg"
+    if [ -z "$comma_station_bundle" ] && [ -n "${COMMA_STATION_BIN:-}" ]; then
+      if [ ! -f "$COMMA_STATION_BIN" ]; then
+        echo "package.sh: COMMA_STATION_BIN not found at $COMMA_STATION_BIN" >&2
+        exit 1
+      fi
+      comma_station_bundle="$(cd "$(dirname "$COMMA_STATION_BIN")/../../.." 2>/dev/null && pwd || true)"
+    fi
+    if [ -z "$comma_station_bundle" ]; then
+      for cand_dir in \
+        "$repo/systems/station/dist-bundle" \
+        "$clients/apps/electron/resources"; do
+        if [ -f "$cand_dir/mesh/target/release/comma-station" ] && [ -f "$cand_dir/node/bin/node" ] && [ -f "$cand_dir/station/main.js" ]; then
+          comma_station_bundle="$cand_dir"
+          break
+        fi
+      done
+    fi
+    station_bytes=0
+    if [ -n "$comma_station_bundle" ]; then
+      if [ ! -f "$comma_station_bundle/mesh/target/release/comma-station" ] || [ ! -f "$comma_station_bundle/node/bin/node" ] || [ ! -f "$comma_station_bundle/station/main.js" ]; then
+        echo "package.sh: incomplete comma-station bundle at $comma_station_bundle (required: mesh/target/release/comma-station, node/bin/node, station/main.js)" >&2
+        exit 1
+      fi
+      mkdir -p "$pkg/resources/mesh/target/release"
+      cp "$comma_station_bundle/mesh/target/release/comma-station" "$pkg/resources/mesh/target/release/comma-station"
+      chmod 755 "$pkg/resources/mesh/target/release/comma-station"
+      cp -R "$comma_station_bundle/node" "$pkg/resources/node"
+      chmod 755 "$pkg/resources/node/bin/node"
+      cp -R "$comma_station_bundle/station" "$pkg/resources/station"
+      [ -f "$pkg/resources/station/comma-runner" ] && chmod 755 "$pkg/resources/station/comma-runner"
+      if [ -d "$comma_station_bundle/bin" ]; then
+        cp -R "$comma_station_bundle/bin" "$pkg/resources/bin"
+        find "$pkg/resources/bin" -type f -exec chmod 755 {} +
+      fi
+      [ -f "$comma_station_bundle/VERSION" ] && cp "$comma_station_bundle/VERSION" "$pkg/resources/VERSION"
+      st_paths=("$pkg/resources/mesh" "$pkg/resources/node" "$pkg/resources/station")
+      [ -d "$pkg/resources/bin" ] && st_paths+=("$pkg/resources/bin")
+      [ -f "$pkg/resources/VERSION" ] && st_paths+=("$pkg/resources/VERSION")
+      station_bytes="$(find "${st_paths[@]}" -type f -exec cat {} + | wc -c | tr -d ' ')"
+    elif [ "${COMMA_STATION_REQUIRED:-0}" = "1" ]; then
+      echo "package.sh: COMMA_STATION_REQUIRED=1 but complete comma-station bundle (mesh/target/release/comma-station, node/bin/node, station/main.js) was not found (set --station-bundle / COMMA_STATION_BUNDLE)" >&2
+      exit 1
+    else
+      echo "package.sh: note: no Station bundle found (set --station-bundle / COMMA_STATION_BUNDLE or COMMA_STATION_REQUIRED=1 to bundle Station)" >&2
+    fi
+    synch_dst=""
+    if [ -z "$synch_bin" ] && [ -f "$clients/apps/electron/dist/native/linux/$linux_arch/synch" ]; then
+      synch_bin="$clients/apps/electron/dist/native/linux/$linux_arch/synch"
+    fi
+    if [ -n "$synch_bin" ]; then
+      if [ ! -f "$synch_bin" ]; then
+        echo "package.sh: synch binary not found at $synch_bin" >&2
+        exit 1
+      fi
+      synch_dst="$pkg/resources/native/linux/$linux_arch/synch"
+      mkdir -p "$(dirname "$synch_dst")"
+      cp "$synch_bin" "$synch_dst"
+      chmod 755 "$synch_dst"
+    elif [ "${COMMA_SYNCH_REQUIRED:-0}" = "1" ]; then
+      echo "package.sh: COMMA_SYNCH_REQUIRED=1 but synch binary was not found (set --synch / COMMA_SYNCH_BIN)" >&2
+      exit 1
+    fi
+    [ "$linux_arch" = "x64" ] && bundle_mesh linux-x64 "$pkg/resources/native/linux/$linux_arch"
     # (Invar's Linux host reads the build number from VERSION's last number)
     case "$version" in
       *".$code") echo "$version" > "$pkg/VERSION" ;;
@@ -350,7 +758,9 @@ if command -v xdg-mime > /dev/null 2>&1; then xdg-mime default "$bundle_id.deskt
 echo "$app_name \$(cat "\$dest/VERSION") installed in \$dest"
 INSTALL
     chmod +x "$pkg/install.sh" "$pkg/comma_desktop"
-    bash "$here/scripts/check-package-bundle.sh" "$pkg"
+    check_args=("$pkg" --arch "$linux_arch")
+    [ "$staging_full" = "1" ] && check_args+=(--staging-full)
+    bash "$here/scripts/check-package-bundle.sh" "${check_args[@]}"
     tgz="$out/$linux_stem-$code-x64-linux.tar.gz"
     rm -f "$tgz"
     if command -v pigz > /dev/null 2>&1; then
@@ -361,6 +771,9 @@ INSTALL
     echo "== ldd"
     ldd "$pkg/comma_desktop"
     sizes
+    [ -n "$synch_dst" ] && echo "synch $(size_of "$synch_dst")"
+    [ -n "$mesh_dst" ] && echo "mesh_lib $(size_of "$mesh_dst")"
+    [ "$station_bytes" -gt 0 ] && echo "comma_station $station_bytes"
     echo "icon comma.png $(size_of "$pkg/resources/comma.png")"
     echo "resources $(du -sk "$pkg/resources" | cut -f1)KiB"
     echo "pkg_dir $(du -sk "$pkg" | cut -f1)KiB"

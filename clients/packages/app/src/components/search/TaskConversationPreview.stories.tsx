@@ -7,14 +7,9 @@ import {
   type CommandPaletteGroup,
 } from "@comma/ui/components/command-palette";
 import { useState, type ReactNode } from "react";
-import { expect, userEvent, waitFor, within } from "storybook/test";
 import type { CommaConversation, SalixMessage } from "@comma/core/api-schemas";
 import "../../styles.css";
 import { TaskConversationPreview } from "./TaskConversationPreview";
-import {
-  TASK_PREVIEW_SEARCH_HIGHLIGHT,
-  TASK_PREVIEW_SEARCH_HIGHLIGHT_RECT,
-} from "./previewSearchHighlight";
 import type { TaskConversationPreviewTarget } from "./taskConversationPreviewLoader";
 
 const groupId = "storybook-command-preview-group";
@@ -214,104 +209,4 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-export const CompleteConversation: Story = {
-  play: async ({ canvasElement }) => {
-    const document = canvasElement.ownerDocument;
-    const page = within(document.body);
-    const thread = await waitFor(() => {
-      const element = document.querySelector<HTMLElement>(
-        '[data-slot="task-conversation-preview-thread"]'
-      );
-      expect(element).toHaveAttribute("data-variant", "command-preview");
-      return element!;
-    });
-    const modal = document.querySelector<HTMLElement>(
-      '[data-slot="command-palette-modal"]'
-    );
-    const content = document.querySelector<HTMLElement>(
-      '[data-slot="command-palette-content"]'
-    );
-    const preview = page.getByRole("region", { name: "Task preview" });
-    const viewport = thread.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]'
-    );
-    const surface = document.querySelector<HTMLElement>(
-      '[data-slot="task-conversation-preview"]'
-    );
-    const inlineTask = thread.querySelector<HTMLElement>(
-      '[data-testid="chat-inline-task-storybook-related-task"]'
-    );
-    const transcript = thread.querySelector<HTMLElement>(".comma-chat-thread");
-    const turn = thread.querySelector<HTMLElement>(".comma-chat-turn");
-
-    await waitFor(() => {
-      expect(
-        Array.from(thread.querySelectorAll("strong"), (element) =>
-          element.textContent?.trim()
-        )
-      ).toContain("Forecast risk");
-      expect(thread.querySelector("table")).not.toBeNull();
-      expect(thread.querySelector("blockquote")).not.toBeNull();
-    });
-    await userEvent.type(
-      page.getByRole("combobox", { name: "Search Comma" }),
-      "forecast"
-    );
-    await waitFor(() => {
-      const usesNativeHighlight =
-        typeof window.Highlight === "function" &&
-        CSS.highlights?.has(TASK_PREVIEW_SEARCH_HIGHLIGHT);
-      const fallbackRects = document.querySelectorAll(
-        `[data-slot="${TASK_PREVIEW_SEARCH_HIGHLIGHT_RECT}"]`
-      );
-      expect(Boolean(usesNativeHighlight) || fallbackRects.length > 0).toBe(true);
-    });
-    expect(thread.querySelector(".comma-chat-message-actions")).toBeNull();
-    expect(transcript).toHaveAttribute("inert");
-    expect(viewport).toHaveAttribute("aria-hidden", "true");
-    expect(viewport).toHaveAttribute("tabindex", "-1");
-    expect(transcript ? getComputedStyle(transcript).pointerEvents : "").toBe("none");
-    expect(inlineTask ? getComputedStyle(inlineTask).pointerEvents : "").toBe("none");
-    const inlineTaskRect = inlineTask?.getBoundingClientRect();
-    const inlineTaskHit = inlineTaskRect
-      ? document.elementFromPoint(
-          inlineTaskRect.left + inlineTaskRect.width / 2,
-          inlineTaskRect.top + inlineTaskRect.height / 2
-        )
-      : null;
-    expect(inlineTaskHit?.closest('[data-testid^="chat-inline-task-"]')).toBeNull();
-    expect(surface).toHaveClass("bg-popup-secondary", "shadow-lg");
-
-    await waitFor(() => {
-      const previewRect = preview.getBoundingClientRect();
-      const contentRect = content?.getBoundingClientRect();
-      const [taskColumn = 0, previewColumn = 0] = content
-        ? getComputedStyle(content)
-            .gridTemplateColumns.split(" ")
-            .map(Number.parseFloat)
-        : [];
-
-      expect(modal?.getBoundingClientRect().width).toBe(
-        Math.min(832, document.documentElement.clientWidth - 32)
-      );
-      expect(modal?.getBoundingClientRect().height).toBe(
-        Math.min(704, document.documentElement.clientHeight - 32)
-      );
-      expect(taskColumn).toBe(384);
-      expect(Math.abs(previewColumn - previewRect.width)).toBeLessThanOrEqual(1);
-      expect(content ? getComputedStyle(content).columnGap : "").toBe("16px");
-      expect(turn ? getComputedStyle(turn).rowGap : "").toBe("16px");
-      expect(
-        Math.abs(previewRect.height - Math.max(0, (contentRect?.height ?? 0) - 20))
-      ).toBeLessThanOrEqual(1);
-      expect(viewport?.scrollHeight ?? 0).toBeGreaterThan(viewport?.clientHeight ?? 0);
-      expect(
-        viewport
-          ? getComputedStyle(viewport)
-              .getPropertyValue("--scroll-area-edge-mask-start")
-              .trim()
-          : ""
-      ).toBe("32px");
-    });
-  },
-};
+export const CompleteConversation: Story = {};

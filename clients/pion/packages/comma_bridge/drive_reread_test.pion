@@ -146,3 +146,159 @@ test "P1-222 Drive: a file an Agent wrote again (its modified time moved) is rea
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   debug_assert(dr_reads_of(s, "a.md") == 2 && dr_body(b, md) == "v2", "an unchanged file is not read again")
 }
+
+test "P2-390 Drive: a download started from a preview lands though its tab is closed before the bytes come" {
+  let s = DrServer::{ md: ["v1"], md_at: [100], refuse: Map::new(), reads: [] }
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let delayed = [false]
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      if !delayed[0] {
+        dr_answer(app.host, s)
+        app.settle()
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.read_files()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let kept : Array[String] = []
+  b.on_keep(fn(name : String, _bytes : Bytes, tell : (Result[String, String]) -> Unit) { kept.push(name); tell(Ok("/test/a.md")) })
+  delayed[0] = true
+  let id = "synch:comma-drive:a.md"
+  b.act(comma_app_state::AppAction::PreviewFile(Some(id)))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(id)))
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("drive:" + id)))
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/drive/file?path=a.md", 200, "v1"), "the read under way answered")
+  delayed[0] = false
+  app.settle()
+  b.sync()
+  // (old: the closed tab let go of the read the save waited on; the save never landed)
+  debug_assert(kept.length() == 1, "saved once the bytes came: \{kept.length()}")
+}
+
+test "P2-390 Drive: 65 files downloaded at once all land, their reads asked a few at a time" {
+  let s = DrServer::{ md: ["v1"], md_at: [100], refuse: Map::new(), reads: [] }
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let delayed = [false]
+  let ids : Array[String] = []
+  let entries : Array[String] = []
+  for i in 0..<65 {
+    let name = "f\{i}.md"
+    ids.push("synch:comma-drive:" + name)
+    entries.push("{\"path\":\"" + name + "\",\"name\":\"" + name + "\",\"kind\":\"file\",\"size\":2,\"modified_at\":100}")
+  }
+  let tree = "{\"entries\":[" + entries.join(",") + "]}"
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      if !delayed[0] {
+        let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/drive/tree", 200, tree)
+        dr_answer(app.host, s)
+        app.settle()
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.read_files()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let kept : Array[String] = []
+  b.on_keep(fn(name : String, _bytes : Bytes, tell : (Result[String, String]) -> Unit) { kept.push(name); tell(Ok("/test/" + name)) })
+  delayed[0] = true
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(ids)))
+  let mut most = 0
+  let mut replies = 0
+  for _ in 0..<130 {
+    let mut asked = 0
+    for id in ids {
+      if app.host.core.drive_read(id) is Some(comma_core::DriveRead::Reading) {
+        asked += 1
+      }
+    }
+    if asked > most {
+      most = asked
+    }
+    if !app.host.respond("GET", "/v1/comma/groups/g_demo/drive/file?path=", 200, "ok") {
+      break
+    }
+    replies += 1
+    b.sync()
+  }
+  // (old: all 65 asked at once, past the core's 64 reads: each one let go was asked again, and none landed)
+  debug_assert(kept.length() == 65 && replies == 65, "all saved, each read once: \{kept.length()}/65 after \{replies} replies")
+  debug_assert(most <= SAVE_READS_AT_ONCE, "at most 8 asked at a time: \{most}")
+}
+
+test "P2-390 Drive: files deleted during a batch download fail and free their reads; the rest all land" {
+  let s = DrServer::{ md: ["v1"], md_at: [100], refuse: Map::new(), reads: [] }
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let delayed = [false]
+  let ids : Array[String] = []
+  let entries : Array[String] = []
+  for i in 0..<24 {
+    let name = "f\{i}.md"
+    ids.push("synch:comma-drive:" + name)
+    entries.push("{\"path\":\"" + name + "\",\"name\":\"" + name + "\",\"kind\":\"file\",\"size\":2,\"modified_at\":100}")
+  }
+  let remaining : Array[String] = []
+  for i, entry in entries {
+    if i < 8 || i >= 16 {
+      remaining.push(entry)
+    }
+  }
+  let tree = "{\"entries\":[" + entries.join(",") + "]}"
+  let ports = BridgePorts::{
+    core: app.host.core, signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      if !delayed[0] { let _ = app.host.respond("GET","/v1/comma/groups/g_demo/drive/tree",200,tree); dr_answer(app.host,s); app.settle() }
+    },
+    open_url: fn(_u : String) { () }, platform: comma_app_state::Platform::Linux, traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.read_files()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let kept : Array[String] = []
+  b.on_keep(fn(name : String, _bytes : Bytes, tell : (Result[String,String]) -> Unit) { kept.push(name); tell(Ok("/test/" + name)) })
+  delayed[0] = true
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(ids)))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive))
+  let tree2 = "{\"entries\":[" + remaining.join(",") + "]}"
+  debug_assert(app.host.respond("GET","/v1/comma/groups/g_demo/drive/tree",200,tree2), "read updated listing")
+  let _ = app.host.respond("GET","/v1/comma/groups/g_demo/task-files",200,"{\"data\":[],\"next_cursor\":null}")
+  b.sync()
+  let mut replies = 0
+  for _ in 0..<130 {
+    if !app.host.respond("GET","/v1/comma/groups/g_demo/drive/file?path=",200,"ok") { break }
+    replies += 1
+    b.sync()
+  }
+  // (old: the deleted files' reads never ended and held every slot; the files after them were never asked)
+  debug_assert(kept.length() == 16, "after \{replies} successful GET replies: saved \{kept.length()}/16")
+}

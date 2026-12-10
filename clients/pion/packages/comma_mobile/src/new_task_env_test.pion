@@ -1,0 +1,151 @@
+// Regression tests for mobile New Task runtime environments aligned with desktop (#6737).
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+test "mobile_env_choices: Cloud computer and Write code always present (including Team workspace); personal workspace adds Monoid stations" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::NewTaskDevicesLoaded([
+    comma_app_state::NewTaskDevice::{ id: "sf_1", name: "Monoid Lab", own_station: "st_a", stations: [("st_a", "tokyo"), ("st_b", "pvg")], task_models: [] },
+  ]))
+  let choices = mobile_env_choices(m)
+  debug_assert(choices.length() == 4, "Cloud + Write code + 2 Monoid stations: \{choices.length()}")
+  debug_assert(choices[0].0 == comma_app::msg("station_task_cloud"), "Cloud computer label")
+  debug_assert(choices[0].1 == comma_app_state::NewTaskTarget::TargetCloud, "Cloud target")
+  debug_assert(choices[1].0 == comma_app::en_zh("Write code", "写代码"), "Write code label")
+  debug_assert(choices[1].1 == comma_app_state::NewTaskTarget::TargetRepo("", "", ""), "Write code target")
+  debug_assert(choices[2].0 == "Monoid Lab · tokyo" && choices[3].0 == "Monoid Lab · pvg", "multi-station Monoid choices")
+
+  // Team workspace keeps Cloud computer + Write code, gating local machines & Monoid stations out.
+  m.workspace_team.set(true)
+  let team_choices = mobile_env_choices(m)
+  debug_assert(team_choices.length() == 2, "Team workspace offers Cloud computer + Write code: \{team_choices.length()}")
+  debug_assert(team_choices[0].1 == comma_app_state::NewTaskTarget::TargetCloud, "Team workspace first choice is Cloud")
+  debug_assert(team_choices[1].1 == comma_app_state::NewTaskTarget::TargetRepo("", "", ""), "Team workspace includes Write code")
+}
+
+test "mobile Write code selects and submits real repository; TargetComputer waits for its station's runs, unreachable says so" {
+  comma_app::set_new_task_source(Some(comma_app::NewTaskSource::{
+    repos: fn() { comma_app::NewTaskRepos::{ list: Some([comma_app::NewTaskRepo::{ owner: "example", name: "project", default_branch: "main" }]), more: false, loading_more: false, more_failed: false, refusal: "", refusal_words: "" } },
+    more_repos: fn() { () },
+    branches: fn(_o : String, _n : String) { Some(["main"]) },
+    machines: fn() { (true, [comma_app::NewTaskMachine::{ id: "st1", name: "Test computer", online: true }], []) },
+    runs: fn() { ([comma_app::NewTaskRun::{ key: "codex", runtime: "codex", model: "", model_name: "", account: "", account_name: "" }], true) },
+    run_chosen: fn() { "codex" },
+    choose_run: fn(_k : String) { () },
+  }))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.workspace_team.set(true)
+  let choices = mobile_env_choices(m)
+  let write_code_target = choices[1].1
+  debug_assert(write_code_target == comma_app_state::NewTaskTarget::TargetRepo("example", "project", "main"), "Write code defaults to real repo")
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(write_code_target))
+  m.act(comma_app_state::AppAction::NewTaskType("Check the build"))
+  debug_assert(comma_app::new_task_place_ready(m), "Write code with repo + runtime is ready")
+  let fx = m.dispatch(comma_app_state::AppAction::NewTaskSubmit)
+  let mut submitted_real = false
+  let mut submitted_blank = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::StartTaskAt(_, _, comma_app_state::NewTaskTarget::TargetRepo("example", "project", "main")) => submitted_real = true
+      comma_app_state::Effect::StartTaskAt(_, _, comma_app_state::NewTaskTarget::TargetRepo("", "", "")) => submitted_blank = true
+      _ => ()
+    }
+  }
+  debug_assert(submitted_real && !submitted_blank, "Write code submits real owner/name/branch")
+
+  // Empty repo never submits
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("", "", "")))
+  m.act(comma_app_state::AppAction::NewTaskType("Check the build"))
+  debug_assert(!comma_app::new_task_place_ready(m), "empty repo is not ready")
+  debug_assert(m.dispatch(comma_app_state::AppAction::NewTaskSubmit).length() == 0, "empty repo submits 0 effects")
+
+  // An online computer waits for its station's runs (over the device mesh, same as desktop); one it cannot reach says so
+  m.workspace_team.set(false)
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st1")))
+  debug_assert(!comma_app::new_task_place_ready(m), "TargetComputer holds Create until its station's runs")
+  debug_assert(m.dispatch(comma_app_state::AppAction::NewTaskSubmit).length() == 0, "TargetComputer submits 0 effects before its runs")
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st1", loading: false, failed: "unavailable", runs: [] }))
+  debug_assert(comma_app::new_task_place_problem(m) == comma_app::msg("compute_workload_problem_host_unreachable"), "a station that cannot be reached says so")
+  comma_app::set_new_task_source(None)
+}
+
+test "mobile UI: selecting Claude updates sandbox run source and unavailable computer exposes disabled Create button" {
+  let chosen = ["codex"]
+  comma_app::set_new_task_source(Some(comma_app::NewTaskSource::{
+    repos: fn() { comma_app::NewTaskRepos::{ list: Some([comma_app::NewTaskRepo::{ owner: "a", name: "b", default_branch: "main" }]), more: false, loading_more: false, more_failed: false, refusal: "", refusal_words: "" } },
+    more_repos: fn() { () },
+    branches: fn(_o : String, _n : String) { Some(["main"]) },
+    machines: fn() { (true, [comma_app::NewTaskMachine::{ id: "st1", name: "Mac", online: true }], []) },
+    runs: fn() { ([comma_app::NewTaskRun::{ key: "codex", runtime: "codex", model: "", model_name: "", account: "", account_name: "" }, comma_app::NewTaskRun::{ key: "claude", runtime: "claude", model: "", model_name: "", account: "", account_name: "" }], true) },
+    run_chosen: fn() { chosen[0] },
+    choose_run: fn(k : String) { chosen[0] = k },
+  }))
+  let ph = phones()[1]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("a", "b", "main")))
+  let t = on_phone(ph, true, m, MobileNav::new())
+  t.click(view::Role::Button, label="Model and account")
+  t.run_shown(380.0)
+  t.click(view::Role::Button, label="claude")
+  t.dispose()
+  debug_assert(chosen[0] == "claude", "mobile Write code updates sandbox run source to claude: \{chosen[0]}")
+  let m2 = mobile_model(w=ph.w, h=ph.h)
+  m2.act(comma_app_state::AppAction::OpenNewTask)
+  m2.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st1")))
+  m2.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st1", loading: false, failed: "machine_offline", runs: [] }))
+  m2.act(comma_app_state::AppAction::NewTaskType("Check the build"))
+  let t2 = on_phone(ph, true, m2, MobileNav::new())
+  let disabled = t2.get(view::Role::Button, label="Create task").disabled
+  let reason = shows(t2, comma_app::msg("compute_workload_problem_host_unreachable"))
+  t2.dispose()
+  comma_app::set_new_task_source(None)
+  debug_assert(disabled && reason, "Create button disabled=\{disabled} with unreachable notice=\{reason}")
+}
+
+test "mobile Write code distinguishes same-model accounts and selects non-default Base branch" {
+  let chosen = [""]
+  comma_app::set_new_task_source(Some(comma_app::NewTaskSource::{
+    repos: fn() { comma_app::NewTaskRepos::{ list: Some([comma_app::NewTaskRepo::{ owner: "a", name: "b", default_branch: "main" }]), more: false, loading_more: false, more_failed: false, refusal: "", refusal_words: "" } },
+    more_repos: fn() { () },
+    branches: fn(_o : String, _n : String) { Some(["main", "dev"]) },
+    machines: fn() { (true, [], []) },
+    runs: fn() { ([
+      comma_app::NewTaskRun::{ key: "claude\twork\tstandard", runtime: "claude", model: "standard", model_name: "Standard", account: "work", account_name: "Work" },
+      comma_app::NewTaskRun::{ key: "claude\tpersonal\tstandard", runtime: "claude", model: "standard", model_name: "Standard", account: "personal", account_name: "Personal" },
+    ], true) },
+    run_chosen: fn() { chosen[0] },
+    choose_run: fn(k : String) { chosen[0] = k },
+  }))
+  let ph = phones()[1]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let places : Array[comma_app_state::NewTaskTarget] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { match e { comma_app_state::Effect::StartTaskAt(_, _, p) => places.push(p); _ => () } })
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("a", "b", "main")))
+  let t = on_phone(ph, true, m, MobileNav::new())
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("coding_base_branch")).is_some(), "Base branch picker visible")
+  t.click(view::Role::Button, label=comma_app::msg("coding_base_branch"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="dev")
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Model and account")
+  t.run_shown(300.0)
+  let work = t.query(view::Role::Button, label="Work · Standard").is_some()
+  let personal = t.query(view::Role::Button, label="Personal · Standard").is_some()
+  debug_assert(work && personal, "distinct account labels Work · Standard and Personal · Standard shown")
+  t.click(view::Role::Button, label="Personal · Standard")
+  t.run_shown(200.0)
+  t.click(view::Role::TextField, label="Task instructions")
+  t.type_text("Check dev branch")
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label="Create task")
+  t.dispose()
+  comma_app::set_new_task_source(None)
+  debug_assert(chosen[0] == "claude\tpersonal\tstandard", "Personal account selected: \{chosen[0]}")
+  debug_assert(places == [comma_app_state::NewTaskTarget::TargetRepo("a", "b", "dev")], "non-default branch dev submitted")
+}

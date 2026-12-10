@@ -29,6 +29,7 @@
 @import "./components/settings/DeviceSettingsContent.css";
 @import "./components/settings/DeviceSetupContent.css";
 @import "./components/settings/NotchWidthSetting.css";
+@import "./components/settings/ProactiveFileCardPreview.css";
 @import "./components/settings/SettingsSliderField.css";
 @import "./components/settings/CreatedSecretPanel.css";
 @import "./components/home-tasks/home-tasks.css";
@@ -2019,6 +2020,55 @@
     /* Markstream's unlayered button reset otherwise wins over Comma's owned state. */
     background: var(--color-markdown-bg-inline-code) !important;
     color: var(--color-markdown-text-primary) !important;
+  }
+
+  .markdown-stream
+    .comma-segmented-track[data-segmented-ready="true"]
+    .markdown-stream-control-active {
+    background: transparent !important;
+  }
+
+  .comma-segmented-track {
+    position: relative;
+  }
+
+  .comma-segmented-track button {
+    position: relative;
+    z-index: 1;
+  }
+
+  .comma-segmented-indicator {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
+    pointer-events: none;
+    transform: translate3d(var(--segmented-x, 0px), var(--segmented-y, 0px), 0);
+    width: var(--segmented-w, 0px);
+    height: var(--segmented-h, 0px);
+    opacity: 0;
+  }
+
+  .comma-segmented-indicator[data-ready="true"] {
+    opacity: 1;
+  }
+
+  .comma-segmented-indicator[data-animate="true"] {
+    transition:
+      transform var(--motion-duration-spatial-move) var(--motion-easing-drawer),
+      width var(--motion-duration-spatial-move) var(--motion-easing-drawer),
+      height var(--motion-duration-spatial-move) var(--motion-easing-drawer);
+  }
+
+  :root[data-comma-reduced-motion="true"] .comma-segmented-indicator {
+    transition: none !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .comma-segmented-indicator,
+    .comma-segmented-indicator[data-animate="true"] {
+      transition: none !important;
+    }
   }
 
   .markdown-stream .markdown-stream-control-inactive {

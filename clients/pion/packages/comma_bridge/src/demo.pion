@@ -361,6 +361,8 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
       ("GET", ws + "/coding/repos/example/demo-site/branches", "{\"branches\":[\"main\",\"release/1.4\"]}"),
       ("GET", ws + "/coding/repos", "{\"repos\":[{\"owner\":\"example\",\"name\":\"demo-site\",\"default_branch\":\"main\",\"private\":false}]}"),
       ("GET", ws + "/stations", "{\"stations\":[]}"),
+      // (who the account is to its stations: no relay, and no station is enrolled in the demo)
+      ("GET", "/v1/comma/stations/me", "{\"user\":{\"id\":\"u_demo\"},\"workspaces\":[],\"relay_urls\":[]}"),
       ("GET", ws + "/devices", "{\"devices\":[]}"),
       ("POST", "/v1/comma/integrations/im-guest/claim", "{\"provider\":\"telegram\",\"workspace_id\":\"ws_demo\",\"already_redeemed\":false,\"return_url\":\"https://t.me/comma_demo_bot\",\"import\":{\"status\":\"completed\"}}"),
       ("GET", "/v1/comma/workspaces", "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"}]}"),
@@ -526,13 +528,14 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
 // --- Mini Apps ---------------------------------------------------------------------------------------------------------
 
 // The demo's apps (fixture.pion's names): Standup Board (live, its bundle a real ustar of HTML, CSS and JS that reads
-// and writes the app's storage through `window.comma`), Release Checklist (live) and Expense Tracker (a draft, no live
+// and writes the app's storage through `window.comma`), Release Checklist (live, a photo of the build taken with the
+// camera) and Expense Tracker (a draft, no live
 // Version).
 fn demo_mini_app(id : String, grants~ : String = "[\"identity.basic\"]") -> String {
   let (name, about, live, caps, storage) = if id == "a-standup" {
     ("Standup Board", "Kai, Mia and Lin's daily notes", "3", "[\"identity.basic\",\"notifications\",\"links.open\"]", "[\"app\",\"device\"]")
   } else if id == "a-release" {
-    ("Release Checklist", "Steps before tagging release/1.4", "1", "[\"identity.basic\"]", "[\"device\"]")
+    ("Release Checklist", "Steps before tagging release/1.4", "1", "[\"identity.basic\",\"camera\"]", "[\"device\"]")
   } else {
     ("Expense Tracker", "Trip costs for Shanghai", "null", "[\"identity.basic\",\"ai.chat\"]", "[\"user\"]")
   }

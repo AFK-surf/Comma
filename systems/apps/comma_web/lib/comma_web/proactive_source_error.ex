@@ -112,8 +112,9 @@ defmodule CommaWeb.ProactiveSourceError do
   def reconnect_error?(:reauthorization_required), do: true
   def reconnect_error?({:member_provider_error, code}) when code in @reconnect_codes, do: true
 
-  def reconnect_error?({kind, 401})
-      when kind in [:member_provider_http, :oauth_provider_http],
+  def reconnect_error?({kind, status})
+      when kind in [:member_provider_http, :oauth_provider_http, :http] and
+             status in [401, 403],
       do: true
 
   def reconnect_error?({:missing_oauth, reason}) when is_binary(reason),

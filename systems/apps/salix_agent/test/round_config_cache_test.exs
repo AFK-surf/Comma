@@ -61,7 +61,7 @@ defmodule SalixAgent.RoundConfigCacheTest do
     refresh_pid = cache.task.pid
     assert %Cache{current: nil, task: nil, result: nil} = invalidated = Cache.invalidate(cache)
     refute SystemsRuntime.Proc.alive?(refresh_pid)
-    refute_receive {:DOWN, _, :process, ^refresh_pid, _}, 20
+    refute_received {:DOWN, _, :process, ^refresh_pid, _}
 
     assert {:ok, :rebuilt, next} = Cache.begin_round(invalidated, fn -> {:ok, :rebuilt} end)
     assert next.current == :rebuilt

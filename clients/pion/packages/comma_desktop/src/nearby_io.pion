@@ -1,0 +1,686 @@
+// What nearby and AirDrop do on this computer off the render thread (the Electron app's `modules/airdrop`:
+// helper-process.ts, lan-platform.ts, the file checks of index.ts and chat-intake.ts, airdrop-preview.ts), each on a
+// nearby worker of its own (nearby_host.pion says which):
+//
+// - A helper run to its end (`NearbyCmd::Child`): OpenDropKit's receiver, a scan or a send, the system's Bonjour
+//   advertisement. Its standard output comes back line by line as it prints; lines for its standard input and a stop
+//   are handed over through `ChildLink`. Every stream is a pipe and no shell reads the arguments.
+// - Comma receivers on the local network browsed (`Browse`: the system's `dns-sd` or `avahi-browse`, helpers_host.pion).
+// - An invite posted to one (`Post`, lan-platform.ts `post`): each of its addresses tried in turn, IPv4 first, until one
+//   takes the connection within three seconds; nothing is sent to an address that has not connected, so the invite
+//   never reaches them twice. The answer is the HTTP status; the link is written to `curl`'s standard input, never its
+//   arguments.
+// - This computer's receiver (`Serve`, lan-platform.ts `listen`): `POST /v1/nearby/invite` on every interface, a free
+//   port; each invite held open until the render thread answers it (`LanLink::answer`) or its sender goes away.
+// - Received files checked (`Stat`): each inside the receiver's directory, a file or a folder (a link refused), and
+//   whether a folder holds anything; a preview rendered by Quick Look on a Mac (`Preview`, airdrop-preview.ts).
+
+import "json"
+import "proc"
+
+///|
+/// A helper's link to the render thread: lines to write to its standard input, and a stop.
+pub struct ChildLink {
+  stdin : Mutex[Array[String]]
+  stop : AtomicInt
+}
+
+///|
+pub fn ChildLink::new() -> ChildLink {
+  let none : Array[String] = []
+  ChildLink::{ stdin: Mutex::new(none), stop: AtomicInt::new(0) }
+}
+
+///|
+/// `line` written to the helper's standard input (a newline after it).
+pub fn ChildLink::write(self : ChildLink, line : String) -> Unit {
+  self.stdin.with_lock(fn(xs : Array[String]) -> Unit { xs.push(line) })
+}
+
+///|
+/// The helper asked to end: its standard input closed, then SIGTERM, then SIGKILL two seconds on.
+pub fn ChildLink::end(self : ChildLink) -> Unit {
+  self.stop.store(1)
+}
+
+// (the lines waiting, taken: as one string across the lock, each line on its own)
+fn ChildLink::take(self : ChildLink) -> Array[String] {
+  let joined = self.stdin.with_lock(fn(xs : Array[String]) -> String {
+    let out = xs.join("\n")
+    let n = xs.length()
+    xs.clear()
+    if n == 0 { "" } else { "+" + out }
+  })
+  if joined == "" {
+    return []
+  }
+  let out : Array[String] = []
+  for l in joined.slice(1, joined.length()).split("\n") {
+    out.push(l.to_string())
+  }
+  out
+}
+
+///|
+/// This computer's local network receiver's link: the invites answered (connection, HTTP status), and a stop.
+pub struct LanLink {
+  answers : Mutex[Array[(Int, Int)]]
+  stop : AtomicInt
+}
+
+///|
+pub fn LanLink::new() -> LanLink {
+  let none : Array[(Int, Int)] = []
+  LanLink::{ answers: Mutex::new(none), stop: AtomicInt::new(0) }
+}
+
+///|
+/// The invite held on connection `conn` answered with `status`.
+pub fn LanLink::answer(self : LanLink, conn : Int, status : Int) -> Unit {
+  self.answers.with_lock(fn(xs : Array[(Int, Int)]) -> Unit { xs.push((conn, status)) })
+}
+
+///|
+/// The receiver closed.
+pub fn LanLink::end(self : LanLink) -> Unit {
+  self.stop.store(1)
+}
+
+fn LanLink::take(self : LanLink) -> Array[(Int, Int)] {
+  let joined = self.answers.with_lock(fn(xs : Array[(Int, Int)]) -> String {
+    let sb = StringBuilder::new()
+    for a in xs {
+      sb.write_string(a.0.to_string() + ":" + a.1.to_string() + ";")
+    }
+    xs.clear()
+    sb.to_string()
+  })
+  let out : Array[(Int, Int)] = []
+  for part in joined.split(";") {
+    let p = part.to_string()
+    let colon = p.index_of(":")
+    if colon > 0 {
+      out.push((p.slice(0, colon).to_int().unwrap_or(-1), p.slice(colon + 1, p.length()).to_int().unwrap_or(500)))
+    }
+  }
+  out
+}
+
+///|
+/// What a nearby worker is asked.
+pub enum NearbyCmd {
+  // (its tag, its arguments (the program first), its link, directories made for it first (0700), the longest line it
+  // may print (index.ts 1 MiB, sender.ts 64 KiB): one longer ends it)
+  Child(Int, ImmArray[String], ChildLink, ImmArray[String], Int)
+  // (the mDNS tool, this computer's receiver id)
+  Browse(String, String)
+  // (the ask's tag, curl, the addresses, the port, the body's JSON, its link: ended, the post is called off)
+  Post(Int, String, ImmArray[String], Int, String, ChildLink)
+  Serve(LanLink)
+  // (the transfer's request id, the receiver's directory, the paths saved)
+  Stat(String, String, ImmArray[String])
+  // (the transfer's request id, the file's index, its path, the size to render at in pixels, a scratch directory)
+  Preview(String, Int, String, Int, String)
+  // (received files spent: an invite link's saved file)
+  Remove(ImmArray[String])
+}
+
+///|
+/// What it says.
+pub enum NearbyEv {
+  // (the tag, a line it printed)
+  ChildLine(Int, String)
+  // (the tag, its exit code (-1 it could not start, -2 killed by a signal), the end of what it printed to stderr)
+  ChildEnded(Int, Int, String)
+  // (whether it could look, the receivers' JSON (helpers_host.pion's) or why not)
+  Browsed(Bool, String)
+  // (the tag, `accepted`, `declined`, `unreachable`, or `failed`: their computer took it and no answer came back)
+  Posted(Int, String)
+  // (the port, or 0 when no port could be had)
+  Serving(Int)
+  // (the connection, the body posted)
+  LanInvite(Int, String)
+  // (the connection: its sender went away)
+  LanGone(Int)
+  // (the request id, each path checked as JSON `[{path, kind: file|directory|other, size, empty}]`, or "" refused)
+  Stated(String, String)
+  // (the request id, the index, the PNG's bytes ("" none), its width and height)
+  Previewed(String, Int, String, Int, Int)
+}
+
+///|
+/// The nearby worker's step (its own thread, with a `World`).
+pub fn nearby_step(w : World, cmd : NearbyCmd, emit : (NearbyEv) -> Unit) -> Unit {
+  match cmd {
+    NearbyCmd::Child(tag, argv, link, dirs, max_line) => {
+      for d in dirs {
+        let _ = fs_mkdir_p(w, d)
+        let _ = fs_chmod(w, d, 448)
+      }
+      run_child(w, tag, argv.to_array(), link, max_line, emit)
+    }
+    NearbyCmd::Remove(paths) => {
+      for p in paths {
+        let _ = fs_remove(w, p)
+      }
+    }
+    NearbyCmd::Browse(tool, self_id) =>
+      match browse_nearby(w, desktop_os(), tool, 5, self_id) {
+        Ok(found) => emit(NearbyEv::Browsed(true, nearby_services_json(found)))
+        Err(e) => emit(NearbyEv::Browsed(false, e))
+      }
+    NearbyCmd::Post(tag, curl, addresses, port, body, link) => emit(NearbyEv::Posted(tag, lan_post(w, curl, addresses.to_array(), port, body, link)))
+    NearbyCmd::Serve(link) => lan_serve(w, link, emit)
+    NearbyCmd::Stat(id, dir, paths) => emit(NearbyEv::Stated(id, stat_received(w, dir, paths.to_array())))
+    NearbyCmd::Preview(id, index, path, px, scratch) => {
+      let (png, pw, ph) = quick_look(w, path, px, scratch)
+      emit(NearbyEv::Previewed(id, index, png, pw, ph))
+    }
+  }
+}
+
+///|
+/// The receivers browsed, as JSON (name, id, airDrop, addresses, port).
+pub fn nearby_services_json(found : Array[NearbyService]) -> String {
+  let items : Array[json::Json] = []
+  for s in found {
+    let addrs : Array[json::Json] = []
+    for a in s.addresses {
+      addrs.push(comma_protocol::jstr(a))
+    }
+    items.push(comma_protocol::jobj([("name", comma_protocol::jstr(s.name)), ("id", comma_protocol::jstr(s.id)), ("airDrop", comma_protocol::jstr(s.air_drop)), ("addresses", json::Json::Array(addrs)), ("port", json::Json::Int(s.port.to_int64()))]))
+  }
+  comma_protocol::encode(json::Json::Array(items))
+}
+
+// (a helper run to its end: its lines as they come, a line at most 1 MiB (index.ts: an event past the limit fails the
+// receiver), the last 4 KiB of its stderr)
+fn run_child(w : World, tag : Int, argv : Array[String], link : ChildLink, max_line : Int, emit : (NearbyEv) -> Unit) -> Unit {
+  let child = match proc::child_spawn(w, argv, proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => {
+      emit(NearbyEv::ChildEnded(tag, -1, e))
+      return
+    }
+  }
+  let mut held = ""
+  let mut err_tail = ""
+  let mut stopping = false
+  let mut stopped_at = 0.0
+  let mut done = false
+  while !done {
+    for line in link.take() {
+      let _ = proc::child_write_stdin_str(w, child, line + "\n")
+    }
+    if link.stop.load() != 0 && !stopping {
+      stopping = true
+      stopped_at = clock_now_ms(w).to_double()
+      proc::child_close_stdin(w, child)
+      let _ = proc::child_terminate_tree(w, child)
+    }
+    if stopping && clock_now_ms(w).to_double() - stopped_at > 2000.0 {
+      let _ = proc::child_kill_tree(w, child)
+    }
+    match proc::child_read_stderr_timeout(w, child, 4096, 0) {
+      Ok(proc::ReadChunk::Data(b)) => {
+        let t = err_tail + b.to_string()
+        err_tail = if t.length() > 4096 { t.slice(t.length() - 4096, t.length()) } else { t }
+      }
+      _ => ()
+    }
+    match proc::child_read_stdout_timeout(w, child, 65536, 100) {
+      Ok(proc::ReadChunk::Data(b)) => {
+        held = held + b.to_string()
+        // (a line past the limit is never handed on: checked before it is cut out)
+        let mut at = held.index_of("\n")
+        while at >= 0 && at <= max_line {
+          emit(NearbyEv::ChildLine(tag, held.slice(0, at)))
+          held = held.slice(at + 1, held.length())
+          at = held.index_of("\n")
+        }
+        if at > max_line || (at < 0 && held.length() > max_line) {
+          held = ""
+          link.end()
+          emit(NearbyEv::ChildLine(tag, "{\"type\":\"oversized\"}"))
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      _ => done = true
+    }
+  }
+  if held != "" {
+    emit(NearbyEv::ChildLine(tag, held))
+  }
+  // (whatever it printed to stderr last)
+  match proc::child_read_stderr_timeout(w, child, 4096, 50) {
+    Ok(proc::ReadChunk::Data(b)) => {
+      let t = err_tail + b.to_string()
+      err_tail = if t.length() > 4096 { t.slice(t.length() - 4096, t.length()) } else { t }
+    }
+    _ => ()
+  }
+  let code = match proc::child_wait(w, child) {
+    Ok(proc::ExitStatus::Exited(c)) => c
+    _ => -2
+  }
+  proc::child_close(w, child)
+  emit(NearbyEv::ChildEnded(tag, code, err_tail))
+}
+
+///|
+/// The order to try a receiver's addresses in (lan-platform.ts `lanAddressOrder`): IPv4 first, then IPv6; link-local
+/// IPv6 left out (mDNS gives no zone to reach them by), each once. A host name (`dns-sd -L`'s `lin.local.`) is tried
+/// as it is.
+pub fn lan_address_order(addresses : Array[String]) -> Array[String] {
+  let v4 : Array[String] = []
+  let rest : Array[String] = []
+  for a in addresses {
+    let lower = comma_protocol::ascii_lower(a)
+    if a.index_of(":") >= 0 {
+      if !(lower.starts_with("fe8") || lower.starts_with("fe9") || lower.starts_with("fea") || lower.starts_with("feb")) && !rest.contains(a) {
+        rest.push(a)
+      }
+    } else if !v4.contains(a) {
+      v4.push(a)
+    }
+  }
+  v4.extend(rest)
+  v4
+}
+
+// (curl's answer for one address: `-w '%{http_code} %{time_connect}'`, exit 7 couldn't connect, 28 out of time; the
+// whole send within 30 s (lan-nearby.ts: the receiver's 25 s wait and 5 more), each address 3 s to connect; called off
+// (a session change), curl is ended and the send is `failed`)
+fn lan_post(w : World, curl : String, addresses : Array[String], port : Int, body : String, link : ChildLink) -> String {
+  let order = lan_address_order(addresses)
+  let until = clock_now_ms(w) + 30000L
+  for a in order {
+    let left = until - clock_now_ms(w)
+    if left <= 0L || link.stop.load() != 0 {
+      return if link.stop.load() != 0 { "failed" } else { "declined" }
+    }
+    let host = if a.index_of(":") >= 0 { "[" + a + "]" } else if a.ends_with(".") { a.slice(0, a.length() - 1) } else { a }
+    let url = "http://" + host + ":" + port.to_string() + "/v1/nearby/invite"
+    let secs = (left.to_double() / 1000.0).ceil().to_int()
+    let argv = lan_post_argv(curl, url, secs)
+    let child = match proc::child_spawn(w, argv, proc::spawn_options()) {
+      Ok(c) => c
+      Err(_) => return "unreachable"
+    }
+    let _ = proc::child_write_stdin_str(w, child, body)
+    proc::child_close_stdin(w, child)
+    let out = StringBuilder::new()
+    let mut reading = true
+    while reading {
+      if link.stop.load() != 0 {
+        let _ = proc::child_kill_tree(w, child)
+      }
+      match proc::child_read_stdout_timeout(w, child, 4096, 200) {
+        Ok(proc::ReadChunk::Data(b)) => out.write_string(b.to_string())
+        Ok(proc::ReadChunk::Timeout) => ()
+        _ => reading = false
+      }
+    }
+    let code = match proc::child_wait(w, child) {
+      Ok(proc::ExitStatus::Exited(c)) => c
+      _ => -2
+    }
+    proc::child_close(w, child)
+    if link.stop.load() != 0 {
+      return "failed"
+    }
+    let said = out.to_string().trim(" \n").to_string()
+    let parts = said.split(" ")
+    let status = if parts.length() > 0 { parts[0].to_string().to_int().unwrap_or(0) } else { 0 }
+    let connected = parts.length() > 1 && parts[1].to_string() != "0.000000" && parts[1].to_string() != "0"
+    match lan_post_outcome(code, status, connected) {
+      Some(r) => return r
+      None => ()
+    }
+  }
+  "unreachable"
+}
+
+///|
+/// curl's arguments for one address (lan-platform.ts `post`: a direct connection to the receiver, never through the
+/// system's proxy (`--noproxy '*'`), the body on standard input, the answer's status and whether it connected).
+pub fn lan_post_argv(curl : String, url : String, secs : Int) -> Array[String] {
+  [curl, "-sS", "--noproxy", "*", "-o", "/dev/null", "-w", "%{http_code} %{time_connect}", "--connect-timeout", "3", "-m", secs.to_string(), "-X", "POST", "-H", "content-type: application/json", "--data-binary", "@-", url]
+}
+
+///|
+/// One address's outcome (LanNearby.send): `accepted` on 200, `declined` on another answer or none in time once
+/// connected, `failed` when the exchange broke after the connection (it may have reached them: never sent again), None
+/// when it did not connect (the next address is tried).
+pub fn lan_post_outcome(exit_code : Int, status : Int, connected : Bool) -> Option[String] {
+  if exit_code == 0 && status > 0 {
+    Some(if status == 200 { "accepted" } else { "declined" })
+  } else if !connected || exit_code == 7 || exit_code == 6 {
+    None
+  } else if exit_code == 28 {
+    Some("declined")
+  } else {
+    Some("failed")
+  }
+}
+
+// (an HTTP reply with no body, the connection closed after it)
+fn lan_reply(status : Int) -> String {
+  let reason = match status {
+    200 => "OK"
+    400 => "Bad Request"
+    403 => "Forbidden"
+    404 => "Not Found"
+    413 => "Payload Too Large"
+    _ => "Internal Server Error"
+  }
+  "HTTP/1.1 " + status.to_string() + " " + reason + "\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+}
+
+///|
+/// What an HTTP request read so far asks (lan-platform.ts `listen`): None while it is still coming, `Err(status)` to
+/// answer at once (404 not the invite path, 413 a body past 4096 bytes), `Ok(body)` once whole.
+pub fn lan_request_of(raw : String) -> Option[Result[String, Int]] {
+  let end = raw.index_of("\r\n\r\n")
+  if end < 0 {
+    return if raw.length() > 8192 { Some(Err(413)) } else { None }
+  }
+  let head = raw.slice(0, end)
+  let lines = head.split("\r\n")
+  let first = if lines.length() > 0 { lines[0].to_string() } else { "" }
+  let parts = first.split(" ")
+  if parts.length() < 2 || parts[0].to_string() != "POST" || parts[1].to_string() != "/v1/nearby/invite" {
+    return Some(Err(404))
+  }
+  let mut want = 0
+  let mut chunked = false
+  for l in lines {
+    let s = l.to_string()
+    let colon = s.index_of(":")
+    if colon > 0 {
+      let key = comma_protocol::ascii_lower(s.slice(0, colon))
+      let value = comma_protocol::ascii_lower(s.slice(colon + 1, s.length()).trim(" ").to_string())
+      if key == "content-length" {
+        want = value.to_int().unwrap_or(0)
+      } else if key == "transfer-encoding" && value == "chunked" {
+        chunked = true
+      }
+    }
+  }
+  if chunked {
+    return lan_chunked_body(raw.slice(end + 4, raw.length()))
+  }
+  if want > 4096 {
+    return Some(Err(413))
+  }
+  let got = raw.length() - end - 4
+  if got < want { None } else { Some(Ok(raw.slice(end + 4, end + 4 + want))) }
+}
+
+// (a chunked body (RFC 9112 §7.1): each chunk's hex size, its bytes, until the last of size 0 and the trailer's end;
+// None while still coming, 400 malformed, 413 past 4096 bytes)
+fn lan_chunked_body(rest : String) -> Option[Result[String, Int]] {
+  let body = StringBuilder::new()
+  let mut total = 0
+  let mut at = 0
+  while true {
+    let nl = rest.slice(at, rest.length()).index_of("\r\n")
+    if nl < 0 {
+      return if rest.length() - at > 64 { Some(Err(400)) } else { None }
+    }
+    let line = rest.slice(at, at + nl)
+    let semi = line.index_of(";")
+    let hex = (if semi < 0 { line } else { line.slice(0, semi) }).trim(" ").to_string()
+    let mut size = 0
+    if hex == "" || hex.length() > 6 {
+      return Some(Err(400))
+    }
+    for i in 0..<hex.length() {
+      let c = hex.code_unit_at(i)
+      let d = if c >= 0x30 && c <= 0x39 { c - 0x30 } else if c >= 0x61 && c <= 0x66 { c - 0x57 } else if c >= 0x41 && c <= 0x46 { c - 0x37 } else { -1 }
+      if d < 0 {
+        return Some(Err(400))
+      }
+      size = size * 16 + d
+    }
+    at = at + nl + 2
+    if size == 0 {
+      // (the trailer, if any, ends with an empty line)
+      let tail = rest.slice(at, rest.length())
+      return if tail.starts_with("\r\n") || tail.index_of("\r\n\r\n") >= 0 { Some(Ok(body.to_string())) } else { None }
+    }
+    total = total + size
+    if total > 4096 {
+      return Some(Err(413))
+    }
+    if rest.length() < at + size + 2 {
+      return None
+    }
+    body.write_string(rest.slice(at, at + size))
+    if rest.slice(at + size, at + size + 2) != "\r\n" {
+      return Some(Err(400))
+    }
+    at = at + size + 2
+  }
+  None
+}
+
+// (the receiver: one thread, the listener and its connections polled; a connection whose invite is held waits for its
+// answer, or goes away when its sender does)
+fn lan_serve(w : World, link : LanLink, emit : (NearbyEv) -> Unit) -> Unit {
+  // (IPv6 and IPv4 peers both (lan-platform.ts `server.listen(0)`), else IPv4 alone)
+  let (lfd, lport) = match os_listen_any() {
+    Some(x) => x
+    None => {
+      let fd = tcp_listen(w, "0.0.0.0", 0)
+      (fd, if fd < 0 { 0 } else { tcp_local_port(w, fd) })
+    }
+  }
+  if lfd < 0 {
+    emit(NearbyEv::Serving(0))
+    return
+  }
+  let _ = tcp_set_nonblock(w, lfd, true)
+  emit(NearbyEv::Serving(lport))
+  let pfd = poll_create(w)
+  let _ = poll_ctl(w, pfd, 1, lfd, 1)
+  // (each connection: what it sent, and whether its invite is held)
+  let reading : Map[Int, StringBuilder] = Map::new()
+  let held : Map[Int, Bool] = Map::new()
+  // (when each connection came: one that has not said its whole request in 10 s is closed)
+  let came : Map[Int, Int64] = Map::new()
+  let drop = fn(fd : Int) {
+    let _ = poll_ctl(w, pfd, 3, fd, 0)
+    tcp_close(w, fd)
+    let _ = reading.remove(fd)
+    let _ = held.remove(fd)
+    let _ = came.remove(fd)
+  }
+  let answer = fn(fd : Int, status : Int) {
+    let reply = lan_reply(status)
+    let mut off = 0
+    let mut tries = 0
+    while off < reply.length() && tries < 100 {
+      let n = tcp_write_nb(w, fd, reply, off)
+      if n > 0 {
+        off = off + n
+      } else if n == -1 {
+        break
+      }
+      tries += 1
+    }
+    drop(fd)
+  }
+  let fds : Array[Int] = []
+  let evs : Array[Int] = []
+  while link.stop.load() == 0 {
+    for a in link.take() {
+      if held.contains(a.0) {
+        answer(a.0, a.1)
+      }
+    }
+    let now = clock_now_ms(w)
+    for fd in reading.keys() {
+      if now - came.get(fd).unwrap_or(now) > 10000L {
+        drop(fd)
+      }
+    }
+    fds.clear()
+    evs.clear()
+    let n = poll_wait(w, pfd, fds, evs, 32, 100)
+    for i in 0..<n {
+      let fd = fds[i]
+      if fd == lfd {
+        let mut c = tcp_accept_nb(w, lfd)
+        while c >= 0 {
+          if reading.length() + held.length() >= 16 {
+            tcp_close(w, c)
+          } else {
+            reading.set(c, StringBuilder::new())
+            came.set(c, clock_now_ms(w))
+            let _ = poll_ctl(w, pfd, 1, c, 1)
+          }
+          c = tcp_accept_nb(w, lfd)
+        }
+        continue
+      }
+      if held.contains(fd) {
+        // (a sender that went away: its invite is given up)
+        let sink = StringBuilder::new()
+        let r = tcp_read_nb(w, fd, sink, 4096)
+        if r == 0 || r == -1 {
+          drop(fd)
+          emit(NearbyEv::LanGone(fd))
+        }
+        continue
+      }
+      match reading.get(fd) {
+        Some(sb) => {
+          let r = tcp_read_nb(w, fd, sb, 8192)
+          if r == 0 || r == -1 {
+            drop(fd)
+          } else {
+            match lan_request_of(sb.to_string()) {
+              Some(Err(status)) => answer(fd, status)
+              Some(Ok(body)) => {
+                let _ = reading.remove(fd)
+                held.set(fd, true)
+                emit(NearbyEv::LanInvite(fd, body))
+              }
+              None => ()
+            }
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  for fd in reading.keys() {
+    tcp_close(w, fd)
+  }
+  for fd in held.keys() {
+    tcp_close(w, fd)
+  }
+  poll_close(w, pfd)
+  tcp_close(w, lfd)
+}
+
+///|
+/// Whether `path` is inside `dir` (index.ts `#receive`: no `..` and no way out).
+pub fn received_within(dir : String, path : String) -> Bool {
+  if dir == "" || !path.starts_with(dir + "/") {
+    return false
+  }
+  let rest = path.slice(dir.length() + 1, path.length())
+  if rest == "" {
+    return false
+  }
+  for part in rest.split("/") {
+    let p = part.to_string()
+    if p == ".." || p == "." || p == "" {
+      return false
+    }
+  }
+  true
+}
+
+// (each folder between the receiver's directory and `path` a real folder, never a link: what `realpath` inside the
+// directory proves (index.ts `#receive`), with nothing resolved through a link on the way)
+fn no_link_within(w : World, dir : String, path : String) -> Bool {
+  let rest = path.slice(dir.length() + 1, path.length())
+  let parts = rest.split("/")
+  let mut at = dir
+  for i, part in parts {
+    if i == parts.length() - 1 {
+      break
+    }
+    at = at + "/" + part.to_string()
+    match fs_lstat(w, at) {
+      Ok(s) => if !s.starts_with("dir|") { return false }
+      Err(_) => return false
+    }
+  }
+  true
+}
+
+// (each saved path checked: inside the directory, a file or a folder; a folder's emptiness)
+fn stat_received(w : World, dir : String, paths : Array[String]) -> String {
+  let items : Array[json::Json] = []
+  for p in paths {
+    if !received_within(dir, p) || !no_link_within(w, dir, p) {
+      return ""
+    }
+    let (kind, size) = match fs_lstat(w, p) {
+      Ok(s) => {
+        let f = s.split("|")
+        (if f.length() > 0 { f[0].to_string() } else { "other" }, if f.length() > 1 { f[1].to_string().to_int64().unwrap_or(0L) } else { 0L })
+      }
+      Err(_) => ("other", 0L)
+    }
+    if kind != "file" && kind != "dir" {
+      return ""
+    }
+    let empty = kind == "dir" && fs_list_dir(w, p).length() == 0
+    items.push(comma_protocol::jobj([("path", comma_protocol::jstr(p)), ("kind", comma_protocol::jstr(if kind == "dir" { "directory" } else { "file" })), ("size", json::Json::Int(size)), ("empty", json::Json::Bool(empty))]))
+  }
+  comma_protocol::encode(json::Json::Array(items))
+}
+
+// (Quick Look's thumbnail of a file, as a PNG, on a Mac only: `qlmanage -t -s <px> -o <scratch> <file>`)
+fn quick_look(w : World, path : String, px : Int, scratch : String) -> (String, Int, Int) {
+  if desktop_os() != DesktopOs::MacOS || !fs_exists(w, "/usr/bin/qlmanage") {
+    return ("", 0, 0)
+  }
+  let _ = fs_mkdir_p(w, scratch)
+  let _ = proc_exec_capture(w, ["/usr/bin/qlmanage", "-t", "-s", px.to_string(), "-o", scratch, path])
+  let out = scratch + "/" + file_name_of(path) + ".png"
+  let bytes = match fs_read_bytes(w, out) {
+    Ok(b) => b
+    Err(_) => return ("", 0, 0)
+  }
+  let _ = fs_remove(w, out)
+  match png_size(bytes) {
+    Some((pw, ph)) => (bytes.to_string(), pw, ph)
+    None => ("", 0, 0)
+  }
+}
+
+fn file_name_of(path : String) -> String {
+  let mut at = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2F {
+      at = i
+    }
+  }
+  if at < 0 { path } else { path.slice(at + 1, path.length()) }
+}
+
+///|
+/// A PNG's width and height from its header.
+pub fn png_size(b : Bytes) -> Option[(Int, Int)] {
+  if b.length() < 24 || b[1].to_int() != 0x50 || b[2].to_int() != 0x4E || b[3].to_int() != 0x47 {
+    return None
+  }
+  let be = fn(at : Int) { (b[at].to_int() << 24) | (b[at + 1].to_int() << 16) | (b[at + 2].to_int() << 8) | b[at + 3].to_int() }
+  Some((be(16), be(20)))
+}

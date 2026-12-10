@@ -531,16 +531,26 @@ pub fn session_effective_records(
 /// Project loaded records into merged entries, folding tool calls & results by explicit `call_id`
 /// (`sessionHistoryEntries.ts` `projectSessionHistoryEntries`, P2-052).
 pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]) -> Array[SessionHistoryEntry] {
-  // First pass: index assistant tool_calls by call_id so standalone tool records can borrow call metadata.
+  // Lazily index assistant tool_calls by call_id only when an out-of-order or non-tool record needs borrowed metadata.
+  let mut call_map_built = false
   let call_map : Map[String, SessionHistoryToolCall] = Map::new()
-  for rec in records {
-    if rec.kind == "assistant" {
-      for tc in rec.tool_calls {
-        if tc.id != "" {
-          call_map.set(tc.id, tc)
+  let lookup_call = fn(cid : String) -> Option[SessionHistoryToolCall] {
+    if cid == "" {
+      return None
+    }
+    if !call_map_built {
+      call_map_built = true
+      for rec in records {
+        if rec.kind == "assistant" {
+          for tc in rec.tool_calls {
+            if tc.id != "" {
+              call_map.set(tc.id, tc)
+            }
+          }
         }
       }
     }
+    call_map.get(cid)
   }
   let entries : Array[SessionHistoryEntry] = Array::with_capacity(records.length())
   // Map call_id -> index in `entries`.
@@ -571,7 +581,8 @@ pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]
         match tool_idx.get(tc.id) {
           Some(idx) => {
             let ex = entries[idx]
-            let dbg : Array[SessionHistoryRichRecord] = [rec]
+            let dbg : Array[SessionHistoryRichRecord] = Array::with_capacity(ex.debug_records.length() + 1)
+            dbg.push(rec)
             for dr in ex.debug_records {
               dbg.push(dr)
             }
@@ -601,8 +612,58 @@ pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]
       }
       continue
     }
-    // Resolve borrowed call metadata if this tool record didn't repeat it.
-    let borrowed = if rec.call_id != "" { call_map.get(rec.call_id) } else { None }
+    if rec.is_tool_event && rec.call_id != "" {
+      match tool_idx.get(rec.call_id) {
+        Some(idx) => {
+          // Fast path: in-order tool event folding into an entry already created by its assistant tool_call (or prior tool event).
+          let ex = entries[idx]
+          ex.record_ids.push(rec.id)
+          ex.debug_records.push(rec)
+          if ex.record.kind != "assistant" && ex.kind != "running" && ex.kind != "call" && rec.event_kind == "running" {
+            continue
+          }
+          let sum = if rec.summary != "" {
+            rec.summary
+          } else if rec.event_kind == "running" || rec.event_kind == "call" {
+            if ex.record.kind == "assistant" { ex.summary } else { match lookup_call(rec.call_id) { Some(tc) => tc.summary; None => "" } }
+          } else {
+            ""
+          }
+          let next_tools = if rec.tool_name != "" {
+            if ex.tools.length() == 1 && ex.tools[0] == rec.tool_name { ex.tools } else { [rec.tool_name] }
+          } else {
+            ex.tools
+          }
+          let next_op = if rec.operation != "" { rec.operation } else { ex.operation }
+          let next_act = if rec.action != "" { rec.action } else { ex.action }
+          let (next_did, next_dname) = if rec.dest_id != "" || rec.dest_name != "" {
+            (rec.dest_id, rec.dest_name)
+          } else {
+            (ex.dest_id, ex.dest_name)
+          }
+          entries[idx] = SessionHistoryEntry::{
+            id: ex.id,
+            record: rec,
+            kind: rec.event_kind,
+            summary: sum,
+            summary_code: rec.summary_code,
+            tools: next_tools,
+            duration_ms: rec.duration_ms,
+            operation: next_op,
+            action: next_act,
+            dest_id: next_did,
+            dest_name: next_dname,
+            record_ids: ex.record_ids,
+            debug_records: ex.debug_records,
+            tool: true,
+          }
+          continue
+        }
+        None => ()
+      }
+    }
+    // Resolve borrowed call metadata if this tool/non-assistant record didn't repeat it.
+    let borrowed = if rec.call_id != "" { lookup_call(rec.call_id) } else { None }
     let tname = if rec.tool_name != "" {
       rec.tool_name
     } else {
@@ -665,55 +726,24 @@ pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]
       })
       continue
     }
-    match tool_idx.get(rec.call_id) {
-      None => {
-        let idx = entries.length()
-        tool_idx.set(rec.call_id, idx)
-        entries.push(SessionHistoryEntry::{
-          id: "tool:" + rec.call_id,
-          record: rec,
-          kind: rec.event_kind,
-          summary: sum,
-          summary_code: rec.summary_code,
-          tools,
-          duration_ms: rec.duration_ms,
-          operation: op,
-          action: act,
-          dest_id: did,
-          dest_name: dname,
-          record_ids: [rec.id],
-          debug_records: [rec],
-          tool: true,
-        })
-      }
-      Some(idx) => {
-        let ex = entries[idx]
-        // `ex.record_ids` and `ex.debug_records` are freshly allocated inside this function and not shared.
-        ex.record_ids.push(rec.id)
-        ex.debug_records.push(rec)
-        // A delayed receipt cannot replace a terminal result already observed in this window.
-        if ex.record.kind != "assistant" && ex.kind != "running" && ex.kind != "call" && rec.event_kind == "running" {
-          ()
-        } else {
-          entries[idx] = SessionHistoryEntry::{
-            id: ex.id,
-            record: rec,
-            kind: rec.event_kind,
-            summary: sum,
-            summary_code: rec.summary_code,
-            tools: if tools.length() > 0 { tools } else { ex.tools },
-            duration_ms: rec.duration_ms,
-            operation: if op != "" { op } else { ex.operation },
-            action: if act != "" { act } else { ex.action },
-            dest_id: if did != "" || dname != "" { did } else { ex.dest_id },
-            dest_name: if did != "" || dname != "" { dname } else { ex.dest_name },
-            record_ids: ex.record_ids,
-            debug_records: ex.debug_records,
-            tool: true,
-          }
-        }
-      }
-    }
+    let idx = entries.length()
+    tool_idx.set(rec.call_id, idx)
+    entries.push(SessionHistoryEntry::{
+      id: "tool:" + rec.call_id,
+      record: rec,
+      kind: rec.event_kind,
+      summary: sum,
+      summary_code: rec.summary_code,
+      tools,
+      duration_ms: rec.duration_ms,
+      operation: op,
+      action: act,
+      dest_id: did,
+      dest_name: dname,
+      record_ids: [rec.id],
+      debug_records: [rec],
+      tool: true,
+    })
   }
   sh_sorted_view(entries, fn(a, b) {
     let ta = session_record_start_time(a.record)

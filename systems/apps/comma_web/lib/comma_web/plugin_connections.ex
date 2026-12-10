@@ -1370,6 +1370,13 @@ defmodule CommaWeb.PluginConnections do
             )
           end
 
+        plugin_id == "stillfail" ->
+          with_stillfail_install_compensation(workspace, plugin_id, fn ->
+            PluginInstallAttempts.with_lock_rollback(workspace_id, plugin_id, fn attempt ->
+              install_locked(user, session, workspace_id, plugin_id, opts, attempt)
+            end)
+          end)
+
         true ->
           PluginInstallAttempts.with_lock(workspace_id, plugin_id, fn attempt ->
             install_locked(user, session, workspace_id, plugin_id, opts, attempt)
@@ -1456,26 +1463,140 @@ defmodule CommaWeb.PluginConnections do
   # connector credential) whose agents take Tasks. Each install makes one and
   # answers the line its station connects with, `comma <server> <token>`,
   # which the member pastes into the station's connects; the token is shown
-  # this once and is never kept here. A Team Workspace runs only in the cloud
-  # and never connects a member's own computer: 403 there.
+  # this once and is never kept here.
+  @stillfail_install_state_key {__MODULE__, :stillfail_install_state}
+
+  defp with_stillfail_install_compensation(workspace, plugin_id, fun) when is_function(fun, 0) do
+    prev_state = Process.get(@stillfail_install_state_key)
+
+    Process.put(@stillfail_install_state_key, %{
+      was_installed?: nil,
+      attempted_enable?: false,
+      device_id: nil
+    })
+
+    try do
+      case fun.() do
+        {:ok, _} = ok ->
+          ok
+
+        {:error, _} = err ->
+          compensate_failed_stillfail_install(workspace, plugin_id)
+          err
+      end
+    rescue
+      error ->
+        compensate_failed_stillfail_install(workspace, plugin_id)
+        reraise error, __STACKTRACE__
+    catch
+      kind, reason ->
+        compensate_failed_stillfail_install(workspace, plugin_id)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    after
+      if is_nil(prev_state),
+        do: Process.delete(@stillfail_install_state_key),
+        else: Process.put(@stillfail_install_state_key, prev_state)
+    end
+  end
+
   defp install_stillfail(user, session, workspace_id, plugin_id) do
     with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id),
          {:ok, definition} <- plugin_definition(workspace, plugin_id),
-         {:ok, line} <-
-           SalixEnv.StillfailDevices.connect_line(
-             workspace["default_group_id"],
-             workspace["salix_tenant_id"],
-             %{"owner_user_id" => user["id"], "workspace_id" => workspace["id"]}
-           ),
-         {:ok, installed} <- Plugins.install(user, session, workspace_id, plugin_id) do
-      {:ok,
-       installed
-       |> install_result(nil)
-       |> Map.put(
-         "configuration",
-         Map.put(PluginSetup.credential_setup(definition), "value", line)
-       )}
+         {:ok, ids} <- Comma.PluginInstallations.installed_plugin_ids(workspace_id) do
+      put_stillfail_install_state(:was_installed?, MapSet.member?(ids, plugin_id))
+      plugins_mod = SystemsRuntime.get_env(:comma_web, :plugins_mod, Plugins)
+      put_stillfail_install_state(:attempted_enable?, true)
+
+      with {:ok, installed} <- plugins_mod.install(user, session, workspace_id, plugin_id),
+           {:ok, line, device_id} <- mint_stillfail_connect_line(workspace, user, session) do
+        put_stillfail_install_state(:device_id, device_id)
+
+        {:ok,
+         installed
+         |> install_result(nil)
+         |> Map.put(
+           "configuration",
+           Map.put(PluginSetup.credential_setup(definition), "value", line)
+         )}
+      end
+    else
+      {:error, :not_found} -> {:error, :not_found}
+      {:error, :forbidden} -> {:error, :forbidden}
+      {:error, :unauthorized} -> {:error, :unauthorized}
+      {:error, :workspace_suspended} -> {:error, :workspace_suspended}
+      {:error, _reason} -> {:error, :plugins_unavailable}
     end
+  end
+
+  defp put_stillfail_install_state(key, value) do
+    case Process.get(@stillfail_install_state_key) do
+      %{} = state -> Process.put(@stillfail_install_state_key, Map.put(state, key, value))
+      _ -> :ok
+    end
+  end
+
+  defp compensate_failed_stillfail_install(workspace, plugin_id) do
+    state = Process.get(@stillfail_install_state_key) || %{}
+
+    case Map.get(state, :device_id) do
+      device_id when is_binary(device_id) and device_id != "" ->
+        _ = SalixEnv.StillfailDevices.remove(workspace["default_group_id"], device_id)
+
+      _ ->
+        :ok
+    end
+
+    if Map.get(state, :was_installed?) == false and Map.get(state, :attempted_enable?) == true do
+      _ =
+        PluginInstallAttempts.with_lock(workspace["id"], plugin_id, fn _attempt ->
+          case Comma.PluginInstallations.installed_plugin_ids(workspace["id"]) do
+            {:ok, ids} ->
+              if not MapSet.member?(ids, plugin_id) do
+                _ =
+                  SalixAgent.PluginStore.disable_group(
+                    workspace["salix_tenant_id"],
+                    workspace["default_group_id"],
+                    plugin_id
+                  )
+              end
+
+              :ok
+
+            _ ->
+              :ok
+          end
+        end)
+    end
+
+    :ok
+  end
+
+  defp mint_stillfail_connect_line(%{"kind" => "team"} = workspace, user, session) do
+    Comma.TeamWorkspaces.with_active_team_connector_lock(
+      workspace["default_group_id"],
+      workspace["id"],
+      user["id"],
+      fn locked_ws ->
+        SalixEnv.StillfailDevices.connect_line_with_device(
+          workspace["default_group_id"],
+          workspace["salix_tenant_id"],
+          %{
+            "owner_user_id" => user["id"],
+            "workspace_id" => workspace["id"],
+            "workspace_binding_version" => locked_ws.binding_version
+          }
+        )
+      end,
+      session: session
+    )
+  end
+
+  defp mint_stillfail_connect_line(workspace, user, _session) do
+    SalixEnv.StillfailDevices.connect_line_with_device(
+      workspace["default_group_id"],
+      workspace["salix_tenant_id"],
+      %{"owner_user_id" => user["id"], "workspace_id" => workspace["id"]}
+    )
   end
 
   @registration_salt "comma/lark/registration/v1"
@@ -2727,8 +2848,7 @@ defmodule CommaWeb.PluginConnections do
     end
   end
 
-  # A Team Workspace runs only in the cloud and never connects a member's own
-  # computer: 403 there. Removing such a plugin stays open.
+  # Installing a device-local plugin requires `:local_computers`; removing stays open.
   defp install_on_device(user, session, workspace_id, plugin_id, device_id) do
     with {:ok, workspace} <-
            Workspaces.authorize_capability(user, session, workspace_id, :local_computers),

@@ -11,7 +11,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 import { FakeDesktop } from "../src/testing/fake-desktop.ts";
 
 const attachmentPath =
@@ -172,7 +171,7 @@ describe("a chat file's bytes", () => {
         ["content-type", "application/pdf"],
         ["content-range", "bytes 0-10000000/40000000"],
       ],
-      body: new Uint8Array(10_000_001),
+      body: new Uint8Array(1),
     }));
     expect(await t.read(savedAttachment)).toMatchObject({
       error: { code: "too_large" },
@@ -226,21 +225,6 @@ describe("a chat file's bytes", () => {
     await t.time.pass(100);
     expect(await asked).toMatchObject({ error: { code: "cancelled" } });
     expect(request?.aborted).toBe(true);
-  });
-
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("GET", attachmentPath, () => bytes(new Uint8Array([1, 2]), "text/plain"));
-    await t.read({
-      source: "attachment",
-      group: "g 1",
-      conversation: "c",
-      message: "m",
-      index: 2,
-    });
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });
 

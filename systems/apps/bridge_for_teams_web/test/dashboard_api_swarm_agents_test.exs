@@ -329,7 +329,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       project: project,
       user: admin
     } do
-      opus = %{"kind" => "catalog", "model" => "claude-opus-4-8", "allow_paid" => false}
+      opus = %{"kind" => "catalog", "model" => "claude-opus-5-5", "allow_paid" => false}
       {:ok, agent} = Agents.current_router(project)
 
       config =
@@ -342,7 +342,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       assert %{"key" => "", "choice" => nil, "label" => "Default (" <> _} =
                hd(config["models"])
 
-      assert %{"key" => "catalog:claude-opus-4-8", "group" => "Anthropic"} =
+      assert %{"key" => "catalog:claude-opus-5-5", "group" => "Anthropic"} =
                Enum.find(config["models"], &(&1["choice"] == opus))
 
       assert %{"notice" => "Agent configuration saved."} =
@@ -359,7 +359,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       assert reloaded.salix["model"] == opus
       assert reloaded.salix["router_system_prompt"] == "Be helpful."
 
-      assert %{"model_key" => "catalog:claude-opus-4-8", "system_prompt" => "Be helpful."} =
+      assert %{"model_key" => "catalog:claude-opus-5-5", "system_prompt" => "Be helpful."} =
                conn
                |> get(agent_path(org, project, agent, "/config"))
                |> json_response(200)
@@ -432,7 +432,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
 
       assert %{
                "disabled" => true,
-               "label" => "deepseek-chat-v3.1 (current; unavailable for selection)"
+               "label" => "DeepSeek V3.1 (current; unavailable for selection)"
              } = Enum.at(config["models"], 1)
 
       # Saving the prompt alone keeps the model; the excluded choice is refused.
@@ -467,28 +467,28 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
     test "a Router on the platform Router keeps it until an admin picks another model, for good",
          %{conn: conn, org: org, project: project} do
       tenant = org.salix_tenant_id
-      put_platform_router!(tenant, "gpt-5.6-sol")
-      marked = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "platform" => true}
+      put_platform_router!(tenant, "gpt-6.1-sol")
+      marked = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "platform" => true}
       {:ok, agent} = Agents.current_router(project)
       assert agent.salix["model"] == marked
 
-      assert %{"agent" => %{"model" => "GPT-5.6 Sol", "model_platform_provided" => true}} =
+      assert %{"agent" => %{"model" => "GPT-6.1 Sol", "model_platform_provided" => true}} =
                conn |> get(agent_path(org, project, agent)) |> json_response(200) |> data()
 
       config =
         conn |> get(agent_path(org, project, agent, "/config")) |> json_response(200) |> data()
 
       assert config["platform_provided"] == true
-      assert config["model_key"] == "catalog:gpt-5.6-sol+platform"
+      assert config["model_key"] == "catalog:gpt-6.1-sol+platform"
 
       assert %{
                "disabled" => true,
                "group" => "Platform",
-               "label" => "GPT-5.6 Sol (provided by the platform)"
+               "label" => "GPT-6.1 Sol (provided by the platform)"
              } = Enum.find(config["models"], &(&1["key"] == config["model_key"]))
 
       assert %{"choice" => plain} =
-               Enum.find(config["models"], &(&1["key"] == "catalog:gpt-5.6-sol"))
+               Enum.find(config["models"], &(&1["key"] == "catalog:gpt-6.1-sol"))
 
       # Saving with the model untouched keeps the mark.
       assert conn
@@ -516,7 +516,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
              |> patch(agent_path(org, project, agent), %{"model" => marked})
              |> json_response(422)
 
-      assert %{"platform_provided" => false, "model_key" => "catalog:gpt-5.6-sol"} =
+      assert %{"platform_provided" => false, "model_key" => "catalog:gpt-6.1-sol"} =
                conn
                |> get(agent_path(org, project, agent, "/config"))
                |> json_response(200)

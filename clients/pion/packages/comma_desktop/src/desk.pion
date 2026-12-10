@@ -28,7 +28,7 @@ import "ui"
 ///|
 /// The files the desktop keeps in its data directory beside the core's cache and vault (and its recordings,
 /// `recording-<n>.wav`; `mac-apps` holds the Mac apps' switches, mac_apps_host.pion): what a reset removes.
-pub let DESK_FILES : Array[String] = ["desktop-prefs.json", "site-permissions.json", "mac-apps"]
+pub let DESK_FILES : ImmArray[String] = ImmArray::from_array(["desktop-prefs.json", "site-permissions.json", "mac-apps", "computer-use"])
 
 ///|
 /// What the desk worker is asked.
@@ -37,6 +37,10 @@ pub enum DeskCmd {
   Load(String)
   // (a file and its new text)
   Save(String, String)
+  // (a secret file and its text: written to `<path>.tmp`, chmod 0600, then atomically renamed into place)
+  SaveSecret(String, String)
+  // (a file to remove if present)
+  RemoveFile(String)
   // (the data directory)
   Reset(String)
   // (the package's resources directory, its architecture, PATH, the data directory)
@@ -49,6 +53,16 @@ pub enum DeskCmd {
   Play(String)
   // (candidate userData dirs, workspace_id): read Electron/Pion connector device identity off the render thread.
   ReadLocalDevice(ImmArray[String], String)
+  // Persistent AirDrop receiver (`opendropkit receive --name ... --require-approval`): (prog, name, receive_dir, identity_dir)
+  AirDropStart(String, String, String, String)
+  AirDropStop
+  // Persistent NotchHost child process (`notch.ts:633-645` NDJSON `bridge` command): (prog, json_line)
+  NotchBridge(String, String)
+  NotchStop
+  // Off-render-thread SleepGuard SMAppService + XPC commands:
+  SleepGuardRefresh(Bool)
+  SleepGuardSet(Bool)
+  SleepGuardOpenLoginItems
 }
 
 ///|
@@ -67,6 +81,12 @@ pub enum DeskEv {
   Answered(Bool, String)
   // (workspace_id, local device_id ("" if none found on disk))
   LocalDevice(String, String)
+  // (status, effective_on, failed): async SleepGuard result from desk worker
+  SleepGuardState(String, Bool, Bool)
+  // (active_key_or_empty, ok): real worker result of AirDropStart / AirDropStop
+  AirDropResult(String, Bool)
+  // (active_prog_or_empty, ok): real worker result of NotchBridge / NotchStop
+  NotchResult(String, Bool)
 }
 
 ///|
@@ -93,9 +113,60 @@ pub fn remove_tree(w : World, path : String, failed : Array[String]) -> Int {
 }
 
 ///|
+/// Pure SleepGuard worker step (no `World` capability required) so tests can exercise the full async SMAppService +
+/// XPC state machine and failure-revert behavior directly.
+pub fn sleep_guard_step(cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_guard~ : SleepGuardPorts = os_sleep_guard_ports()) -> Unit {
+  match cmd {
+    DeskCmd::SleepGuardRefresh(want_on) => {
+      let status = (sleep_guard.status)()
+      if want_on && status == "available" {
+        let ok = (sleep_guard.set_disabled)(true)
+        emit(DeskEv::SleepGuardState(status, ok, !ok))
+      } else if want_on && status == "unavailable" {
+        let _ = (sleep_guard.set_disabled)(false)
+        emit(DeskEv::SleepGuardState(status, false, true))
+      } else {
+        emit(DeskEv::SleepGuardState(status, want_on && status == "requires-approval", false))
+      }
+    }
+    DeskCmd::SleepGuardSet(want_on) => {
+      let mut status = (sleep_guard.status)()
+      if !want_on {
+        let _ = (sleep_guard.set_disabled)(false)
+        emit(DeskEv::SleepGuardState(status, false, false))
+      } else if status == "unavailable" {
+        emit(DeskEv::SleepGuardState("unavailable", false, true))
+      } else {
+        if status == "not-registered" {
+          status = (sleep_guard.register)()
+        }
+        if status == "available" {
+          let ok = (sleep_guard.set_disabled)(true)
+          emit(DeskEv::SleepGuardState(status, ok, !ok))
+        } else if status == "requires-approval" {
+          emit(DeskEv::SleepGuardState(status, true, false))
+        } else {
+          emit(DeskEv::SleepGuardState(status, false, true))
+        }
+      }
+    }
+    DeskCmd::SleepGuardOpenLoginItems => {
+      let _ = (sleep_guard.open_login_items)()
+    }
+    _ => ()
+  }
+}
+
+///|
 /// The desk worker's step (its own thread, with a `World`). What it says is codes and what programs printed, never the
 /// app's words: those read the render thread's signals (`comma_app::locale`), so `DeskHost::heard` makes them there.
 pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
+  desk_step_with(w, cmd, emit)
+}
+
+///|
+/// Same as `desk_step` with injectable `sleep_guard` ports for deterministic tests.
+pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_guard~ : SleepGuardPorts = os_sleep_guard_ports()) -> Unit {
   match cmd {
     DeskCmd::Load(dir) => {
       let read = fn(name : String) -> String {
@@ -115,6 +186,51 @@ pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
         }
       }
       emit(DeskEv::Saved(path, ok))
+    }
+    DeskCmd::SaveSecret(path, text) => {
+      let dir = parent_of_path(path)
+      let _ = fs_mkdir_p(w, dir)
+      let tmp = path + ".tmp"
+      // Fail-closed: both directory 0700 and temp file 0600 chmod MUST succeed before atomic rename.
+      let ok = if !fs_chmod(w, dir, 448) {
+        false
+      } else {
+        match fs_write(w, tmp, text) {
+          Ok(_) =>
+            if fs_chmod(w, tmp, 384) {
+              if fs_rename(w, tmp, path) {
+                true
+              } else {
+                let _ = fs_remove(w, tmp)
+                false
+              }
+            } else {
+              let _ = fs_remove(w, tmp)
+              false
+            }
+          Err(_) => false
+        }
+      }
+      emit(DeskEv::Saved(path, ok))
+    }
+    DeskCmd::RemoveFile(path) => {
+      if fs_exists(w, path) {
+        let _ = fs_remove(w, path)
+      }
+    }
+    // (the receiver is the nearby host's (`DeskHost::airdrop_to`, nearby_host.pion): a desk without one has none to start)
+    DeskCmd::AirDropStart(_, _, _, _) => emit(DeskEv::AirDropResult("", false))
+    DeskCmd::AirDropStop => emit(DeskEv::AirDropResult("", true))
+    DeskCmd::NotchBridge(prog, json_line) => {
+      let ok = os_notch_send_bridge(prog, json_line)
+      emit(DeskEv::NotchResult(if ok { prog } else { "" }, ok))
+    }
+    DeskCmd::NotchStop => {
+      let ok = os_notch_stop()
+      emit(DeskEv::NotchResult("", ok))
+    }
+    DeskCmd::SleepGuardRefresh(_) | DeskCmd::SleepGuardSet(_) | DeskCmd::SleepGuardOpenLoginItems => {
+      sleep_guard_step(cmd, emit, sleep_guard~)
     }
     DeskCmd::Reset(dir) => {
       let failed : Array[String] = []
@@ -222,19 +338,23 @@ pub fn connector_workspace_dir_name(workspace_id : String) -> String {
 }
 
 ///|
-/// Parse a connector device identity file (`device.json` `{deviceId}` or status file `{device_id}`), trimmed.
+/// Parse a connector device identity file, trimmed: Electron's `device.json` `{deviceId}`, this app's own
+/// (connector_runtime.pion `write_stable_device_id`: `{stable_device_id}`), or a status file's `{device_id}`.
 pub fn parse_connector_device_id(text : String) -> String {
   match json::parse(text) {
     Ok(v) => {
-      let id = match v.get_str("deviceId") {
-        Some(s) => s.trim(" \t\r\n").to_string()
-        None =>
-          match v.get_str("device_id") {
-            Some(s) => s.trim(" \t\r\n").to_string()
-            None => ""
+      for key in ["deviceId", "stable_device_id", "device_id"] {
+        match v.get_str(key) {
+          Some(s) => {
+            let id = s.trim(" \t\r\n").to_string()
+            if id != "" {
+              return id
+            }
           }
+          None => ()
+        }
       }
-      id
+      ""
     }
     Err(_) => ""
   }
@@ -285,7 +405,8 @@ pub fn electron_user_data_dirs(w : World, channel : comma_protocol::CommaChannel
 ///|
 /// Pure lookup of this computer's device id for `workspace_id` across candidate Electron/Pion userData dirs using
 /// `read_file` (`Some(text)` when present): checks `<ud>/connectors/<workspaceStateDirName>/device.json` first, then
-/// `<ud>/station/instances/<dir>.json.status.json`, then legacy `connector.json.status.json` / `static.json.status.json`.
+/// `<ud>/station/instances/<dir>.json.status.json` and this app's `<ud>/station/connector/instances/ws-<dir>.json.status.json`,
+/// then legacy `connector.json.status.json` / `static.json.status.json`.
 pub fn read_local_device_id_with(user_data_dirs : Array[String], workspace_id : String, read_file : (String) -> Option[String], sep~ : String = "/") -> String {
   let try_file = fn(path : String) -> String {
     match read_file(path) {
@@ -303,6 +424,12 @@ pub fn read_local_device_id_with(user_data_dirs : Array[String], workspace_id : 
       let st = try_file(ud + sep + "station" + sep + "instances" + sep + dir_name + ".json.status.json")
       if st != "" {
         return st
+      }
+      // (this app's own connector's status: connector_runtime.pion `connector_instance_status_path` under
+      // `<data>/station`)
+      let own = try_file(ud + sep + "station" + sep + "connector" + sep + "instances" + sep + "ws-" + dir_name + ".json.status.json")
+      if own != "" {
+        return own
       }
     }
   }
@@ -350,25 +477,120 @@ pub struct DeskPrefs {
   pub awake_while_working : Bool
   // Comma's icon in the menu bar (macOS) or the system tray (Windows, Linux): app-preferences.ts `showInMenuBar`.
   pub in_menu_bar : Bool
+  // macOS General settings (P1-148): persisted in desktop-prefs.json and wired to real host primitives.
+  pub keep_awake_when_lid_closed : Bool
+  pub show_in_airdrop : Bool
+  pub airdrop_name : String
+  pub show_in_notch : Bool
+  pub show_computer_use_in_notch : Bool
 }
 
 ///|
 pub fn default_desk_prefs() -> DeskPrefs {
-  DeskPrefs::{ awake_while_working: false, in_menu_bar: true }
+  DeskPrefs::{
+    awake_while_working: false,
+    in_menu_bar: true,
+    keep_awake_when_lid_closed: false,
+    // (native-bridge `appPreferences` default: shown nearby unless turned off)
+    show_in_airdrop: true,
+    airdrop_name: "",
+    show_in_notch: false,
+    show_computer_use_in_notch: false,
+  }
 }
 
 ///|
 pub fn DeskPrefs::to_json(self : DeskPrefs) -> String {
-  comma_protocol::encode(comma_protocol::jobj([("awakeWhileWorking", json::Json::Bool(self.awake_while_working)), ("showInMenuBar", json::Json::Bool(self.in_menu_bar))]))
+  comma_protocol::encode(comma_protocol::jobj([
+    ("awakeWhileWorking", json::Json::Bool(self.awake_while_working)),
+    ("showInMenuBar", json::Json::Bool(self.in_menu_bar)),
+    ("keepAwakeWhenLidClosed", json::Json::Bool(self.keep_awake_when_lid_closed)),
+    ("showInAirDrop", json::Json::Bool(self.show_in_airdrop)),
+    ("airDropName", comma_protocol::jstr(self.airdrop_name)),
+    ("showInNotch", json::Json::Bool(self.show_in_notch)),
+    ("showComputerUseInNotch", json::Json::Bool(self.show_computer_use_in_notch)),
+  ]))
 }
 
 ///|
 /// The preferences read from `text` (to_json's); what is missing or not readable is the default.
 pub fn desk_prefs_of(text : String) -> DeskPrefs {
   match json::parse(text) {
-    Ok(v) => DeskPrefs::{ awake_while_working: v.get_bool("awakeWhileWorking").unwrap_or(false), in_menu_bar: v.get_bool("showInMenuBar").unwrap_or(true) }
+    Ok(v) => DeskPrefs::{
+      awake_while_working: v.get_bool("awakeWhileWorking").unwrap_or(false),
+      in_menu_bar: v.get_bool("showInMenuBar").unwrap_or(true),
+      keep_awake_when_lid_closed: v.get_bool("keepAwakeWhenLidClosed").unwrap_or(false),
+      show_in_airdrop: v.get_bool("showInAirDrop").unwrap_or(true),
+      airdrop_name: v.get_str("airDropName").unwrap_or(""),
+      show_in_notch: v.get_bool("showInNotch").unwrap_or(false),
+      show_computer_use_in_notch: v.get_bool("showComputerUseInNotch").unwrap_or(false),
+    }
     Err(_) => default_desk_prefs()
   }
+}
+
+///|
+/// Privileged macOS SleepGuard daemon ports (`SMAppService` + XPC, matching `lid-sleep-guard.ts` / `sleep_guard.mm`).
+pub struct SleepGuardPorts {
+  pub status : () -> String
+  pub register : () -> String
+  pub open_login_items : () -> Bool
+  pub set_disabled : (Bool) -> Bool
+}
+
+///|
+pub fn os_sleep_guard_ports() -> SleepGuardPorts {
+  SleepGuardPorts::{
+    status: fn() { os_sleep_guard_status() },
+    register: fn() { os_sleep_guard_register() },
+    open_login_items: fn() { os_sleep_guard_open_login_items() },
+    set_disabled: fn(on : Bool) { os_sleep_guard_set(on) },
+  }
+}
+
+fn hex_nibble(v : Int) -> String {
+  match v & 15 {
+    0 => "0"; 1 => "1"; 2 => "2"; 3 => "3"; 4 => "4"; 5 => "5"; 6 => "6"; 7 => "7"
+    8 => "8"; 9 => "9"; 10 => "a"; 11 => "b"; 12 => "c"; 13 => "d"; 14 => "e"; _ => "f"
+  }
+}
+
+fn desk_hex_u64(v : Int64) -> String {
+  let mut out = ""
+  for i in 0..<16 {
+    let shift = (15 - i) * 4
+    out = out + hex_nibble(((v >> shift) & 15L).to_int())
+  }
+  out
+}
+
+fn fnv1a_64(s : String, seed : Int64) -> Int64 {
+  let mut h = seed
+  for i in 0..<s.length() {
+    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
+  }
+  h
+}
+
+///|
+/// Computes a short per-runtime Unix-domain socket path for NotchHost <-> ComputerUse pairing that always fits
+/// macOS's 104-byte `sun_path` limit (matching `notchBridgeSocketPathForRuntime` in `notch.ts:45-69`).
+pub fn notch_bridge_socket_path(runtime_root : String) -> String {
+  let digest = desk_hex_u64(fnv1a_64(runtime_root, -3750763034362895579L))
+  "/tmp/comma-notch/" + digest + ".sock"
+}
+
+///|
+/// Builds the exact Electron `NotchService.send(host, "bridge", undefined, bridge)` NDJSON line (`notch.ts:633-645`).
+pub fn notch_bridge_message_line(id : String, socket_path : String, token : String) -> String {
+  comma_protocol::encode(comma_protocol::jobj([
+    ("id", comma_protocol::jstr(id)),
+    ("method", comma_protocol::jstr("bridge")),
+    ("bridge", comma_protocol::jobj([
+      ("socketPath", comma_protocol::jstr(socket_path)),
+      ("token", comma_protocol::jstr(token)),
+    ])),
+  ])) + "\n"
 }
 
 ///|
@@ -427,6 +649,14 @@ pub struct DeskHost {
   pub book : comma_host::WindowBook
   pub sites : comma_host::SitePermissions
   pub awake : AwakeGuard
+  pub notch_bridge_token : String
+  pub mut airdrop_active_key : String
+  mut airdrop_pending_key : String
+  // (who runs the AirDrop receiver: the nearby host; none, the desk worker says it has none)
+  mut airdrop_to : Option[(DeskCmd) -> Unit]
+  pub mut notch_active_prog : String
+  mut notch_pending_prog : String
+  mut notch_msg_seq : Int
   pub prefs : signals::Signal[DeskPrefs]
   // (the helpers' states and Synchronicity's, as JSON: "" not probed yet)
   pub helpers : signals::Signal[String]
@@ -465,6 +695,13 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     book,
     sites: comma_host::SitePermissions::new(),
     awake: match awake { Some(a) => a; None => AwakeGuard::new() },
+    notch_bridge_token: os_random_hex(32),
+    airdrop_active_key: "",
+    airdrop_pending_key: "",
+    airdrop_to: None,
+    notch_active_prog: "",
+    notch_pending_prog: "",
+    notch_msg_seq: 0,
     prefs: signals::signal(prefs),
     helpers: signals::signal(""),
     synch: signals::signal(""),
@@ -540,7 +777,11 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
     DeskEv::Loaded(prefs, sites) => {
       self.loaded = true
       if prefs != "" {
-        self.prefs.set(desk_prefs_of(prefs))
+        let p = desk_prefs_of(prefs)
+        self.prefs.set(p)
+        self.sync_general_prefs_to_model(p)
+        self.apply_airdrop_state()
+        self.apply_notch_state()
       }
       if sites != "" {
         self.sites.load(sites)
@@ -549,6 +790,22 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
     DeskEv::Saved(path, ok) =>
     if !ok {
       hostapi::log("desk: could not keep " + path)
+      if path.ends_with("/computer-use/notch-bridge.json") {
+        // Fail-closed: if atomic 0600 notch-bridge.json write failed, stop NotchHost and revert toggle.
+        self.notch_active_prog = ""
+        self.notch_pending_prog = ""
+        let _ = self.worker.send(DeskCmd::NotchStop)
+        let cur = signals::untracked(fn() { self.prefs.get() })
+        if cur.show_in_notch {
+          let p = DeskPrefs::{ ..cur, show_in_notch: false }
+          self.prefs.set(p)
+          self.save("desktop-prefs.json", p.to_json())
+        }
+        let m = self.bridge.model
+        if signals::untracked(fn() { m.pref_on("showInNotch", false) }) {
+          let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "false"))))
+        }
+      }
     }
     DeskEv::ResetDone(n, failed) => {
       self.resetting = false
@@ -566,8 +823,9 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
       for f in self.probed {
         f(helpers)
       }
-      // (the helpers as the pages show them: Settings › Channels' "This computer")
-      self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Helpers(helper_rows(helpers)))))
+      // Cold-start recovery: start persisted AirDrop / Notch helpers once binary paths are known.
+      self.apply_airdrop_state()
+      self.apply_notch_state()
     }
     DeskEv::Browsed(ok, said) => self.nearby.set(if ok { said } else { "{\"error\":" + comma_protocol::encode(comma_protocol::jstr(said)) + "}" })
     DeskEv::Answered(ok, said) => self.rpc_said.set((if ok { "ok " } else { "failed " }) + said)
@@ -575,6 +833,56 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
       if ws == self.local_ws_seen {
         self.bridge.set_local_device(id)
       }
+    DeskEv::SleepGuardState(status, effective_on, failed) => {
+      self.publish_sleep_guard_status(status)
+      if failed || status == "unavailable" {
+        let cur = signals::untracked(fn() { self.prefs.get() })
+        if cur.keep_awake_when_lid_closed {
+          let p = DeskPrefs::{ ..cur, keep_awake_when_lid_closed: false }
+          self.prefs.set(p)
+          self.save("desktop-prefs.json", p.to_json())
+        }
+        let m = self.bridge.model
+        if signals::untracked(fn() { m.pref_on("keepAwakeWhenLidClosed", false) }) {
+          let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("keepAwakeWhenLidClosed", "false"))))
+        }
+      } else {
+        let _ = effective_on
+      }
+    }
+    DeskEv::AirDropResult(key, ok) => {
+      self.airdrop_pending_key = ""
+      if ok {
+        self.airdrop_active_key = key
+      } else {
+        // (a receiver that did not start is never pretended on; Show in AirDrop stays as the person set it: it is also
+        // what keeps this computer findable on the local network (electron-main.module.ts `syncLanNearby`), which
+        // needs no AirDrop receiver)
+        self.airdrop_active_key = ""
+      }
+    }
+    DeskEv::NotchResult(prog, ok) => {
+      self.notch_pending_prog = ""
+      if ok {
+        self.notch_active_prog = prog
+      } else {
+        // Fail-closed: NotchHost failed to launch/accept bridge — remove pairing file and revert toggle honestly.
+        self.notch_active_prog = ""
+        if self.dir != "" {
+          let _ = self.worker.send(DeskCmd::RemoveFile(self.dir + "/computer-use/notch-bridge.json"))
+        }
+        let cur = signals::untracked(fn() { self.prefs.get() })
+        if cur.show_in_notch {
+          let p = DeskPrefs::{ ..cur, show_in_notch: false }
+          self.prefs.set(p)
+          self.save("desktop-prefs.json", p.to_json())
+        }
+        let m = self.bridge.model
+        if signals::untracked(fn() { m.pref_on("showInNotch", false) }) {
+          let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "false"))))
+        }
+      }
+    }
   }
 }
 
@@ -592,6 +900,250 @@ pub fn DeskHost::set_in_menu_bar(self : DeskHost, on : Bool) -> Unit {
   let p = DeskPrefs::{ ..signals::untracked(fn() { self.prefs.get() }), in_menu_bar: on }
   self.prefs.set(p)
   self.save("desktop-prefs.json", p.to_json())
+}
+
+fn DeskHost::sync_general_prefs_to_model(self : DeskHost, p : DeskPrefs) -> Unit {
+  let m = self.bridge.model
+  let set_pref_str = fn(k : String, want : String) {
+    if signals::untracked(fn() { m.pref(k, "") }) != want {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, want))))
+    }
+  }
+  let set_pref = fn(k : String, on : Bool) {
+    set_pref_str(k, if on { "true" } else { "false" })
+  }
+  set_pref("keepAwakeWhenLidClosed", p.keep_awake_when_lid_closed)
+  set_pref("showInAirDrop", p.show_in_airdrop)
+  set_pref_str("airDropName", p.airdrop_name)
+  set_pref("showInNotch", p.show_in_notch)
+  set_pref("showComputerUseInNotch", p.show_computer_use_in_notch)
+  self.refresh_sleep_guard(at_launch=true)
+}
+
+///|
+/// Matches `helpers_host.pion::helper_json` schema: `{"helper": id, "status": "available", "path": "..."}`.
+pub fn DeskHost::helper_program(self : DeskHost, id : String) -> String {
+  let raw = signals::untracked(fn() { self.helpers.get() })
+  if raw == "" {
+    return ""
+  }
+  match json::parse(raw) {
+    Ok(json::Json::Array(items)) => {
+      for it in items {
+        if it.get_str("helper") == Some(id) && it.get_str("status") == Some("available") {
+          return it.get_str("path").unwrap_or("")
+        }
+      }
+      ""
+    }
+    _ => ""
+  }
+}
+
+fn DeskHost::publish_sleep_guard_status(self : DeskHost, status : String) -> Unit {
+  let m = self.bridge.model
+  if signals::untracked(fn() { m.pref("keepAwakeWhenLidClosedStatus", "") }) != status {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("keepAwakeWhenLidClosedStatus", status))))
+  }
+}
+
+///|
+/// Probes the privileged SleepGuard daemon (`SMAppService`) off the render thread via `desk` worker; if already
+/// approved (`available`) and the user's preference is enabled, holds the kernel `SleepDisabled` flag over XPC
+/// (never registers at launch, never blocks the UI thread).
+pub fn DeskHost::refresh_sleep_guard(self : DeskHost, at_launch~ : Bool = false) -> Unit {
+  let _ = at_launch
+  let cur = signals::untracked(fn() { self.prefs.get() })
+  let _ = self.worker.send(DeskCmd::SleepGuardRefresh(cur.keep_awake_when_lid_closed))
+}
+
+///|
+/// Opens macOS System Settings › General › Login Items off the render thread for SleepGuard approval.
+pub fn DeskHost::open_login_items_settings(self : DeskHost) -> Bool {
+  let _ = self.worker.send(DeskCmd::SleepGuardOpenLoginItems)
+  true
+}
+
+///|
+/// macOS General › Keep awake when lid is closed (P1-148): backed strictly by the privileged SleepGuard daemon
+/// (`SMAppService` + XPC) on the background `desk` worker, NEVER by ordinary `hostapi::keep_awake` power assertions.
+pub fn DeskHost::set_keep_awake_when_lid_closed(self : DeskHost, on : Bool) -> Unit {
+  let cur = signals::untracked(fn() { self.prefs.get() })
+  if cur.keep_awake_when_lid_closed != on {
+    let p = DeskPrefs::{ ..cur, keep_awake_when_lid_closed: on }
+    self.prefs.set(p)
+    self.save("desktop-prefs.json", p.to_json())
+  }
+  let _ = self.worker.send(DeskCmd::SleepGuardSet(on))
+}
+
+///|
+/// macOS General › Show Computer Use in Notch (P1-148): persists preference and writes `<dir>/computer-use/preferences.json`.
+pub fn DeskHost::set_show_computer_use_in_notch(self : DeskHost, on : Bool) -> Unit {
+  let cur = signals::untracked(fn() { self.prefs.get() })
+  if cur.show_computer_use_in_notch == on {
+    return
+  }
+  let p = DeskPrefs::{ ..cur, show_computer_use_in_notch: on }
+  self.prefs.set(p)
+  self.save("desktop-prefs.json", p.to_json())
+  let body = "{\"showInNotch\":" + (if on { "true" } else { "false" }) + "}\n"
+  self.save("computer-use/preferences.json", body)
+}
+
+///|
+/// Reconciles NotchHost child process & `<dir>/computer-use/notch-bridge.json` (0600 atomic write) with current
+/// persisted preferences & probed helper path. Called on toggle AND cold-start recovery (`Loaded` / `Probed`).
+pub fn DeskHost::apply_notch_state(self : DeskHost) -> Unit {
+  let p = signals::untracked(fn() { self.prefs.get() })
+  let prog = self.helper_program("notch-host")
+  if !p.show_in_notch {
+    if self.dir != "" {
+      let _ = self.worker.send(DeskCmd::RemoveFile(self.dir + "/computer-use/notch-bridge.json"))
+    }
+    if self.notch_active_prog != "" || self.notch_pending_prog != "" {
+      self.notch_active_prog = ""
+      self.notch_pending_prog = ""
+      let _ = self.worker.send(DeskCmd::NotchStop)
+    }
+    return
+  }
+  if prog == "" {
+    if signals::untracked(fn() { self.helpers.get() }) != "" {
+      // Probe already completed and NotchHost is unavailable: fail-closed and revert toggle honestly.
+      self.heard(DeskEv::NotchResult("", false))
+    }
+    return
+  }
+  let socket_path = if self.dir != "" { notch_bridge_socket_path(self.dir) } else { "" }
+  if self.dir != "" && self.notch_bridge_token != "" {
+    let payload = comma_protocol::encode(comma_protocol::jobj([
+      ("socketPath", comma_protocol::jstr(socket_path)),
+      ("token", comma_protocol::jstr(self.notch_bridge_token)),
+    ])) + "\n"
+    let _ = self.worker.send(DeskCmd::SaveSecret(self.dir + "/computer-use/notch-bridge.json", payload))
+  }
+  // Only mark `notch_active_prog` when worker confirms `DeskEv::NotchResult(prog, true)`.
+  if prog != "" && self.notch_active_prog != prog && self.notch_pending_prog != prog {
+    self.notch_pending_prog = prog
+    self.notch_msg_seq = self.notch_msg_seq + 1
+    let msg_id = "bridge-" + self.notch_msg_seq.to_string()
+    let line = notch_bridge_message_line(msg_id, socket_path, self.notch_bridge_token)
+    let _ = self.worker.send(DeskCmd::NotchBridge(prog, line))
+  }
+}
+
+///|
+/// macOS General › Show in Notch (P1-148): persists preference, atomically writes `0600` `{socketPath, token}` to
+/// `<dir>/computer-use/notch-bridge.json`, and sends real Electron `bridge` message to persistent `NotchHost`.
+pub fn DeskHost::set_show_in_notch(self : DeskHost, on : Bool) -> Unit {
+  let cur = signals::untracked(fn() { self.prefs.get() })
+  if cur.show_in_notch != on {
+    let p = DeskPrefs::{ ..cur, show_in_notch: on }
+    self.prefs.set(p)
+    self.save("desktop-prefs.json", p.to_json())
+  }
+  self.apply_notch_state()
+}
+
+fn DeskHost::effective_airdrop_name(self : DeskHost, custom : String) -> String {
+  let trimmed = custom.trim(" \t\r\n").to_string()
+  if trimmed != "" {
+    return trimmed
+  }
+  // (native-bridge `defaultAirDropName`: “Ada’s Comma”, which senders' lists show as Ada)
+  let acc = signals::untracked(fn() { self.bridge.model.account.get() })
+  comma_app_state::airdrop_default_name(acc.name, acc.email)
+}
+
+///|
+/// The AirDrop receiver run by `f` (the nearby host) from now on; what it says comes back through `airdrop_said`.
+pub fn DeskHost::airdrop_to(self : DeskHost, f : (DeskCmd) -> Unit) -> Unit {
+  self.airdrop_to = Some(f)
+  self.apply_airdrop_state()
+}
+
+///|
+/// The receiver started (`key`: its program and name) or failed (`ok` false: the toggle goes back off).
+pub fn DeskHost::airdrop_said(self : DeskHost, key : String, ok : Bool) -> Unit {
+  self.heard(DeskEv::AirDropResult(key, ok))
+}
+
+///|
+/// A session change: the receiver is the signed-in account's (index.ts: started for a signed-in account, under its
+/// name), started again under the new one, or stopped while none is.
+pub fn DeskHost::airdrop_session(self : DeskHost, signed_in : Bool) -> Unit {
+  self.airdrop_active_key = ""
+  self.airdrop_pending_key = ""
+  if signed_in {
+    self.apply_airdrop_state()
+  } else {
+    self.airdrop_cmd(DeskCmd::AirDropStop)
+  }
+}
+
+fn DeskHost::airdrop_cmd(self : DeskHost, cmd : DeskCmd) -> Unit {
+  match self.airdrop_to {
+    Some(f) => f(cmd)
+    None => { let _ = self.worker.send(cmd) }
+  }
+}
+
+///|
+/// Reconciles persistent `opendropkit receive --name <name> --model Comma ... --require-approval` child process with
+/// current preferences & probed helper path. Called on toggle, rename, AND cold-start recovery (`Loaded` / `Probed`).
+pub fn DeskHost::apply_airdrop_state(self : DeskHost) -> Unit {
+  let p = signals::untracked(fn() { self.prefs.get() })
+  if !p.show_in_airdrop {
+    if self.airdrop_active_key != "" || self.airdrop_pending_key != "" {
+      self.airdrop_active_key = ""
+      self.airdrop_pending_key = ""
+      self.airdrop_cmd(DeskCmd::AirDropStop)
+    }
+    return
+  }
+  let prog = self.helper_program("opendropkit")
+  if prog == "" {
+    // (no OpenDropKit here: no AirDrop receiver, the preference untouched)
+    self.airdrop_active_key = ""
+    self.airdrop_pending_key = ""
+    return
+  }
+  let name = self.effective_airdrop_name(p.airdrop_name)
+  let key = prog + "\n" + name
+  // Only mark `airdrop_active_key` when worker confirms `DeskEv::AirDropResult(key, true)`.
+  if self.airdrop_active_key != key && self.airdrop_pending_key != key {
+    self.airdrop_pending_key = key
+    let base_dir = if self.dir != "" { self.dir + "/airdrop" } else { "/tmp/comma-airdrop" }
+    self.airdrop_cmd(DeskCmd::AirDropStart(prog, name, base_dir + "/received", base_dir + "/identity"))
+  }
+}
+
+///|
+/// macOS General › Show in AirDrop (P1-148): persists preference and starts/stops persistent `opendropkit receive`.
+pub fn DeskHost::set_show_in_airdrop(self : DeskHost, on : Bool) -> Unit {
+  let cur = signals::untracked(fn() { self.prefs.get() })
+  if cur.show_in_airdrop != on {
+    let p = DeskPrefs::{ ..cur, show_in_airdrop: on }
+    self.prefs.set(p)
+    self.save("desktop-prefs.json", p.to_json())
+  }
+  self.apply_airdrop_state()
+}
+
+///|
+/// macOS General › AirDrop device name (P1-148): persists custom device name ("" = default) and restarts `opendropkit`
+/// with the new `--name` when active.
+pub fn DeskHost::set_airdrop_name(self : DeskHost, name : String) -> Unit {
+  let trimmed = name.trim(" \t\r\n").to_string()
+  let clean = if trimmed.length() > 64 { trimmed.slice(0, 64) } else { trimmed }
+  let cur = signals::untracked(fn() { self.prefs.get() })
+  if cur.airdrop_name != clean {
+    let p = DeskPrefs::{ ..cur, airdrop_name: clean }
+    self.prefs.set(p)
+    self.save("desktop-prefs.json", p.to_json())
+  }
+  self.apply_airdrop_state()
 }
 
 ///|
@@ -616,27 +1168,6 @@ pub fn DeskHost::saved_download(self : DeskHost, downloads : String, name : Stri
 pub fn DeskHost::reveal_download(self : DeskHost) -> Bool {
   let p = signals::untracked(fn() { self.last_download.get() })
   p != "" && hostapi::reveal_file(p)
-}
-
-///|
-/// The helpers' JSON (`helper_json`'s array) as the pages' rows: its name, whether it is there, why not in the app's
-/// language. The render thread's alone (it reads the locale).
-pub fn helper_rows(said : String) -> Array[comma_app_state::HelperRow] {
-  let out : Array[comma_app_state::HelperRow] = []
-  match json::parse(said) {
-    Ok(json::Json::Array(xs)) => {
-      for x in xs {
-        let code = x.get_str("reason").unwrap_or("")
-        let reason = match helper_issue_of(code) {
-          Some(issue) => issue.words()
-          None => code
-        }
-        out.push(comma_app_state::HelperRow::{ name: x.get_str("helper").unwrap_or(""), found: x.get_str("status").unwrap_or("") == "available", reason })
-      }
-    }
-    _ => ()
-  }
-  out
 }
 
 ///|

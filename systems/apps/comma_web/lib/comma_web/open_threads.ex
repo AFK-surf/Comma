@@ -651,7 +651,13 @@ defmodule CommaWeb.OpenThreads do
               end
             end
 
-          {Map.keys(read), checked, closed, closures}
+          # Only advance tracked_at for threads with no new messages OR threads
+          # the verification model actually judged; unjudged threads (LLM timeout/error)
+          # stay due so the next refresh retries them instead of waiting 12h.
+          quiet_ids = for {id, []} <- read, do: id
+          verified_ids = Enum.uniq(quiet_ids ++ judged)
+
+          {verified_ids, checked, closed, closures}
 
         _ ->
           {[], %{}, [], []}

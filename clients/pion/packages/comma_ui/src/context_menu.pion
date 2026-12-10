@@ -114,7 +114,7 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
         let _ = m.box(fn(g : view::View) -> Unit {
           let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).alpha(view::Live::By(words))
           let trigger = menu.sub_trigger(g, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
-            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None, shortcut: "", note: "", section: "", children: [] }, chevron=true)
+            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None, shortcut: "", note: "", section: "", children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key: "", heading: false }, chevron=true)
           })
           let h = layer.holder(trigger)
           h.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
@@ -148,44 +148,58 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
 /// `ground_first`: its ground whole before its rows show (menu_node's), for one that opens over words.
 pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, entries : () -> Array[ContextEntry], label~ : String = "Context menu", compact~ : Bool = true, min_width~ : Double = tw(44.0), ground_first~ : Bool = false) -> Unit {
   let close = fn() { cm.close() }
-  let h = layer.holder(anchor)
-  // (its submenus close with it, however it closes)
-  let subs : Array[signals::Signal[Bool]] = []
-  h.reacts(fn() { cm.open.get() }, fn(o : Bool) {
-    if !o {
-      for sb in subs {
-        sb.set(false)
-      }
+  let holder_mounted : signals::Ref[Bool] = signals::ref_new(false)
+  let ensure_holder = fn() {
+    if holder_mounted.v {
+      return
     }
-  }, at_start=false)
-  escape_closes(h, fn() { cm.open.get() }, close)
-  h.show(fn() { cm.open.get() }, fn(c : view::View) { closes_outside(c, close, close_label(label)) })
-  h.show(fn() { cm.open.get() }, leave=comma_tokens::ms_menu_exit, fn(m : view::View) -> Unit {
-    let e = opening(m, fn() { cm.open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
-    let _ = m.beside(anchor.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_xs, piece=fn(_aw : Double, _ah : Double) {
-      let (x, y) = signals::untracked(fn() { cm.at.get() })
-      Some((x, y, 0.0, 0.0))
+    holder_mounted.v = true
+    signals::untracked(fn() {
+      let h = layer.holder(anchor)
+      // (its submenus close with it, however it closes)
+      let subs : Array[signals::Signal[Bool]] = []
+      h.reacts(fn() { cm.open.get() }, fn(o : Bool) {
+        if !o {
+          for sb in subs {
+            sb.set(false)
+          }
+        }
+      }, at_start=false)
+      escape_closes(h, fn() { cm.open.get() }, close)
+      h.show(fn() { cm.open.get() }, fn(c : view::View) { closes_outside(c, close, close_label(label)) })
+      h.show(fn() { cm.open.get() }, leave=comma_tokens::ms_menu_exit, fn(m : view::View) -> Unit {
+        let e = opening(m, fn() { cm.open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+        let _ = m.beside(anchor.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_xs, piece=fn(_aw : Double, _ah : Double) {
+          let (x, y) = signals::untracked(fn() { cm.at.get() })
+          Some((x, y, 0.0, 0.0))
+        })
+        if compact {
+          let _ = m.min_width(view::Live::Is(Some(min_width)))
+        } else {
+          let _ = m.width(view::Live::Is(Some(tw(60.0))))
+        }
+        let _ = m.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+        panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { cm.open.get() })
+        if ground_first {
+          let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))
+        }
+        let words = fn() { if ground_first { words_share(e.shown(m)) } else { 1.0 } }
+        let first : signals::Ref[Option[view::View]] = signals::ref_new(None)
+        subs.clear()
+        let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+          context_rows(m, menu, layer, signals::untracked(entries), close, first~, subs~, words~)
+        })
+        // (`autoFocus="first"`: the first row that can act has the keys as it opens)
+        match first.v {
+          Some(r) => { let _ = r.ask_focus() }
+          None => ()
+        }
+      })
     })
-    if compact {
-      let _ = m.min_width(view::Live::Is(Some(min_width)))
-    } else {
-      let _ = m.width(view::Live::Is(Some(tw(60.0))))
-    }
-    let _ = m.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
-    panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { cm.open.get() })
-    if ground_first {
-      let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))
-    }
-    let words = fn() { if ground_first { words_share(e.shown(m)) } else { 1.0 } }
-    let first : signals::Ref[Option[view::View]] = signals::ref_new(None)
-    subs.clear()
-    let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
-      context_rows(m, menu, layer, signals::untracked(entries), close, first~, subs~, words~)
-    })
-    // (`autoFocus="first"`: the first row that can act has the keys as it opens)
-    match first.v {
-      Some(r) => { let _ = r.ask_focus() }
-      None => ()
+  }
+  anchor.reacts(fn() { cm.open.get() }, fn(open : Bool) {
+    if open {
+      ensure_holder()
     }
   })
 }

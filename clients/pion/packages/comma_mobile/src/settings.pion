@@ -258,8 +258,8 @@ fn settings_root(holder : view::View, m : comma_app_state::AppModel, nav : Mobil
       let _ = section(list, comma_app::msg("settings_group_system"), fn(g : view::View) {
         if !is_team {
           let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Voice settings", "语音设置"), press=open(comma_app_state::SettingsTab::Voice))
-          let _ = row(g, comma_icons::outlined_shield_check, comma_app::settings_tab_label(comma_app_state::SettingsTab::Permissions), press=open(comma_app_state::SettingsTab::Permissions))
         }
+        let _ = row(g, comma_icons::outlined_shield_check, comma_app::settings_tab_label(comma_app_state::SettingsTab::Permissions), press=open(comma_app_state::SettingsTab::Permissions))
         let _ = row(g, comma_icons::outlined_circle_info, comma_app::msg("settings_about_version"), value=fn() { m.version }, trail=Trail::Nothing)
       })
       let _ = section(list, comma_app::msg("settings_archived"), fn(g : view::View) {
@@ -274,9 +274,7 @@ fn settings_root(holder : view::View, m : comma_app_state::AppModel, nav : Mobil
       let _ = section(list, comma_app::msg("settings_group_advanced"), fn(g : view::View) {
         let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Router API keys", "Router API 密钥"), press=open(comma_app_state::SettingsTab::InboundApi))
         let _ = row(g, comma_icons::outlined_devices, comma_app::settings_tab_label(comma_app_state::SettingsTab::Devices), press=open(comma_app_state::SettingsTab::Devices))
-        if !is_team {
-          let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::settings_tab_label(comma_app_state::SettingsTab::Tailscale), press=open(comma_app_state::SettingsTab::Tailscale))
-        }
+        let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::settings_tab_label(comma_app_state::SettingsTab::Tailscale), press=open(comma_app_state::SettingsTab::Tailscale))
         let _ = row(g, comma_icons::outlined_devices, comma_app::en_zh("Signed-in devices", "已登录的设备"), press=fn() { nav.push(SettingsPage::Sessions) })
         let _ = row(g, comma_icons::outlined_console_simple, comma_app::settings_tab_label(comma_app_state::SettingsTab::Debug), press=open(comma_app_state::SettingsTab::Debug))
       })

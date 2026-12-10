@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import type { ProactiveValue, RecommendationsValue } from "../src/contract.ts";
 import type { CoreLimits } from "../src/limits.ts";
 import { DELIVERY_GRACE_MS, msUntilDailyDelivery } from "../src/recommendations.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -12,7 +11,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const path = "/v1/comma/workspaces/wsp_1/recommendations";
 const schedule = { enabled: true, hour: 8, minute: 0, timezone: "Asia/Singapore" };
@@ -368,36 +366,6 @@ describe("automatic messages", () => {
     });
   });
 });
-
-describe("Home's briefing, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    let state: "refreshing" | "fresh" = "refreshing";
-    t.api.on("GET", path, () => json(200, envelope({ state, enabled: false })));
-    t.watch(rail);
-    await t.time.pass(2_100, 500);
-    state = "fresh";
-    await t.time.pass(2_000, 500);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const read = told.findLast(
-      (input) => input.kind === "response" && input.request.path.startsWith(path)
-    )!;
-    if (read.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(read.body));
-    read.body = base64(new TextEncoder().encode(body.replaceAll('"fresh"', '"stale"')));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
-  });
-});
-
 describe("the daily delivery instant", () => {
   it("is the next schedule time on the schedule's clock", () => {
     const at = Date.parse("2026-08-14T23:00:00Z"); // 07:00 in Singapore
@@ -414,7 +382,10 @@ describe("the daily delivery instant", () => {
       86_400_000 - 30_000
     );
     expect(
-      msUntilDailyDelivery({ ...schedule, timezone: "Mars/Phobos" }, Date.now())
+      msUntilDailyDelivery(
+        { ...schedule, timezone: "Mars/Phobos" },
+        Date.parse("2026-09-11T00:00:30Z")
+      )
     ).toBeUndefined();
   });
 

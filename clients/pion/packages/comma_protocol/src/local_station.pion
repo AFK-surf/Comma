@@ -1,0 +1,180 @@
+// Connector credentials (`connector-credentials.ts`), local-file snapshot registration (`local-files.ts`),
+// and `local_file` chat message blocks (`chat/http.ts:551-597`) — 1:1 with `clients/packages/core/src/`.
+
+import "json"
+
+pub let CONNECTOR_TIMEOUT_MS : Int64 = 10000L
+pub let LOCAL_FILE_REGISTER_TIMEOUT_MS : Int64 = 15000L
+pub let LOCAL_FILE_INDEX_VERSION : Int = 2
+pub let LOCAL_FILE_READ_SCOPE : String = "local_file_read"
+
+// --- Connector credentials (`/v1/comma/workspaces/:ws/connector-token`) ----------------------------------------------
+
+pub fn connector_token_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/connector-token"
+}
+
+pub fn connector_token_create_body(
+  name : Option[String],
+  expires_in_seconds : Option[Int64],
+  stable_device_id : Option[String],
+) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  match name {
+    Some(n) if n != "" => pairs.push(("name", jstr(n)))
+    _ => ()
+  }
+  match expires_in_seconds {
+    Some(s) if s > 0L => pairs.push(("expires_in_seconds", jint(s)))
+    _ => ()
+  }
+  match stable_device_id {
+    Some(d) if d != "" => pairs.push(("stable_device_id", jstr(d)))
+    _ => ()
+  }
+  jobj(pairs)
+}
+
+pub fn connector_token_revoke_body(token : String) -> json::Json {
+  jobj([("token", jstr(token))])
+}
+
+#derive(Eq, Debug)
+pub struct ConnectorToken {
+  pub token : String
+  pub server : String
+  pub connect_url : Option[String]
+  pub device_id : Option[String]
+  pub name : Option[String]
+  pub alias : Option[String]
+  pub access_scope : Option[String]
+  pub expires_at : Option[Int64]
+  pub station_device_cutover : Bool
+  pub env : ImmArray[(String, String)]
+}
+
+pub fn decode_connector_token(v : json::Json, path : String) -> Result[ConnectorToken, DecodeError] {
+  let _ = obj_of(v, path)?
+  let token = req_str(v, "token", path)?
+  let server = req_str(v, "server", path)?
+  let expires_at = match v.get("expires_at") {
+    None | Some(json::Json::Null) => None
+    Some(json::Json::Int(n)) => Some(n)
+    Some(json::Json::Float(n)) => Some(n.to_int64())
+    Some(_) => return Err(DecodeError::new(path + ".expires_at", "expected number or null"))
+  }
+  let env : Array[(String, String)] = []
+  match v.get("env") {
+    Some(json::Json::Object(m)) => {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(json::Json::Str(s)) => env.push((k, s))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok(ConnectorToken::{
+    token,
+    server,
+    connect_url: opt_str(v, "connect_url", path)?,
+    device_id: opt_str(v, "device_id", path)?,
+    name: opt_str(v, "name", path)?,
+    alias: opt_str(v, "alias", path)?,
+    access_scope: opt_str(v, "scope", path)?,
+    expires_at,
+    station_device_cutover: opt_bool(v, "station_device_cutover", path)?.unwrap_or(false),
+    env: env.to_imm(),
+  })
+}
+
+// --- Local file ref registration (`/v1/comma/workspaces/:ws/local-file-refs`) ----------------------------------------
+
+pub fn local_file_refs_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/local-file-refs"
+}
+
+pub fn local_file_register_body(
+  connector_run_id : String,
+  local_file_ref : String,
+  stable_device_id : String,
+) -> json::Json {
+  jobj([
+    ("connector_run_id", jstr(connector_run_id)),
+    ("local_file_index_version", jint(LOCAL_FILE_INDEX_VERSION.to_int64())),
+    ("local_file_ref", jstr(local_file_ref)),
+    ("stable_device_id", jstr(stable_device_id)),
+  ])
+}
+
+///|
+/// A registered local-file snapshot attached to a chat message (`chat/http.ts:558-564`).
+#derive(Eq, Debug)
+pub struct LocalFileBlock {
+  pub local_file_ref : String
+  pub display_name : String
+  pub media_type : String
+  pub size : Int64
+}
+
+///|
+/// `sendMessage` body carrying `local_file` content blocks alongside optional text (`chat/http.ts:551-597`).
+pub fn send_local_files_body(
+  text : String,
+  files : Array[LocalFileBlock],
+  client_request_id : String,
+  reply_to_message_id : Option[String],
+  client_timezone : Option[String],
+  skills~ : Array[String] = [],
+) -> json::Json {
+  let blocks : Array[json::Json] = []
+  if text != "" {
+    blocks.push(jobj([("type", jstr("text")), ("text", jstr(text))]))
+  }
+  for f in files {
+    blocks.push(jobj([
+      ("type", jstr("local_file")),
+      ("local_file_ref", jstr(f.local_file_ref)),
+      ("display_name", jstr(f.display_name)),
+      ("media_type", jstr(f.media_type)),
+      ("size", jint(f.size)),
+    ]))
+  }
+  let pairs : Array[(String, json::Json)] = [
+    ("message", jobj([("content", json::Json::Array(blocks))])),
+    ("client_request_id", jstr(client_request_id)),
+  ]
+  match reply_to_message_id {
+    Some(r) => pairs.push(("reply_to_message_id", jstr(r)))
+    None => ()
+  }
+  match client_timezone {
+    Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
+    None => ()
+  }
+  if skills.length() > 0 {
+    let xs : Array[json::Json] = []
+    for l in skills {
+      xs.push(jobj([("location", jstr(l))]))
+    }
+    pairs.push(("skills", json::Json::Array(xs)))
+  }
+  jobj(pairs)
+}
+
+///|
+/// Validates a `lfi1_<43 base64url chars>` local file reference (`local-files/snapshot-store.ts`).
+pub fn is_valid_local_file_ref(s : String) -> Bool {
+  if !s.starts_with("lfi1_") || s.length() != 48 {
+    return false
+  }
+  for i in 5..<48 {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D || c == 0x5F
+    if !ok {
+      return false
+    }
+  }
+  true
+}

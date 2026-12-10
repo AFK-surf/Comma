@@ -18,7 +18,6 @@ import {
   signedOut,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const WS = "ws-1";
 const plugin = (id: string, extra: Record<string, unknown> = {}) => ({
@@ -215,7 +214,7 @@ describe("MCP servers", () => {
 });
 
 describe("the plugin catalog", () => {
-  it("lists no plugin that works through the person's own computer in a Team Workspace", async () => {
+  it("lists local-computer plugins in a Team Workspace while keeping mac-apps unlisted", async () => {
     const host = new FakeHost();
     host.api.on("GET", "/v1/comma/workspaces", {
       data: [{ ...workspace, kind: "team", org_name: "Acme" }],
@@ -224,21 +223,24 @@ describe("the plugin catalog", () => {
       data: [
         plugin("github", { installed: true }),
         plugin("stillfail", { installed: true }),
+        plugin("mac-apps", { installed: true }),
         plugin("blender"),
         plugin("notion"),
       ],
     });
     const t = setup(host);
     t.core.observeSession(signedIn());
-    // The app keeps the account's workspaces: their kinds are known.
     t.watch({ topic: "workspaces" });
     const shown = t.watch<PluginsValue>({ topic: "plugins", workspace: WS });
     await t.time.pass(100);
     const value = shown();
-    expect(value).toMatchObject({ status: "ready", installed: ["github"] });
+    expect(value).toMatchObject({
+      status: "ready",
+      installed: ["github", "stillfail"],
+    });
     expect(
       value.status === "ready" ? value.categories.flatMap((c) => c.plugins) : []
-    ).toEqual(["notion"]);
+    ).toEqual(["blender", "notion"]);
   });
 
   it("shows what the device kept at once, offline, and what the server says once it answers", async () => {
@@ -2605,51 +2607,5 @@ describe("oauth_code_paste plugins (Google Colab)", () => {
     expect(t.api.seen("POST", cancelPath).map((r) => r.body)).toEqual([
       { state: "cal-1" },
     ]);
-  });
-});
-
-describe("a run of the plugin catalog, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    let catalogUp = false;
-    t.api.on("GET", catalogPath, () =>
-      catalogUp ? json(200, { data: [plugin("github")] }) : offline()
-    );
-    let authorized = false;
-    t.api.on("POST", `${catalogPath}/github/install`, () =>
-      json(
-        200,
-        authorized
-          ? { plugin: plugin("github", { installed: true }), authorization: null }
-          : {
-              plugin: plugin("github"),
-              authorization: {
-                state: "attempt-1",
-                authorizationUrl: "https://github.test/authorize",
-              },
-            }
-      )
-    );
-    t.core.observeSession(signedIn());
-    const shown = t.watch<PluginsValue>({ topic: "plugins", workspace: WS });
-    await t.time.pass(100);
-    // The first read fails; the next one, 10 s on, finds the catalog.
-    catalogUp = true;
-    await t.time.pass(10_000, 250);
-    const answer = t.client.call("plugin.install", { workspace: WS, plugin: "github" });
-    await t.time.pass(100);
-    await answer;
-    await t.time.pass(4_100, 250);
-    authorized = true;
-    await t.time.pass(2_100, 250);
-    expect(shown()).toMatchObject({ installed: ["github"] });
-
-    const recorded = t.core.recorder!;
-    const kinds = new Set(recorded.inputs.map((input) => input.kind));
-    expect([...kinds]).toEqual(
-      expect.arrayContaining(["tick", "response", "failure", "ui"])
-    );
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });

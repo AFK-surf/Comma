@@ -362,18 +362,28 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
 
   defp event_record(_event), do: []
 
-  # A text message's mentions are `@_user_N` keys; a post is paragraphs of
-  # elements. Other kinds (images, files, cards) have no words to act on.
   defp text(%{"msg_type" => kind, "body" => %{"content" => content}} = message)
-       when kind in ~w(text post) and is_binary(content) do
-    case Jason.decode(content) do
-      {:ok, %{"text" => text}} when is_binary(text) ->
+       when kind in ~w(text post interactive file image merge_forward) and is_binary(content) do
+    case {kind, Jason.decode(content)} do
+      {"text", {:ok, %{"text" => text}}} when is_binary(text) ->
         message
         |> mentions()
         |> Enum.reduce(text, fn {key, name}, text -> String.replace(text, key, "@" <> name) end)
 
-      {:ok, %{} = post} ->
+      {"post", {:ok, %{} = post}} ->
         post_text(post)
+
+      {"interactive", {:ok, %{} = card}} ->
+        interactive_card_text(card)
+
+      {"file", {:ok, %{"file_name" => name}}} when is_binary(name) and name != "" ->
+        "[File] " <> name
+
+      {"image", {:ok, %{"image_key" => key}}} when is_binary(key) and key != "" ->
+        "[Image]"
+
+      {"merge_forward", {:ok, _}} ->
+        "[Forwarded chat history]"
 
       _ ->
         ""
@@ -383,6 +393,41 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
   end
 
   defp text(_message), do: ""
+
+  defp interactive_card_text(card) when is_map(card) do
+    title =
+      get_in(card, ["header", "title", "content"]) ||
+        card["title"] || ""
+
+    elements =
+      (card["elements"] || get_in(card, ["body", "elements"]) || [])
+      |> List.wrap()
+      |> Enum.flat_map(&extract_card_strings/1)
+
+    [title | elements]
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+    |> Enum.join("\n")
+  end
+
+  defp extract_card_strings(%{"content" => c}) when is_binary(c), do: [c]
+  defp extract_card_strings(%{"text" => t}) when is_binary(t), do: [t]
+  defp extract_card_strings(%{"text" => %{"content" => c}}) when is_binary(c), do: [c]
+
+  defp extract_card_strings(%{"fields" => fields}) when is_list(fields) do
+    Enum.flat_map(fields, &extract_card_strings/1)
+  end
+
+  defp extract_card_strings(%{"elements" => els}) when is_list(els) do
+    Enum.flat_map(els, &extract_card_strings/1)
+  end
+
+  defp extract_card_strings(list) when is_list(list) do
+    Enum.flat_map(list, &extract_card_strings/1)
+  end
+
+  defp extract_card_strings(_), do: []
 
   defp post_text(%{"content" => paragraphs} = post) when is_list(paragraphs) do
     body =

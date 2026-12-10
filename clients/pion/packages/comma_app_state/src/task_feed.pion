@@ -33,7 +33,9 @@ pub struct FeedFile {
 }
 
 ///|
-/// A Task Feed entry (TaskFeedEntry): `state` its status column; `review_version` 0 where it has none to accept.
+/// A Task Feed entry (TaskFeedEntry): `state` its status column; `review_version` 0 where it has none to accept;
+/// where it was asked from (`origin`, "" not said), whether its Task is a Loop and of what kind (`loop_kind`, "" not
+/// said) and when its Task last changed (`task_updated_ms`), as the filter reads an entry whose Task is not listed.
 #derive(Eq, Debug)
 pub struct FeedEntry {
   id : String
@@ -41,6 +43,10 @@ pub struct FeedEntry {
   group : String
   title : String
   state : TaskState
+  origin : String
+  is_loop : Bool
+  loop_kind : String
+  task_updated_ms : Int64
   occurred_ms : Int64
   review_version : Int64
   trigger_text : String
@@ -190,4 +196,179 @@ pub fn AppModel::task_sequence(self : AppModel) -> Array[String] {
     }
   }
   out
+}
+
+///|
+/// The feed's entries as the Tasks filter lets them through (TasksRoute.tsx `visibleFeedEntries`, then TaskWorkspace.tsx
+/// `filteredFeedEntries`). Where the filter narrows by a section other than Status, or by a date, an entry whose Task
+/// is listed shows while that Task passes them; one whose Task is not listed is read by what the entry says itself:
+/// never under a Trigger rule; its Loop's trigger type (`isLoop`, `loopKind`); the client its Task's details name;
+/// where it was asked from; a request (none from anyone named); its time and its Task's last change against the
+/// Dates; the labels its Task's details carry. Then, where Status narrows (or a status link does, `status`), only the
+/// entries in a status let through.
+pub fn feed_entries_let_through(entries : Array[FeedEntry], tasks : Array[TaskItem], metas : Array[TaskMeta], known : Array[String], choice : TaskFacetChoice, now_ms : Int64, status~ : Option[Array[String]] = None) -> Array[FeedEntry] {
+  let statuses = match choice.chosen(task_by_status) {
+    Some(s) => Some(s)
+    None => status
+  }
+  // (TasksRoute.tsx `narrowing`: every section but Status, and the Dates)
+  let kept : Array[(String, Array[String])] = []
+  for x in choice.narrowed {
+    if x.0 != task_by_status {
+      kept.push(x)
+    }
+  }
+  let others = TaskFacetChoice::{ ..choice, narrowed: kept }
+  let narrowing = others.narrows()
+  let listed : Map[String, Bool] = Map::new()
+  let passing : Map[String, Bool] = Map::new()
+  if narrowing {
+    for t in tasks {
+      listed.set(t.id, true)
+    }
+    for t in tasks_let_through(tasks, metas, known, others, now_ms) {
+      passing.set(t.id, true)
+    }
+  }
+  let by_id : Map[String, TaskMeta] = Map::new()
+  for x in metas {
+    by_id.set(x.id, x)
+  }
+  let starts : Array[(String, Int64)] = []
+  for d in others.dates {
+    starts.push((d.0, task_date_window_start(d.1, now_ms)))
+  }
+  let out : Array[FeedEntry] = []
+  for e in entries {
+    if narrowing && !feed_entry_passes(e, listed, passing, by_id, known, others, starts) {
+      continue
+    }
+    match statuses {
+      Some(s) => if !s.contains(e.state.id()) { continue }
+      None => ()
+    }
+    out.push(e)
+  }
+  out
+}
+
+// (TasksRoute.tsx visibleFeedEntries' test of one entry)
+fn feed_entry_passes(e : FeedEntry, listed : Map[String, Bool], passing : Map[String, Bool], by_id : Map[String, TaskMeta], known : Array[String], c : TaskFacetChoice, starts : Array[(String, Int64)]) -> Bool {
+  if listed.contains(e.conversation) {
+    return passing.contains(e.conversation)
+  }
+  if c.chosen(task_by_loop_rule) is Some(_) {
+    return false
+  }
+  match c.chosen(task_by_schedule) {
+    Some(sel) => {
+      let key = if !e.is_loop {
+        "not_scheduled"
+      } else if e.loop_kind == "event_triggered" || e.loop_kind == "events" {
+        "event_triggered"
+      } else if e.loop_kind == "scheduled" || e.loop_kind == "cron" || e.loop_kind == "interval" {
+        "scheduled"
+      } else {
+        "unknown"
+      }
+      if !sel.contains(key) {
+        return false
+      }
+    }
+    None => ()
+  }
+  let meta = by_id.get(e.conversation)
+  match c.chosen(task_by_client_platform) {
+    Some(sel) => if !sel.contains(match meta { Some(x) => x.client_platform; None => "" }) { return false }
+    None => ()
+  }
+  match c.chosen(task_by_platform) {
+    Some(sel) => if !task_origin_keys.contains(e.origin) || !sel.contains(e.origin) { return false }
+    None => ()
+  }
+  match c.chosen(task_by_request) {
+    // (requestPersonKey("from", {}): a request from no one named)
+    Some(sel) => if !sel.contains(if e.origin == "task_request" { "from:name:" } else { task_not_request }) { return false }
+    None => ()
+  }
+  for s in starts {
+    let at = if s.0 == "created" { e.occurred_ms } else { e.task_updated_ms }
+    if at == 0L || at < s.1 {
+      return false
+    }
+  }
+  match c.chosen(task_by_label) {
+    Some(sel) =>
+      match meta {
+        None => return false
+        Some(x) => {
+          let labels : Array[String] = []
+          for l in x.labels {
+            if known.contains(l) {
+              labels.push(l)
+            }
+          }
+          let mut any = labels.length() == 0 && sel.contains(task_no_label)
+          for l in labels {
+            if sel.contains(l) {
+              any = true
+            }
+          }
+          if !any {
+            return false
+          }
+        }
+      }
+    None => ()
+  }
+  true
+}
+
+///|
+/// The columns the feed may show while Status narrows (TaskWorkspace.tsx `allowedFeedColumns`: FEED_COLUMN_IDS let
+/// through, in their order; None: Status narrows nothing).
+pub fn feed_columns_allowed(choice : TaskFacetChoice, status~ : Option[Array[String]] = None) -> Option[Array[TaskState]] {
+  let statuses = match choice.chosen(task_by_status) {
+    Some(s) => Some(s)
+    None => status
+  }
+  match statuses {
+    None => None
+    Some(s) => {
+      let out : Array[TaskState] = []
+      for c in feed_columns() {
+        if s.contains(c.id()) {
+          out.push(c)
+        }
+      }
+      Some(out)
+    }
+  }
+}
+
+///|
+/// The columns the deck shows (TaskFeedView.tsx `effectiveColumns`): those Status lets through, else the ones the
+/// reader keeps; while the filter narrows, only those holding an entry (all of them where none does).
+pub fn feed_effective_columns(visible : Array[TaskState], allowed : Option[Array[TaskState]], filter_active : Bool, entries : Array[FeedEntry]) -> Array[TaskState] {
+  let base = match allowed {
+    Some(a) => a
+    None => visible
+  }
+  if !filter_active {
+    return base
+  }
+  let non_empty : Array[TaskState] = []
+  for c in base {
+    let mut has = false
+    for e in entries {
+      if e.state == c {
+        has = true
+        break
+      }
+    }
+    if has {
+      non_empty.push(c)
+    }
+  }
+  if non_empty.length() > 0 { non_empty } else { base }
 }

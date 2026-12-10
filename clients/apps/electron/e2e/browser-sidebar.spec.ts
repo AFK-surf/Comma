@@ -48,9 +48,14 @@ test(
       await appWindow.evaluate(() => {
         const testWindow = window as typeof window & {
           e2eBrowserVisibility?: boolean | undefined;
+          e2eBrowserVisibilityWaiters?: Set<() => void>;
         };
+        testWindow.e2eBrowserVisibilityWaiters = new Set();
         window.commaNative!.browserSidebar.onChanged((state) => {
           testWindow.e2eBrowserVisibility = state.visible;
+          for (const notify of testWindow.e2eBrowserVisibilityWaiters ?? []) {
+            notify();
+          }
         });
       });
       const content = await openFloatingRouter(appWindow);
@@ -66,7 +71,25 @@ test(
             (window as typeof window & { e2eBrowserVisibility?: boolean })
               .e2eBrowserVisibility
         );
-      await expect.poll(lastNativeVisibility).toBe(true);
+      const waitForNativeVisibility = (expected: boolean) =>
+        appWindow.evaluate(
+          (target) =>
+            new Promise<boolean | undefined>((done) => {
+              const testWindow = window as typeof window & {
+                e2eBrowserVisibility?: boolean | undefined;
+                e2eBrowserVisibilityWaiters?: Set<() => void>;
+              };
+              const check = () => {
+                if (testWindow.e2eBrowserVisibility !== target) return;
+                testWindow.e2eBrowserVisibilityWaiters?.delete(check);
+                done(testWindow.e2eBrowserVisibility);
+              };
+              testWindow.e2eBrowserVisibilityWaiters?.add(check);
+              check();
+            }),
+          expected
+        );
+      expect(await waitForNativeVisibility(true)).toBe(true);
       // The stand-in needs a frame Main can copy. Chromium can drop the first
       // copy of a page that has just navigated (`UnknownVizError`) and later
       // ones too, until the page's frame is settled on screen; after one copy
@@ -96,7 +119,12 @@ test(
           const originalDecode = HTMLImageElement.prototype.decode;
           const testWindow = window as typeof window & {
             e2eReleaseSnapshotDecode?: () => void;
+            e2eSnapshotDecodeHeld?: Promise<void>;
           };
+          let markHeld: (() => void) | undefined;
+          testWindow.e2eSnapshotDecodeHeld = new Promise<void>((resolveHeld) => {
+            markHeld = resolveHeld;
+          });
           HTMLImageElement.prototype.decode = async function () {
             if (!this.classList.contains("comma-chat-sidebar-browser-snapshot")) {
               return originalDecode.call(this);
@@ -105,6 +133,7 @@ test(
             await originalDecode.call(this);
             await new Promise<void>((resolveDecode) => {
               testWindow.e2eReleaseSnapshotDecode = resolveDecode;
+              markHeld?.();
             });
           };
         });
@@ -114,18 +143,16 @@ test(
         await expect(browserSnapshot).toBeVisible();
         await appWindow.waitForTimeout(100);
         expect(await lastNativeVisibility()).toBe(true);
-        await expect
-          .poll(() =>
-            appWindow.evaluate(
-              () =>
-                typeof (
-                  window as typeof window & {
-                    e2eReleaseSnapshotDecode?: () => void;
-                  }
-                ).e2eReleaseSnapshotDecode === "function"
-            )
-          )
-          .toBe(true);
+        await appWindow.evaluate(async () => {
+          const testWindow = window as typeof window & {
+            e2eReleaseSnapshotDecode?: () => void;
+            e2eSnapshotDecodeHeld?: Promise<void>;
+          };
+          await testWindow.e2eSnapshotDecodeHeld;
+          if (typeof testWindow.e2eReleaseSnapshotDecode !== "function") {
+            throw new Error("Snapshot decode hold was not installed");
+          }
+        });
         if (closeBeforeDecode) {
           await appWindow.keyboard.press("Escape");
           await expect(palette).toHaveCount(0);
@@ -134,16 +161,18 @@ test(
         await appWindow.evaluate(() => {
           const testWindow = window as typeof window & {
             e2eReleaseSnapshotDecode?: () => void;
+            e2eSnapshotDecodeHeld?: Promise<void>;
           };
           testWindow.e2eReleaseSnapshotDecode?.();
           delete testWindow.e2eReleaseSnapshotDecode;
+          delete testWindow.e2eSnapshotDecodeHeld;
         });
         if (closeBeforeDecode) {
           await appWindow.waitForTimeout(100);
           expect(await lastNativeVisibility()).toBe(true);
           await expect(browserSnapshot).toHaveCount(0);
         } else {
-          await expect.poll(lastNativeVisibility).toBe(false);
+          expect(await waitForNativeVisibility(false)).toBe(false);
           expect(
             await browserSnapshot.evaluate(
               (image: HTMLImageElement) => image.complete && image.naturalWidth > 0
@@ -151,7 +180,7 @@ test(
           ).toBe(true);
           await appWindow.keyboard.press("Escape");
           await expect(palette).toHaveCount(0);
-          await expect.poll(lastNativeVisibility).toBe(true);
+          expect(await waitForNativeVisibility(true)).toBe(true);
           await expect(browserSnapshot).toHaveCount(0);
         }
       }
@@ -207,6 +236,28 @@ test(
           e2eBrowserSidebarDelayNextOpenSessionId?: string | undefined;
           e2eBrowserSidebarDelayedOpenReady?: boolean | undefined;
           e2eBrowserSidebarInspectResults?: unknown[] | undefined;
+          e2eBrowserSidebarLatestStates?: Record<
+            string,
+            {
+              active?: boolean | undefined;
+              canGoBack?: boolean | undefined;
+              canGoForward?: boolean | undefined;
+              loading?: boolean | undefined;
+              reason?: string | undefined;
+              reasonCode?: string | undefined;
+              sessionId?: string | undefined;
+              surface?:
+                | {
+                    bounds?: { height: number; width: number; x: number; y: number };
+                  }
+                | undefined;
+              title?: string | undefined;
+              url?: string | undefined;
+              visible?: boolean | undefined;
+            }
+          >;
+          e2eBrowserSidebarListeners?: Set<() => void>;
+          e2eBrowserSidebarNotify?: () => void;
           e2eBrowserSidebarReleaseDelayedOpen?: (() => void) | undefined;
           e2eBrowserSidebarStates?: Array<{
             sessionId?: string | undefined;
@@ -222,12 +273,25 @@ test(
         );
         const originalOpen = bridge.browserSidebar.open.bind(bridge.browserSidebar);
         const originalUpdate = bridge.browserSidebar.update.bind(bridge.browserSidebar);
+        const listeners = new Set<() => void>();
+        const notify = () => {
+          for (const listener of listeners) {
+            listener();
+          }
+        };
         testWindow.e2eBrowserSidebarInspectResults = [];
+        testWindow.e2eBrowserSidebarLatestStates = {};
+        testWindow.e2eBrowserSidebarListeners = listeners;
+        testWindow.e2eBrowserSidebarNotify = notify;
         testWindow.e2eBrowserSidebarOpenCalls = [];
         testWindow.e2eBrowserSidebarStates = [];
         testWindow.e2eBrowserSidebarUpdateCalls = [];
         bridge.browserSidebar.onChanged((state) => {
           testWindow.e2eBrowserSidebarStates?.push(state);
+          if (state.sessionId && testWindow.e2eBrowserSidebarLatestStates) {
+            testWindow.e2eBrowserSidebarLatestStates[state.sessionId] = state;
+          }
+          notify();
         });
         window.commaNative = {
           ...bridge,
@@ -236,6 +300,7 @@ test(
             inspect: async (input) => {
               const result = await originalInspect(input);
               testWindow.e2eBrowserSidebarInspectResults?.push(result);
+              notify();
               return result;
             },
             open: async (input) => {
@@ -245,6 +310,7 @@ test(
                 sessionId: input.sessionId,
                 url: input.url,
               });
+              notify();
               const delayResult =
                 testWindow.e2eBrowserSidebarDelayNextOpenSessionId === input.sessionId;
               if (delayResult) {
@@ -253,6 +319,7 @@ test(
               const result = await originalOpen(input);
               if (delayResult) {
                 testWindow.e2eBrowserSidebarDelayedOpenReady = true;
+                notify();
                 await new Promise<void>((resolveDelayedOpen) => {
                   testWindow.e2eBrowserSidebarReleaseDelayedOpen = resolveDelayedOpen;
                 });
@@ -264,6 +331,7 @@ test(
                 sessionId: input.sessionId,
                 visible: input.visible,
               });
+              notify();
               return originalUpdate(input);
             },
           },
@@ -283,9 +351,23 @@ test(
       await expect(sidebar.getByRole("textbox", { name: "Address" })).toHaveValue(
         `${browserStub.baseUrl}/a1`
       );
-      await expect
-        .poll(async () => (await sidebar.boundingBox())?.width ?? 0)
-        .toBe(440);
+      await sidebar.evaluate(
+        (element) =>
+          new Promise<void>((done) => {
+            const check = () => {
+              if (element.getBoundingClientRect().width !== 440) return false;
+              observer.disconnect();
+              done();
+              return true;
+            };
+            const observer = new ResizeObserver(() => {
+              check();
+            });
+            observer.observe(element);
+            check();
+          })
+      );
+      expect((await sidebar.boundingBox())?.width ?? 0).toBe(440);
 
       // The native view takes the whole pixels inside the viewport's edges.
       const viewportBounds = await viewport.evaluate((element) => {
@@ -319,6 +401,32 @@ test(
             ).length ?? 0
           );
         }, sessionId);
+      const waitForRendererOpenCallCount = (
+        sessionId: string,
+        expected: number,
+        mode: "exact" | "atLeast" = "exact"
+      ) =>
+        appWindow.evaluate(
+          ({ activeSessionId, target, matchMode }) =>
+            new Promise<number>((done) => {
+              const testWindow = window as typeof window & {
+                e2eBrowserSidebarListeners?: Set<() => void>;
+                e2eBrowserSidebarOpenCalls?: Array<{ sessionId: string }>;
+              };
+              const check = () => {
+                const count =
+                  testWindow.e2eBrowserSidebarOpenCalls?.filter(
+                    (call) => call.sessionId === activeSessionId
+                  ).length ?? 0;
+                if (matchMode === "atLeast" ? count < target : count !== target) return;
+                testWindow.e2eBrowserSidebarListeners?.delete(check);
+                done(count);
+              };
+              testWindow.e2eBrowserSidebarListeners?.add(check);
+              check();
+            }),
+          { activeSessionId: sessionId, target: expected, matchMode: mode }
+        );
       const rendererOpenCalls = (sessionId: string) =>
         appWindow.evaluate((activeSessionId) => {
           const testWindow = window as typeof window & {
@@ -359,71 +467,166 @@ test(
           },
           { activeSessionId: sessionId, bounds: viewportBounds }
         );
+      const waitForNativeBrowserState = async (
+        sessionId: string,
+        expected: {
+          active?: boolean;
+          canGoBack?: boolean;
+          canGoForward?: boolean;
+          loading?: boolean;
+          title?: string;
+          url?: string;
+          visible?: boolean;
+        }
+      ) => {
+        await appWindow.evaluate(
+          ({ activeSessionId, target }) =>
+            new Promise<void>((done) => {
+              const testWindow = window as typeof window & {
+                e2eBrowserSidebarLatestStates?: Record<string, Record<string, unknown>>;
+                e2eBrowserSidebarListeners?: Set<() => void>;
+              };
+              const check = () => {
+                const state =
+                  testWindow.e2eBrowserSidebarLatestStates?.[activeSessionId];
+                if (!state) return;
+                for (const [key, value] of Object.entries(target)) {
+                  if (state[key] !== value) return;
+                }
+                testWindow.e2eBrowserSidebarListeners?.delete(check);
+                done();
+              };
+              testWindow.e2eBrowserSidebarListeners?.add(check);
+              check();
+            }),
+          { activeSessionId: sessionId, target: expected }
+        );
+        expect(await readNativeBrowserState(sessionId)).toMatchObject(expected);
+      };
+      const waitForSessionVisibility = (sessionId: string, expected: boolean) =>
+        appWindow.evaluate(
+          ({ activeSessionId, target }) =>
+            new Promise<boolean | undefined>((done) => {
+              const testWindow = window as typeof window & {
+                e2eBrowserSidebarListeners?: Set<() => void>;
+                e2eBrowserSidebarStates?: Array<{
+                  sessionId?: string | undefined;
+                  visible?: boolean | undefined;
+                }>;
+              };
+              const check = () => {
+                const visible = testWindow.e2eBrowserSidebarStates
+                  ?.filter((state) => state.sessionId === activeSessionId)
+                  .at(-1)?.visible;
+                if (visible !== target) return;
+                testWindow.e2eBrowserSidebarListeners?.delete(check);
+                done(visible);
+              };
+              testWindow.e2eBrowserSidebarListeners?.add(check);
+              check();
+            }),
+          { activeSessionId: sessionId, target: expected }
+        );
       const productHostSessionId = JSON.stringify([
         chatSmokeWorkspace.group_id,
         chatSmokeWorkspaceChat.id,
       ]);
       const productSessionId = await activePageSessionId(productHostSessionId);
       expect(productSessionId).toContain(`${productHostSessionId}::`);
-      await expect
-        .poll(() =>
-          appWindow.evaluate(
-            async ({ sessionId }) => {
-              const bridge = window.commaNative;
-              if (!bridge) throw new Error("Native bridge is unavailable");
-              return (
-                await bridge.browserSidebar.update({
-                  sessionId,
-                  visible: true,
-                })
-              ).surface?.bounds;
-            },
-            { sessionId: productSessionId }
-          )
+      await appWindow.evaluate(
+        ({ sessionId, expectedBounds }) =>
+          new Promise<void>((done) => {
+            const testWindow = window as typeof window & {
+              e2eBrowserSidebarLatestStates?: Record<
+                string,
+                {
+                  surface?: {
+                    bounds?: { height: number; width: number; x: number; y: number };
+                  };
+                }
+              >;
+              e2eBrowserSidebarListeners?: Set<() => void>;
+            };
+            const check = () => {
+              const bounds =
+                testWindow.e2eBrowserSidebarLatestStates?.[sessionId]?.surface?.bounds;
+              if (
+                bounds?.x !== expectedBounds.x ||
+                bounds?.y !== expectedBounds.y ||
+                bounds?.width !== expectedBounds.width ||
+                bounds?.height !== expectedBounds.height
+              ) {
+                return;
+              }
+              testWindow.e2eBrowserSidebarListeners?.delete(check);
+              done();
+            };
+            testWindow.e2eBrowserSidebarListeners?.add(check);
+            check();
+          }),
+        { sessionId: productSessionId, expectedBounds: viewportBounds }
+      );
+      expect(
+        await appWindow.evaluate(
+          async ({ sessionId }) => {
+            const bridge = window.commaNative;
+            if (!bridge) throw new Error("Native bridge is unavailable");
+            return (
+              await bridge.browserSidebar.update({
+                sessionId,
+                visible: true,
+              })
+            ).surface?.bounds;
+          },
+          { sessionId: productSessionId }
         )
-        .toEqual(viewportBounds);
+      ).toEqual(viewportBounds);
 
-      await expect
-        .poll(() =>
-          app.evaluate(({ webContents }) =>
-            webContents
+      const prewarmedComposerId = await waitForWebContentsByUrl(
+        app,
+        "#/browser-inspection-composer",
+        { match: "includes" }
+      );
+      const waitForInspectorOverlay = (requireBlockDisplay: boolean) =>
+        app.evaluate(
+          async ({ webContents }, { pageUrl, requireDisplay }) => {
+            const page = webContents
               .getAllWebContents()
-              .some((contents) =>
-                contents.getURL().includes("#/browser-inspection-composer")
-              )
-          )
-        )
-        .toBe(true);
-      const prewarmedComposerId = await app.evaluate(({ webContents }) => {
-        const inspectionComposer = webContents
-          .getAllWebContents()
-          .find((contents) =>
-            contents.getURL().includes("#/browser-inspection-composer")
-          );
-        if (!inspectionComposer) {
-          throw new Error("Prewarmed inspection composer WebContents not found");
-        }
-        return inspectionComposer.id;
-      });
+              .find((contents) => contents.getURL() === pageUrl);
+            if (!page) throw new Error(`Browser WebContents not found for ${pageUrl}`);
+            return (await page.executeJavaScript(`
+              new Promise((resolve) => {
+                const check = () => {
+                  const overlay = document.querySelector('#comma-browser-sidebar-element-inspector');
+                  const matched = ${
+                    requireDisplay
+                      ? `overlay instanceof HTMLElement && overlay.style.display === 'block'`
+                      : `Boolean(overlay)`
+                  };
+                  if (!matched) return false;
+                  observer.disconnect();
+                  resolve(true);
+                  return true;
+                };
+                const observer = new MutationObserver(() => {
+                  check();
+                });
+                observer.observe(document.documentElement, {
+                  attributeFilter: ['style'],
+                  attributes: true,
+                  childList: true,
+                  subtree: true,
+                });
+                check();
+              })
+            `)) as boolean;
+          },
+          { pageUrl: `${browserStub.baseUrl}/a1`, requireDisplay: requireBlockDisplay }
+        );
       const selectElement = sidebar.getByRole("button", { name: "Select element" });
       await expect(selectElement).toBeEnabled();
       await selectElement.click();
-      await expect
-        .poll(() =>
-          app.evaluate(
-            ({ webContents }, { pageUrl }) => {
-              const page = webContents
-                .getAllWebContents()
-                .find((contents) => contents.getURL() === pageUrl);
-              if (!page) return false;
-              return page.executeJavaScript(
-                `Boolean(document.querySelector('#comma-browser-sidebar-element-inspector'))`
-              );
-            },
-            { pageUrl: `${browserStub.baseUrl}/a1` }
-          )
-        )
-        .toBe(true);
+      expect(await waitForInspectorOverlay(false)).toBe(true);
       // Observe focus after every activation listener has run. The test can
       // install its observer before the prewarmed React composer has mounted.
       const focusedOnActivation = await app.evaluate(
@@ -504,22 +707,7 @@ test(
         },
         { composerId: prewarmedComposerId }
       );
-      await expect
-        .poll(() =>
-          app.evaluate(
-            ({ webContents }, { pageUrl }) => {
-              const page = webContents
-                .getAllWebContents()
-                .find((contents) => contents.getURL() === pageUrl);
-              if (!page) return false;
-              return page.executeJavaScript(
-                `document.querySelector('#comma-browser-sidebar-element-inspector')?.style.display === 'block'`
-              );
-            },
-            { pageUrl: `${browserStub.baseUrl}/a1` }
-          )
-        )
-        .toBe(true);
+      expect(await waitForInspectorOverlay(true)).toBe(true);
       await expect(
         sidebar.getByRole("button", { name: "Cancel element selection" })
       ).toHaveAttribute("aria-pressed", "true");
@@ -545,22 +733,7 @@ test(
         testWindow.e2eBrowserSidebarInspectResults = [];
       });
       await restartedSelection.click();
-      await expect
-        .poll(() =>
-          app.evaluate(
-            ({ webContents }, { pageUrl }) => {
-              const page = webContents
-                .getAllWebContents()
-                .find((contents) => contents.getURL() === pageUrl);
-              if (!page) return false;
-              return page.executeJavaScript(
-                `document.querySelector('#comma-browser-sidebar-element-inspector')?.style.display === 'block'`
-              );
-            },
-            { pageUrl: `${browserStub.baseUrl}/a1` }
-          )
-        )
-        .toBe(true);
+      expect(await waitForInspectorOverlay(true)).toBe(true);
       await app.evaluate(
         async ({ webContents }, { pageUrl, composerId }) => {
           const page = webContents
@@ -587,20 +760,31 @@ test(
         },
         { pageUrl: `${browserStub.baseUrl}/a1`, composerId: prewarmedComposerId }
       );
-      await expect
-        .poll(() =>
-          app.evaluate(
-            ({ webContents }, { composerId }) => {
-              const composerContents = webContents.fromId(composerId);
-              if (!composerContents) return false;
-              return composerContents.executeJavaScript(
-                `document.activeElement?.getAttribute('role') === 'textbox'`
-              );
-            },
-            { composerId: prewarmedComposerId }
-          )
+      expect(
+        await app.evaluate(
+          ({ webContents }, { composerId }) => {
+            const composerContents = webContents.fromId(composerId);
+            if (!composerContents) return false;
+            return composerContents.executeJavaScript(`
+              new Promise((resolve) => {
+                const check = () => {
+                  if (document.activeElement?.getAttribute('role') !== 'textbox') {
+                    return false;
+                  }
+                  document.removeEventListener('focusin', check, true);
+                  window.removeEventListener('focus', check);
+                  resolve(true);
+                  return true;
+                };
+                document.addEventListener('focusin', check, true);
+                window.addEventListener('focus', check);
+                check();
+              })
+            `);
+          },
+          { composerId: prewarmedComposerId }
         )
-        .toBe(true);
+      ).toBe(true);
       await app.evaluate(
         async ({ webContents }, { composerId }) => {
           const inspectionComposer = webContents.fromId(composerId);
@@ -624,24 +808,47 @@ test(
           if (multiline !== "true") {
             throw new Error(`Inspection composer did not expand: ${multiline}`);
           }
+          const reloaded = new Promise<void>((done) => {
+            inspectionComposer.once("did-finish-load", () => done());
+          });
           inspectionComposer.reload();
+          await reloaded;
         },
         { composerId: prewarmedComposerId }
       );
-      await expect
-        .poll(() =>
-          app.evaluate(
-            ({ webContents }, { composerId }) => {
-              const inspectionComposer = webContents.fromId(composerId);
-              if (!inspectionComposer) return undefined;
-              return inspectionComposer.executeJavaScript(`
-              document.querySelector('[role="textbox"]')?.textContent
+      expect(
+        await app.evaluate(
+          ({ webContents }, { composerId, expectedText }) => {
+            const inspectionComposer = webContents.fromId(composerId);
+            if (!inspectionComposer) return undefined;
+            return inspectionComposer.executeJavaScript(`
+              new Promise((resolve) => {
+                const target = ${JSON.stringify(expectedText)};
+                const check = () => {
+                  const text = document.querySelector('[role="textbox"]')?.textContent;
+                  if (text !== target) return false;
+                  observer.disconnect();
+                  resolve(text);
+                  return true;
+                };
+                const observer = new MutationObserver(() => {
+                  check();
+                });
+                observer.observe(document.documentElement, {
+                  characterData: true,
+                  childList: true,
+                  subtree: true,
+                });
+                check();
+              })
             `);
-            },
-            { composerId: prewarmedComposerId }
-          )
+          },
+          {
+            composerId: prewarmedComposerId,
+            expectedText: "Explain this selected\nelement",
+          }
         )
-        .toBe("Explain this selected\nelement");
+      ).toBe("Explain this selected\nelement");
       await app.evaluate(
         async ({ webContents }, { composerId }) => {
           const inspectionComposer = webContents.fromId(composerId);
@@ -663,20 +870,30 @@ test(
         },
         { composerId: prewarmedComposerId }
       );
-      await expect
-        .poll(() =>
-          appWindow.evaluate(() => {
-            const testWindow = window as typeof window & {
-              e2eBrowserSidebarInspectResults?: Array<{ status?: string }> | undefined;
-            };
-            return (
-              testWindow.e2eBrowserSidebarInspectResults?.filter(
-                (result) => result.status === "selected"
-              ).length ?? 0
-            );
-          })
+      expect(
+        await appWindow.evaluate(
+          () =>
+            new Promise<number>((done) => {
+              const testWindow = window as typeof window & {
+                e2eBrowserSidebarInspectResults?:
+                  | Array<{ status?: string }>
+                  | undefined;
+                e2eBrowserSidebarListeners?: Set<() => void>;
+              };
+              const check = () => {
+                const count =
+                  testWindow.e2eBrowserSidebarInspectResults?.filter(
+                    (result) => result.status === "selected"
+                  ).length ?? 0;
+                if (count !== 1) return;
+                testWindow.e2eBrowserSidebarListeners?.delete(check);
+                done(count);
+              };
+              testWindow.e2eBrowserSidebarListeners?.add(check);
+              check();
+            })
         )
-        .toBe(1);
+      ).toBe(1);
       const inspectedElement = await appWindow.evaluate(() => {
         const testWindow = window as typeof window & {
           e2eBrowserSidebarInspectResults?: Array<{
@@ -761,28 +978,13 @@ test(
       // hands the view back the moment the palette closes.
       const searchDialog = appWindow.getByRole("dialog", { name: "Search Comma" });
       const browserSnapshot = viewport.locator(".comma-chat-sidebar-browser-snapshot");
-      const lastNativeVisibility = () =>
-        appWindow.evaluate(
-          ({ sessionId }) => {
-            const testWindow = window as typeof window & {
-              e2eBrowserSidebarStates?: Array<{
-                sessionId?: string | undefined;
-                visible?: boolean | undefined;
-              }>;
-            };
-            return testWindow.e2eBrowserSidebarStates
-              ?.filter((state) => state.sessionId === sessionId)
-              .at(-1)?.visible;
-          },
-          { sessionId: productSessionId }
-        );
       await appWindow.getByTestId("comma-window-bar-search").click();
       await expect(searchDialog).toBeVisible();
       await expect(browserSnapshot).toBeVisible();
-      await expect.poll(lastNativeVisibility).toBe(false);
+      expect(await waitForSessionVisibility(productSessionId, false)).toBe(false);
       await appWindow.keyboard.press("Escape");
       await expect(searchDialog).toHaveCount(0);
-      await expect.poll(lastNativeVisibility).toBe(true);
+      expect(await waitForSessionVisibility(productSessionId, true)).toBe(true);
       await expect(browserSnapshot).toHaveCount(0);
       // The toggle is a window-bar control, not a float over the content panel:
       // it stays clickable beside the open sidebar and the panel's top drag
@@ -790,81 +992,90 @@ test(
       const sidebarToggle = appWindow
         .getByTestId("comma-window-bar")
         .getByRole("button", { name: "New tab" });
-      await expect
-        .poll(() =>
-          sidebarToggle.evaluate((button) => {
-            const rect = button.getBoundingClientRect();
-            const contentElement = document.querySelector(".comma-content");
-            const sidebarHeader = document.querySelector(".comma-chat-sidebar-header");
-            return {
-              buttonRegion:
-                getComputedStyle(button).getPropertyValue("-webkit-app-region"),
-              contentDragStrip: contentElement
-                ? getComputedStyle(contentElement, "::before").content
-                : undefined,
-              hitTarget: document
-                .elementFromPoint(
-                  rect.left + rect.width / 2,
-                  rect.top + rect.height / 2
-                )
-                ?.closest("button")
-                ?.getAttribute("aria-label"),
-              inContent: button.closest(".comma-content") !== null,
-              inWindowBar: button.closest('[data-testid="comma-window-bar"]') !== null,
-              sidebarHeaderRegion: sidebarHeader
-                ? getComputedStyle(sidebarHeader).getPropertyValue("-webkit-app-region")
-                : undefined,
-            };
-          })
+      await expect(sidebarToggle).toBeVisible();
+      expect(
+        await sidebarToggle.evaluate(
+          (button) =>
+            new Promise<{
+              buttonRegion: string;
+              contentDragStrip: string | undefined;
+              hitTarget: string | null | undefined;
+              inContent: boolean;
+              inWindowBar: boolean;
+              sidebarHeaderRegion: string | undefined;
+            }>((done) => {
+              const read = () => {
+                const rect = button.getBoundingClientRect();
+                const contentElement = document.querySelector(".comma-content");
+                const sidebarHeader = document.querySelector(
+                  ".comma-chat-sidebar-header"
+                );
+                return {
+                  buttonRegion:
+                    getComputedStyle(button).getPropertyValue("-webkit-app-region"),
+                  contentDragStrip: contentElement
+                    ? getComputedStyle(contentElement, "::before").content
+                    : undefined,
+                  hitTarget: document
+                    .elementFromPoint(
+                      rect.left + rect.width / 2,
+                      rect.top + rect.height / 2
+                    )
+                    ?.closest("button")
+                    ?.getAttribute("aria-label"),
+                  inContent: button.closest(".comma-content") !== null,
+                  inWindowBar:
+                    button.closest('[data-testid="comma-window-bar"]') !== null,
+                  sidebarHeaderRegion: sidebarHeader
+                    ? getComputedStyle(sidebarHeader).getPropertyValue(
+                        "-webkit-app-region"
+                      )
+                    : undefined,
+                };
+              };
+              const check = () => {
+                const value = read();
+                if (
+                  value.buttonRegion === "no-drag" &&
+                  value.contentDragStrip === "none" &&
+                  value.hitTarget === "New tab" &&
+                  !value.inContent &&
+                  value.inWindowBar &&
+                  value.sidebarHeaderRegion === "no-drag"
+                ) {
+                  cleanup();
+                  done(value);
+                }
+              };
+              const resizeObserver = new ResizeObserver(check);
+              const mutationObserver = new MutationObserver(check);
+              const cleanup = () => {
+                resizeObserver.disconnect();
+                mutationObserver.disconnect();
+              };
+              resizeObserver.observe(button);
+              mutationObserver.observe(document.body, {
+                attributes: true,
+                childList: true,
+                subtree: true,
+              });
+              check();
+            })
         )
-        .toEqual({
-          buttonRegion: "no-drag",
-          contentDragStrip: "none",
-          hitTarget: "New tab",
-          inContent: false,
-          inWindowBar: true,
-          sidebarHeaderRegion: "no-drag",
-        });
+      ).toEqual({
+        buttonRegion: "no-drag",
+        contentDragStrip: "none",
+        hitTarget: "New tab",
+        inContent: false,
+        inWindowBar: true,
+        sidebarHeaderRegion: "no-drag",
+      });
       await sidebarToggle.click();
       await expect(sidebar).toHaveAttribute("data-open", "false");
-      await expect
-        .poll(() =>
-          appWindow.evaluate(
-            ({ sessionId }) => {
-              const testWindow = window as typeof window & {
-                e2eBrowserSidebarStates?: Array<{
-                  sessionId?: string | undefined;
-                  visible?: boolean | undefined;
-                }>;
-              };
-              return testWindow.e2eBrowserSidebarStates
-                ?.filter((state) => state.sessionId === sessionId)
-                .at(-1)?.visible;
-            },
-            { sessionId: productSessionId }
-          )
-        )
-        .toBe(false);
+      expect(await waitForSessionVisibility(productSessionId, false)).toBe(false);
       await sidebarToggle.click();
       await expect(sidebar).toHaveAttribute("data-open", "true");
-      await expect
-        .poll(() =>
-          appWindow.evaluate(
-            ({ sessionId }) => {
-              const testWindow = window as typeof window & {
-                e2eBrowserSidebarStates?: Array<{
-                  sessionId?: string | undefined;
-                  visible?: boolean | undefined;
-                }>;
-              };
-              return testWindow.e2eBrowserSidebarStates
-                ?.filter((state) => state.sessionId === sessionId)
-                .at(-1)?.visible;
-            },
-            { sessionId: productSessionId }
-          )
-        )
-        .toBe(true);
+      expect(await waitForSessionVisibility(productSessionId, true)).toBe(true);
 
       const openCountBeforeNativeRecreation =
         await rendererOpenCallCount(productSessionId);
@@ -881,6 +1092,7 @@ test(
           element.getBoundingClientRect.bind(element);
         const testWindow = window as typeof window & {
           e2eBrowserSidebarGeometryReady?: boolean;
+          e2eBrowserSidebarNotify?: () => void;
           e2eBrowserSidebarZeroBoundsReads?: number;
         };
         testWindow.e2eBrowserSidebarGeometryReady = false;
@@ -891,6 +1103,7 @@ test(
             if (!testWindow.e2eBrowserSidebarGeometryReady) {
               testWindow.e2eBrowserSidebarZeroBoundsReads =
                 (testWindow.e2eBrowserSidebarZeroBoundsReads ?? 0) + 1;
+              testWindow.e2eBrowserSidebarNotify?.();
               return new DOMRect(0, 0, 0, 0);
             }
             return originalGetBoundingClientRect();
@@ -902,16 +1115,25 @@ test(
         if (!bridge) throw new Error("Native bridge is unavailable");
         await bridge.browserSidebar.close({ sessionId });
       }, productSessionId);
-      await expect
-        .poll(() =>
-          appWindow.evaluate(() => {
-            const testWindow = window as typeof window & {
-              e2eBrowserSidebarZeroBoundsReads?: number;
-            };
-            return testWindow.e2eBrowserSidebarZeroBoundsReads ?? 0;
-          })
+      expect(
+        await appWindow.evaluate(
+          () =>
+            new Promise<number>((done) => {
+              const testWindow = window as typeof window & {
+                e2eBrowserSidebarListeners?: Set<() => void>;
+                e2eBrowserSidebarZeroBoundsReads?: number;
+              };
+              const check = () => {
+                const reads = testWindow.e2eBrowserSidebarZeroBoundsReads ?? 0;
+                if (reads <= 0) return;
+                testWindow.e2eBrowserSidebarListeners?.delete(check);
+                done(reads);
+              };
+              testWindow.e2eBrowserSidebarListeners?.add(check);
+              check();
+            })
         )
-        .toBeGreaterThan(0);
+      ).toBeGreaterThan(0);
       expect(await rendererOpenCallCount(productSessionId)).toBe(
         openCountBeforeNativeRecreation
       );
@@ -922,17 +1144,18 @@ test(
         testWindow.e2eBrowserSidebarGeometryReady = true;
         window.dispatchEvent(new Event("resize"));
       });
-      await expect
-        .poll(() => rendererOpenCallCount(productSessionId))
-        .toBe(openCountBeforeNativeRecreation + 1);
-      await expect
-        .poll(() => readNativeBrowserState(productSessionId))
-        .toMatchObject({
-          active: true,
-          loading: false,
-          url: `${browserStub.baseUrl}/a1`,
-          visible: true,
-        });
+      expect(
+        await waitForRendererOpenCallCount(
+          productSessionId,
+          openCountBeforeNativeRecreation + 1
+        )
+      ).toBe(openCountBeforeNativeRecreation + 1);
+      await waitForNativeBrowserState(productSessionId, {
+        active: true,
+        loading: false,
+        url: `${browserStub.baseUrl}/a1`,
+        visible: true,
+      });
 
       const address = sidebar.getByRole("textbox", { name: "Address" });
       await address.fill(`${browserStub.baseUrl}/fail`);
@@ -958,32 +1181,47 @@ test(
       await secondAddress.fill(`${browserStub.baseUrl}/b1`);
       await secondAddress.press("Enter");
       expect(secondPageSessionId).not.toBe(productSessionId);
-      await expect
-        .poll(() => readNativeBrowserState(secondPageSessionId))
-        .toMatchObject({
-          active: true,
-          loading: false,
-          title: "/b1",
-          url: `${browserStub.baseUrl}/b1`,
-          visible: true,
-        });
+      await waitForNativeBrowserState(secondPageSessionId, {
+        active: true,
+        loading: false,
+        title: "/b1",
+        url: `${browserStub.baseUrl}/b1`,
+        visible: true,
+      });
       const secondPageId = secondPageSessionId.slice(
         `${productHostSessionId}::`.length
       );
       const secondTab = sidebar.locator(`[role="tab"][data-tab="${secondPageId}"]`);
       await expect(secondTab).toHaveAttribute("aria-selected", "true");
       await expect(secondTab).toHaveAccessibleName("/b1");
-      await expect
-        .poll(() =>
-          app.evaluate(async ({ webContents }, pageUrl) => {
-            const page = webContents
-              .getAllWebContents()
-              .find((contents) => contents.getURL() === pageUrl);
-            if (!page) return "";
-            return page.executeJavaScript("document.body.textContent ?? ''");
-          }, `${browserStub.baseUrl}/b1`)
-        )
-        .toContain("/b1");
+      expect(
+        await app.evaluate(async ({ webContents }, pageUrl) => {
+          const page = webContents
+            .getAllWebContents()
+            .find((contents) => contents.getURL() === pageUrl);
+          if (!page) return "";
+          return (await page.executeJavaScript(`
+            new Promise((resolve) => {
+              const check = () => {
+                const text = document.body?.textContent ?? '';
+                if (!text.includes('/b1')) return false;
+                observer.disconnect();
+                resolve(text);
+                return true;
+              };
+              const observer = new MutationObserver(() => {
+                check();
+              });
+              observer.observe(document.documentElement, {
+                characterData: true,
+                childList: true,
+                subtree: true,
+              });
+              check();
+            })
+          `)) as string;
+        }, `${browserStub.baseUrl}/b1`)
+      ).toContain("/b1");
       const secondInitialOpenCalls = await rendererOpenCalls(secondPageSessionId);
       expect(secondInitialOpenCalls.length).toBeGreaterThan(0);
       expect(secondInitialOpenCalls.length).toBeLessThanOrEqual(2);
@@ -1011,59 +1249,49 @@ test(
       await expect(sidebar.getByRole("textbox", { name: "Address" })).toHaveValue(
         `${browserStub.baseUrl}/recovered`
       );
-      await expect
-        .poll(() => readNativeBrowserState(productSessionId))
-        .toMatchObject({
-          active: true,
-          url: `${browserStub.baseUrl}/recovered`,
-          visible: true,
-        });
-      await expect
-        .poll(() => readNativeBrowserState(secondPageSessionId))
-        .toMatchObject({
-          active: true,
-          url: `${browserStub.baseUrl}/b1`,
-          visible: false,
-        });
+      await waitForNativeBrowserState(productSessionId, {
+        active: true,
+        url: `${browserStub.baseUrl}/recovered`,
+        visible: true,
+      });
+      expect(await readNativeBrowserState(secondPageSessionId)).toMatchObject({
+        active: true,
+        url: `${browserStub.baseUrl}/b1`,
+        visible: false,
+      });
 
       await secondTab.click();
       await expect(secondTab).toHaveAttribute("aria-selected", "true");
       await expect(sidebar.getByRole("textbox", { name: "Address" })).toHaveValue(
         `${browserStub.baseUrl}/b1`
       );
-      await expect
-        .poll(() => readNativeBrowserState(secondPageSessionId))
-        .toMatchObject({
-          active: true,
-          url: `${browserStub.baseUrl}/b1`,
-          visible: true,
-        });
+      await waitForNativeBrowserState(secondPageSessionId, {
+        active: true,
+        url: `${browserStub.baseUrl}/b1`,
+        visible: true,
+      });
       expect(await rendererOpenCallCount(secondPageSessionId)).toBe(
         secondInitialOpenCount
       );
       await secondAddress.fill(`${browserStub.baseUrl}/b2`);
       await secondAddress.press("Enter");
-      await expect
-        .poll(() => readNativeBrowserState(secondPageSessionId))
-        .toMatchObject({
-          canGoBack: true,
-          loading: false,
-          title: "/b2",
-          url: `${browserStub.baseUrl}/b2`,
-        });
+      await waitForNativeBrowserState(secondPageSessionId, {
+        canGoBack: true,
+        loading: false,
+        title: "/b2",
+        url: `${browserStub.baseUrl}/b2`,
+      });
       await expect(secondTab).toHaveAttribute("aria-selected", "true");
       await expect(secondTab).toHaveAccessibleName("/b2");
       const openCountBeforeHistory = await rendererOpenCallCount(secondPageSessionId);
 
       await sidebar.getByRole("button", { name: "Back" }).click();
-      await expect
-        .poll(() => readNativeBrowserState(secondPageSessionId))
-        .toMatchObject({
-          canGoForward: true,
-          loading: false,
-          title: "/b1",
-          url: `${browserStub.baseUrl}/b1`,
-        });
+      await waitForNativeBrowserState(secondPageSessionId, {
+        canGoForward: true,
+        loading: false,
+        title: "/b1",
+        url: `${browserStub.baseUrl}/b1`,
+      });
       await expect(secondTab).toHaveAttribute("aria-selected", "true");
       await expect(secondTab).toHaveAccessibleName("/b1");
       expect(await rendererOpenCallCount(secondPageSessionId)).toBe(
@@ -1071,14 +1299,12 @@ test(
       );
 
       await sidebar.getByRole("button", { name: "Forward" }).click();
-      await expect
-        .poll(() => readNativeBrowserState(secondPageSessionId))
-        .toMatchObject({
-          canGoBack: true,
-          loading: false,
-          title: "/b2",
-          url: `${browserStub.baseUrl}/b2`,
-        });
+      await waitForNativeBrowserState(secondPageSessionId, {
+        canGoBack: true,
+        loading: false,
+        title: "/b2",
+        url: `${browserStub.baseUrl}/b2`,
+      });
       await expect(secondTab).toHaveAttribute("aria-selected", "true");
       await expect(secondTab).toHaveAccessibleName("/b2");
       expect(await rendererOpenCallCount(secondPageSessionId)).toBe(
@@ -1091,9 +1317,7 @@ test(
       await expect(sidebar.getByRole("textbox", { name: "Address" })).toHaveValue(
         `${browserStub.baseUrl}/recovered`
       );
-      await expect
-        .poll(() => readNativeBrowserState(secondPageSessionId))
-        .toMatchObject({ active: false });
+      await waitForNativeBrowserState(secondPageSessionId, { active: false });
 
       const tablist = sidebar.getByRole("tablist", {
         name: "Chat sidebar content",
@@ -1101,27 +1325,59 @@ test(
       for (let index = 0; index < 6; index += 1) {
         await sidebar.getByRole("button", { exact: true, name: "New tab" }).click();
       }
-      await expect
-        .poll(() =>
-          tablist.evaluate((element) => {
-            const selected = element.querySelector<HTMLElement>(
-              '[role="tab"][aria-selected="true"]'
-            );
-            if (!selected) {
-              return { overflow: false, scrolled: false, selectedVisible: false };
-            }
-            const listRect = element.getBoundingClientRect();
-            const selectedRect = selected.getBoundingClientRect();
-            return {
-              overflow: element.scrollWidth > element.clientWidth,
-              scrolled: element.scrollLeft > 0,
-              selectedVisible:
-                selectedRect.left >= listRect.left - 1 &&
-                selectedRect.right <= listRect.right + 1,
-            };
-          })
+      expect(
+        await tablist.evaluate(
+          (element) =>
+            new Promise<{
+              overflow: boolean;
+              scrolled: boolean;
+              selectedVisible: boolean;
+            }>((done) => {
+              const read = () => {
+                const selected = element.querySelector<HTMLElement>(
+                  '[role="tab"][aria-selected="true"]'
+                );
+                if (!selected) {
+                  return { overflow: false, scrolled: false, selectedVisible: false };
+                }
+                const listRect = element.getBoundingClientRect();
+                const selectedRect = selected.getBoundingClientRect();
+                return {
+                  overflow: element.scrollWidth > element.clientWidth,
+                  scrolled: element.scrollLeft > 0,
+                  selectedVisible:
+                    selectedRect.left >= listRect.left - 1 &&
+                    selectedRect.right <= listRect.right + 1,
+                };
+              };
+              const check = () => {
+                const state = read();
+                if (!state.overflow || !state.scrolled || !state.selectedVisible) {
+                  return false;
+                }
+                element.removeEventListener("scroll", onEvent);
+                resizeObserver.disconnect();
+                mutationObserver.disconnect();
+                done(state);
+                return true;
+              };
+              const onEvent = () => {
+                check();
+              };
+              const resizeObserver = new ResizeObserver(onEvent);
+              const mutationObserver = new MutationObserver(onEvent);
+              element.addEventListener("scroll", onEvent);
+              resizeObserver.observe(element);
+              mutationObserver.observe(element, {
+                attributeFilter: ["aria-selected"],
+                attributes: true,
+                childList: true,
+                subtree: true,
+              });
+              check();
+            })
         )
-        .toEqual({ overflow: true, scrolled: true, selectedVisible: true });
+      ).toEqual({ overflow: true, scrolled: true, selectedVisible: true });
 
       await content
         .getByTestId(`chat-task-card-${chatSmokeTaskConversation.id}`)
@@ -1141,12 +1397,10 @@ test(
         chatSmokeTaskConversation.id,
       ]);
       const taskOldPageSessionId = await activePageSessionId(taskHostSessionId);
-      await expect
-        .poll(() => readNativeBrowserState(taskOldPageSessionId))
-        .toMatchObject({
-          loading: false,
-          url: `${browserStub.baseUrl}/old`,
-        });
+      await waitForNativeBrowserState(taskOldPageSessionId, {
+        loading: false,
+        url: `${browserStub.baseUrl}/old`,
+      });
       await expect(sidebar.getByRole("textbox", { name: "Address" })).toHaveValue(
         `${browserStub.baseUrl}/old`
       );
@@ -1157,12 +1411,10 @@ test(
           `/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}$`
         )
       );
-      await expect
-        .poll(() => readNativeBrowserState(taskOldPageSessionId))
-        .toMatchObject({
-          loading: false,
-          url: `${browserStub.baseUrl}/old`,
-        });
+      expect(await readNativeBrowserState(taskOldPageSessionId)).toMatchObject({
+        loading: false,
+        url: `${browserStub.baseUrl}/old`,
+      });
       await app.evaluate(
         async ({ webContents }, { currentUrl, nextPath }) => {
           const retained = webContents
@@ -1179,12 +1431,10 @@ test(
         },
         { currentUrl: `${browserStub.baseUrl}/old`, nextPath: "/latest" }
       );
-      await expect
-        .poll(() => readNativeBrowserState(taskOldPageSessionId))
-        .toMatchObject({
-          loading: false,
-          url: `${browserStub.baseUrl}/latest`,
-        });
+      await waitForNativeBrowserState(taskOldPageSessionId, {
+        loading: false,
+        url: `${browserStub.baseUrl}/latest`,
+      });
       const taskOpenCountBeforeHiddenRecovery =
         await rendererOpenCallCount(taskOldPageSessionId);
       await appWindow.evaluate(async (sessionId) => {
@@ -1204,19 +1454,21 @@ test(
       await expect(sidebar.getByRole("textbox", { name: "Address" })).toHaveValue(
         `${browserStub.baseUrl}/latest`
       );
-      await expect
-        .poll(() => rendererOpenCallCount(taskOldPageSessionId))
-        .toBeGreaterThanOrEqual(taskOpenCountBeforeHiddenRecovery + 1);
+      expect(
+        await waitForRendererOpenCallCount(
+          taskOldPageSessionId,
+          taskOpenCountBeforeHiddenRecovery + 1,
+          "atLeast"
+        )
+      ).toBeGreaterThanOrEqual(taskOpenCountBeforeHiddenRecovery + 1);
       expect(await rendererOpenCallCount(taskOldPageSessionId)).toBeLessThanOrEqual(
         taskOpenCountBeforeHiddenRecovery + 2
       );
-      await expect
-        .poll(() => readNativeBrowserState(taskOldPageSessionId))
-        .toMatchObject({
-          active: true,
-          loading: false,
-          url: `${browserStub.baseUrl}/latest`,
-        });
+      await waitForNativeBrowserState(taskOldPageSessionId, {
+        active: true,
+        loading: false,
+        url: `${browserStub.baseUrl}/latest`,
+      });
       await appWindow.goBack();
       await expect(appWindow).not.toHaveURL(
         new RegExp(
@@ -1235,18 +1487,14 @@ test(
       );
       const taskNewPageSessionId = await activePageSessionId(taskHostSessionId);
       expect(taskNewPageSessionId).not.toBe(taskOldPageSessionId);
-      await expect
-        .poll(() => readNativeBrowserState(taskNewPageSessionId))
-        .toMatchObject({
-          loading: false,
-          url: `${browserStub.baseUrl}/new`,
-        });
-      await expect
-        .poll(() => readNativeBrowserState(taskOldPageSessionId))
-        .toMatchObject({
-          loading: false,
-          url: `${browserStub.baseUrl}/latest`,
-        });
+      await waitForNativeBrowserState(taskNewPageSessionId, {
+        loading: false,
+        url: `${browserStub.baseUrl}/new`,
+      });
+      expect(await readNativeBrowserState(taskOldPageSessionId)).toMatchObject({
+        loading: false,
+        url: `${browserStub.baseUrl}/latest`,
+      });
       await expect(sidebar.getByRole("textbox", { name: "Address" })).toHaveValue(
         `${browserStub.baseUrl}/new`
       );
@@ -1258,13 +1506,11 @@ test(
       await delayedAddress.press("Enter");
       await delayedAddress.press("Tab");
       await expect(delayedAddress).toHaveValue(delayedRemountUrl);
-      await expect
-        .poll(() => readNativeBrowserState(taskNewPageSessionId))
-        .toMatchObject({
-          active: true,
-          url: delayedRemountUrl,
-          visible: true,
-        });
+      await waitForNativeBrowserState(taskNewPageSessionId, {
+        active: true,
+        url: delayedRemountUrl,
+        visible: true,
+      });
       const taskOpenCountBeforeDelayedRemount =
         await rendererOpenCallCount(taskNewPageSessionId);
       await appWindow.evaluate(async (sessionId) => {
@@ -1280,26 +1526,35 @@ test(
         testWindow.e2eBrowserSidebarReleaseDelayedOpen = undefined;
         await bridge.browserSidebar.close({ sessionId });
       }, taskNewPageSessionId);
-      await expect
-        .poll(() => rendererOpenCallCount(taskNewPageSessionId))
-        .toBe(taskOpenCountBeforeDelayedRemount + 1);
-      await expect
-        .poll(() =>
-          appWindow.evaluate(() => {
-            const testWindow = window as typeof window & {
-              e2eBrowserSidebarDelayedOpenReady?: boolean | undefined;
-            };
-            return testWindow.e2eBrowserSidebarDelayedOpenReady ?? false;
-          })
+      expect(
+        await waitForRendererOpenCallCount(
+          taskNewPageSessionId,
+          taskOpenCountBeforeDelayedRemount + 1
         )
-        .toBe(true);
-      await expect
-        .poll(() => readNativeBrowserState(taskNewPageSessionId))
-        .toMatchObject({
-          active: true,
-          url: delayedRemountUrl,
-          visible: true,
-        });
+      ).toBe(taskOpenCountBeforeDelayedRemount + 1);
+      expect(
+        await appWindow.evaluate(
+          () =>
+            new Promise<boolean>((done) => {
+              const testWindow = window as typeof window & {
+                e2eBrowserSidebarDelayedOpenReady?: boolean | undefined;
+                e2eBrowserSidebarListeners?: Set<() => void>;
+              };
+              const check = () => {
+                if (!testWindow.e2eBrowserSidebarDelayedOpenReady) return;
+                testWindow.e2eBrowserSidebarListeners?.delete(check);
+                done(true);
+              };
+              testWindow.e2eBrowserSidebarListeners?.add(check);
+              check();
+            })
+        )
+      ).toBe(true);
+      await waitForNativeBrowserState(taskNewPageSessionId, {
+        active: true,
+        url: delayedRemountUrl,
+        visible: true,
+      });
 
       await appWindow.goBack();
       await expect(appWindow).not.toHaveURL(
@@ -1316,36 +1571,36 @@ test(
           `/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}$`
         )
       );
-      await expect
-        .poll(() => rendererOpenCallCount(taskNewPageSessionId))
-        .toBeGreaterThanOrEqual(taskOpenCountBeforeDelayedRemount + 2);
+      expect(
+        await waitForRendererOpenCallCount(
+          taskNewPageSessionId,
+          taskOpenCountBeforeDelayedRemount + 2,
+          "atLeast"
+        )
+      ).toBeGreaterThanOrEqual(taskOpenCountBeforeDelayedRemount + 2);
       const taskOpenCountAfterDelayedRemount =
         await rendererOpenCallCount(taskNewPageSessionId);
       expect(taskOpenCountAfterDelayedRemount).toBeLessThanOrEqual(
         taskOpenCountBeforeDelayedRemount + 3
       );
-      await expect
-        .poll(() => readNativeBrowserState(taskNewPageSessionId))
-        .toMatchObject({
-          active: true,
-          url: delayedRemountUrl,
-          visible: true,
-        });
+      await waitForNativeBrowserState(taskNewPageSessionId, {
+        active: true,
+        url: delayedRemountUrl,
+        visible: true,
+      });
       const currentAddress = sidebar.getByRole("textbox", { name: "Address" });
       await currentAddress.fill(currentRemountUrl);
       await currentAddress.press("Enter");
       await currentAddress.press("Tab");
-      await expect
-        .poll(() => rendererOpenCallCount(taskNewPageSessionId))
-        .toBe(taskOpenCountAfterDelayedRemount);
+      expect(await rendererOpenCallCount(taskNewPageSessionId)).toBe(
+        taskOpenCountAfterDelayedRemount
+      );
       await expect(currentAddress).toHaveValue(currentRemountUrl);
-      await expect
-        .poll(() => readNativeBrowserState(taskNewPageSessionId))
-        .toMatchObject({
-          active: true,
-          url: currentRemountUrl,
-          visible: true,
-        });
+      await waitForNativeBrowserState(taskNewPageSessionId, {
+        active: true,
+        url: currentRemountUrl,
+        visible: true,
+      });
 
       const staleHideCountBeforeOldReply = await appWindow.evaluate((sessionId) => {
         const testWindow = window as typeof window & {
@@ -1388,13 +1643,11 @@ test(
           );
         }, taskNewPageSessionId)
       ).toBe(staleHideCountBeforeOldReply);
-      await expect
-        .poll(() => readNativeBrowserState(taskNewPageSessionId))
-        .toMatchObject({
-          active: true,
-          url: currentRemountUrl,
-          visible: true,
-        });
+      expect(await readNativeBrowserState(taskNewPageSessionId)).toMatchObject({
+        active: true,
+        url: currentRemountUrl,
+        visible: true,
+      });
       await expect(sidebar.getByRole("textbox", { name: "Address" })).toHaveValue(
         currentRemountUrl
       );
@@ -1404,27 +1657,34 @@ test(
         async ({ baseUrl, bounds: nextBounds }) => {
           const bridge = window.commaNative;
           if (!bridge) throw new Error("Native bridge is unavailable");
-          const waitForReady = async (
-            sessionId: string,
-            url: string,
-            requireBack: boolean
-          ) => {
-            for (let attempt = 0; attempt < 200; attempt += 1) {
-              const state = await bridge.browserSidebar.update({
-                bounds: nextBounds,
-                sessionId,
-              });
-              if (
+          const waitForReady = (sessionId: string, url: string, requireBack: boolean) =>
+            new Promise<void>((resolveReady) => {
+              let settled = false;
+              const matches = (state: {
+                canGoBack?: boolean | undefined;
+                loading?: boolean | undefined;
+                sessionId?: string | undefined;
+                url?: string | undefined;
+              }) =>
+                state.sessionId === sessionId &&
                 state.url === url &&
                 state.loading === false &&
-                (!requireBack || state.canGoBack)
-              ) {
-                return;
-              }
-              await new Promise((resolveWait) => setTimeout(resolveWait, 10));
-            }
-            throw new Error(`Browser session ${sessionId} did not finish ${url}`);
-          };
+                (!requireBack || state.canGoBack === true);
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                unsubscribe();
+                resolveReady();
+              };
+              const unsubscribe = bridge.browserSidebar.onChanged((state) => {
+                if (matches(state)) finish();
+              });
+              void bridge.browserSidebar
+                .update({ bounds: nextBounds, sessionId })
+                .then((state) => {
+                  if (matches(state)) finish();
+                });
+            });
           await bridge.browserSidebar.open({
             bounds: nextBounds,
             sessionId: "host-a",
@@ -1564,6 +1824,37 @@ test(
           unprompted?: string;
         };
       }, `${browserStub.baseUrl}/signin`);
+    const waitForSignInProbeField = <
+      K extends "clicked" | "escape" | "handshake" | "unprompted",
+    >(
+      field: K
+    ) =>
+      app.evaluate(
+        async ({ webContents }, { key, signInUrl }) => {
+          const page = webContents
+            .getAllWebContents()
+            .find((contents) => contents.getURL() === signInUrl);
+          if (!page) throw new Error("Browser sidebar sign-in page is not loaded");
+          return (await page.executeJavaScript(`
+            new Promise((resolve) => {
+              const fieldName = ${JSON.stringify(key)};
+              const check = () => {
+                const value = window.signInProbe?.[fieldName];
+                if (value === undefined) return false;
+                window.removeEventListener("e2e-signin-probe", onProbe);
+                resolve(value);
+                return true;
+              };
+              const onProbe = () => {
+                check();
+              };
+              window.addEventListener("e2e-signin-probe", onProbe);
+              check();
+            })
+          `)) as string;
+        },
+        { key: field, signInUrl: `${browserStub.baseUrl}/signin` }
+      );
 
     try {
       useApi(apiStub.server);
@@ -1582,12 +1873,13 @@ test(
         },
         { baseUrl: browserStub.baseUrl }
       );
+      await waitForWebContentsByUrl(app, `${browserStub.baseUrl}/signin`, {
+        requireLoaded: true,
+      });
 
       // Load-time window.open, with no gesture behind it, is the popup spam the
       // blanket deny used to be the only defence against.
-      await expect
-        .poll(() => readSignInProbe().then((probe) => probe?.unprompted))
-        .toBe("blocked");
+      expect(await waitForSignInProbeField("unprompted")).toBe("blocked");
       expect(
         await app.evaluate(
           ({ webContents }, oauthUrl) =>
@@ -1608,9 +1900,7 @@ test(
         page.sendInputEvent({ keyCode: "Escape", type: "keyDown" });
         page.sendInputEvent({ keyCode: "Escape", type: "keyUp" });
       }, `${browserStub.baseUrl}/signin`);
-      await expect
-        .poll(() => readSignInProbe().then((probe) => probe?.escape))
-        .toBe("blocked");
+      expect(await waitForSignInProbeField("escape")).toBe("blocked");
 
       // The down event may spend one activation. Releasing that same physical
       // click must not mint a second budget for another window.
@@ -1666,12 +1956,9 @@ test(
         })()
       `);
       }, `${browserStub.baseUrl}/signin`);
-      await expect
-        .poll(() => readSignInProbe().then((probe) => probe?.releaseDown))
-        .toBe("opened");
-      await expect
-        .poll(() => readSignInProbe().then((probe) => probe?.releaseUp))
-        .toBe("blocked");
+      const releaseProbe = await readSignInProbe();
+      expect(releaseProbe?.releaseDown).toBe("opened");
+      expect(releaseProbe?.releaseUp).toBe("blocked");
 
       // A real click on the provider button: this is the gesture Chromium would
       // spend on one popup, so the page must get a live WindowProxy back.
@@ -1696,14 +1983,11 @@ test(
         });
       }, `${browserStub.baseUrl}/signin`);
 
-      await expect
-        .poll(() => readSignInProbe().then((probe) => probe?.clicked))
-        .toBe("opened");
+      expect(await waitForSignInProbeField("clicked")).toBe("opened");
 
-      const handshake = await expect
-        .poll(() => readSignInProbe().then((probe) => probe?.handshake))
-        .toBeDefined()
-        .then(() => readSignInProbe().then((probe) => JSON.parse(probe!.handshake!)));
+      const handshakeRaw = await waitForSignInProbeField("handshake");
+      expect(handshakeRaw).toBeDefined();
+      const handshake = JSON.parse(handshakeRaw);
 
       // The redirect the provider lands on must reach the opener, and must carry
       // the cookies the opener already holds — that is the whole sign-in.
@@ -1764,9 +2048,36 @@ test(
         });
       }, passkeyUrl);
 
-      await expect
-        .poll(() => readPasskeyProbe().then((probe) => probe?.signIn))
-        .toBeDefined();
+      await waitForWebContentsByUrl(app, passkeyUrl, { requireLoaded: true });
+      const waitForPasskeyProbeField = (field: "frameAutofill" | "signIn") =>
+        app.evaluate(
+          async ({ webContents }, { key, url }) => {
+            const page = webContents
+              .getAllWebContents()
+              .find((contents) => contents.getURL() === url);
+            if (!page) throw new Error(`Passkey page not found for ${url}`);
+            return await page.executeJavaScript(`
+              new Promise((resolve) => {
+                const fieldName = ${JSON.stringify(key)};
+                const check = () => {
+                  const value = window.passkeyProbe?.[fieldName];
+                  if (value === undefined) return false;
+                  window.removeEventListener("e2e-passkey-probe", onProbe);
+                  resolve(value);
+                  return true;
+                };
+                const onProbe = () => {
+                  check();
+                };
+                window.addEventListener("e2e-passkey-probe", onProbe);
+                check();
+              })
+            `);
+          },
+          { key: field, url: passkeyUrl }
+        );
+
+      expect(await waitForPasskeyProbeField("signIn")).toBeDefined();
       const probe = await readPasskeyProbe();
       // Electron reported passkey autofill and phone sign-in that no tab can
       // show, so sites chose a passkey flow that could not finish.
@@ -1777,9 +2088,7 @@ test(
       // "A request is already pending". Without autofill, it waited forever.
       expect(probe?.signIn).toBe("NotAllowedError");
       expect(probe?.signInMs).toBeLessThan(5_000);
-      await expect
-        .poll(() => readPasskeyProbe().then((latest) => latest?.frameAutofill))
-        .toBe(false);
+      expect(await waitForPasskeyProbeField("frameAutofill")).toBe(false);
     } finally {
       await apiStub.close();
       await browserStub.close();
@@ -1808,6 +2117,8 @@ const importTest = test.extend<{ applicationSupport: string }>({
   },
 });
 const browserImportKeychainPassword = "e2e-chrome-safe-storage";
+const browserImportReferenceMs = Date.UTC(2026, 0, 1);
+const browserImportCookieExpiryMs = Date.UTC(2100, 0, 1);
 
 importTest(
   "the browser sidebar imports the sign-ins of the browsers on this Mac in one step",
@@ -1834,7 +2145,7 @@ importTest(
       [
         {
           host: "127.0.0.1",
-          lastAccessMs: Date.now() - 3_600_000,
+          lastAccessMs: browserImportReferenceMs - 3_600_000,
           name: "arc_session",
           value: "older-sign-in-in-arc",
         },
@@ -1974,8 +2285,8 @@ async function writeBrowserProfileFixture(
       cookie.host,
       cookie.name,
       encrypted,
-      chromiumTime(Date.now() + 365 * 24 * 3600 * 1000),
-      chromiumTime(cookie.lastAccessMs ?? Date.now())
+      chromiumTime(browserImportCookieExpiryMs),
+      chromiumTime(cookie.lastAccessMs ?? browserImportReferenceMs)
     );
   }
   database.close();
@@ -2089,17 +2400,42 @@ phoneTest(
         await expect(dialog).toHaveCount(0);
       };
 
+      const waitForPhoneProbeField = (field: "created" | "error" | "signedIn") =>
+        inPage(`
+          new Promise((resolve) => {
+            const fieldName = ${JSON.stringify(field)};
+            const check = () => {
+              const value = window.phoneProbe?.[fieldName];
+              if (value === undefined) return false;
+              window.removeEventListener("e2e-phone-probe", onProbe);
+              resolve(value);
+              return true;
+            };
+            const onProbe = () => {
+              check();
+            };
+            window.addEventListener("e2e-phone-probe", onProbe);
+            check();
+          })
+        `);
+
       await inPage("window.createPasskey(); true");
       await scanQrCode("Save a passkey on your phone");
-      await expect.poll(async () => (await probe())?.created).toBeDefined();
-      const created = (await probe())!.created!;
+      const created = (await waitForPhoneProbeField("created")) as {
+        instance: boolean;
+        json: PasskeyJson;
+      };
+      expect(created).toBeDefined();
       expect(created.instance).toBe(true);
       expect(phone.passkeys).toHaveLength(1);
 
       await inPage("window.signIn(); true");
       await scanQrCode("Sign in with a passkey from your phone");
-      await expect.poll(async () => (await probe())?.signedIn).toBeDefined();
-      const signedIn = (await probe())!.signedIn!;
+      const signedIn = (await waitForPhoneProbeField("signedIn")) as {
+        instance: boolean;
+        json: PasskeyJson;
+      };
+      expect(signedIn).toBeDefined();
       expect(signedIn.instance).toBe(true);
 
       // What the site's server checks: the origin and challenge it issued, and
@@ -2140,15 +2476,88 @@ phoneTest(
       });
       await dialog.getByRole("button", { name: "Cancel" }).click();
       await expect(dialog).toHaveCount(0);
-      await expect
-        .poll(async () => (await probe())?.error)
-        .toMatch(/^NotAllowedError: /u);
+      expect(await waitForPhoneProbeField("error")).toMatch(/^NotAllowedError: /u);
     } finally {
       await apiStub.close();
       await browserStub.close();
     }
   }
 );
+
+function waitForWebContentsByUrl(
+  app: Parameters<typeof closeElectronTestApp>[0],
+  targetUrl: string,
+  options?: { match?: "exact" | "includes"; requireLoaded?: boolean }
+) {
+  return app.evaluate(
+    ({ app: electronApp, webContents }, { match, requireLoaded, url }) =>
+      new Promise<number>((done) => {
+        let settled = false;
+        const cleanups = new Set<() => void>();
+        const finish = (id: number) => {
+          if (settled) return;
+          settled = true;
+          electronApp.off("web-contents-created", onCreated);
+          for (const cleanup of cleanups) {
+            cleanup();
+          }
+          cleanups.clear();
+          done(id);
+        };
+        const matches = (contents: Electron.WebContents) => {
+          if (contents.isDestroyed()) return false;
+          const currentUrl = contents.getURL();
+          const urlMatches =
+            match === "includes" ? currentUrl.includes(url) : currentUrl === url;
+          if (!urlMatches) return false;
+          return !requireLoaded || !contents.isLoading();
+        };
+        const watchContents = (contents: Electron.WebContents) => {
+          if (settled) return;
+          if (matches(contents)) {
+            finish(contents.id);
+            return;
+          }
+          const check = () => {
+            if (matches(contents)) {
+              finish(contents.id);
+            }
+          };
+          const cleanup = () => {
+            cleanups.delete(cleanup);
+            if (contents.isDestroyed()) return;
+            contents.off("did-start-navigation", check);
+            contents.off("did-navigate", check);
+            contents.off("did-navigate-in-page", check);
+            contents.off("did-finish-load", check);
+            contents.off("did-stop-loading", check);
+            contents.off("destroyed", cleanup);
+          };
+          cleanups.add(cleanup);
+          contents.on("did-start-navigation", check);
+          contents.on("did-navigate", check);
+          contents.on("did-navigate-in-page", check);
+          contents.on("did-finish-load", check);
+          contents.on("did-stop-loading", check);
+          contents.once("destroyed", cleanup);
+          check();
+        };
+        const onCreated = (_event: Electron.Event, contents: Electron.WebContents) => {
+          watchContents(contents);
+        };
+        electronApp.on("web-contents-created", onCreated);
+        for (const existing of webContents.getAllWebContents()) {
+          watchContents(existing);
+          if (settled) break;
+        }
+      }),
+    {
+      match: options?.match ?? "exact",
+      requireLoaded: options?.requireLoaded ?? false,
+      url: targetUrl,
+    }
+  );
+}
 
 async function startBrowserStub() {
   const hangingResponses = new Set<ServerResponse>();
@@ -2232,13 +2641,17 @@ async function startBrowserStub() {
         <script>
           document.cookie = "comma_e2e_sso=granted; path=/";
           window.signInProbe = {};
+          const notifySignInProbe = () =>
+            window.dispatchEvent(new Event("e2e-signin-probe"));
           // A page that opens a window before anyone touches it is popup spam.
           window.signInProbe.unprompted =
             window.open("/oauth", "spam", "width=300,height=300") === null
               ? "blocked"
               : "opened";
+          notifySignInProbe();
           window.addEventListener("message", (event) => {
             window.signInProbe.handshake = String(event.data);
+            notifySignInProbe();
           });
           window.addEventListener("keydown", (event) => {
             if (event.key !== "Escape") return;
@@ -2248,12 +2661,14 @@ async function startBrowserStub() {
               "width=300,height=300"
             );
             window.signInProbe.escape = popup === null ? "blocked" : "opened";
+            notifySignInProbe();
             popup?.close();
           });
           document.getElementById("continue-with-google").onclick = () => {
             const popup = window.open("/oauth", "oauth", "width=480,height=620");
             window.signInProbe.clicked = popup === null ? "blocked" : "opened";
             window.signInPopup = popup;
+            notifySignInProbe();
           };
         </script>`);
       return;
@@ -2275,8 +2690,11 @@ async function startBrowserStub() {
         ></iframe>
         <script>
           window.passkeyProbe = {};
+          const notifyPasskeyProbe = () =>
+            window.dispatchEvent(new Event("e2e-passkey-probe"));
           window.addEventListener("message", (event) => {
             window.passkeyProbe.frameAutofill = event.data.autofill;
+            notifyPasskeyProbe();
           });
           const challenge = new Uint8Array(32);
           (async () => {
@@ -2309,6 +2727,7 @@ async function startBrowserStub() {
               window.passkeyProbe.signIn = error.name;
             }
             window.passkeyProbe.signInMs = performance.now() - started;
+            notifyPasskeyProbe();
           })();
         </script>`);
       return;
@@ -2319,15 +2738,19 @@ async function startBrowserStub() {
         <title>/passkey-phone</title>
         <script>
           window.phoneProbe = {};
+          const notifyPhoneProbe = () =>
+            window.dispatchEvent(new Event("e2e-phone-probe"));
           const bytes = (text) => new TextEncoder().encode(text);
           const record = (key) => (credential) => {
             window.phoneProbe[key] = {
               instance: credential instanceof PublicKeyCredential,
               json: credential.toJSON(),
             };
+            notifyPhoneProbe();
           };
           const fail = (error) => {
             window.phoneProbe.error = error.name + ": " + error.message;
+            notifyPhoneProbe();
           };
           window.readCapabilities = async () => {
             window.phoneProbe.capabilities =

@@ -549,3 +549,51 @@ test "e2e: a send refused for credits says why (its reason and scope kept); Disc
     None => debug_assert(false, "open")
   }
 }
+
+test "e2e: the connection counts as back once the Tasks' stream is answered 2xx again after it failed" {
+  let h = signed_in_host()
+  let path = "/v1/comma/groups/g_1/conversations/events"
+  debug_assert(h.core.connection_back() == 0, "the first opening is no return")
+  let _ = h.stream_end(path, Some("connection reset"))
+  h.advance(30000L)
+  debug_assert(h.stream_accept(path, 503, "{\"error\":\"unavailable\"}"), "reopened, refused")
+  debug_assert(h.core.connection_back() == 0, "a refused reopening is not back")
+  h.advance(30000L)
+  debug_assert(h.stream_accept(path, 200, ""), "reopened again")
+  debug_assert(h.core.connection_back() == 1, "back once it is answered 2xx: \{h.core.connection_back()}")
+  let _ = h.stream_end(path, None)
+  debug_assert(h.stream_accept(path, 200, ""), "a clean end reopens at once")
+  debug_assert(h.core.connection_back() == 1, "a clean end and reopening is no return")
+}
+
+test "e2e: the connection is back as the Tasks' stream reopens 2xx, the list read again answering before it or after" {
+  let path = "/v1/comma/groups/g_1/conversations/events"
+  let list = "/v1/comma/groups/g_1/conversations?archive=include"
+  // (the list first: its 200 clears the stream's retry, not that the stream had failed)
+  let h = signed_in_host()
+  debug_assert(h.stream_end(path, Some("connection reset")), "the stream failed")
+  h.advance(30000L)
+  debug_assert(h.respond("GET", list, 200, TASKS), "the list answered first")
+  debug_assert(h.stream_accept(path, 200, ""), "then the stream")
+  debug_assert(h.core.connection_back() == 1, "back after the list answered first: \{h.core.connection_back()}")
+  // (the stream first)
+  let h2 = signed_in_host()
+  debug_assert(h2.stream_end(path, Some("connection reset")), "the stream failed")
+  h2.advance(30000L)
+  debug_assert(h2.stream_accept(path, 200, ""), "the stream answered first")
+  debug_assert(h2.respond("GET", list, 200, TASKS), "then the list")
+  debug_assert(h2.core.connection_back() == 1, "back with the stream answering first: \{h2.core.connection_back()}")
+}
+
+test "e2e: a reconnect refused, then the list answered during the backoff, still reopens the Tasks' stream on time" {
+  let h = signed_in_host()
+  let path = "/v1/comma/groups/g_1/conversations/events"
+  let list = "/v1/comma/groups/g_1/conversations?archive=include"
+  debug_assert(h.stream_end(path, Some("connection reset")), "the stream interrupted")
+  h.advance(30000L)
+  debug_assert(h.stream_accept(path, 503, ""), "the reconnect refused")
+  debug_assert(h.respond("GET", list, 200, TASKS), "the list answered during the backoff")
+  h.advance(30000L)
+  debug_assert(h.stream_accept(path, 200, ""), "the next reconnect still made")
+  debug_assert(h.core.connection_back() == 1, "back: \{h.core.connection_back()}")
+}

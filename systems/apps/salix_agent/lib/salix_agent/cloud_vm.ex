@@ -49,7 +49,7 @@ defmodule SalixAgent.CloudVM do
       not team_workspace_suspended?(group_id) and
       case CasRecord.get(Keys.ctl_group(group_id)) do
         {:ok, group} ->
-          not SalixAgent.Sandboxes.cloud_vm_retired?(group) and
+          SalixAgent.Sandboxes.cloud_vm_retired_status(group) == {:ok, false} and
             available?(group["tenant_id"], group_id)
 
         _ ->
@@ -60,21 +60,27 @@ defmodule SalixAgent.CloudVM do
   def allowed?(_agent), do: false
 
   defp team_workspace_suspended?(group_id) do
-    workspaces_mod = :"Elixir.Comma.Workspaces"
+    workspaces_mod =
+      SystemsRuntime.get_env(:salix_agent, :workspaces_mod, :"Elixir.Comma.Workspaces")
 
     if Code.ensure_loaded?(workspaces_mod) and
          function_exported?(workspaces_mod, :get_by_group, 1) do
       case apply(workspaces_mod, :get_by_group, [group_id]) do
-        {:ok, %{"kind" => "team", "status" => status}} when status != "active" -> true
-        _ -> false
+        {:ok, %{"kind" => "team", "status" => "active"}} -> false
+        {:ok, %{"kind" => "team"}} -> true
+        {:ok, _non_team} -> false
+        {:error, :not_found} -> false
+        {:error, _reason} -> true
+        _ -> true
       end
     else
       false
     end
   rescue
-    _ -> false
+    DBConnection.OwnershipError -> false
+    _ -> true
   catch
-    :exit, _ -> false
+    :exit, _ -> true
   end
 
   # Telemetry labels name the provider of the Group's Cloud VM: the one its

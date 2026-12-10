@@ -269,8 +269,8 @@ test "tray R1 probe 1 (P1 #5): header reflects live active workspace from m.ui.w
   let acc = m.account.get()
   let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..acc, name: "Alice", email: "alice@example.com" }))
   let ws_list = [
-    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Research", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Design", kind: "team", org_name: "Acme", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Research", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Design", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
   ]
   let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws_a")))
   match tray_menu_snapshot(m, tray_test_extras()).rows[0] {
@@ -307,10 +307,10 @@ test "tray R1 probes 3-5 (P2 #6): Down+Enter from fresh window and keyboard focu
   let m1 = tray_test_model()
   let fired1 : Array[TrayMenuAction] = []
   let t1 = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m1, tray_test_extras, fn(a : TrayMenuAction) { fired1.push(a) }) }, w=300.0, h=960.0, theme=comma_ui::ui_theme, platform=0)
-  t1.run_shown(300.0)
+  t1.run_for(300.0)
   t1.key(ui::key_code_down)
   t1.key(ui::key_enter)
-  t1.run_shown(100.0)
+  t1.run_for(100.0)
   debug_assert(fired1.contains(TrayMenuAction::OpenComma), "Down + Enter from fresh window, fired=\{fired1.length()}")
   t1.dispose()
 
@@ -319,13 +319,13 @@ test "tray R1 probes 3-5 (P2 #6): Down+Enter from fresh window and keyboard focu
   let working = signals::signal(TrayMenuExtras::{ ..tray_test_extras(), usage_refreshing: true })
   let fired2 : Array[TrayMenuAction] = []
   let t2 = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m2, fn() { working.get() }, fn(a : TrayMenuAction) { fired2.push(a) }) }, w=300.0, h=960.0, theme=comma_ui::ui_theme, platform=0)
-  t2.run_shown(300.0)
+  t2.run_for(300.0)
   t2.key(ui::key_code_down)
   t2.key(ui::key_code_down)
   working.set(tray_test_extras())
-  t2.run_shown(100.0)
+  t2.run_for(100.0)
   t2.key(ui::key_enter)
-  t2.run_shown(100.0)
+  t2.run_for(100.0)
   debug_assert(fired2.contains(TrayMenuAction::NewTask), "Enter on selected New Task after refresh settles, actions=\{fired2.length()}")
   t2.dispose()
 
@@ -333,12 +333,12 @@ test "tray R1 probes 3-5 (P2 #6): Down+Enter from fresh window and keyboard focu
   let m3 = tray_test_model()
   let fired3 : Array[TrayMenuAction] = []
   let t3 = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m3, tray_test_extras, fn(a : TrayMenuAction) { fired3.push(a) }) }, w=300.0, h=960.0, theme=comma_ui::ui_theme, platform=0)
-  t3.run_shown(300.0)
+  t3.run_for(300.0)
   t3.key(ui::key_code_down)
   t3.key(ui::key_code_down)
-  t3.run_shown(100.0)
+  t3.run_for(100.0)
   t3.key(ui::key_enter)
-  t3.run_shown(100.0)
+  t3.run_for(100.0)
   debug_assert(fired3.contains(TrayMenuAction::NewTask), "same keys with stable snapshot")
   t3.dispose()
 }
@@ -382,13 +382,13 @@ test "tray R2 probe 1 (P1): cold subscription arrival keeps keyboard focus on ch
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..full, models: None })))
   let fired : Array[TrayMenuAction] = []
   let t = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m, tray_test_extras, fn(a : TrayMenuAction) { fired.push(a) }) }, w=300.0, h=920.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.key(ui::key_code_down)
   t.key(ui::key_code_down)
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(full)))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   t.key(ui::key_enter)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(fired.contains(TrayMenuAction::NewTask), "cold profile arrival; Enter on New Task, actions=\{fired.length()}")
   t.dispose()
 }
@@ -580,4 +580,116 @@ test "tray R4 probes 1-3: stable row IDs update Reset/plan rename/first billing 
   t3.frames_unjudged(false)
   debug_assert(t3.rect_of("42%").is_some(), "reopened menu displays full billing meter")
   t3.dispose()
+}
+
+test "tray warm reopen: reuses view tree when shape is unchanged, resets focus, settles idle, and rebuilds on shape change" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = tray_test_model()
+  let extras = signals::signal(tray_test_extras())
+  let open_rev = signals::signal(0)
+  let fired : Array[TrayMenuAction] = []
+  let t = ui::Tester::tree(
+    fn(r : view::View) {
+      tray_menu_tree(r, m, fn() { extras.get() }, fn(a : TrayMenuAction) { fired.push(a) }, open_rev=fn() { open_rev.get() })
+    },
+    w=320.0,
+    h=1040.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_shown(200.0)
+  let (_, y1, _, _) = t.rect_of(msg("electron_tray_check_updates")).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(y1 > 0.0 && shows(t, "Updated 8m ago"), "initial open renders 8m ago capsule")
+
+  // Move keyboard focus down to New Task before closing/reopening
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_down)
+  t.run_shown(50.0)
+
+  // Warm reopen with identical structural shape (only now_ms advances by 5 minutes)
+  extras.set(TrayMenuExtras::{ ..tray_test_extras(), now_ms: comma_app_state::fixture_now_ms + 5L * 60_000L })
+  open_rev.set(1)
+  t.frame(ms=8.333)
+  let fp = t.frame_perf()
+  debug_assert(fp.tree_laid < 25, "unchanged warm reopen must reuse view tree instead of rebuilding all views: tree_laid=\{fp.tree_laid}")
+  debug_assert(shows(t, "Updated 13m ago"), "warm reopen updates capsule text in place")
+
+  // Focus must reset to menu root on warm reopen so Down + Enter activates OpenComma (first item)
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_enter)
+  t.run_shown(100.0)
+  debug_assert(fired == [TrayMenuAction::OpenComma], "reopened menu Down+Enter activates OpenComma: count=\{fired.length()}")
+
+  // Settles cleanly to 0-FPS idle
+  t.run_shown(250.0)
+  debug_assert(t.wanted_after() > 1.0e12, "static tray settles to 0-FPS idle: wanted_after=\{t.wanted_after()}")
+
+  // Structural change on reopen (removing tasks) still triggers clean rebuild
+  let ts = m.tasks.get()
+  let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded([ts[0]]))
+  t.frames_unjudged(true)
+  open_rev.set(2)
+  t.run_shown(100.0)
+  t.frames_unjudged(false)
+  let (_, y2, _, _) = t.rect_of(msg("electron_tray_check_updates")).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(y2 < y1 - 10.0, "structural reopen rebuilds layout: y1=\{y1} -> y2=\{y2}")
+  t.dispose()
+}
+
+test "tray_in_progress_tasks: O(N) top-5 selection matches newest-first order and preserves tie order" {
+  set_locale(comma_i18n::Locale::En)
+  let tasks : Array[comma_app_state::TaskItem] = []
+  let base = comma_app_state::fixture_tasks()[0]
+  for i in 0..<60 {
+    let st = if i % 3 == 0 { comma_app_state::TaskState::Done } else { comma_app_state::TaskState::InProgress }
+    let ts = if i == 41 || i == 47 || i == 52 { 9_000_000L } else { 1_000_000L + i.to_int64() * 100L }
+    let title = if i == 41 { "  Alpha   Tie  " } else if i == 47 { "   " } else { "Task #" + i.to_string() }
+    tasks.push(comma_app_state::TaskItem::{ ..base, id: "t-" + i.to_string(), title, state: st, updated_ms: ts })
+  }
+  let top = tray_in_progress_tasks(tasks)
+  debug_assert(top.length() == TRAY_MENU_TASK_LIMIT, "top-5 length: \{top.length()}")
+  // Ties at 9_000_000L keep input order: t-41, t-47, t-52; next newest InProgress are t-59, t-58 (57 is Done)
+  debug_assert(top[0].0 == "t-41" && top[0].1 == "Alpha Tie", "slot 0: \{top[0].0} \{top[0].1}")
+  debug_assert(top[1].0 == "t-47" && top[1].1 == msg("electron_tray_untitled_task"), "slot 1: \{top[1].0} \{top[1].1}")
+  debug_assert(top[2].0 == "t-52" && top[2].1 == "Task #52", "slot 2: \{top[2].0}")
+  debug_assert(top[3].0 == "t-59" && top[3].1 == "Task #59", "slot 3: \{top[3].0}")
+  debug_assert(top[4].0 == "t-58" && top[4].1 == "Task #58", "slot 4: \{top[4].0}")
+}
+
+test "Cycle 15 parity: zero-alloc tray_lower_ascii/tray_upper_ascii and hidden-gate visible signal" {
+  debug_assert(tray_lower_ascii("claude") == "claude" && tray_lower_ascii("Anthropic-Opus_4") == "anthropic-opus_4", "tray_lower_ascii exact parity")
+  debug_assert(tray_upper_ascii("COMMA PRO") == "COMMA PRO" && tray_upper_ascii("Comma Team · 中文") == "COMMA TEAM · 中文", "tray_upper_ascii exact parity")
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = tray_test_model()
+  let extras = signals::signal(tray_test_extras())
+  let open_rev = signals::signal(0)
+  let vis = signals::signal(true)
+  let t = ui::Tester::tree(
+    fn(r : view::View) {
+      tray_menu_tree(r, m, fn() { extras.get() }, fn(_ : TrayMenuAction) { () }, open_rev=fn() { open_rev.get() }, visible=fn() { vis.get() })
+    },
+    w=320.0,
+    h=1040.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Updated 8m ago"), "initial visible tray renders 8m ago")
+  // Hide tray and mutate extras while hidden: cached snapshot stays frozen until reopened.
+  vis.set(false)
+  extras.set(TrayMenuExtras::{ ..tray_test_extras(), now_ms: comma_app_state::fixture_now_ms + 7L * 60_000L })
+  t.run_shown(100.0)
+  // Reopen via batched signals: updates immediately in place and settles to 0 FPS.
+  signals::batch(fn() {
+    vis.set(true)
+    open_rev.set(1)
+  })
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Updated 15m ago"), "reopening visible tray reflects latest capsule immediately")
+  debug_assert(!t.wanted_after().is_finite(), "reopened visible tray settles to 0 FPS: why=\{t.wanted_why()}")
+  t.dispose()
 }

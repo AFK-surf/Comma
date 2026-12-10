@@ -7,7 +7,11 @@ import {
   useChatSidebarActions,
   useRegisterChatSidebarHost,
 } from "../../chat-sidebar/ChatSidebarContext";
-import { isMailPreviewLink, isStillfailChatLink } from "../../links/useLinkPreview";
+import {
+  isMailPreviewLink,
+  isStillfailChatLink,
+  parseSystemFileLink,
+} from "../../links/useLinkPreview";
 import { useActiveWorkspace, useWorkspacePage } from "../../activeWorkspace";
 import type { ResolvedConversationRef } from "@comma/core/chat";
 import { useConversation } from "./useConversation";
@@ -55,8 +59,13 @@ export function ConversationRoute() {
   const conversation = useConversation(workspaceId, groupId, conversationId);
   const skills = useWorkspaceSkills(workspaceId);
   const openTasksFilter = useOpenTasksFilter();
-  const { openBrowser, openChat, openMailPreview, openStillfailPreview } =
-    useChatSidebarActions();
+  const {
+    openBrowser,
+    openChat,
+    openDrivePreview,
+    openMailPreview,
+    openStillfailPreview,
+  } = useChatSidebarActions();
   const host = { conversationId, groupId, workspaceId };
 
   useRegisterChatSidebarHost(host);
@@ -79,6 +88,14 @@ export function ConversationRoute() {
   );
   const handleOpenInCommaBrowser = useCallback(
     (url: string) => {
+      const systemFile = parseSystemFileLink(url);
+      if (systemFile) {
+        openDrivePreview(
+          { conversationId, groupId, workspaceId },
+          { id: systemFile.driveFileId, name: systemFile.name }
+        );
+        return;
+      }
       if (isStillfailChatLink(url)) {
         openStillfailPreview(
           { conversationId, groupId, workspaceId },
@@ -99,6 +116,7 @@ export function ConversationRoute() {
       conversationId,
       groupId,
       openBrowser,
+      openDrivePreview,
       openMailPreview,
       openStillfailPreview,
       workspaceId,

@@ -4,8 +4,8 @@ version = 1
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:base64-v0.1.0"
-rev = "bc974308dea0484bf571a03dbd68bb158577e8e0"
+ref = "tag:base64-v0.1.2"
+rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/base64"
 
 [[package]]
@@ -32,8 +32,8 @@ subdir = "packages/ordered_collections"
 [[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a278277217edef3715d5de51e2c0c6a357f15fa0"
-rev = "a278277217edef3715d5de51e2c0c6a357f15fa0"
+ref = "rev:604bf97b3c6af20317148db945205472fe10bd80"
+rev = "604bf97b3c6af20317148db945205472fe10bd80"
 subdir = "packages/signals"
 
 [[package]]
@@ -46,6 +46,6 @@ subdir = "packages/tar"
 [[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:url-v0.1.2"
-rev = "312dbe9a74c47daf3425acc0ec07e12e9be03050"
+ref = "tag:url-v0.1.3"
+rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/url"

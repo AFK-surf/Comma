@@ -101,7 +101,7 @@ test "onboarding over the product: the light behind it, the intro sound from a f
   set_onboarding_sound(Some(heard_port(heard)))
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   t.run_shown(300.0)
   mac_onboarding(m)
@@ -144,20 +144,20 @@ test "onboarding in the host's sheet: the main window shows none; the sheet show
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(true))
   set_onboarding_windowed(true)
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let main = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
   mac_onboarding(m)
-  main.run_shown(comma_tokens::ms_onboarding_dim + 1600.0)
+  main.run_for(comma_tokens::ms_onboarding_dim + 1600.0)
   debug_assert(!sheet_drawn_has(main, msg("onboarding_intro_title")), "the main window shows no onboarding of its own")
   main.dispose()
   let sheet = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m, dock=fn() { (1, 74.0) }) }, w=1512.0, h=949.0, theme=comma_ui::ui_theme, platform=0)
-  sheet.run_shown(comma_tokens::ms_onboarding_dim + 1600.0)
+  sheet.run_for(comma_tokens::ms_onboarding_dim + 1600.0)
   debug_assert(sheet_drawn_has(sheet, msg("onboarding_intro_title")), "the sheet shows the intro")
   debug_assert(sheet.query(view::Role::Dialog, label=msg("onboarding_dialog_label")) is Some(_), "read out as the onboarding's dialog")
   sheet.click(view::Role::Button, label=msg("onboarding_intro_start"))
-  sheet.run_shown(1300.0)
+  sheet.run_for(1300.0)
   sheet.click(view::Role::Button, label=msg("onboarding_continue"))
-  sheet.run_shown(500.0)
+  sheet.run_for(500.0)
   debug_assert(sheet_drawn_has(sheet, msg("onboarding_question_apps")), "its steps go on in the sheet")
   sheet.dispose()
   set_onboarding_windowed(false)
@@ -174,27 +174,27 @@ test "R2 P1 #1-#6: Esc never closes, 3s dim + 8s auto-start without click, React
   set_onboarding_sound(Some(heard_port(heard)))
 
   // --- A. Intro 3s dim + Esc ignored + 8s auto-start without click sound (P1 #1, P1 #2, P1 #5) ---
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-r2-auto"))
   mac_onboarding(m)
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m, dock=fn() { (1, 74.0) }) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   // During 3s dim, headline is still hidden
-  t.run_shown(1500.0)
+  t.run_for(1500.0)
   debug_assert(!sheet_drawn_has(t, msg("onboarding_intro_title")), "P1 #2: Intro stays dimmed before 3000ms")
   // Esc during Intro does NOT close or mark completed
   t.key(ui::key_escape)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!onboarding_completed(m), "P1 #1: Esc during Intro never records onboarding_completed")
   // After 3s dim + 880ms Start arrival + 700ms enter -> Start shown and focused!
-  t.run_shown(3000.0)
+  t.run_for(3000.0)
   debug_assert(sheet_drawn_has(t, msg("onboarding_intro_title")), "P1 #2: Intro title shown after 3s dim")
   debug_assert(t.focus_said().contains(msg("onboarding_intro_start")), "P1 #5: Intro auto-focuses Start button: " + t.focus_said())
   // Esc during Intro welcome does NOT close
   t.key(ui::key_escape)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!onboarding_completed(m) && sheet_drawn_has(t, msg("onboarding_intro_title")), "P1 #1: Esc in Intro welcome keeps onboarding open")
   // Wait for 8s auto-start (remaining ~7.8s + 150ms leave + 640ms mark travel + 400ms first line)
-  t.run_shown(9200.0)
+  t.run_for(9200.0)
   debug_assert(!heard.contains("click 100%"), "P1 #2: 8s auto-start does NOT play click sound: " + heard.join(","))
   debug_assert(sheet_drawn_has(t, msg("onboarding_greeting_value")), "P1 #2/#3: auto-start enters Conversation and sends greeting line 1 at 400ms")
   debug_assert(!sheet_drawn_has(t, msg("onboarding_question_apps")), "P1 #3: question & Apps card do NOT appear on greeting line 1")
@@ -202,21 +202,21 @@ test "R2 P1 #1-#6: Esc never closes, 3s dim + 8s auto-start without click, React
 
   // --- B. Exact React pacing: 400 / 2900 / 5400 / 7900 ms + late speaker name update ---
   m.assistant_name.set("Nova")
-  t.run_shown(2500.0)
+  t.run_for(2500.0)
   debug_assert(sheet_drawn_has(t, msg("onboarding_greeting_no_group")), "P1 #3: greeting line 2 lands at +2500ms (2900ms)")
   debug_assert(sheet_drawn_has(t, "Nova"), "late assistant_name updates initial greeting speaker label reactively")
   debug_assert(!sheet_drawn_has(t, msg("onboarding_question_apps")), "P1 #3: Apps question still not shown before 7900ms")
-  t.run_shown(2500.0)
+  t.run_for(2500.0)
   debug_assert(sheet_drawn_has(t, msg("onboarding_greeting_items_three")), "P1 #3: greeting line 3 lands at +2500ms (5400ms)")
-  t.run_shown(2500.0)
+  t.run_for(2500.0)
   debug_assert(sheet_drawn_has(t, msg("onboarding_question_apps")), "P1 #3: Apps question sent at +2500ms (7900ms)")
   debug_assert(t.query(view::Role::Text, label=msg("onboarding_question_apps")) is Some(_), "P1 #5: Apps question bubble in semantic tree")
   // Wait for question bubble full 891.67ms 4-channel send settle + 440ms settle focus handoff -> Apps card takes focus!
-  t.run_shown(1600.0)
+  t.run_for(1600.0)
   debug_assert(t.focus_said().contains(msg("onboarding_question_apps")), "P1 #5: Apps card group takes keyboard focus: " + t.focus_said())
   // Esc during Conversation does NOT close
   t.key(ui::key_escape)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!onboarding_completed(m) && sheet_drawn_has(t, msg("onboarding_question_apps")), "P1 #1: Esc in Conversation does not dismiss")
 
   // Skip apps (first disconnect fixture connected Integration plugin so Apps is skipped and shows in final recap!)
@@ -225,22 +225,22 @@ test "R2 P1 #1-#6: Esc never closes, 3s dim + 8s auto-start without click, React
     clean_plugins.push(comma_app_state::Plugin::{ ..p, status: comma_app_state::PluginStatus::Available })
   }
   m.act(comma_app_state::AppAction::PluginsFed(clean_plugins, comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   t.click(view::Role::Button, label=msg("onboarding_skip_for_now"))
   // 150ms reply + 892ms send land + 1000ms bridge -> hurry to Name card
-  t.run_shown(2300.0)
+  t.run_for(2300.0)
   debug_assert(t.query(view::Role::Text, label=msg("onboarding_reply_skipped")) is Some(_), "P1 #5: user reply bubble in semantic tree")
   t.click(view::Role::Button, label=msg("onboarding_continue"))
-  t.run_shown(500.0)
+  t.run_for(500.0)
   // Name card auto-focuses TextField and prefills stored name "Nova" (P1 #5, P2 #2)
   debug_assert(t.focus_said().contains(msg("onboarding_name_label")), "P1 #5: Name card auto-focuses TextField: " + t.focus_said())
   debug_assert(t.get(view::Role::TextField, label=msg("onboarding_name_label")).value == "Nova", "P2 #2: Name input prefills stored name Nova")
   // Same stored name continues immediately without PATCH
   t.click(view::Role::Button, label=msg("onboarding_continue"))
   debug_assert(!signals::untracked(fn() { m.onboarding_name_saving.get() }), "P2 #2: unchanged stored name continues without PATCH")
-  t.run_shown(2300.0)
+  t.run_for(2300.0)
   t.click(view::Role::Button, label=msg("onboarding_continue"))
-  t.run_shown(500.0)
+  t.run_for(500.0)
 
   // --- C. Permissions (last item): stays in Conversation for reply -> land -> bridge -> recap -> land -> Shortcut ---
   debug_assert(t.focus_said().contains(msg("onboarding_question_permissions")), "P1 #5: Permissions card group takes focus: " + t.focus_said())
@@ -250,59 +250,59 @@ test "R2 P1 #1-#6: Esc never closes, 3s dim + 8s auto-start without click, React
     screen_recording: comma_app_state::PermStatus::PermGranted,
     notifications: comma_app_state::PermStatus::PermUnknown,
   }))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   t.click(view::Role::Button, label=msg("onboarding_continue"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(sheet_drawn_has(t, msg("onboarding_reply_permissions", args=[("count", "2"), ("total", "3")])), "P1 #3: final turn reply shown at 150ms")
   debug_assert(!sheet_drawn_has(t, msg("onboarding_shortcut_eyebrow")), "P1 #3: still in Conversation while final bridge & recap play")
-  t.run_shown(2100.0)
+  t.run_for(2100.0)
   debug_assert(sheet_drawn_has(t, msg("onboarding_bridge_permissions_allowed")), "P1 #3: final turn Comma bridge sent after user reply lands")
-  t.run_shown(2500.0)
+  t.run_for(2500.0)
   let recap_missing = onboarding_name_list([msg("onboarding_recap_apps"), msg("onboarding_permissions_notifications")])
   let recap_text = msg("onboarding_recap", args=[("missing", recap_missing)])
   debug_assert(sheet_drawn_has(t, recap_text), "P1 #3: final recap bubble shown")
   debug_assert(t.query(view::Role::Text, label=recap_text) is Some(_), "P1 #5: final recap bubble in semantic tree")
   debug_assert(!sheet_drawn_has(t, msg("onboarding_shortcut_eyebrow")), "P1 #3: waits 3500ms shortcut beat after recap lands before leaving Conversation")
-  t.run_shown(4700.0)
+  t.run_for(4700.0)
   // Wait 440ms recede settle -> Shortcut arms & takes focus
-  t.run_shown(500.0)
+  t.run_for(500.0)
   debug_assert(sheet_drawn_has(t, msg("onboarding_shortcut_eyebrow")), "P1 #3: reaches Shortcut after recap lands + 3500ms beat")
   debug_assert(t.focus_said().contains("Option") && t.focus_said().contains(msg("onboarding_shortcut_comma")), "P1 #5: Shortcut group takes keyboard focus: " + t.focus_said())
 
   // --- D. Shortcut: Esc ignored, Option+X wrong key (no alt light!), release + plain comma stays on Shortcut,
   //        blur releases pressed, sequential Option -> release -> comma finishes + 800ms hold + 1000ms sweep ---
   t.key(ui::key_escape)
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(!onboarding_completed(m) && sheet_drawn_has(t, msg("onboarding_shortcut_eyebrow")), "P1 #1: Esc on Shortcut neither closes nor records completion")
   let wrong_label = msg("onboarding_shortcut_wrong", args=[("keys", msg("onboarding_list_pair", args=[("first", "Option"), ("second", msg("onboarding_shortcut_comma"))]))])
   // Option+X MUST trigger wrong hint and MUST NOT light Option!
   t.key(1000 + 120, mods=ui::mod_alt)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(t.query(view::Role::Status, label=wrong_label) is Some(_), "P1 #4: Option+X shows wrong-key hint pill")
   // Release X/Option, then press plain Comma -> MUST NOT complete because Option was never validly pressed!
   t.key_release(1000 + 120, mods=0)
   t.hold_mods(0)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   t.key(1000 + 44, mods=0)
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(!sheet_drawn_has(t, msg("onboarding_shortcut_done_title")), "P1 #4: plain Comma after Option+X does NOT finish shortcut")
   debug_assert(t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is None, "P1 #4: still on Shortcut after plain Comma")
   // Release Comma, hold Option then blur window -> blur clears held Option so plain Comma still does NOT complete!
   t.key_release(1000 + 44, mods=0)
   t.hold_mods(ui::mod_alt)
-  t.run_shown(50.0)
+  t.run_for(50.0)
   t.app_state(true, false)
   t.app_state(true, true)
   t.hold_mods(0)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   t.key(1000 + 44, mods=0)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(!sheet_drawn_has(t, msg("onboarding_shortcut_done_title")), "P1 #4: plain Comma after window blur does NOT finish shortcut")
   t.key_release(1000 + 44, mods=0)
   // Now hold Option + press Comma simultaneously -> green Beautiful state held for 800ms!
   t.hold_mods(ui::mod_alt)
   t.key(1000 + 44, mods=ui::mod_alt)
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(sheet_drawn_has(t, msg("onboarding_shortcut_done_title")), "P1 #4: Beautiful shown during 800ms green hold")
   debug_assert(t.query(view::Role::Status, label=msg("onboarding_shortcut_done_body")) is Some(_), "P1 #4/#5: shortcut success announced politely")
   debug_assert(t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is None, "P1 #4: holds green state for 800ms before Welcome")
@@ -316,7 +316,7 @@ test "R2 P1 #1-#6: Esc never closes, 3s dim + 8s auto-start without click, React
   t.dispose()
 
   // --- E. Reduced-motion flash transition to Welcome at 120Hz (P1 #6) ---
-  let m_rm = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m_rm = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let _ = m_rm.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   let _ = m_rm.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   let _ = m_rm.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
@@ -324,19 +324,19 @@ test "R2 P1 #1-#6: Esc never closes, 3s dim + 8s auto-start without click, React
   let _ = m_rm.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(2, 3, true, ["notifications"]))))
   let t_rm = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m_rm) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   t_rm.set_reduce_motion(true)
-  t_rm.run_shown(200.0)
+  t_rm.run_for(200.0)
   // Releasing Option then pressing plain Comma MUST NOT complete (P1 #4); holding Option + pressing Comma DOES!
   t_rm.hold_mods(ui::mod_alt)
-  t_rm.run_shown(50.0)
+  t_rm.run_for(50.0)
   t_rm.hold_mods(0)
-  t_rm.run_shown(50.0)
+  t_rm.run_for(50.0)
   t_rm.key(1000 + 44, mods=0)
-  t_rm.run_shown(100.0)
+  t_rm.run_for(100.0)
   debug_assert(!sheet_drawn_has(t_rm, msg("onboarding_shortcut_done_title")), "P1 #4: releasing Option then pressing plain Comma does NOT complete")
   t_rm.key_release(1000 + 44, mods=0)
   t_rm.hold_mods(ui::mod_alt)
   t_rm.key(1000 + 44, mods=ui::mod_alt)
-  t_rm.run_shown(200.0)
+  t_rm.run_for(200.0)
   debug_assert(sheet_drawn_has(t_rm, msg("onboarding_shortcut_done_title")), "reduced-motion: Option+Comma chord completes shortcut")
   t_rm.key_release(1000 + 44, mods=0)
   t_rm.hold_mods(0)
@@ -356,7 +356,7 @@ test "R2 P2 #1-#3 & 6 voices: Apps category/states/untruncated list, Name in-fli
 
   // --- P2 #1: Apps candidate filter (Integrations or empty only, unlocked only, >6 untruncated, connected from listed ONLY, loading/preparing/failed states) ---
   let mk_p = fn(id : String, name : String, cat : String, locked : Bool, status : comma_app_state::PluginStatus) {
-    comma_app_state::Plugin::{ id, name, summary: name + " summary", description: "", icon: "", kind: comma_app_state::PluginKind::Mcp, category: cat, status, tools: [], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked, credential: "" }
+    comma_app_state::Plugin::{ id, name, summary: name + " summary", description: "", icon: "", kind: comma_app_state::PluginKind::Mcp, category: cat, status, installed: status == comma_app_state::PluginStatus::Connected, tools: [], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked, credential: "" }
   }
   let many : Array[comma_app_state::Plugin] = [
     mk_p("slack-chan", "Slack Bot", "Channels", false, comma_app_state::PluginStatus::Connected),
@@ -375,92 +375,92 @@ test "R2 P2 #1-#3 & 6 voices: Apps category/states/untruncated list, Name in-fli
     debug_assert(c.id != "slack-chan" && c.id != "locked-int", "P2 #1: excludes Channels and locked plugins")
   }
 
-  let m_apps = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m_apps = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let _ = m_apps.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   let _ = m_apps.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   // Workspace preparing state (empty plugins + empty workspace_id + PluginsLoading)
   m_apps.act(comma_app_state::AppAction::PluginsFed([], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsLoading, acting: [] }))
   let t_apps = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m_apps) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t_apps.run_shown(300.0)
+  t_apps.run_for(300.0)
   debug_assert(t_apps.query(view::Role::Status, label=msg("onboarding_workspace_preparing")) is Some(_), "P2 #1: preparing state shown instead of apps_none")
   debug_assert(!sheet_drawn_has(t_apps, msg("onboarding_apps_none")), "P2 #1: never shows apps_none while preparing")
   // Failed state
   m_apps.act(comma_app_state::AppAction::PluginsFed([], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsFailed, acting: [] }))
-  t_apps.run_shown(200.0)
+  t_apps.run_for(200.0)
   debug_assert(t_apps.query(view::Role::Alert, label=msg("onboarding_apps_load_failed")) is Some(_), "P2 #1: load failure shows Alert instead of apps_none")
   // Ready with hidden connected Channels/locked plugins -> primary button MUST stay Skip for now!
   m_apps.act(comma_app_state::AppAction::PluginsFed(many, comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
-  t_apps.run_shown(200.0)
+  t_apps.run_for(200.0)
   debug_assert(t_apps.query(view::Role::Button, label=msg("onboarding_skip_for_now")) is Some(_), "P2 #1: hidden connected Channels/locked plugins do NOT flip button to Continue")
   debug_assert(t_apps.query(view::Role::Button, label=msg("onboarding_continue")) is None, "P2 #1: Continue not shown when 0 listed apps connected")
   t_apps.dispose()
 
   // --- P2 #2: In-flight Skip on Name card advances immediately and ignores late AssistantRenamed ---
-  let m_name = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m_name = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   m_name.assistant_name.set("Nova")
   let _ = m_name.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   let _ = m_name.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   let _ = m_name.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
   let t_name = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m_name) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t_name.run_shown(300.0)
+  t_name.run_for(300.0)
   // Pick a different name ("Atlas") and click Continue -> PATCH in flight
   t_name.click(view::Role::Button, label=msg("onboarding_name_suggestion_1"))
-  t_name.run_shown(100.0)
+  t_name.run_for(100.0)
   t_name.click(view::Role::Button, label=msg("onboarding_continue"))
-  t_name.run_shown(100.0)
+  t_name.run_for(100.0)
   debug_assert(signals::untracked(fn() { m_name.onboarding_name_saving.get() }), "P2 #2: PATCH save is in flight")
   let stale_req = m_name.onboarding_name_active_req.v
   // Click Skip WHILE saving is in flight -> advances immediately!
   t_name.click(view::Role::Button, label=msg("onboarding_name_skip"))
-  t_name.run_shown(250.0)
+  t_name.run_for(250.0)
   debug_assert(!signals::untracked(fn() { m_name.onboarding_name_saving.get() }), "P2 #2: Skip during save clears saving immediately")
   debug_assert(t_name.query(view::Role::Text, label=msg("onboarding_reply_skipped")) is Some(_), "P2 #2: Skip during save emits user Skipped reply")
   // Late AssistantRenamed arrives after Skip -> completely ignored by req_id check!
   m_name.act(comma_app_state::AppAction::AssistantRenamed(stale_req, true, "Atlas"))
-  t_name.run_shown(200.0)
+  t_name.run_for(200.0)
   debug_assert(signals::untracked(fn() { m_name.assistant_name.get() }) == "Nova", "P2 #2: late AssistantRenamed after Skip does NOT overwrite kept name Nova")
   t_name.dispose()
 
   // --- P2 #3: Shortcut turned off mid-step skips cleanly to Welcome without fallback ---
-  let m_sh = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m_sh = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let _ = m_sh.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   let _ = m_sh.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   let _ = m_sh.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
   let _ = m_sh.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
   let _ = m_sh.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(3, 3, true, []))))
   let t_sh = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m_sh) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t_sh.run_shown(300.0)
+  t_sh.run_for(300.0)
   debug_assert(sheet_drawn_has(t_sh, msg("onboarding_shortcut_eyebrow")), "Shortcut mounted when openCommaShortcut is set")
   // Clear openCommaShortcut pref mid-step -> cleanly sweeps to Welcome!
   m_sh.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, ""))))
-  t_sh.run_shown(comma_tokens::ms_onboarding_sweep + 400.0)
+  t_sh.run_for(comma_tokens::ms_onboarding_sweep + 400.0)
   debug_assert(t_sh.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "P2 #3: clearing openCommaShortcut mid-step skips cleanly to Welcome")
   t_sh.dispose()
 
   // Settings replay on macOS with openCommaShortcut == "" and on Windows must NOT offer Shortcut step!
-  let m_rep_mac = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m_rep_mac = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let _ = m_rep_mac.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, ""))))
   let _ = m_rep_mac.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   let t_rep_mac = ui::Tester::tree(fn(root : view::View) { app_root(root, m_rep_mac) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t_rep_mac.run_shown(400.0)
+  t_rep_mac.run_for(400.0)
   t_rep_mac.wheel(820.0, 450.0, 2000.0)
-  t_rep_mac.run_shown(200.0)
+  t_rep_mac.run_for(200.0)
   t_rep_mac.click(view::Role::Button, label=msg("settings_onboarding_replay_action"))
-  t_rep_mac.run_shown(100.0)
+  t_rep_mac.run_for(100.0)
   match signals::untracked(fn() { m_rep_mac.more.onboarding.get() }) {
     Some(o) => debug_assert(o.desktop && !o.shortcut, "P2 #3: macOS replay with empty openCommaShortcut disables shortcut step")
     None => panic("P2 #3: macOS replay did not start onboarding")
   }
   t_rep_mac.dispose()
 
-  let m_rep_win = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows)
+  let m_rep_win = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, tasks=[])
   let _ = m_rep_win.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   let t_rep_win = ui::Tester::tree(fn(root : view::View) { app_root(root, m_rep_win) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t_rep_win.run_shown(400.0)
+  t_rep_win.run_for(400.0)
   t_rep_win.wheel(820.0, 450.0, 2000.0)
-  t_rep_win.run_shown(200.0)
+  t_rep_win.run_for(200.0)
   t_rep_win.click(view::Role::Button, label=msg("settings_onboarding_replay_action"))
-  t_rep_win.run_shown(100.0)
+  t_rep_win.run_for(100.0)
   match signals::untracked(fn() { m_rep_win.more.onboarding.get() }) {
     Some(o) => debug_assert(o.desktop && !o.shortcut && o.items.length() == 2, "P2 #3: Windows replay starts desktop onboarding without Permissions or Shortcut")
     None => panic("P2 #3: Windows replay did not start onboarding")
@@ -483,7 +483,7 @@ test "R3 P1 #1: Apps question bubble finishes send animation before Apps card be
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
   set_onboarding_voice(Some("calm"))
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   mac_onboarding(m)
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   t.run_shown(4000.0)
@@ -503,7 +503,7 @@ test "R3 P1 #1: Apps question bubble finishes send animation before Apps card be
 }
 
 test "R3 P1 #2: monotonic rename req_id rejects out-of-order stale response delivered after newer save" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let namecard = fn() {
     mac_onboarding(m)
     let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
@@ -537,7 +537,7 @@ test "R3 P1 #2: monotonic rename req_id rejects out-of-order stale response deli
 test "R3 P1 #3: reduced-motion 450ms white flash visibly peaks above 0.85 across 120Hz frames and settles to 0" {
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
@@ -583,22 +583,22 @@ test "R3 P1 #3: reduced-motion 450ms white flash visibly peaks above 0.85 across
 test "R3 P2 #1: changing openCommaShortcut mid-step to Alt+K updates keycaps, matcher and accessible group label" {
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(3, 3, true, []))))
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(sheet_drawn_has(t, msg("onboarding_shortcut_eyebrow")), "R3 P2 #1: Shortcut mounted for initial Alt+,")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, "Alt+K"))))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let focus_after_rebind = t.focus_said()
   debug_assert(focus_after_rebind.contains("Option") && focus_after_rebind.contains("K") && !focus_after_rebind.contains(msg("onboarding_shortcut_comma")), "R3 P2 #1: focus/a11y label must update to Try Option + K, got " + focus_after_rebind)
   t.hold_mods(ui::mod_alt)
   t.key(1000 + 107, mods=ui::mod_alt)
-  t.run_shown(150.0)
+  t.run_for(150.0)
   let done = sheet_drawn_has(t, msg("onboarding_shortcut_done_title"))
   t.key_release(1000 + 107, mods=0)
   t.hold_mods(0)
@@ -612,42 +612,42 @@ test "R3 P2 #2: historical landed turns retain Nova speaker after async Atlas re
   set_locale(comma_i18n::Locale::En)
   set_onboarding_voice(Some("calm"))
   // 1. Direct Name-card mount path
-  let m0 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m0 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   m0.assistant_name.set("Nova")
   mac_onboarding(m0)
   let _ = m0.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   let _ = m0.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
   let t0 = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m0) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t0.run_shown(500.0)
+  t0.run_for(500.0)
   t0.click(view::Role::Button, label=msg("onboarding_name_suggestion_1"))
-  t0.run_shown(100.0)
+  t0.run_for(100.0)
   t0.click(view::Role::Button, label=msg("onboarding_continue"))
-  t0.run_shown(100.0)
+  t0.run_for(100.0)
   m0.act(comma_app_state::AppAction::AssistantRenamed(m0.onboarding_name_active_req.v, true, "Atlas"))
-  t0.run_shown(2500.0)
+  t0.run_for(2500.0)
   let retained0 = t0.query(view::Role::Text, label="Nova") is Some(_) || sheet_drawn_has(t0, "Nova")
   let atlas0 = t0.query(view::Role::Text, label="Atlas") is Some(_)
   t0.dispose()
   debug_assert(retained0 && atlas0, "R3 P2 #2 (direct): historical Nova speaker must remain while post-rename turns use Atlas")
 
   // 2. Full live Intro -> Apps -> Name path (no direct Name mount!)
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   m.assistant_name.set("Nova")
   mac_onboarding(m)
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(4000.0)
+  t.run_for(4000.0)
   t.click(view::Role::Button, label=msg("onboarding_intro_start"))
-  t.run_shown(11000.0)
+  t.run_for(11000.0)
   let apps = if t.query(view::Role::Button, label=msg("onboarding_skip_for_now")) is Some(_) { msg("onboarding_skip_for_now") } else { msg("onboarding_continue") }
   t.click(view::Role::Button, label=apps)
-  t.run_shown(10000.0)
+  t.run_for(10000.0)
   debug_assert(t.query(view::Role::Text, label="Nova") is Some(_), "R3 P2 #2 (live): Nova must be present before rename")
   t.click(view::Role::Button, label=msg("onboarding_name_suggestion_1"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   t.click(view::Role::Button, label=msg("onboarding_continue"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   m.act(comma_app_state::AppAction::AssistantRenamed(m.onboarding_name_active_req.v, true, "Atlas"))
-  t.run_shown(2500.0)
+  t.run_for(2500.0)
   let retained = t.query(view::Role::Text, label="Nova") is Some(_)
   let atlas_new = t.query(view::Role::Text, label="Atlas") is Some(_)
   t.dispose()
@@ -659,19 +659,19 @@ test "R3 P2 #2: historical landed turns retain Nova speaker after async Atlas re
 test "R4 P1: Feishu two-phase QR scan dialog mounts inside desktop onboarding sheet (setup, cancel reset, and member)" {
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let fx = fs_effects(m)
   mac_onboarding(m)
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   let ps = [comma_app_state::Plugin::{ ..pcg_plugin("feishu", "Integrations", comma_app_state::PluginStatus::Available), name: "Feishu" }]
   pcg_fed(m, ps)
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(10000.0)
+  t.run_for(10000.0)
   t.click(view::Role::Button, label=msg("onboarding_apps_connect"))
   pcg_fed(m, ps, acting=[("feishu", comma_app_state::PluginActivity::PluginAuthorizing)])
   let sf = comma_app_state::PluginInstallFeed::{ ..pip_feed("scan", name="Feishu", url="https://example.com/setup"), plugin_id: "feishu" }
   pip_install(m, Some(sf))
-  t.run_shown(500.0)
+  t.run_for(500.0)
   let setup_dlg = pip_dialog(t, msg("plugins_scan_title", args=[("name", "Feishu")]))
   let qr_img = t.query(view::Role::Image, label=msg("plugins_scan_code", args=[("name", "Feishu")])) is Some(_)
   let open_btn = t.query(view::Role::Button, label=msg("plugins_scan_open", args=[("name", "Feishu")])) is Some(_)
@@ -709,21 +709,21 @@ test "R4 P1: Feishu two-phase QR scan dialog mounts inside desktop onboarding sh
 
   // Cancelling setup scan dialog dispatches CancelPluginInstall and resets state cleanly
   t.click(view::Role::Button, label=msg("plugins_personal_source_cancel"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CancelPluginInstall("feishu"))), "R4 P1: Cancel inside scan dialog cancels Feishu install")
   pip_install(m, None)
   pcg_fed(m, ps)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!pip_dialog(t, msg("plugins_scan_title", args=[("name", "Feishu")])), "R4 P1: setup dialog closes cleanly after Cancel")
 
   // Re-open and progress into connected + member QR phase
   t.click(view::Role::Button, label=msg("onboarding_apps_connect"))
   pcg_fed(m, ps, acting=[("feishu", comma_app_state::PluginActivity::PluginAuthorizing)])
   pip_install(m, Some(sf))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   pcg_fed(m, [comma_app_state::Plugin::{ ..ps[0], status: comma_app_state::PluginStatus::Connected }])
   pip_install(m, Some(comma_app_state::PluginInstallFeed::{ ..sf, installed: true, step: "member", url: "https://example.com/member" }))
-  t.run_shown(500.0)
+  t.run_for(500.0)
   let member_dlg = pip_dialog(t, msg("plugins_scan_member_title", args=[("name", "Feishu")]))
   let member_qr = t.query(view::Role::Image, label=msg("plugins_scan_code", args=[("name", "Feishu")])) is Some(_)
   assert_qr_unoccluded("R5 P1 member")
@@ -767,7 +767,7 @@ test "R5: Welcome light sweep band is pure bright white at center (x=50%) and fa
   // Also verify live 1000ms sweep band mounts mid-screen at 500ms without 120Hz motion violations
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
@@ -795,25 +795,25 @@ test "R5: Welcome light sweep band is pure bright white at center (x=50%) and fa
 test "R4 P2 #1: enabling Open Comma shortcut (Alt+K) on Permissions enters Shortcut practice instead of Welcome" {
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, ""))))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, false)))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(700.0)
+  t.run_for(700.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, "Alt+K"))))
   m.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, accessibility: comma_app_state::PermStatus::PermGranted, screen_recording: comma_app_state::PermStatus::PermGranted, notifications: comma_app_state::PermStatus::PermGranted }))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   t.click(view::Role::Button, label=msg("onboarding_continue"))
-  t.run_shown(16000.0)
+  t.run_for(16000.0)
   let practice = sheet_drawn_has(t, msg("onboarding_shortcut_eyebrow"))
   let welcome = t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_)
   debug_assert(practice && !welcome, "R4 P2 #1: enabled Alt+K on Permissions must enter Shortcut; shortcut=" + practice.to_string() + ", welcome=" + welcome.to_string())
   t.hold_mods(ui::mod_alt)
   t.key(1000 + 107, mods=ui::mod_alt)
-  t.run_shown(150.0)
+  t.run_for(150.0)
   let done = sheet_drawn_has(t, msg("onboarding_shortcut_done_title"))
   t.key_release(1000 + 107, mods=0)
   t.hold_mods(0)
@@ -826,7 +826,7 @@ test "R4 P2 #2: Intro Close starts Recommendations ONLY for connected Integratio
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
   // 1. Negative: only Utilities plugin connected, Integrations plugin available -> MUST NOT emit StartRecommendations
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let fx = fs_effects(m)
   m.ui.workspace_id.set("test-workspace")
   mac_onboarding(m)
@@ -836,20 +836,20 @@ test "R4 P2 #2: Intro Close starts Recommendations ONLY for connected Integratio
   ]
   pcg_fed(m, ps)
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(4000.0)
+  t.run_for(4000.0)
   t.click(view::Role::Button, label=msg("onboarding_close"))
   let started_hidden = fx.contains(comma_app_state::Effect::StartRecommendations)
   t.dispose()
   debug_assert(!started_hidden, "R4 P2 #2: StartRecommendations must NOT fire for out-of-catalog connected Utilities plugin")
 
   // 2. Positive: Integrations plugin connected -> Intro Close DOES emit StartRecommendations
-  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let fx2 = fs_effects(m2)
   m2.ui.workspace_id.set("test-workspace")
   mac_onboarding(m2)
   pcg_fed(m2, [pcg_plugin("shown", "Integrations", comma_app_state::PluginStatus::Connected)])
   let t2 = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m2) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t2.run_shown(4000.0)
+  t2.run_for(4000.0)
   t2.click(view::Role::Button, label=msg("onboarding_close"))
   let started_shown = fx2.contains(comma_app_state::Effect::StartRecommendations)
   t2.dispose()
@@ -861,10 +861,10 @@ test "R6: Apps question bubble springs upward from bottom launchpad (>300px trav
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   mac_onboarding(m)
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(4000.0)
+  t.run_for(4000.0)
   t.click(view::Role::Button, label=msg("onboarding_intro_start"))
   let q_text = msg("onboarding_question_apps")
   let mut first_q = -1
@@ -929,11 +929,11 @@ test "R6: Apps question bubble springs upward from bottom launchpad (>300px trav
   debug_assert(sampled_frames >= 30, "R6: flight must span many 120Hz frames, got " + sampled_frames.to_string())
 
   // Reduced-motion path keeps in-place immediate display without bottom flight
-  let m_rm = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m_rm = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   mac_onboarding(m_rm)
   let t_rm = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m_rm) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   t_rm.set_reduce_motion(true)
-  t_rm.run_shown(4000.0)
+  t_rm.run_for(4000.0)
   t_rm.click(view::Role::Button, label=msg("onboarding_intro_start"))
   let mut rm_first_y = -1.0
   for _ in 0..<1200 {
@@ -958,7 +958,7 @@ test "R7: short user reply (Skip for now) is immediately visible at 192ms/275ms 
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   // Ensure 0 connected Integrations so "Skip for now" button is shown on Apps card
   let clean : Array[comma_app_state::Plugin] = []
   for p in signals::untracked(fn() { m.plugins.get() }) {
@@ -967,10 +967,10 @@ test "R7: short user reply (Skip for now) is immediately visible at 192ms/275ms 
   m.act(comma_app_state::AppAction::PluginsFed(clean, comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
   mac_onboarding(m)
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(4000.0)
+  t.run_for(4000.0)
   t.click(view::Role::Button, label=msg("onboarding_intro_start"))
   // Let Apps question finish its full 891.67ms send animation + card settle
-  t.run_shown(11500.0)
+  t.run_for(11500.0)
   debug_assert(t.query(view::Role::Button, label=msg("onboarding_skip_for_now")) is Some(_), "R7: Apps card Skip for now button ready")
   let reply_text = msg("onboarding_reply_skipped")
   let brand_blue = comma_ui::colors().bg_brand_solid
@@ -1070,7 +1070,7 @@ test "R8: reduced_motion runs 150ms in-place fade before mounting Apps card and 
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   let clean : Array[comma_app_state::Plugin] = []
   for p in signals::untracked(fn() { m.plugins.get() }) {
     clean.push(comma_app_state::Plugin::{ ..p, status: comma_app_state::PluginStatus::Available })
@@ -1151,7 +1151,7 @@ test "R9 #1 & #2: Name card preserves Tabbed focus on Atlas past 600ms, ignores 
   let skip_label = msg("onboarding_skip_for_now")
   // Check both normal motion and reduced_motion
   for reduced in [false, true] {
-    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
     let clean : Array[comma_app_state::Plugin] = []
     for p in signals::untracked(fn() { m.plugins.get() }) {
       clean.push(comma_app_state::Plugin::{ ..p, status: comma_app_state::PluginStatus::Available })
@@ -1162,9 +1162,9 @@ test "R9 #1 & #2: Name card preserves Tabbed focus on Atlas past 600ms, ignores 
     if reduced {
       t.set_reduce_motion(true)
     }
-    t.run_shown(4000.0)
+    t.run_for(4000.0)
     t.click(view::Role::Button, label=msg("onboarding_intro_start"))
-    t.run_shown(11500.0)
+    t.run_for(11500.0)
     debug_assert(t.query(view::Role::Button, label=skip_label) is Some(_), "R9: Apps card ready")
     t.click(view::Role::Button, label=skip_label)
     // Advance frame-by-frame until Name card first mounts (while 440ms focus handoff timer is still pending!)
@@ -1184,15 +1184,15 @@ test "R9 #1 & #2: Name card preserves Tabbed focus on Atlas past 600ms, ignores 
     t.frame(ms=1000.0 / 120.0)
     debug_assert(t.focus_said().contains(atlas_label), "R9 #1: two Tabs must reach Atlas (reduced=" + reduced.to_string() + "), got: " + t.focus_said())
     // Wait 600ms past the 440ms focus timer: focus MUST remain on Atlas, never stolen back to TextField
-    t.run_shown(600.0)
+    t.run_for(600.0)
     debug_assert(t.focus_said().contains(atlas_label) && !t.focus_said().contains(field_label), "R9 #1: 440ms focus callback must NOT steal focus from Atlas (reduced=" + reduced.to_string() + "), got: " + t.focus_said())
 
     // Focus empty field and press Enter: MUST be strict no-op (0 submissions, card stays open, no Named("Comma", false))
     t.click(view::Role::TextField, label=field_label)
-    t.run_shown(50.0)
+    t.run_for(50.0)
     let req_before = m.onboarding_name_active_req.v
     t.key(ui::key_enter)
-    t.run_shown(400.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::TextField, label=field_label) is Some(_), "R9 #1: Enter on empty Name field must keep Name card open (reduced=" + reduced.to_string() + ")")
     debug_assert(m.onboarding_name_active_req.v == req_before && !signals::untracked(fn() { m.onboarding_name_saving.get() }), "R9 #1: Enter on empty Name field must issue 0 rename requests")
     let ob_after_empty = signals::untracked(fn() { m.more.onboarding.get() })
@@ -1216,7 +1216,7 @@ test "R9 #1 & #2: Name card preserves Tabbed focus on Atlas past 600ms, ignores 
       let long52 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
       let want40 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn"
       t.paste(long52)
-      t.run_shown(50.0)
+      t.run_for(50.0)
       let shown_val = t.get(view::Role::TextField, label=field_label).value
       debug_assert(shown_val == want40 && shown_val.length() == 40, "R9 #2: pasting 52 chars must cap TextField to 40 chars, got len=" + shown_val.length().to_string() + " val=" + shown_val)
       // Verify RenameAssistant effect directly from model dispatch as well as UI submit
@@ -1234,7 +1234,7 @@ test "R9 #3: Intro recursive CommaLogoAnimation opens cutout aperture & nested c
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   mac_onboarding(m)
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   let find_logo_shapes = fn(ts : ui::Tester) -> Array[paint::Shape] {
@@ -1269,7 +1269,7 @@ test "R9 #3: Intro recursive CommaLogoAnimation opens cutout aperture & nested c
   t.dispose()
 
   // Reduced motion: logo stays completely static across 3900ms / 4750ms / 5000ms
-  let m_rm = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let m_rm = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   mac_onboarding(m_rm)
   let t_rm = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m_rm) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   t_rm.set_reduce_motion(true)
@@ -1293,7 +1293,7 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
   let skip_label = msg("onboarding_skip_for_now")
 
   let open_name_card = fn() -> (comma_app_state::AppModel, ui::Tester) {
-    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
     let clean : Array[comma_app_state::Plugin] = []
     for p in signals::untracked(fn() { m.plugins.get() }) {
       clean.push(comma_app_state::Plugin::{ ..p, status: comma_app_state::PluginStatus::Available })
@@ -1302,13 +1302,13 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
     mac_onboarding(m)
     let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
     t.set_reduce_motion(true)
-    t.run_shown(4000.0)
+    t.run_for(4000.0)
     t.click(view::Role::Button, label=msg("onboarding_intro_start"))
-    t.run_shown(11500.0)
+    t.run_for(11500.0)
     t.click(view::Role::Button, label=skip_label)
-    t.run_shown(4500.0)
+    t.run_for(4500.0)
     t.click(view::Role::TextField, label=field_label)
-    t.run_shown(50.0)
+    t.run_for(50.0)
     (m, t)
   }
 
@@ -1316,7 +1316,7 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
   let zh32 = "中文测试中文测试中文测试中文测试中文测试中文测试中文测试中文测试"
   let (m1, t1) = open_name_card()
   t1.paste(zh32)
-  t1.run_shown(50.0)
+  t1.run_for(50.0)
   let v1 = t1.get(view::Role::TextField, label=field_label).value
   debug_assert(v1 == zh32 && v1.length() == 96 && comma_app_state::utf16_len(v1) == 32, "R10 #1: 32 CJK chars must be kept intact (96 UTF-8 bytes, 32 UTF-16 units), got bytes=" + v1.length().to_string())
   let eff1 = m1.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName(v1)))
@@ -1329,7 +1329,7 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
   let e20 = "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
   let (m2, t2) = open_name_card()
   t2.paste(e25)
-  t2.run_shown(50.0)
+  t2.run_for(50.0)
   let v2 = t2.get(view::Role::TextField, label=field_label).value
   debug_assert(v2 == e20 && comma_app_state::utf16_len(v2) == 40, "R10 #2: 25 emoji must cap to 20 emoji (40 UTF-16 code units), got u16=" + comma_app_state::utf16_len(v2).to_string() + " bytes=" + v2.length().to_string())
   let eff2 = m2.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName(e25)))
@@ -1342,13 +1342,13 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
   let want40 = "XAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZ"
   let (m3, t3) = open_name_card()
   t3.paste(base39)
-  t3.run_shown(50.0)
+  t3.run_for(50.0)
   for _ in 0..<40 {
     t3.key(ui::key_code_left)
   }
-  t3.run_shown(20.0)
+  t3.run_for(20.0)
   t3.paste("XY")
-  t3.run_shown(50.0)
+  t3.run_for(50.0)
   let v3 = t3.get(view::Role::TextField, label=field_label).value
   debug_assert(v3 == want40 && comma_app_state::utf16_len(v3) == 40, "R10 #3: pasting XY at start of 38*A+Z must yield X+38*A+Z (preserving Z), got: " + v3)
   let eff3 = m3.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName(v3)))
@@ -1361,11 +1361,11 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
   let want_replace = "Office Calendar and Meeting Notes Assist"
   let (m4, t4) = open_name_card()
   t4.paste("Nova")
-  t4.run_shown(50.0)
+  t4.run_for(50.0)
   t4.key(ui::key_of_char('a'), mods=ui::mod_cmd)
-  t4.run_shown(20.0)
+  t4.run_for(20.0)
   t4.paste(full48)
-  t4.run_shown(50.0)
+  t4.run_for(50.0)
   let v4 = t4.get(view::Role::TextField, label=field_label).value
   debug_assert(v4 == want_replace && comma_app_state::utf16_len(v4) == 40, "R11 #1: select-all Nova + paste 48 chars must yield '" + want_replace + "', got: '" + v4 + "'")
   let eff4 = m4.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName(v4)))
@@ -1378,13 +1378,13 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
   let want_prepend = "Office Calendar and Meeting Notes AsNova"
   let (m5, t5) = open_name_card()
   t5.paste("Nova")
-  t5.run_shown(50.0)
+  t5.run_for(50.0)
   for _ in 0..<6 {
     t5.key(ui::key_code_left)
   }
-  t5.run_shown(20.0)
+  t5.run_for(20.0)
   t5.paste(prefix44)
-  t5.run_shown(50.0)
+  t5.run_for(50.0)
   let v5 = t5.get(view::Role::TextField, label=field_label).value
   debug_assert(v5 == want_prepend && comma_app_state::utf16_len(v5) == 40, "R11 #2: prepend before Nova must preserve Nova -> '" + want_prepend + "', got: '" + v5 + "'")
   let eff5 = m5.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName(v5)))
@@ -1396,15 +1396,15 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
   let full40 = "Atlas Calendar and Meeting Notes Agent A"
   let (m6, t6) = open_name_card()
   t6.paste(full40)
-  t6.run_shown(50.0)
+  t6.run_for(50.0)
   for _ in 0..<42 {
     t6.key(ui::key_code_left)
   }
-  t6.run_shown(20.0)
+  t6.run_for(20.0)
   t6.paste("A")
-  t6.run_shown(20.0)
+  t6.run_for(20.0)
   t6.key(ui::key_code_backspace)
-  t6.run_shown(50.0)
+  t6.run_for(50.0)
   let v6 = t6.get(view::Role::TextField, label=field_label).value
   debug_assert(v6 == full40 && comma_app_state::utf16_len(v6) == 40, "R11 #3: pasting A at start of full 40-unit name + Backspace must leave name intact, got: '" + v6 + "'")
   let eff6 = m6.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName(v6)))
@@ -1422,20 +1422,20 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
     }
   })
   t7.paste("Nova")
-  t7.run_shown(50.0)
+  t7.run_for(50.0)
   t7.key(ui::key_of_char('a'), mods=ui::mod_cmd)
-  t7.run_shown(20.0)
+  t7.run_for(20.0)
   t7.paste(full40)
-  t7.run_shown(50.0)
+  t7.run_for(50.0)
   t7.type_text("Z")
-  t7.run_shown(50.0)
+  t7.run_for(50.0)
   debug_assert(t7.get(view::Role::TextField, label=field_label).value == full40, "R12 #1: rejected Z at 40-unit cap leaves exact 40-unit name")
   t7.key(ui::key_of_char('z'), mods=ui::mod_cmd)
-  t7.run_shown(50.0)
+  t7.run_for(50.0)
   let v7 = t7.get(view::Role::TextField, label=field_label).value
   debug_assert(v7 == "Nova", "R12 #1: Cmd+Z after rejected keystroke at cap must restore 'Nova', got: '" + v7 + "'")
   t7.key(ui::key_enter)
-  t7.run_shown(50.0)
+  t7.run_for(50.0)
   debug_assert(renamed7 == ["Nova"], "R12 #1: Enter after Cmd+Z must submit RenameAssistant('Nova'), got: " + renamed7.join(","))
   t7.set_reduce_motion(false)
   t7.dispose()
@@ -1451,18 +1451,18 @@ test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astra
     }
   })
   t8.paste("Nova")
-  t8.run_shown(50.0)
+  t8.run_for(50.0)
   t8.key(ui::key_of_char('a'), mods=ui::mod_cmd)
-  t8.run_shown(20.0)
+  t8.run_for(20.0)
   t8.paste(over42)
-  t8.run_shown(50.0)
+  t8.run_for(50.0)
   debug_assert(t8.get(view::Role::TextField, label=field_label).value == full40, "R12 #2: pasting 42 units truncates to exact 40 units")
   t8.key(ui::key_of_char('z'), mods=ui::mod_cmd)
-  t8.run_shown(50.0)
+  t8.run_for(50.0)
   let v8 = t8.get(view::Role::TextField, label=field_label).value
   debug_assert(v8 == "Nova", "R12 #2: Cmd+Z after truncated 42->40 paste must restore 'Nova', got: '" + v8 + "'")
   t8.key(ui::key_enter)
-  t8.run_shown(50.0)
+  t8.run_for(50.0)
   debug_assert(renamed8 == ["Nova"], "R12 #2: Enter after Cmd+Z must submit RenameAssistant('Nova'), got: " + renamed8.join(","))
   t8.set_reduce_motion(false)
   t8.dispose()

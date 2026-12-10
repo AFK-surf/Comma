@@ -255,13 +255,13 @@ function createRuntimeHarness(
     clientControl?: (() => { endpoint: string; token: string } | undefined) | undefined;
     failFirstMints?: number;
     installResponse?: Record<string, unknown>;
+    localDrive?: (workspaceId: string) => boolean;
     maxWorkspaces?: number;
     onScopeStateChanged?: (snapshot: WorkspaceConnectorScopeSnapshot) => void;
     readyTimeoutMs?: number;
     rejectStableDevice?: boolean;
     staticStatusFilePath?: string;
     systemProxy?: (url: string) => Promise<string>;
-    teamWorkspace?: (workspaceId: string) => boolean;
   } = {}
 ) {
   const { authority, session, signIn } = createSessionHarness();
@@ -293,6 +293,7 @@ function createRuntimeHarness(
       { state: () => authority.getSnapshot() },
       endpoint.fetchImpl as typeof fetch
     ),
+    ...(options.localDrive ? { localDrive: options.localDrive } : {}),
     localFileIndexRoot: join(tempDir, "local-file-index"),
     maxWorkspaces: options.maxWorkspaces ?? 3,
     ...(options.onScopeStateChanged
@@ -307,7 +308,6 @@ function createRuntimeHarness(
     clock: timers,
     staticStatusFilePath: options.staticStatusFilePath,
     ...(options.systemProxy ? { systemProxy: options.systemProxy } : {}),
-    ...(options.teamWorkspace ? { teamWorkspace: options.teamWorkspace } : {}),
     station,
     statusPollIntervalMs: POLL_MS,
     synchBinaryPath: join(tempDir, "synch"),
@@ -761,29 +761,28 @@ describe("WorkspaceConnectorRuntimeService", () => {
     await harness.runtime.close();
   });
 
-  it("keeps no connection for a Team Workspace and asks for no credential, then or on a retry", async () => {
-    const team = new Set(["wsp_team"]);
-    const harness = createRuntimeHarness({
-      failFirstMints: 1,
-      teamWorkspace: (workspaceId) => team.has(workspaceId),
-    });
-    harness.runtime.prewarm("wsp_team");
-    const target = harness.runtime.registrationTarget("wsp_team");
-    const scope = harness.runtime.scope("wsp_team");
-    await vi.advanceTimersByTimeAsync(0);
-    expect(harness.endpoint.requests).toEqual([]);
-    expect(harness.station.starts).toBe(0);
-    await expect(target).resolves.toBeNull();
-    await expect(scope).resolves.toMatchObject({ workspaceId: "wsp_team" });
+  it("prunes and revokes removed workspaces while keeping active ones connected", async () => {
+    const harness = createRuntimeHarness();
+    const keepTarget = harness.runtime.registrationTarget("wsp_personal");
+    const { path: keepPath } = await harness.instance("wsp_personal", "salix_tok_1");
+    await writeStatus(keepPath, { connector_run_id: "run_personal" });
+    await harness.poll();
+    await expect(keepTarget).resolves.toMatchObject({ connectorRunId: "run_personal" });
 
-    // A workspace listed as a Team Workspace only after its first attempt failed: the retry asks for nothing.
-    void harness.runtime.registrationTarget("wsp_alpha");
-    const retry = await harness.renewal();
-    expect(harness.endpoint.requests).toHaveLength(1);
-    team.add("wsp_alpha");
-    retry.run();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(harness.endpoint.requests).toHaveLength(1);
+    const teamTarget = harness.runtime.registrationTarget("wsp_team");
+    const { path: teamPath } = await harness.instance("wsp_team", "salix_tok_2");
+    await writeStatus(teamPath, { connector_run_id: "run_team" });
+    await harness.poll();
+    await expect(teamTarget).resolves.toMatchObject({ connectorRunId: "run_team" });
+
+    const teamRemoved = removal(teamPath);
+    await harness.runtime.pruneWorkspaces(new Set(["wsp_personal"]));
+    await teamRemoved;
+    await harness.endpoint.revoked("salix_tok_2");
+
+    // Active workspace stays intact.
+    const kept = JSON.parse(await readFile(keepPath, "utf8")) as InstanceFile;
+    expect(kept.connector.connector_token).toBe("salix_tok_1");
     await harness.runtime.close();
   });
 
@@ -941,6 +940,49 @@ describe("WorkspaceConnectorRuntimeService", () => {
       available: false,
     });
     expect(harness.endpoint.mintCount()).toBe(0);
+    await harness.runtime.close();
+  });
+
+  it("prunes all connectors on an empty active set and refuses late requests for removed workspaces", async () => {
+    const harness = createRuntimeHarness();
+    harness.runtime.prewarm("wsp_team");
+    const teamInst = await harness.instance("wsp_team");
+    const initialMints = harness.endpoint.mintCount();
+    expect(initialMints).toBe(1);
+
+    await harness.runtime.pruneWorkspaces(new Set());
+    await harness.endpoint.revoked(teamInst.config.connector.connector_token);
+    expect(existsSync(teamInst.path)).toBe(false);
+
+    // Late window requests for the removed workspace must not recreate entries or mint credentials.
+    harness.runtime.prewarm("wsp_team");
+    await expect(harness.runtime.scope("wsp_team")).resolves.toMatchObject({
+      available: false,
+      workspaceId: "wsp_team",
+    });
+    await expect(harness.runtime.registrationTarget("wsp_team")).resolves.toBeNull();
+    expect(harness.endpoint.mintCount()).toBe(initialMints);
+    await harness.runtime.close();
+  });
+
+  it("omits SYNCH_DATA_DIR and bin/synch for workspaces without localDrive while keeping them for standard workspaces", async () => {
+    const harness = createRuntimeHarness({
+      localDrive: (workspaceId) => workspaceId === "wsp_personal",
+    });
+
+    harness.runtime.prewarm("wsp_team");
+    const teamInst = await harness.instance("wsp_team");
+    harness.runtime.prewarm("wsp_personal");
+    const personalInst = await harness.instance("wsp_personal");
+
+    expect(teamInst.config.electron.env.SYNCH_DATA_DIR).toBeUndefined();
+    expect(existsSync(join(teamInst.config.electron.bin_dir, "synch"))).toBe(false);
+    expect(existsSync(join(teamInst.config.electron.bin_dir, "comma"))).toBe(true);
+
+    expect(personalInst.config.electron.env.SYNCH_DATA_DIR).toBe(
+      join(tempDir, "synchronicity")
+    );
+    expect(existsSync(join(personalInst.config.electron.bin_dir, "synch"))).toBe(true);
     await harness.runtime.close();
   });
 });

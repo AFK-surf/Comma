@@ -258,15 +258,15 @@ defmodule BridgeForTeams.AgentsTest do
     assert charge.charged_credits == 20
     assert [%{remaining_credits: 80}] = state.grants
 
-    assert_receive {:bridge_typed_rows,
-                    [
-                      %{
-                        "source_key" => "bridge-direct-1",
-                        "entrypoint" => "direct_deliver",
-                        "billing_account_id" => billing_account_id,
-                        "prompt_tokens" => 10
-                      }
-                    ]}
+    assert_received {:bridge_typed_rows,
+                     [
+                       %{
+                         "source_key" => "bridge-direct-1",
+                         "entrypoint" => "direct_deliver",
+                         "billing_account_id" => billing_account_id,
+                         "prompt_tokens" => 10
+                       }
+                     ]}
 
     assert billing_account_id == org.billing_account_id
   end
@@ -295,13 +295,13 @@ defmodule BridgeForTeams.AgentsTest do
     # deterministically :created (staged-era timing slack removed, A2).
     assert status == :created
 
-    assert_receive {:bridge_fee_control_check,
-                    %BillingCore.FeeControl.Decision{
-                      allowed?: true,
-                      reason: "allowed_unlimited",
-                      entitlement_mode: :unlimited_metered,
-                      balance_snapshot: 0
-                    }, %{"entrypoint" => "direct_deliver"}}
+    assert_received {:bridge_fee_control_check,
+                     %BillingCore.FeeControl.Decision{
+                       allowed?: true,
+                       reason: "allowed_unlimited",
+                       entitlement_mode: :unlimited_metered,
+                       balance_snapshot: 0
+                     }, %{"entrypoint" => "direct_deliver"}}
   end
 
   test "deliver blocks when the default unlimited entitlement is revoked and no credits remain",
@@ -327,11 +327,11 @@ defmodule BridgeForTeams.AgentsTest do
     # deterministically :created (staged-era timing slack removed, A2).
     assert status == :created
 
-    assert_receive {:bridge_fee_control_check,
-                    %BillingCore.FeeControl.Decision{
-                      allowed?: true,
-                      reason: "allowed_unlimited"
-                    }, %{"entrypoint" => "direct_deliver"}}
+    assert_received {:bridge_fee_control_check,
+                     %BillingCore.FeeControl.Decision{
+                       allowed?: true,
+                       reason: "allowed_unlimited"
+                     }, %{"entrypoint" => "direct_deliver"}}
 
     revoke_default_entitlement(org.billing_account_id)
 
@@ -349,12 +349,12 @@ defmodule BridgeForTeams.AgentsTest do
     assert decision.reason == "insufficient_credits"
     assert decision.entitlement_mode == :metered
 
-    assert_receive {:bridge_fee_control_check,
-                    %BillingCore.FeeControl.Decision{
-                      allowed?: false,
-                      reason: "insufficient_credits",
-                      entitlement_mode: :metered
-                    }, %{"entrypoint" => "direct_deliver"}}
+    assert_received {:bridge_fee_control_check,
+                     %BillingCore.FeeControl.Decision{
+                       allowed?: false,
+                       reason: "insufficient_credits",
+                       entitlement_mode: :metered
+                     }, %{"entrypoint" => "direct_deliver"}}
   end
 
   test "an Agent on a catalog model can deliver with revoked credits", %{
@@ -496,13 +496,13 @@ defmodule BridgeForTeams.AgentsTest do
     # deterministically :created (staged-era timing slack removed, A2).
     assert status == :created
 
-    assert_receive {:bridge_fee_control_check,
-                    %{
-                      allowed?: true,
-                      mode: :enforce,
-                      query_performed: true,
-                      balance_snapshot: 100
-                    }, _context}
+    assert_received {:bridge_fee_control_check,
+                     %{
+                       allowed?: true,
+                       mode: :enforce,
+                       query_performed: true,
+                       balance_snapshot: 100
+                     }, _context}
   end
 
   test "set_router_agent enqueues update_group and assigns the group router", %{project: project} do

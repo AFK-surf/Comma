@@ -85,6 +85,7 @@ defmodule SalixWeb.ConnectorSocket do
       :connector_id,
       :credential_generation,
       :token_expires_at,
+      :credential_meta,
       :process_instance_id,
       :connection_generation,
       :tenant_id,
@@ -105,6 +106,9 @@ defmodule SalixWeb.ConnectorSocket do
       :connected_at_ms,
       :disconnect_error,
       # The station takes stream chunks as binary frames.
+      live_authority_gated?: :unknown,
+      subscribed_group_topic?: false,
+      subscribed_station_topic: nil,
       binary_streams: false,
       control_pending: nil,
       control_job: nil,
@@ -154,6 +158,11 @@ defmodule SalixWeb.ConnectorSocket do
       connector_id: Keyword.get(opts, :connector_id),
       credential_generation: Keyword.get(opts, :credential_generation),
       token_expires_at: Keyword.get(opts, :token_expires_at),
+      credential_meta:
+        case Keyword.get(opts, :credential_meta) do
+          %{} = m -> m
+          _ -> %{}
+        end,
       process_instance_id: Keyword.get(opts, :process_instance_id),
       binary_streams: Keyword.get(opts, :binary_streams, false),
       connection_generation: connection_generation,
@@ -171,6 +180,8 @@ defmodule SalixWeb.ConnectorSocket do
       last_peer_heartbeat_ms: monotonic_ms(),
       connected_at_ms: monotonic_ms()
     }
+
+    state = %{state | live_authority_gated?: compute_live_authority_gated?(state)}
 
     owner_scope =
       cond do
@@ -281,7 +292,28 @@ defmodule SalixWeb.ConnectorSocket do
   defp finish_admitted_init(env_id, opts, state) do
     schedule_heartbeat()
     schedule_token_expiry(state.token_expires_at)
+    state = sync_subscriptions(state)
 
+    case maybe_verify_admitted_live_authority(opts, state) do
+      {:ok, state} ->
+        finish_verified_init(env_id, opts, state)
+
+      :revoked ->
+        {:stop, {:shutdown, :connector_token_revoked}, state}
+    end
+  end
+
+  defp maybe_verify_admitted_live_authority(opts, %State{live_authority_gated?: true} = state) do
+    if is_binary(Keyword.get(opts, :token_hash)) do
+      ensure_live_socket_authorized(state)
+    else
+      {:ok, state}
+    end
+  end
+
+  defp maybe_verify_admitted_live_authority(_opts, state), do: {:ok, state}
+
+  defp finish_verified_init(env_id, opts, state) do
     SalixWeb.ConnectorRecovery.notify_ready(%{
       connector_run_id: state.connector_run_id,
       tenant_id: state.tenant_id,
@@ -438,18 +470,19 @@ defmodule SalixWeb.ConnectorSocket do
   defp mesh_listen(%State{mesh_seq: seq} = state, _params) when is_integer(seq), do: state
 
   defp mesh_listen(state, %{"mesh" => true}) do
-    SalixStore.Stations.Events.subscribe(SalixStore.Stations.Events.group_topic(state.group_id))
     SalixStore.Stations.Events.subscribe(SalixStore.Stations.Events.keys_topic())
     SystemsClock.send_after(self(), :station_mesh_check, @mesh_check_ms)
-    %{state | mesh_seq: 0}
+    sync_subscriptions(%{state | mesh_seq: 0})
   end
 
   defp mesh_listen(state, _params), do: state
 
   defp mesh_unlisten(state) do
-    SalixStore.Stations.Events.unsubscribe(SalixStore.Stations.Events.group_topic(state.group_id))
-    SalixStore.Stations.Events.unsubscribe(SalixStore.Stations.Events.keys_topic())
-    %{state | mesh_seq: nil}
+    if is_integer(state.mesh_seq) do
+      SalixStore.Stations.Events.unsubscribe(SalixStore.Stations.Events.keys_topic())
+    end
+
+    sync_subscriptions(%{state | mesh_seq: nil})
   end
 
   defp device_mesh(%State{mesh_seq: nil}), do: nil
@@ -546,8 +579,18 @@ defmodule SalixWeb.ConnectorSocket do
   @impl true
   def handle_in({frame, [opcode: :text]}, state) do
     case Protocol.decode(frame) do
-      {:ok, message} -> handle_message(message, state)
-      {:error, _} -> {:ok, state}
+      {:ok, message} ->
+        if control_plane_inbound_message?(message) do
+          case ensure_live_socket_authorized(state) do
+            {:ok, state} -> handle_message(message, state)
+            :revoked -> {:stop, {:shutdown, :connector_token_revoked}, state}
+          end
+        else
+          handle_message(message, state)
+        end
+
+      {:error, _} ->
+        {:ok, state}
     end
   end
 
@@ -1128,6 +1171,8 @@ defmodule SalixWeb.ConnectorSocket do
     else
       # Admission happens in the operation worker, not when its asynchronous
       # callback was queued. Pass one snapshot to grant-producing handlers.
+      socket_pid = self()
+
       guarded = fn ->
         result =
           if state.managed_compute do
@@ -1135,7 +1180,14 @@ defmodule SalixWeb.ConnectorSocket do
               invoke_reply(reply_fun, owner)
             end)
           else
-            invoke_reply(reply_fun, :unmanaged)
+            case ensure_live_socket_authorized(state) do
+              {:ok, _checked_state} ->
+                invoke_reply(reply_fun, :unmanaged)
+
+              :revoked ->
+                send(socket_pid, :connector_authority_revoked)
+                {:error, :connector_credential_revoked}
+            end
           end
 
         case result do
@@ -1422,6 +1474,138 @@ defmodule SalixWeb.ConnectorSocket do
 
   defp read_stream_credential_active?(_state, _message), do: true
 
+  defp control_plane_inbound_message?(%{"type" => type})
+       when type in ["request", "metadata", "heartbeat"],
+       do: true
+
+  defp control_plane_inbound_message?(%{"method" => method})
+       when method in ["cmft.usage", "cmft.draft"],
+       do: true
+
+  defp control_plane_inbound_message?(_message), do: false
+
+  defp ensure_live_socket_authorized(%State{managed_compute: true} = state), do: {:ok, state}
+
+  defp ensure_live_socket_authorized(%State{live_authority_gated?: false} = state),
+    do: {:ok, state}
+
+  defp ensure_live_socket_authorized(%State{live_authority_gated?: true} = state) do
+    if live_socket_authorized_uncached?(state), do: {:ok, state}, else: :revoked
+  end
+
+  defp ensure_live_socket_authorized(%State{live_authority_gated?: :unknown} = state) do
+    gated? = compute_live_authority_gated?(state)
+    state = %{state | live_authority_gated?: gated?}
+
+    if gated? do
+      if live_socket_authorized_uncached?(state), do: {:ok, state}, else: :revoked
+    else
+      {:ok, state}
+    end
+  end
+
+  defp ensure_live_socket_authorized(state), do: {:ok, state}
+
+  defp live_socket_authorized_uncached?(%State{tenant_id: tenant_id, group_id: group_id} = state)
+       when is_binary(tenant_id) and is_binary(group_id) do
+    SalixEnv.ConnectorTokens.credential_live_authorized?(live_authority_record(state))
+  end
+
+  defp live_socket_authorized_uncached?(_state), do: true
+
+  defp enrolled_station_id_of(%State{credential_meta: %{"enrolled_station_id" => id}})
+       when is_binary(id) and id != "",
+       do: id
+
+  defp enrolled_station_id_of(_state), do: nil
+
+  defp compute_live_authority_gated?(%State{managed_compute: true}), do: false
+
+  defp compute_live_authority_gated?(%State{tenant_id: tenant_id, group_id: group_id} = state)
+       when is_binary(tenant_id) and is_binary(group_id) do
+    SalixEnv.ConnectorTokens.live_authority_gated?(live_authority_record(state))
+  end
+
+  defp compute_live_authority_gated?(_state), do: false
+
+  defp live_authority_record(%State{} = state) do
+    %{
+      "tenant_id" => state.tenant_id,
+      "group_id" => state.group_id,
+      "device_id" => state.device_id,
+      "expires_at" => state.token_expires_at,
+      "scope" => state.scope,
+      "meta" => if(is_map(state.credential_meta), do: state.credential_meta, else: %{})
+    }
+  end
+
+  # Keeps Phoenix.PubSub subscriptions strictly deduplicated across socket init,
+  # credential renewal, and device-mesh enable/disable transitions.
+  defp sync_subscriptions(%State{managed_compute: true} = state), do: state
+
+  defp sync_subscriptions(%State{} = state) do
+    if SystemsRuntime.Proc.whereis(SalixStore.Stations.Events.pubsub()) do
+      state
+      |> sync_group_topic_subscription()
+      |> sync_station_topic_subscription()
+    else
+      state
+    end
+  end
+
+  defp sync_group_topic_subscription(%State{} = state) do
+    has_group? = is_binary(state.group_id) and state.group_id != ""
+
+    want_group? =
+      has_group? and (state.live_authority_gated? == true or is_integer(state.mesh_seq))
+
+    cond do
+      want_group? and not state.subscribed_group_topic? ->
+        _ =
+          SalixStore.Stations.Events.subscribe(
+            SalixStore.Stations.Events.group_topic(state.group_id)
+          )
+
+        %{state | subscribed_group_topic?: true}
+
+      not want_group? and state.subscribed_group_topic? and has_group? ->
+        _ =
+          SalixStore.Stations.Events.unsubscribe(
+            SalixStore.Stations.Events.group_topic(state.group_id)
+          )
+
+        %{state | subscribed_group_topic?: false}
+
+      true ->
+        state
+    end
+  end
+
+  defp sync_station_topic_subscription(%State{} = state) do
+    want_topic =
+      case state.live_authority_gated? == true && enrolled_station_id_of(state) do
+        station_id when is_binary(station_id) and station_id != "" ->
+          SalixStore.Stations.Events.station_topic(station_id)
+
+        _ ->
+          nil
+      end
+
+    if want_topic == state.subscribed_station_topic do
+      state
+    else
+      if is_binary(state.subscribed_station_topic) do
+        _ = SalixStore.Stations.Events.unsubscribe(state.subscribed_station_topic)
+      end
+
+      if is_binary(want_topic) do
+        _ = SalixStore.Stations.Events.subscribe(want_topic)
+      end
+
+      %{state | subscribed_station_topic: want_topic}
+    end
+  end
+
   # The credential a run holds bounds it, not only future connects: the socket
   # closes itself when that credential expires, so a WebSocket cannot keep
   # serving without a credential minted with the user's Session at least once
@@ -1456,13 +1640,26 @@ defmodule SalixWeb.ConnectorSocket do
            ) do
       schedule_token_expiry(record["expires_at"])
 
-      {:ok,
-       %{
-         state
-         | connector_id: record["connector_id"],
-           credential_generation: record["credential_generation"],
-           token_expires_at: record["expires_at"]
-       }}
+      next_state = %{
+        state
+        | connector_id: record["connector_id"],
+          credential_generation: record["credential_generation"],
+          token_expires_at: record["expires_at"],
+          credential_meta: if(is_map(record["meta"]), do: record["meta"], else: %{})
+      }
+
+      next_state =
+        %{
+          next_state
+          | live_authority_gated?:
+              state.live_authority_gated? == true or compute_live_authority_gated?(next_state)
+        }
+        |> sync_subscriptions()
+
+      case ensure_live_socket_authorized(next_state) do
+        {:ok, checked_state} -> {:ok, checked_state}
+        :revoked -> {:error, :unauthorized}
+      end
     end
   end
 
@@ -2072,9 +2269,34 @@ defmodule SalixWeb.ConnectorSocket do
     {:ok, state}
   end
 
-  def handle_info({:comma_station_ws, :revoke, _revocation}, %State{mesh_seq: seq} = state)
-      when is_integer(seq),
-      do: {:ok, push_device_mesh(state)}
+  def handle_info(:connector_authority_revoked, state),
+    do: {:stop, {:shutdown, :connector_token_revoked}, state}
+
+  def handle_info({:comma_station, event}, state) when event in [:removed, :changed] do
+    case ensure_live_socket_authorized(state) do
+      {:ok, state} -> {:ok, state}
+      :revoked -> {:stop, {:shutdown, :connector_token_revoked}, state}
+    end
+  end
+
+  def handle_info({:comma_station_ws, :authority_changed}, state) do
+    case ensure_live_socket_authorized(state) do
+      {:ok, state} -> {:ok, state}
+      :revoked -> {:stop, {:shutdown, :connector_token_revoked}, state}
+    end
+  end
+
+  def handle_info({:comma_station_ws, :revoke, _revocation}, state) do
+    case ensure_live_socket_authorized(state) do
+      {:ok, state} ->
+        if is_integer(state.mesh_seq),
+          do: {:ok, push_device_mesh(state)},
+          else: {:ok, state}
+
+      :revoked ->
+        {:stop, {:shutdown, :connector_token_revoked}, state}
+    end
+  end
 
   def handle_info({:comma_station_keys, :changed}, %State{mesh_seq: seq} = state)
       when is_integer(seq),
@@ -2103,55 +2325,71 @@ defmodule SalixWeb.ConnectorSocket do
     id = message["id"] || Protocol.new_id()
     message = Map.put(message, "id", id) |> Map.delete("transfer")
 
-    cond do
-      not scope_permits_method?(state.scope, message["method"]) ->
-        send(from, {:env_read_stream_reply, ref, {:error, :connector_scope_forbidden}})
-        {:ok, state}
+    if not scope_permits_method?(state.scope, message["method"]) do
+      send(from, {:env_read_stream_reply, ref, {:error, :connector_scope_forbidden}})
+      {:ok, state}
+    else
+      case ensure_live_socket_authorized(state) do
+        :revoked ->
+          send(from, {:env_read_stream_reply, ref, {:error, :connector_credential_revoked}})
+          {:stop, {:shutdown, :connector_token_revoked}, state}
 
-      not read_stream_credential_active?(state, message) ->
-        send(from, {:env_read_stream_reply, ref, {:error, :connector_credential_revoked}})
-        {:stop, {:shutdown, :connector_token_revoked}, state}
+        {:ok, state} ->
+          cond do
+            not read_stream_credential_active?(state, message) ->
+              send(from, {:env_read_stream_reply, ref, {:error, :connector_credential_revoked}})
+              {:stop, {:shutdown, :connector_token_revoked}, state}
 
-      Map.has_key?(state.read_streams, id) or
-          Map.has_key?(state.read_stream_cancellations, id) ->
-        send(from, {:env_read_stream_reply, ref, {:error, :connector_read_stream_id_conflict}})
-        Salix.Telemetry.emit_connector_read_stream(:conflict)
-        {:ok, state}
+            Map.has_key?(state.read_streams, id) or
+                Map.has_key?(state.read_stream_cancellations, id) ->
+              send(
+                from,
+                {:env_read_stream_reply, ref, {:error, :connector_read_stream_id_conflict}}
+              )
 
-      map_size(state.read_streams) >= read_stream_limit() ->
-        send(
-          from,
-          {:env_read_stream_reply, ref, {:error, :connector_read_stream_capacity_exhausted}}
-        )
+              Salix.Telemetry.emit_connector_read_stream(:conflict)
+              {:ok, state}
 
-        Salix.Telemetry.emit_connector_read_stream(:saturated)
-        {:ok, state}
+            map_size(state.read_streams) >= read_stream_limit() ->
+              send(
+                from,
+                {:env_read_stream_reply, ref, {:error, :connector_read_stream_capacity_exhausted}}
+              )
 
-      true ->
-        case FrameStream.start_link(
-               max_buffered_chunks: 64,
-               idle_timeout: read_stream_idle_timeout_ms(),
-               owner: self(),
-               id: id
-             ) do
-          {:ok, receiver} ->
-            info = new_read_stream_info(id, receiver, from, ref, message)
-            send(from, {:env_read_stream_reply, ref, {:ok, FrameStream.stream(receiver), nil}})
+              Salix.Telemetry.emit_connector_read_stream(:saturated)
+              {:ok, state}
 
-            state = %{
-              state
-              | read_streams: Map.put(state.read_streams, id, info),
-                read_stream_cancellations: Map.delete(state.read_stream_cancellations, id)
-            }
+            true ->
+              case FrameStream.start_link(
+                     max_buffered_chunks: 64,
+                     idle_timeout: read_stream_idle_timeout_ms(),
+                     owner: self(),
+                     id: id
+                   ) do
+                {:ok, receiver} ->
+                  info = new_read_stream_info(id, receiver, from, ref, message)
 
-            Salix.Telemetry.emit_connector_read_stream(:accepted)
-            {:push, {:text, Protocol.encode(message)}, state}
+                  send(
+                    from,
+                    {:env_read_stream_reply, ref, {:ok, FrameStream.stream(receiver), nil}}
+                  )
 
-          {:error, reason} ->
-            send(from, {:env_read_stream_reply, ref, {:error, reason}})
-            Salix.Telemetry.emit_connector_read_stream(:error)
-            {:ok, state}
-        end
+                  state = %{
+                    state
+                    | read_streams: Map.put(state.read_streams, id, info),
+                      read_stream_cancellations: Map.delete(state.read_stream_cancellations, id)
+                  }
+
+                  Salix.Telemetry.emit_connector_read_stream(:accepted)
+                  {:push, {:text, Protocol.encode(message)}, state}
+
+                {:error, reason} ->
+                  send(from, {:env_read_stream_reply, ref, {:error, reason}})
+                  Salix.Telemetry.emit_connector_read_stream(:error)
+                  {:ok, state}
+              end
+          end
+      end
     end
   end
 
@@ -2193,44 +2431,52 @@ defmodule SalixWeb.ConnectorSocket do
     id = message["id"] || Protocol.new_id()
     message = Map.put(message, "id", id) |> Map.delete("transfer")
 
-    cond do
-      not scope_permits_method?(state.scope, message["method"]) ->
-        send(from, {:env_rpc_reply, ref, {:error, :connector_scope_forbidden}})
-        {:ok, state}
+    if not scope_permits_method?(state.scope, message["method"]) do
+      send(from, {:env_rpc_reply, ref, {:error, :connector_scope_forbidden}})
+      {:ok, state}
+    else
+      case ensure_live_socket_authorized(state) do
+        :revoked ->
+          send(from, {:env_rpc_reply, ref, {:error, :connector_credential_revoked}})
+          {:stop, {:shutdown, :connector_token_revoked}, state}
 
-      map_size(state.pending) >= pending_rpc_limit() ->
-        send(from, {:env_rpc_reply, ref, {:error, :connector_pending_capacity_exhausted}})
-        Salix.Telemetry.emit_connector_pending_rpc(:saturated)
-        {:ok, state}
+        {:ok, state} ->
+          cond do
+            map_size(state.pending) >= pending_rpc_limit() ->
+              send(from, {:env_rpc_reply, ref, {:error, :connector_pending_capacity_exhausted}})
+              Salix.Telemetry.emit_connector_pending_rpc(:saturated)
+              {:ok, state}
 
-      Map.has_key?(state.pending, id) ->
-        send(from, {:env_rpc_reply, ref, {:error, :connector_pending_id_conflict}})
-        Salix.Telemetry.emit_connector_pending_rpc(:conflict)
-        {:ok, state}
+            Map.has_key?(state.pending, id) ->
+              send(from, {:env_rpc_reply, ref, {:error, :connector_pending_id_conflict}})
+              Salix.Telemetry.emit_connector_pending_rpc(:conflict)
+              {:ok, state}
 
-      chunked_request?(message) and chunked_pending_count(state) >= chunked_response_limit() ->
-        send(from, {:env_rpc_reply, ref, {:error, :connector_chunked_capacity_exhausted}})
-        Salix.Telemetry.emit_connector_pending_rpc(:saturated)
-        {:ok, state}
+            chunked_request?(message) and chunked_pending_count(state) >= chunked_response_limit() ->
+              send(from, {:env_rpc_reply, ref, {:error, :connector_chunked_capacity_exhausted}})
+              Salix.Telemetry.emit_connector_pending_rpc(:saturated)
+              {:ok, state}
 
-      true ->
-        caller_monitor = Process.monitor(from)
+            true ->
+              caller_monitor = Process.monitor(from)
 
-        timer =
-          SystemsClock.send_after(
-            self(),
-            {:connector_pending_rpc_timeout, id, ref},
-            pending_rpc_timeout_ms(message)
-          )
+              timer =
+                SystemsClock.send_after(
+                  self(),
+                  {:connector_pending_rpc_timeout, id, ref},
+                  pending_rpc_timeout_ms(message)
+                )
 
-        entry =
-          %{from: from, ref: ref, caller_monitor: caller_monitor, timer: timer}
-          |> put_chunks(message, id)
+              entry =
+                %{from: from, ref: ref, caller_monitor: caller_monitor, timer: timer}
+                |> put_chunks(message, id)
 
-        pending = Map.put(state.pending, id, entry)
+              pending = Map.put(state.pending, id, entry)
 
-        Salix.Telemetry.emit_connector_pending_rpc(:accepted)
-        {:push, {:text, Protocol.encode(message)}, %{state | pending: pending}}
+              Salix.Telemetry.emit_connector_pending_rpc(:accepted)
+              {:push, {:text, Protocol.encode(message)}, %{state | pending: pending}}
+          end
+      end
     end
   end
 
@@ -2256,6 +2502,7 @@ defmodule SalixWeb.ConnectorSocket do
         case handle_info({:env_rpc, ref, from, message}, state) do
           {:push, _frame, _state} = pushed -> pushed
           {:ok, state} -> {:ok, drop_tunnel(state, id, tunnel)}
+          {:stop, reason, state} -> {:stop, reason, drop_tunnel(state, id, tunnel)}
         end
     end
   end
@@ -2320,41 +2567,54 @@ defmodule SalixWeb.ConnectorSocket do
     id = message["id"] || Protocol.new_id()
     message = Map.put(message, "id", id) |> Map.delete("transfer")
 
-    cond do
-      not scope_permits_method?(state.scope, message["method"]) ->
-        send(from, {:env_write_stream_reply, ref, {:error, :connector_scope_forbidden}})
-        {:ok, state}
+    if not scope_permits_method?(state.scope, message["method"]) do
+      send(from, {:env_write_stream_reply, ref, {:error, :connector_scope_forbidden}})
+      {:ok, state}
+    else
+      case ensure_live_socket_authorized(state) do
+        :revoked ->
+          send(from, {:env_write_stream_reply, ref, {:error, :connector_credential_revoked}})
+          {:stop, {:shutdown, :connector_token_revoked}, state}
 
-      map_size(state.write_streams) >= write_stream_limit() ->
-        send(
-          from,
-          {:env_write_stream_reply, ref, {:error, :connector_write_stream_capacity_exhausted}}
-        )
+        {:ok, state} ->
+          cond do
+            map_size(state.write_streams) >= write_stream_limit() ->
+              send(
+                from,
+                {:env_write_stream_reply, ref,
+                 {:error, :connector_write_stream_capacity_exhausted}}
+              )
 
-        Salix.Telemetry.emit_connector_write_stream(:saturated)
-        {:ok, state}
+              Salix.Telemetry.emit_connector_write_stream(:saturated)
+              {:ok, state}
 
-      Map.has_key?(state.write_streams, id) ->
-        send(from, {:env_write_stream_reply, ref, {:error, :connector_write_stream_id_conflict}})
-        Salix.Telemetry.emit_connector_write_stream(:conflict)
-        {:ok, state}
+            Map.has_key?(state.write_streams, id) ->
+              send(
+                from,
+                {:env_write_stream_reply, ref, {:error, :connector_write_stream_id_conflict}}
+              )
 
-      true ->
-        info =
-          %{
-            begin: new_write_waiter(from, ref),
-            chunk: nil,
-            finish: nil,
-            seq: 0,
-            timeout_token: nil,
-            timeout_timer: nil
-          }
-          |> reset_write_stream_timeout(id)
+              Salix.Telemetry.emit_connector_write_stream(:conflict)
+              {:ok, state}
 
-        Salix.Telemetry.emit_connector_write_stream(:accepted)
+            true ->
+              info =
+                %{
+                  begin: new_write_waiter(from, ref),
+                  chunk: nil,
+                  finish: nil,
+                  seq: 0,
+                  timeout_token: nil,
+                  timeout_timer: nil
+                }
+                |> reset_write_stream_timeout(id)
 
-        {:push, {:text, Protocol.encode(message)},
-         %{state | write_streams: Map.put(state.write_streams, id, info)}}
+              Salix.Telemetry.emit_connector_write_stream(:accepted)
+
+              {:push, {:text, Protocol.encode(message)},
+               %{state | write_streams: Map.put(state.write_streams, id, info)}}
+          end
+      end
     end
   end
 
@@ -2721,11 +2981,17 @@ defmodule SalixWeb.ConnectorSocket do
   end
 
   def handle_info(:heartbeat, state) do
-    if monotonic_ms() - state.last_peer_heartbeat_ms >= heartbeat_timeout_ms() do
-      {:stop, {:shutdown, :connector_heartbeat_timeout}, state}
-    else
-      schedule_heartbeat()
-      {:push, {:text, Protocol.encode(%{"type" => "heartbeat"})}, state}
+    case ensure_live_socket_authorized(state) do
+      :revoked ->
+        {:stop, {:shutdown, :connector_token_revoked}, state}
+
+      {:ok, state} ->
+        if monotonic_ms() - state.last_peer_heartbeat_ms >= heartbeat_timeout_ms() do
+          {:stop, {:shutdown, :connector_heartbeat_timeout}, state}
+        else
+          schedule_heartbeat()
+          {:push, {:text, Protocol.encode(%{"type" => "heartbeat"})}, state}
+        end
     end
   end
 

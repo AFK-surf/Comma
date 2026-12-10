@@ -127,13 +127,29 @@ defmodule CommaWeb.StationEndpoints do
 
   def enroll(conn) do
     case Stations.enroll(conn.body_params || %{}, CommaWeb.StationOrigin.of(conn)) do
-      {:ok, response} -> json(conn, 200, response)
-      {:error, :invalid_request} -> json(conn, 400, %{error: "invalid_request"})
-      {:error, :invalid_signature} -> json(conn, 401, %{error: "invalid_signature"})
-      {:error, :token_expired_or_used} -> json(conn, 410, %{error: "token_expired_or_used"})
-      {:error, :forbidden} -> json(conn, 403, %{error: "forbidden"})
-      {:error, :too_many_stations} -> json(conn, 429, %{error: "too_many_stations"})
-      {:error, _} -> json(conn, 503, %{error: "stations_unavailable"})
+      {:ok, response} ->
+        json(conn, 200, response)
+
+      {:error, :invalid_request} ->
+        json(conn, 400, %{error: "invalid_request"})
+
+      {:error, :invalid_signature} ->
+        json(conn, 401, %{error: "invalid_signature"})
+
+      {:error, :token_expired_or_used} ->
+        json(conn, 410, %{error: "token_expired_or_used"})
+
+      {:error, :forbidden} ->
+        json(conn, 403, %{error: "forbidden"})
+
+      {:error, :too_many_stations} ->
+        json(conn, 429, %{error: "too_many_stations"})
+
+      {:error, :station_deletion_in_progress} ->
+        json(conn, 503, %{error: "station_deletion_in_progress"})
+
+      {:error, _} ->
+        json(conn, 503, %{error: "stations_unavailable"})
     end
   end
 

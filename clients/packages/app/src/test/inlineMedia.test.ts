@@ -22,16 +22,8 @@ describe("inline media allowlist", () => {
     "page.html",
     "report.pdf",
     // No decoder in every shipped renderer, or codec not knowable from the name.
-    "scan.avif",
     "camera.heic",
-    "bitmap.bmp",
-    "print.tiff",
-    "screen.mov",
-    "legacy.ogv",
-    "movie.mkv",
-    "clip.avi",
-    // Not visual media.
-    "voice.mp3",
+    // Non-visual archive, missing extension, or dotfile.
     "bundle.zip",
     "README",
     ".png",

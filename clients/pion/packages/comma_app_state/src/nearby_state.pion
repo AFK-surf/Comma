@@ -1,0 +1,360 @@
+// Nearby and AirDrop as the pages read them (the Electron app's native-bridge `nearbyStateSchema` and
+// `airDropStateSchema`, whose owner is its Main): the desktop host finds Comma receivers around this computer, sends a
+// picked one an invite, holds an invite someone nearby sent until the connect card answers it, and shows each AirDrop
+// offer to this computer's chat as a toast. The host owns both states and says them whole (`NearbyAct::Said`,
+// `AirDropSaid`); a newer revision wins. A host that cannot look nearby says nothing: `available` stays false and no
+// page offers it.
+
+///|
+/// Someone nearby with Comma open: the receiver's id, the name it shows (“Ada’s Comma”), and how it was found
+/// (`airdrop`: right beside this Mac; `wifi`: on the same local network).
+#derive(Eq, Debug)
+pub struct NearbyPeer {
+  pub id : String
+  pub name : String
+  pub via : String
+}
+
+///|
+/// An invite sent to a peer: `asking` until they answer, then `accepted` or `unanswered` (declined, or no answer in
+/// time); `unreachable` when it could not reach their computer at all.
+#derive(Eq, Debug)
+pub struct NearbyAsk {
+  pub peer_id : String
+  pub status : String
+}
+
+///|
+/// An invite someone nearby sent this computer, held until the person answers the connect card or the sender gives up:
+/// its token, the host's request id, and the name the sender's computer gave ("" none).
+#derive(Eq, Debug)
+pub struct NearbyOffer {
+  pub invite : String
+  pub request_id : String
+  pub sender_name : String
+}
+
+///|
+/// What the host says of nearby (`NearbyState`): whether this computer can look, the scan (`idle`, `scanning`,
+/// `done`, `failed`), the receivers found, the asks sent and the offers held.
+#derive(Eq, Debug)
+pub struct NearbySnapshot {
+  pub revision : Int
+  pub available : Bool
+  pub scan : String
+  pub peers : Array[NearbyPeer]
+  pub asks : Array[NearbyAsk]
+  pub offers : Array[NearbyOffer]
+}
+
+///|
+/// Nothing found, nothing asked: the state of a host that cannot look.
+pub fn nearby_empty() -> NearbySnapshot {
+  NearbySnapshot::{ revision: 0, available: false, scan: "idle", peers: [], asks: [], offers: [] }
+}
+
+///|
+/// A file of an AirDrop transfer: its kind (image, video, document, archive, folder, file), its name, its size (-1
+/// unknown) and its preview where the host rendered one (an image source, its width and height; "" none).
+#derive(Eq, Debug)
+pub struct AirDropFile {
+  pub kind : String
+  pub name : String
+  pub size : Int64
+  pub preview : String
+  pub preview_w : Int
+  pub preview_h : Int
+}
+
+///|
+/// An AirDrop transfer to one of this computer's chats (`AirDropTransfer`): the offer (`offer`), the files arriving
+/// (`receiving`, `progress` once a size is known), and its result (`completed`, or `failed` with why: `no_chat`,
+/// `directory`, `transfer`, `attach`, `workspace`). `can_reveal` while received files stay on this Mac outside the
+/// draft (`unattached` of them).
+#derive(Eq, Debug)
+pub struct AirDropTransfer {
+  pub request_id : String
+  pub phase : String
+  pub sender_name : String
+  pub chat_title : String
+  pub workspace_label : String
+  pub files : Array[AirDropFile]
+  pub link_count : Int
+  pub progress : Option[Double]
+  pub can_reveal : Bool
+  pub unattached : Int
+  pub failure : String
+}
+
+///|
+/// What the host says of AirDrop reception (`AirDropState`): at most four transfers.
+#derive(Eq, Debug)
+pub struct AirDropSnapshot {
+  pub revision : Int
+  pub transfers : Array[AirDropTransfer]
+}
+
+///|
+/// Nearby and AirDrop as the pages read them.
+pub struct NearbyModel {
+  pub state : signals::Signal[NearbySnapshot]
+  pub airdrop : signals::Signal[AirDropSnapshot]
+  // AirDrop's accepted transfers still on their way, each with the conversation whose draft waits for them (core chat
+  // `attachmentIntakeInFlight`): that draft is not sent before they are there.
+  pub intakes : signals::Signal[Array[(String, String)]]
+}
+
+///|
+pub fn NearbyModel::new() -> NearbyModel {
+  NearbyModel::{ state: signals::signal(nearby_empty()), airdrop: signals::signal(AirDropSnapshot::{ revision: 0, transfers: [] }), intakes: signals::signal([]) }
+}
+
+///|
+/// This computer can look for and ask people nearby (`useNearbyPeople` `available`).
+pub fn NearbyModel::available(self : NearbyModel) -> Bool {
+  self.state.get().available
+}
+
+///|
+/// What changes nearby and AirDrop: the host's states, and what the pages ask.
+#derive(Eq, Debug)
+pub enum NearbyAct {
+  Said(NearbySnapshot)
+  AirDropSaid(AirDropSnapshot)
+  // (the list opened or Look again: a scan unless one runs)
+  Find
+  // (an invite link for this workspace sent to a peer the last scan found: the link, the peer)
+  Ask(String, String)
+  // (a held offer answered: accepted or not, its request id)
+  Answer(Bool, String)
+  // (an AirDrop toast's act: accept, decline, dismiss, hold, release, reveal; the transfer's request id)
+  AirDrop(String, String)
+  // (an accepted transfer on its way to a conversation's draft (its request id, the conversation), and its end)
+  IntakeHeld(String, String)
+  IntakeEnded(String)
+}
+
+///|
+/// What nearby and AirDrop ask of the host.
+#derive(Eq, Debug)
+pub enum NearbyFx {
+  NearbyFind
+  NearbyAsk(String, String)
+  NearbyAnswer(Bool, String)
+  AirDropAct(String, String)
+}
+
+///|
+/// A change of nearby or AirDrop.
+pub fn AppModel::nearby_act(self : AppModel, a : NearbyAct) -> Array[Effect] {
+  let n = self.nearby
+  match a {
+    NearbyAct::Said(s) => {
+      if s.revision >= signals::untracked(fn() { n.state.get() }).revision {
+        n.state.set(s)
+      }
+      []
+    }
+    NearbyAct::AirDropSaid(s) => {
+      if s.revision >= signals::untracked(fn() { n.airdrop.get() }).revision {
+        n.airdrop.set(s)
+      }
+      []
+    }
+    NearbyAct::Find => [Effect::Nearby(NearbyFx::NearbyFind)]
+    NearbyAct::Ask(url, peer) => [Effect::Nearby(NearbyFx::NearbyAsk(url, peer))]
+    NearbyAct::Answer(accept, id) => [Effect::Nearby(NearbyFx::NearbyAnswer(accept, id))]
+    NearbyAct::AirDrop(action, id) => [Effect::Nearby(NearbyFx::AirDropAct(action, id))]
+    NearbyAct::IntakeHeld(id, thread) => {
+      let now = signals::untracked(fn() { n.intakes.get() }).copy()
+      now.push((id, thread))
+      n.intakes.set(now)
+      []
+    }
+    NearbyAct::IntakeEnded(id) => {
+      let now : Array[(String, String)] = []
+      let mut gone = false
+      for x in signals::untracked(fn() { n.intakes.get() }) {
+        if x.0 == id {
+          gone = true
+        } else {
+          now.push(x)
+        }
+      }
+      if gone {
+        n.intakes.set(now)
+      }
+      []
+    }
+  }
+}
+
+///|
+/// “Ada’s Comma” is Ada; a name the person chose stays as it is (nearbyName.ts).
+pub fn nearby_owner_name(name : String) -> String {
+  let suffix = "’s Comma"
+  if name.length() > suffix.length() && name.ends_with(suffix) {
+    name.slice(0, name.length() - suffix.length())
+  } else {
+    name
+  }
+}
+
+///|
+/// The first letters of a name's first two words, upper case (NearbyPeopleDialog.tsx `initials`).
+pub fn nearby_initials(name : String) -> String {
+  let sb = StringBuilder::new()
+  let mut taken = 0
+  for part in name.split(" ") {
+    if taken >= 2 {
+      break
+    }
+    taken += 1
+    let p = part.to_string()
+    if p.length() > 0 {
+      // (a whole character: its UTF-8 bytes kept together)
+      let c = p.code_unit_at(0)
+      let n = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+      sb.write_string(ascii_upper(p.slice(0, if n > p.length() { p.length() } else { n })))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// How a peer's row reads (NearbyPeopleDialog.tsx `NearbyPerson.status`): `idle` until picked, then what its ask says
+/// (`asking`, `connected`, `unanswered`, `unreachable`).
+pub fn nearby_peer_status(s : NearbySnapshot, peer : String) -> String {
+  for a in s.asks {
+    if a.peer_id == peer {
+      return match a.status {
+        "asking" => "asking"
+        "accepted" => "connected"
+        "unanswered" | "unreachable" => a.status
+        _ => "idle"
+      }
+    }
+  }
+  "idle"
+}
+
+///|
+/// What a file's name says it is (reception.ts `fileKind`).
+pub fn airdrop_file_kind(name : String) -> String {
+  let mut dot = -1
+  for i in 0..<name.length() {
+    if name.code_unit_at(i) == 0x2E {
+      dot = i
+    }
+  }
+  let ext = if dot < 0 { "" } else { ascii_lower(name.slice(dot, name.length())) }
+  match ext {
+    ".avif" | ".bmp" | ".dng" | ".gif" | ".heic" | ".heif" | ".jpeg" | ".jpg" | ".png" | ".svg" | ".tif" | ".tiff" | ".webp" => "image"
+    ".avi" | ".m4v" | ".mkv" | ".mov" | ".mp4" | ".webm" => "video"
+    ".csv" | ".doc" | ".docx" | ".json" | ".key" | ".md" | ".numbers" | ".pages" | ".pdf" | ".ppt" | ".pptx" | ".rtf" | ".txt" | ".xls" | ".xlsx" => "document"
+    ".7z" | ".dmg" | ".gz" | ".rar" | ".tar" | ".tgz" | ".zip" => "archive"
+    _ => "file"
+  }
+}
+
+///|
+/// The name this computer shows nearby until the person names it (native-bridge `defaultAirDropName`): the account's
+/// name (else its email's local part), control characters as spaces, then “’s Comma”, at most 64 characters in all;
+/// "Comma" with neither.
+pub fn airdrop_default_name(name : String, email : String) -> String {
+  let sb = StringBuilder::new()
+  let mut space = false
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c < 0x20 || c == 0x7F {
+      if !space {
+        sb.write_string(" ")
+      }
+      space = true
+    } else {
+      sb.write_string(name.slice(i, i + 1))
+      space = false
+    }
+  }
+  let mut owner = sb.to_string().trim(" ").to_string()
+  if owner == "" {
+    let at = email.index_of("@")
+    owner = (if at < 0 { email } else { email.slice(0, at) }).trim(" ").to_string()
+  }
+  let suffix = "’s Comma"
+  // (whole characters only, counted as UTF-16 units as the TypeScript does)
+  let room = 64 - 8
+  let head = StringBuilder::new()
+  let mut units = 0
+  let mut i = 0
+  while i < owner.length() {
+    let c = owner.code_unit_at(i)
+    let (bytes, u) = if c < 0x80 { (1, 1) } else if c < 0xE0 { (2, 1) } else if c < 0xF0 { (3, 1) } else { (4, 2) }
+    if units + u > room || i + bytes > owner.length() {
+      break
+    }
+    head.write_string(owner.slice(i, i + bytes))
+    units += u
+    i += bytes
+  }
+  let h = head.to_string().trim(" ").to_string()
+  if h == "" { "Comma" } else { h + suffix }
+}
+
+// (ASCII letters to upper or lower case; anything else as it is)
+fn ascii_case(s : String, upper : Bool) -> String {
+  let sb = StringBuilder::new()
+  let mut from = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let flip = if upper { c >= 0x61 && c <= 0x7A } else { c >= 0x41 && c <= 0x5A }
+    if flip {
+      sb.write_string(s.slice(from, i))
+      let at = if upper { c - 0x61 } else { c - 0x41 }
+      sb.write_string((if upper { "ABCDEFGHIJKLMNOPQRSTUVWXYZ" } else { "abcdefghijklmnopqrstuvwxyz" }).slice(at, at + 1))
+      from = i + 1
+    }
+  }
+  sb.write_string(s.slice(from, s.length()))
+  sb.to_string()
+}
+
+///|
+/// `s` with its ASCII letters upper case.
+pub fn ascii_upper(s : String) -> String {
+  ascii_case(s, true)
+}
+
+///|
+/// `s` with its ASCII letters lower case.
+pub fn ascii_lower(s : String) -> String {
+  ascii_case(s, false)
+}
+
+///|
+/// The conversation the window shows, whose draft AirDrop's files go to (core chat `#receive`'s `shown`): Home's
+/// Router chat, a chat, a Task's, an Inbox conversation's, or the floating Router chat while it is open; "" while the
+/// window shows none (Settings, People, Drive…), and AirDrop's offers are refused.
+pub fn AppModel::nearby_chat_thread(self : AppModel) -> String {
+  if signals::untracked(fn() { self.settings.get() }) is Some(_) {
+    return ""
+  }
+  match signals::untracked(fn() { self.route.get() }) {
+    Route::Home => "home"
+    Route::Chat(id) => id
+    Route::Tasks(_, _, Some(id)) => id
+    Route::InboxOpen(id) => id
+    _ => if signals::untracked(fn() { self.router_open() }) { "home" } else { "" }
+  }
+}
+
+///|
+/// Whether AirDrop's files are still on their way to `thread`'s draft.
+pub fn AppModel::intake_in_flight(self : AppModel, thread : String) -> Bool {
+  for x in signals::untracked(fn() { self.nearby.intakes.get() }) {
+    if x.1 == thread {
+      return true
+    }
+  }
+  false
+}

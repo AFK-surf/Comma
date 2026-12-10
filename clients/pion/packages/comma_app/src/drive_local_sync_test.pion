@@ -1,0 +1,142 @@
+// UI & state tests for desktop local Drive: DriveSyncPanel, DriveSyncFoldersDialog,
+// DriveSyncHistoryDialog, DriveVersionsPanel, and local Drive file/folder CRUD actions.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn drive_local_setup(sync_on~ : Bool = true) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Place(comma_app_state::Nav::Drive),
+    w=1440.0,
+    h=900.0,
+    clock=comma_app_state::fixture_now_ms,
+  )
+  let spaces = [
+    comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: sync_on, writable: true },
+    comma_app_state::DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: false, writable: true },
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, comma_app_state::fixture_files()))
+  let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: sync_on }
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+  let fx = effects_of(m)
+  let t = page(m, w=1440.0, h=900.0)
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+fn dl_has(fx : Array[comma_app_state::Effect], want : comma_app_state::Effect) -> Bool {
+  for e in fx {
+    if e == want {
+      return true
+    }
+  }
+  false
+}
+
+test "drive sync panel popover toggles sync, opens local root and opens history" {
+  let (_, fx, t) = drive_local_setup(sync_on=true)
+  // Open DriveSyncPanel popover via toolbar pill
+  let pill = msg("drive_sync_on")
+  debug_assert(dg_drawn(t, pill) is Some(_), "sync trigger pill rendered when local node is active")
+  t.click(view::Role::Button, label=pill)
+  t.run_for(400.0)
+  debug_assert(dg_drawn(t, msg("drive_sync_panel_title")) is Some(_), "sync panel title visible")
+  debug_assert(dg_drawn(t, msg("drive_sync_location_open")) is Some(_), "Open local folder button visible")
+  debug_assert(dg_drawn(t, msg("drive_sync_history_view")) is Some(_), "View sync history button visible")
+  // Click Open local root
+  t.click(view::Role::Button, label=msg("drive_sync_location_open"))
+  t.run_for(200.0)
+  debug_assert(dl_has(fx, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveOpenRoot)), "Open emits LocalDriveOpenRoot")
+  // Click View sync history -> opens DriveSyncHistoryDialog
+  t.click(view::Role::Button, label=msg("drive_sync_history_view"))
+  t.run_for(400.0)
+  debug_assert(dg_drawn(t, msg("drive_sync_history_tab_history")) is Some(_), "history dialog History tab visible")
+  debug_assert(dg_drawn(t, msg("drive_sync_history_tab_failures")) is Some(_), "history dialog Failures tab visible")
+  // Switch to Failures tab and press Retry all
+  t.click(view::Role::Button, label=msg("drive_sync_history_tab_failures"))
+  t.run_for(200.0)
+  debug_assert(dg_drawn(t, msg("drive_sync_history_retry_all")) is Some(_), "Retry all button visible on Failures tab")
+  t.click(view::Role::Button, label=msg("drive_sync_history_retry_all"))
+  t.run_for(200.0)
+  debug_assert(dl_has(fx, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveRetrySync)), "Retry all emits LocalDriveRetrySync")
+}
+
+test "drive sync folders dialog turns local sync on and emits LocalDriveSync" {
+  let (_, fx, t) = drive_local_setup(sync_on=false)
+  t.click(view::Role::Button, label=msg("drive_sync_off"))
+  t.run_for(400.0)
+  // Toggle switch inside DriveSyncPanel -> opens DriveSyncFoldersDialog
+  t.click(view::Role::Switch, label=msg("drive_sync_panel_title"))
+  t.run_for(400.0)
+  debug_assert(dg_drawn(t, msg("drive_sync_pick_title")) is Some(_), "sync folders picker dialog opens when turning sync on")
+  debug_assert(dg_drawn(t, msg("drive_sync_pick_confirm")) is Some(_), "Start syncing confirm button visible")
+  t.click(view::Role::Button, label=msg("drive_sync_pick_confirm"))
+  t.run_for(200.0)
+  let mut emitted_sync = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveSync(changes)) =>
+        if changes.length() == 2 { emitted_sync = true }
+      _ => ()
+    }
+  }
+  debug_assert(emitted_sync, "confirming sync folders emits LocalDriveSync for selected local spaces")
+}
+
+test "drive versions panel shows multi-device versions and emits LocalDriveKeepVersion" {
+  let (m, fx, t) = drive_local_setup(sync_on=true)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-greet")))
+  t.run_for(600.0)
+  debug_assert(dg_drawn(t, msg("drive_versions_keep")) is Some(_), "Keep this version button shown for non-own head version")
+  t.click(view::Role::Button, label=msg("drive_versions_keep"))
+  t.run_for(200.0)
+  debug_assert(
+    dl_has(fx, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveKeepVersion("f-greet", "v-studio"))),
+    "Keep this version emits LocalDriveKeepVersion(file_id, version_id)",
+  )
+}
+
+test "drive local CRUD actions dispatch exact host effects" {
+  let (m, _, _) = drive_local_setup(sync_on=true)
+  let f1 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalNewFile("s-smoke", ["docs"], "plan.md", "# Plan")))
+  debug_assert(dl_has(f1, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveNewFile("s-smoke", ["docs"], "plan.md", "# Plan"))), "new file effect")
+  let f2 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalNewFolder("s-smoke", [], "notes")))
+  debug_assert(dl_has(f2, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveNewFolder("s-smoke", [], "notes"))), "new folder effect")
+  let f3 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalRename("f-brief", "brief-v2.md")))
+  debug_assert(dl_has(f3, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveRename("f-brief", "brief-v2.md"))), "rename effect")
+  let f4 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalMove(["f-brief"], ["reports"])))
+  debug_assert(dl_has(f4, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveMove(["f-brief"], ["reports"]))), "move effect")
+  let f5 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalKeepOffline(["f-brief"], true)))
+  debug_assert(dl_has(f5, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveKeepOffline(["f-brief"], true))), "keep offline effect")
+  let f6 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalDelete(["f-brief"])))
+  debug_assert(dl_has(f6, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveDelete(["f-brief"]))), "delete effect")
+}
+
+test "drive local snapshot merge preserves loaded remote spaces and remote files" {
+  let m = comma_app_state::AppModel::new()
+  let remote_sp = comma_app_state::DriveSpace::{ id: "remote-tasks", name: "Task Files", remote: true, synced: false, writable: false }
+  let remote_f = comma_app_state::DriveFile::{
+    id: "rf-remote-1", space: "remote-tasks", path: [], name: "spec.pdf", folder: false,
+    size: 1024L, modified_ms: 100L, versions: 1, kind: comma_app_state::FileKind::KindPdf, body: "",
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([remote_sp], [remote_f]))
+  let local_sp = comma_app_state::DriveSpace::{ id: "comma-drive", name: "Comma Drive", remote: false, synced: true, writable: true }
+  let local_f = comma_app_state::DriveFile::{
+    id: "synch:comma-drive:readme.md", space: "comma-drive", path: [], name: "readme.md", folder: false,
+    size: 256L, modified_ms: 200L, versions: 2, kind: comma_app_state::FileKind::KindMarkdown, body: "# hi",
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLocalSpacesLoaded([local_sp], [local_f]))
+  let spaces = m.drive_spaces.get()
+  let files = m.files.get()
+  debug_assert(spaces.length() == 2, "both local and remote spaces present")
+  debug_assert(files.length() == 2, "both local and remote files present")
+  let mut has_remote = false
+  let mut has_local = false
+  for f in files {
+    if f.id == "rf-remote-1" && f.space == "remote-tasks" { has_remote = true }
+    if f.id == "synch:comma-drive:readme.md" && f.versions == 2 { has_local = true }
+  }
+  debug_assert(has_remote && has_local, "remote file preserved across local snapshot merge")
+}

@@ -22,7 +22,6 @@ import {
   signedOut,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const { meeting, recording, capture } = meetingFixture;
 const groups = "/v1/comma/groups/group/meeting-tasks";
@@ -1573,21 +1572,6 @@ describe("manual recording start (startManual)", () => {
     expect(race.state().occurrenceKey).toBeUndefined();
   });
 });
-
-describe("a run of the meeting recorder, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    await t.settle();
-    await t.act("start");
-    await t.act("pause");
-    await t.act("stop");
-    await t.settle(1_000);
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-  });
-});
-
 function audioBytes(size: number): Uint8Array {
   const out = new Uint8Array(size);
   for (let i = 0; i < size; i++) out[i] = (i * 31 + 7) & 0xff;

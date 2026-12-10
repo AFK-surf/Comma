@@ -1,0 +1,11 @@
+// Where the desktop looks for the mesh's library, and the probe's command line.
+
+test "mesh: the library is looked for at COMMA_MESH_LIB, then in the package's native directory for this OS" {
+  let mac = mesh_library_candidates(DesktopOs::MacOS, "", "/App.app/Contents/Resources", "arm64")
+  debug_assert(mac == ["/App.app/Contents/Resources/native/darwin/arm64/libcomma_mesh.dylib"], "the Mac bundle's")
+  let win = mesh_library_candidates(DesktopOs::Windows, "D:\\m.dll", "C:\\Comma\\resources", "x64")
+  debug_assert(win == ["D:\\m.dll", "C:\\Comma\\resources\\native\\win32\\x64\\comma_mesh.dll"], "the override first, then the install's")
+  debug_assert(mesh_library_candidates(DesktopOs::Linux, "", "", "") == [], "a build not packed has none")
+  debug_assert(parse_opts(["--mesh-probe"]).mode == Mode::MeshProbe(""), "bare probe")
+  debug_assert(parse_opts(["--mesh-probe", "ab12@127.0.0.1:4433"]).mode == Mode::MeshProbe("ab12@127.0.0.1:4433"), "probe a station")
+}

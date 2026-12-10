@@ -1,0 +1,175 @@
+// Settings as the React pages write them where the Pion pages had drifted: Briefing's Proactive messages
+// (AppSettingsRoute.tsx:2464-2495), Team credits' cents (teamSettingsPrimitives.tsx `formatCredits`) and the Task
+// lists' titles.
+
+test "Briefing: Proactive messages show the owner's switch and change it; another person's workspace has no row" {
+  set_locale(comma_i18n::Locale::En)
+  let briefing = comma_app_state::BriefingView::{ member: true, auto_sources: true, schedule_on: true, hour: 9, minute: 0, timezone: "Asia/Shanghai", sources: [] }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, briefing: Some(briefing), proactive: "on" }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Briefing, feed~)
+  debug_assert(shows(t, msg("settings_routine_proactive_help")) && !shows(t, msg("settings_routine_proactive_load_failed")), "the help, not a failure: \{joined(drawn_words(t))}")
+  match t.query(view::Role::Switch, label=msg("settings_routine_proactive")) {
+    Some(n) => debug_assert(n.check == Some(view::Check::On) && !n.disabled, "on and enabled")
+    None => debug_assert(false, "the switch")
+  }
+  t.act(view::Role::Switch, view::Action::Activate, label=msg("settings_routine_proactive"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SetProactive(false)), "turned off")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, proactive: "owner_only" })))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Switch, label=msg("settings_routine_proactive")) is None, "the owner's alone")
+  t.dispose()
+}
+
+// (expected values from Electron: Cue 7040a49a72 · clients/packages/app/src/components/team-settings/
+// teamSettingsPrimitives.tsx · `formatCredits("en-US", credits)` · electron-parity `script` adapter, Node 24.22.1, ICU 78.3)
+test "Team credits: cents unless whole dollars, rounded as Intl does" {
+  let cases : Array[(Int64, String)] = [
+    (5000L, "$0.01"),
+    (4000L, "$0.00"),
+    (1000100L, "$1.00"),
+    (20000000L, "$20"),
+    (9993414999L, "$9,993.41"),
+    (9993415000L, "$9,993.42"),
+    (7993414999L, "$7,993.41"),
+    (7993415000L, "$7,993.42"),
+  ]
+  for c in cases {
+    let got = usd_words(c.0)
+    debug_assert(got == c.1, "\{c.0} credits: \{got}")
+  }
+  debug_assert(usd_words(20000000L, cents=true) == "$20.00", "cents asked")
+}
+
+test "Team Permissions: before the catalog is read no allowed model is said to be missing and none can be added; the last one removed says one is needed" {
+  set_locale(comma_i18n::Locale::En)
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(comma_app_state::models_view_empty) }
+  let (m, t, _) = opened(comma_app_state::SettingsTab::TeamPermissions, feed~)
+  let o = comma_app_state::team_catalog_choice("demo", "Example model", paid=true)
+  st_team_admin(m, comma_app_state::TeamAdminView::{ ..st_base_admin(), policy: Some(([o], None, None)) })
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("team_settings_model_outside_catalog")), "not said missing before the catalog is read")
+  debug_assert(t.get(view::Role::Button, label=msg("team_settings_models_add")).disabled, "nothing to add before the catalog is read")
+  t.click(view::Role::Button, label=msg("team_settings_model_actions", args=[("model", "Example model")]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("common_remove"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("team_settings_models_none_chosen")) && shows(t, msg("team_settings_models_empty")), "the empty list and what it needs: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "Team Plugins: the catalog by category, each in the order it first appears" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::TeamPlugins)
+  let p = comma_app_state::fixture_plugins()[4]
+  m.plugins.set([
+    comma_app_state::Plugin::{ ..p, id: "a1", name: "Alpha first", category: "A" },
+    comma_app_state::Plugin::{ ..p, id: "b1", name: "Beta first", category: "B" },
+    comma_app_state::Plugin::{ ..p, id: "a2", name: "Alpha second", category: "A" },
+    // (added, and signing in again: still in this workspace, never in the catalog)
+    comma_app_state::Plugin::{ ..p, id: "w1", name: "Wired again", category: "A", status: comma_app_state::PluginStatus::NeedsSetup, installed: true },
+  ])
+  st_team_admin(m, st_base_admin())
+  t.run_for(300.0)
+  let names : Array[String] = []
+  for word in drawn_words(t) {
+    if ["Wired again", "Alpha first", "Beta first", "Alpha second"].contains(word) {
+      names.push(word)
+    }
+  }
+  t.dispose()
+  debug_assert(names == ["Wired again", "Alpha first", "Alpha second", "Beta first"], "this workspace's, then the catalog's: " + names.join(", "))
+}
+
+
+// (SettingsPanel.tsx:1194 `SettingsSectionView`: a plain flex column, no height transition; a row removed, what
+// follows is in its place on the next frame)
+test "Team Permissions: the last allowed model removed, the next section is where it ends on the first frame" {
+  let (m, t, _) = opened(comma_app_state::SettingsTab::TeamPermissions)
+  let o = comma_app_state::team_catalog_choice("gone", "Old model", paid=true)
+  st_team_admin(m, comma_app_state::TeamAdminView::{ ..st_base_admin(), policy: Some(([o], None, None)) })
+  t.run_for(300.0)
+  let next = msg("team_settings_default_router_model") + ": " + msg("settings_providers_builtin")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("team_settings_model_actions", args=[("model", "Old model")]))
+  t.run_for(300.0)
+  let ys : Array[Double] = [t.get(view::Role::Button, label=next).rect.1]
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("common_remove"))
+  for _i in 0..<15 {
+    t.run_for(16.0)
+    ys.push(t.get(view::Role::Button, label=next).rect.1)
+  }
+  t.dispose()
+  let samples : Array[String] = []
+  for y in ys {
+    samples.push(y.to_string())
+  }
+  let trace = samples.join(",")
+  debug_assert(ys[0] != ys[15], "the section moves: \{trace}")
+  debug_assert(ys[1] == ys[15], "there on the first frame: \{trace}")
+}
+
+// (TeamSettingsPermissionsTab.tsx:442-474 `addModel`: ModelPicker with a trigger (ModelPicker.tsx:233-249), no
+// built-in; more than eight models offer a search over them (ModelPicker.tsx:309), grouped by family)
+test "Team Permissions: Add model is the model picker: a search over nine models, by family, and a pick joins the allowed ones" {
+  set_locale(comma_i18n::Locale::En)
+  let rows : Array[comma_app_state::CatalogRow] = []
+  for i in 0..<9 {
+    rows.push(comma_app_state::CatalogRow::{ id: "demo-\{i}", name: "Model \{i}", family: if i < 5 { "Alpha" } else { "Beta" }, vendor: "other", listed: true })
+  }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, catalog: Some(rows) }
+  let (m, t, _) = opened(comma_app_state::SettingsTab::TeamPermissions, feed~)
+  st_team_admin(m, comma_app_state::TeamAdminView::{ ..st_base_admin(), policy: Some(([comma_app_state::team_catalog_choice("old", "Old")], None, None)) })
+  t.run_for(300.0)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("team_settings_models_add"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::TextField, label=msg("settings_providers_picker_search")) is Some(_), "the search over them")
+  debug_assert(shows(t, "Alpha") && shows(t, "Beta") && t.query(view::Role::Button, label=msg("settings_providers_builtin")) is None, "by family, no built-in")
+  t.act(view::Role::Button, view::Action::Activate, label="Model 7")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("team_settings_model_actions", args=[("model", "Model 7")])) is Some(_), "Model 7 allowed")
+  t.dispose()
+}
+
+// (expected values: the reviewer's policy/policy.json, Electron's useTeamSettingsPermissionsTab at Cue d43b9a564c: the
+// catalog's one model not offered any more (`listed: false`, the Router's current) and a model only a person's own
+// endpoint serves: nothing to add, Add model held)
+test "Team Permissions: Add model offers only the catalog's offered models: a model no longer offered or only a person's endpoint's is none" {
+  set_locale(comma_i18n::Locale::En)
+  let mv = comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, models: [
+    comma_app_state::PickModel::{ id: "old", name: "Old", family: "", vendor: "other", efforts: [], serving: [] },
+    comma_app_state::PickModel::{ id: "private-only", name: "private-only", family: "", vendor: "other", efforts: [], serving: ["p1"] },
+  ] }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(mv), catalog: Some([comma_app_state::CatalogRow::{ id: "old", name: "Old", family: "", vendor: "other", listed: false }]) }
+  let (m, t, _) = opened(comma_app_state::SettingsTab::TeamPermissions, feed~)
+  st_team_admin(m, comma_app_state::TeamAdminView::{ ..st_base_admin(), policy: Some(([comma_app_state::team_catalog_choice("kept", "Kept")], None, None)) })
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::Button, label=msg("team_settings_models_add")).disabled, "nothing to add: Add model held")
+  t.dispose()
+}
+
+// (TeamSettingsPermissionsTab.tsx:466-470 `trigger.loading`: while the catalog is read, Add model's icon is the loading
+// indicator, said busy)
+test "Team Permissions: Add model says it is loading while the catalog is read" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::TeamPermissions)
+  st_team_admin(m, comma_app_state::TeamAdminView::{ ..st_base_admin(), policy: Some(([comma_app_state::team_catalog_choice("kept", "Kept")], None, None)) })
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "loading said")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, catalog: Some([comma_app_state::CatalogRow::{ id: "a", name: "A", family: "", vendor: "other", listed: true }]) })))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is None && !t.get(view::Role::Button, label=msg("team_settings_models_add")).disabled, "read: the plus, and A to add")
+  t.dispose()
+}
+
+// (ModelPicker.tsx: every family a fieldset named by its legend, `sr-only` where it is the only one)
+test "Team Permissions: Add model's one family is still a named group, its name unseen" {
+  set_locale(comma_i18n::Locale::En)
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, catalog: Some([comma_app_state::CatalogRow::{ id: "a", name: "A", family: "Solo", vendor: "other", listed: true }]) }
+  let (m, t, _) = opened(comma_app_state::SettingsTab::TeamPermissions, feed~)
+  st_team_admin(m, comma_app_state::TeamAdminView::{ ..st_base_admin(), policy: Some(([comma_app_state::team_catalog_choice("kept", "Kept")], None, None)) })
+  t.run_for(300.0)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("team_settings_models_add"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="Solo") is Some(_) && !shows(t, "Solo"), "named, unseen")
+  t.dispose()
+}

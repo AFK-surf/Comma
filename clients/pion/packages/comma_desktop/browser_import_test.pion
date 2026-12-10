@@ -307,9 +307,17 @@ test "browser import crypto: RFC 6070 PBKDF2-HMAC-SHA1, AES-128-CBC v10 (v23/v24
   let ls_appb = "{\"os_crypt\":{\"encrypted_key\":\"" + base64::encode(appb_blob) + "\"}}"
   debug_assert(decrypt_windows_master_key(ls_appb, fn(b : Bytes) { Some(b) }) is None, "APPB fails closed cleanly")
 
-  // macOS Keychain & Linux Secret Service error classification.
-  debug_assert(classify_macos_keychain_error("SecKeychainSearchCopyNext: User interaction is not allowed.") == KeychainRead::KeyDenied, "macOS denied")
-  debug_assert(classify_macos_keychain_error("security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.") == KeychainRead::KeyMissing, "macOS missing")
+  // macOS Keychain outcomes as Electron's KeychainPassword addon names them (keychain_password.mm `StatusName`), and
+  // Linux Secret Service error classification.
+  debug_assert(macos_keychain_read_of(0, Some("cGVhbnV0cw==".to_bytes())) == KeychainRead::KeyFound("cGVhbnV0cw=="), "errSecSuccess -> KeyFound")
+  debug_assert(macos_keychain_read_of(0, Some(Bytes::new(0))) == KeychainRead::KeyFailed, "an empty item -> KeyFailed")
+  debug_assert(macos_keychain_read_of(0, None) == KeychainRead::KeyFailed, "no data -> KeyFailed")
+  debug_assert(macos_keychain_read_of(-25300, None) == KeychainRead::KeyMissing, "errSecItemNotFound -> KeyMissing")
+  debug_assert(macos_keychain_read_of(-128, None) == KeychainRead::KeyDenied, "errSecUserCanceled (Deny) -> KeyDenied")
+  debug_assert(macos_keychain_read_of(-25293, None) == KeychainRead::KeyDenied, "errSecAuthFailed -> KeyDenied")
+  debug_assert(macos_keychain_read_of(-25308, None) == KeychainRead::KeyDenied, "errSecInteractionNotAllowed (locked) -> KeyDenied")
+  debug_assert(macos_keychain_read_of(-4, None) == KeychainRead::KeyFailed, "errSecUnimplemented -> KeyFailed")
+  debug_assert(macos_keychain_read_of(-25291, None) == KeychainRead::KeyFailed, "errSecNotAvailable -> KeyFailed")
   debug_assert(classify_linux_secret_error("secret-tool: prompt was dismissed by user") == KeychainRead::KeyDenied, "Linux dismissed -> KeyDenied")
   debug_assert(classify_linux_secret_error("org.freedesktop.Secret.Error.IsLocked: collection locked") == KeychainRead::KeyDenied, "Linux locked -> KeyDenied")
   debug_assert(classify_linux_secret_error("No such secret item") == KeychainRead::KeyMissing, "Linux missing -> KeyMissing")
@@ -429,7 +437,7 @@ test "browser import E2E: LIVE uncheckpointed WAL Online Backup -> per-cookie pa
   let rig = browser_rig()
   // Confirm personal/standard workspace identity before importing (P1 #2).
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
   ], "ws-personal")))
   let (calls, commit_spy) = bi_spy_commit_batch()
   let worker : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd : BrowserImportCmd, emit : (BrowserImportEv) -> Unit) {
@@ -535,8 +543,8 @@ test "browser import P1 #2 & P1 #5 & P2 #3 & P2 #4: workspace fail-closed, clear
   // 3. P1 #2: Team workspace known in WorkspacesLoaded while settings summary is MISSING (`settings_feed.team == false`)!
   // Must target `comma-browser-ws-w_team_a`, NEVER personal `comma-browser`!
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "w_team_a", name: "Team A", kind: "team", org_name: "Acme", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "w_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "w_team_a", name: "Team A", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "w_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
   ], "w_team_a")))
   debug_assert(!rig.b.model.settings_feed.get().team, "settings summary is genuinely missing (team=false)")
   let res_team : Array[comma_app::BrowserImportResult] = []
@@ -560,8 +568,8 @@ test "browser import P1 #2 & P1 #5 & P2 #3 & P2 #4: workspace fail-closed, clear
 
   // 5. P1 #2: Contradictory state (personal workspace kind while settings_feed still says team=true) -> FAIL CLOSED!
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "w_team_a", name: "Team A", kind: "team", org_name: "Acme", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "w_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "w_team_a", name: "Team A", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "w_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
   ], "w_personal")))
   let res_conflict : Array[comma_app::BrowserImportResult] = []
   (port.import_cookies)(refs, None, fn(r) { res_conflict.push(r) })
@@ -829,7 +837,7 @@ test "browser import P1 #1/#3/#4: native skip_existing protects existing account
   let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
   let rig = browser_rig()
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-p1", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-p1", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
   ], "ws-p1")))
 
   // Pre-seed Comma's persistent native cookie store with an EXISTING different GitHub account!
@@ -1098,8 +1106,8 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
   //    -> user cancels before batch 2 -> user clicks Clear Browser Logins -> reopen same task -> 0 cookies remain!
   let rig = browser_rig()
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
   ], "ws-r3")))
   rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("browserIsolated", "true"))))
   rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-r3-partial"))))
@@ -1177,16 +1185,16 @@ test "browser import R3: pre-write task partition registration (4-step cancel->c
   // 4c. Tab opened under Team workspace (`comma-browser-ws-ws-team-r3`), then workspace switched to Personal:
   //     importing for that mismatched tab id MUST FAIL CLOSED (never fall back to Personal `comma-browser`!).
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
   ], "ws-team-r3")))
   rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
   let team_tab_id = rig.open("https://team.example/")
   debug_assert(browser_view_partition(team_tab_id) == Some("comma-browser-ws-ws-team-r3"), "team tab mounted under team partition")
   // Switch workspace to Personal without closing `team_tab_id`:
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
   ], "ws-r3")))
   rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::settings_feed_empty)))
   let res_mismatch : Array[comma_app::BrowserImportResult] = []
@@ -1390,7 +1398,7 @@ test "browser import R4: whole-profile decrypt failure & truncation ownership, 6
   //    pre-batch-1 cancel still cleans up touched partition, and confirmed write to existing `p0` updates LRU!
   let rig = browser_rig()
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-r4", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-r4", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
   ], "ws-r4")))
   rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("browserIsolated", "true"))))
 

@@ -116,7 +116,7 @@ test "api: refusals of the session are 401 and 409 with a session code only" {
   debug_assert(enc("a b/c") == "a%20b%2Fc", "component encoding")
   let h = client_headers(Some(ClientIdentity::{ kind: "electron", platform: "macos", version: Some("1.2.3") }))
   debug_assert(header_value(h, "X-Comma-Client") == Some("electron/macos/1.2.3"), "x-comma-client")
-  debug_assert(header_value(h, "x-comma-client-capabilities") == Some("device-plugins,blender-plugin"), "caps")
+  debug_assert(header_value(h, "x-comma-client-capabilities") == Some("device-plugins,blender-plugin,plugin-oauth-code"), "caps")
 }
 
 test "models: conversation, message page and events decode the wire shapes" {

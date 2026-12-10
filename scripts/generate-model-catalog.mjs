@@ -220,6 +220,7 @@ export function buildCatalog(snapshot, extra = additions) {
           name: display(entry.name ?? entry.id),
           family: familyOf(display(entry.name ?? entry.id), familyLabels),
           vendor,
+          ...(entry.release_date ? { release_date: entry.release_date } : {}),
           efforts: efforts(entry),
           images: (entry.modalities?.input ?? []).some((type) => type === "image" || type.startsWith("image/")),
           context_tokens: entry.limit?.context ?? null,
@@ -228,6 +229,7 @@ export function buildCatalog(snapshot, extra = additions) {
         };
         models.set(key, model);
       }
+      if (!model.release_date && entry.release_date) model.release_date = entry.release_date;
       if (config.overrides?.[entry.id]) Object.assign(model, config.overrides[entry.id]);
       // API list prices compare subscription models on the same reference basis.
       const cost = entry.cost ?? {};
@@ -248,7 +250,11 @@ export function buildCatalog(snapshot, extra = additions) {
   for (const addition of extra.models ?? []) {
     if (generatedIds.has(addition.id))
       throw new Error(`${addition.id} is generated now; remove it from scripts/model-additions.json`);
-    models.set(`addition:${addition.id}`, structuredClone(addition));
+    if (!("release_date" in addition) || (addition.release_date !== null && !/^\d{4}-\d{2}-\d{2}$/.test(addition.release_date)))
+      throw new Error(`${addition.id} in scripts/model-additions.json must declare release_date ("YYYY-MM-DD" or null)`);
+    const cloned = structuredClone(addition);
+    if (cloned.release_date === null) delete cloned.release_date;
+    models.set(`addition:${addition.id}`, cloned);
   }
   const byId = new Map([...models.values()].map((model) => [model.id, model]));
   for (const [id, routes] of Object.entries(extra.routes ?? {})) {
@@ -260,6 +266,21 @@ export function buildCatalog(snapshot, extra = additions) {
         throw new Error(`${id}@${source} is generated now; remove it from scripts/model-additions.json`);
       model.routes[source] = route;
     }
+  }
+
+  // A `*-latest` alias tracks the newest release of its `(vendor, family)` line
+  // so it does not expire while newer versions of the same family are active.
+  const latestByFamily = new Map();
+  for (const model of models.values()) {
+    if (!model.release_date || /-latest$/i.test(model.id) || !model.family) continue;
+    const fk = `${model.vendor}:${model.family}`;
+    const prev = latestByFamily.get(fk);
+    if (!prev || model.release_date > prev) latestByFamily.set(fk, model.release_date);
+  }
+  for (const model of models.values()) {
+    if (!/-latest$/i.test(model.id) || !model.family) continue;
+    const newest = latestByFamily.get(`${model.vendor}:${model.family}`);
+    if (newest && (!model.release_date || newest > model.release_date)) model.release_date = newest;
   }
 
   // `relays`: a gateway also serves another source's models under a path

@@ -57,11 +57,11 @@ async function rig(o: { approval?: string; data?: string; store?: Store; quota?:
     workspace: () => (o.workspace === undefined ? "ws" : o.workspace),
     ...(o.env ? { env: o.env } : {}),
     checkOnStart: false,
-    check: o.check ?? (async () => ({ state: "ok", detail: "fake", models: [], checkedAt: Date.now() })),
+    check: o.check ?? (async () => ({ state: "ok", detail: "fake", models: [], checkedAt: 0 })),
     quota: quota
       ? async () => {
           quota.n++;
-          return { state: "ok", windows: [{ label: "5 小时", usedPercent: 12, resetsAt: null }], detail: null, checkedAt: Date.now() };
+          return { state: "ok", windows: [{ label: "5 小时", usedPercent: 12, resetsAt: null }], detail: null, checkedAt: 0 };
         }
       : null,
     resetQuota: o.resetQuota ?? null,
@@ -150,9 +150,9 @@ describe("the accounts routes", { concurrency: true }, () => {
     assert.equal(t.accounts.profiles().filter((p) => p.source === "groq").length, 2);
     // The address is the person's where the provider has none; a key is optional only for a server of one's own.
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "azure-openai", key: "k" } }))[0], 400);
-    assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "custom", endpoint: "http://127.0.0.1:4000/v1", protocol: "anthropic" } }))[0], 200);
+    assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "custom", endpoint: "https://provider.example.test/v1", protocol: "anthropic" } }))[0], 200);
     const custom = t.profile("custom")!;
-    assert.deepEqual([custom.key, custom.endpoint, custom.runtimes], [undefined, "http://127.0.0.1:4000/v1", ["claude"]]);
+    assert.deepEqual([custom.key, custom.endpoint, custom.runtimes], [undefined, "https://provider.example.test/v1", ["claude"]]);
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "groq" } }))[0], 400, "a key is needed");
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "nope", key: "k" } }))[0], 400);
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "anthropic", key: "k" } }))[0], 400, "Anthropic is its own kind");
@@ -164,8 +164,8 @@ describe("the accounts routes", { concurrency: true }, () => {
     const listed = t.accounts.apiProviders().map((p) => p.id);
     assert.ok(listed.includes("deepseek") && listed.includes("opencode") && !listed.includes("anthropic") && !listed.includes("opencode-go"));
     // Its address can be changed, its key kept; it can be deleted although it runs no runtime.
-    assert.equal((await t.call("PUT", "/profiles/custom", { access: { kind: "api-provider", endpoint: "http://127.0.0.1:5000/v1" } }))[0], 200);
-    assert.equal(t.profile("custom")!.endpoint, "http://127.0.0.1:5000/v1");
+    assert.equal((await t.call("PUT", "/profiles/custom", { access: { kind: "api-provider", endpoint: "https://provider2.example.test/v1" } }))[0], 200);
+    assert.equal(t.profile("custom")!.endpoint, "https://provider2.example.test/v1");
     assert.equal((await t.call("DELETE", "/profiles/groq"))[0], 200);
     // The trial homes became the profiles' own.
     assert.ok(existsSync(join(t.data, "homes", "opencode")));
@@ -176,7 +176,7 @@ describe("the accounts routes", { concurrency: true }, () => {
     const dir = temp("routes");
     const approved = approval(dir);
     const t = await rig({ data: dir, approval: approved.path });
-    const wait = (id: string, state: string) => waitFor(t, id, state);
+    const wait = (id: string, state: string) => awaitLoginState(t, id, state);
     await t.call("PUT", "/profiles/sub", { runtime: "claude", access: { kind: "subscription" } });
     assert.equal((await t.call("POST", "/profiles/cc/login"))[0], 400, "keyed profiles do not sign in");
     assert.deepEqual(await t.call("GET", "/profiles/nope/login"), [404, { error: "unknown profile nope" }]);
@@ -206,7 +206,7 @@ describe("the accounts routes", { concurrency: true }, () => {
   });
 
   /// The sign-in as its page reads it, once in `state`: read again each time the accounts say something changed.
-  async function waitFor(t: Rig, id: string, state: string): Promise<any> {
+  async function awaitLoginState(t: Rig, id: string, state: string): Promise<any> {
     let last: any;
     try {
       return await upon(
@@ -296,7 +296,7 @@ describe("the accounts routes", { concurrency: true }, () => {
     const m = fakeMachine({ claude: `echo '{"loggedIn": true, "email": "b@x.com", "subscriptionType": "pro"}'`, codex: "echo 'Logged in using ChatGPT'" });
     const { mkdirSync } = await import("node:fs");
     mkdirSync(join(m.home, ".claude"));
-    writeFileSync(join(m.home, ".claude/.credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fake-access", expiresAt: Date.now() + 3_600_000 } }));
+    writeFileSync(join(m.home, ".claude/.credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fake-access", expiresAt: 4_102_444_800_000 } }));
     const s = await rig({ machine: new MachineLogins(m.env, undefined, () => "zh") });
     // Kept elsewhere than a file: not one to use.
     const keychain = await s.call("POST", "/profiles/machine", { runtime: "codex" });

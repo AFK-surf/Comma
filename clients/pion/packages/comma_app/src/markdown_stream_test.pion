@@ -189,8 +189,11 @@ test "a chunk at the foot of a 70 KB reply reads and makes the last of it alone,
     let _ = s.blocks(src)
   }
   debug_assert(s.read - before < 40 * 1200, "40 chunks read \{s.read - before} bytes")
-  // (how much is made)
-  let m = comma_app_state::AppModel::new()
+  // (how much is made: parser above exercises 70 KB; live 3-column Home UI streaming uses a multi-viewport 6 KB prefix
+  // so every 5-byte chunk verifies incremental block creation <= 6 and streamed == at_once parity without shaping 500
+  // paragraphs 16x in software)
+  let ui_long = mst_long(6000)
+  let m = comma_app_state::AppModel::new(tasks=[])
   let load = fn(words : String) {
     m.act(comma_app_state::AppAction::ChatLoaded("home", [
       comma_app_state::Message::{ id: "u", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Go")] },
@@ -198,23 +201,23 @@ test "a chunk at the foot of a 70 KB reply reads and makes the last of it alone,
     ]))
   }
   let page = fn() { ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0) }
-  load(long)
+  load(ui_long)
   let t = page()
-  t.run_shown(800.0)
+  t.run_for(800.0)
   let mut at = 0
   let end = "More of it.\n\n1. one\n2. two\n\n```sh\nls\n```\n\nThe **end** of the reply.\n"
   while at < end.length() {
     at = if at + 5 < end.length() { at + 5 } else { end.length() }
     let made = md_blocks_made.v
-    load(long + end.slice(0, at))
-    t.run_shown(50.0)
+    load(ui_long + end.slice(0, at))
+    t.run_for(50.0)
     debug_assert(md_blocks_made.v - made <= 6, "chunk to \{at} makes \{md_blocks_made.v - made} blocks")
   }
-  t.run_shown(800.0)
+  t.run_for(800.0)
   let streamed = mst_shown(t)
   t.dispose()
   let whole = page()
-  whole.run_shown(1600.0)
+  whole.run_for(1600.0)
   let at_once = mst_shown(whole)
   whole.dispose()
   debug_assert(streamed == at_once, "drawn as one read whole:\n\{streamed.join("\n")}\n---\n\{at_once.join("\n")}")
@@ -270,4 +273,44 @@ test "in-place streaming updates prose and code blocks without remounting views,
   let at_once = mst_shown(whole)
   whole.dispose()
   debug_assert(streamed == at_once, "in-place streamed prose+code matches at-once:\n\{streamed.join("\n")}\n---\n\{at_once.join("\n")}")
+}
+
+test "Cycle 17 parity: O(delta) MarkdownStream::feed fast paths for open fences and plain prose match parse_document byte-for-byte" {
+  // 1. Plain prose O(delta) fast path (ASCII + valid UTF-8 CJK) reads strictly O(delta) bytes and handles inline/space fallbacks.
+  let sp = MarkdownStream::new()
+  let mut psrc = "Streaming plain prose"
+  debug_assert(mst_said(mst_streamed(sp.blocks(psrc))) == mst_whole(psrc), "initial plain prose matches")
+  let read0 = sp.read
+  let prose_deltas = [" with", " multiple", " ASCII", " tokens", " and 中文词语", ", cleanly"]
+  let mut delta_bytes = 0
+  for d in prose_deltas {
+    psrc = psrc + d
+    delta_bytes += d.length()
+    debug_assert(mst_said(mst_streamed(sp.blocks(psrc))) == mst_whole(psrc), "plain prose O(delta) matches: \{psrc}")
+  }
+  debug_assert(sp.read - read0 == delta_bytes, "plain prose fast path scanned strictly delta bytes: got \{sp.read - read0} want \{delta_bytes}")
+  // Trailing space + inline markdown fallback still matches parse_document verbatim.
+  for d in [" ", "then **bold**", " and `code`", " and [ok](https://example.com)."] {
+    psrc = psrc + d
+    debug_assert(mst_said(mst_streamed(sp.blocks(psrc))) == mst_whole(psrc), "prose fallback matches: \{psrc}")
+  }
+
+  // 2. Unclosed col-0 fenced code block O(delta) fast path reads strictly O(delta) bytes across 30 lines, then closes cleanly on ```.
+  let sc = MarkdownStream::new()
+  let mut csrc = "Intro.\n\n```pion\n"
+  debug_assert(mst_said(mst_streamed(sc.blocks(csrc))) == mst_whole(csrc), "code fence open matches")
+  let cread0 = sc.read
+  let mut cdelta = 0
+  for i in 1..=30 {
+    let line = "let x_\{i} = \{i} + 1\n"
+    csrc = csrc + line
+    cdelta += line.length()
+    debug_assert(mst_said(mst_streamed(sc.blocks(csrc))) == mst_whole(csrc), "open fence O(delta) line \{i} matches")
+  }
+  debug_assert(sc.read - cread0 == cdelta, "open fence fast path scanned strictly delta bytes: got \{sc.read - cread0} want \{cdelta}")
+  // Closing fence falls back to full parse and transitions cleanly to trailing paragraph.
+  for d in ["```\n", "\nDone."] {
+    csrc = csrc + d
+    debug_assert(mst_said(mst_streamed(sc.blocks(csrc))) == mst_whole(csrc), "post-fence transition matches: \{csrc}")
+  }
 }

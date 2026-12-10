@@ -1,0 +1,558 @@
+// A workspace's stations while something holds them (`clients/packages/core/src/stations/index.ts` `retain`,
+// `release`, `#readList`, `#presence`, `#patch`, `named`; `account.ts` `stationList`, `putStationList`,
+// `updateStation`). Only where this host reaches stations (`stationMesh`: `set_station_mesh`).
+//
+// What is kept is Electron's account table: one row per workspace and station (`station:<ws>/<id>`, its place in the
+// list and the row as the control plane gave it), and that the workspace was listed once (`stations.listed:<ws>`).
+// The stations are named from it (`stations_named`, `named_station`: a station named nothing is named by its id); the
+// views read it with how the first read went (`station_list_view`, the `stations` topic's value).
+//
+// Held, one chain runs for the workspace (`retain`'s fiber): its list read; if that fails, why is said and the chain
+// stops; else its station events followed. Each list read ends its step exactly once, with the list or why not, while
+// the Account it was asked in stays open (`on_product_alive`: a lease replaced meanwhile changes nothing of it); a
+// chain let go, or of an Account closed, is no longer asked anything. Its events followed, and each event taken in turn, the next only once the one before is done:
+// `station` changes one row, `stations` reads the list again before anything after it. A stream that ends, a list read
+// again that fails, or a frame that is no JSON ends the stream; it opens again after 1 s, 5 s, then every 30 s, the
+// pauses starting over once one opens. The last holder gone, the chain stops. The account changed, every chain stops,
+// what was held for the account before goes, and each holder holds again for the new one.
+//
+// Bounds: per held workspace, one list read when held, one per roster change, and one event stream.
+
+import "comma_protocol"
+import "json"
+
+/// The pauses before a workspace's station events open again (`RETRY_MS`).
+let STATION_LIST_RETRY_MS : Array[Int64] = [1000L, 5000L, 30000L]
+
+/// What the chain takes next from the workspace's station events: an event, or the stream's end (`true`: it failed).
+enum ListStep {
+  Event(comma_protocol::SseEvent)
+  End(Bool)
+}
+
+/// A held workspace (`Shown`): who holds it, whether its first list is still read and why it failed, and its chain:
+/// whether its events are followed, their stream, reader and pause, what of them waits to be taken, and whether a list
+/// read is under way.
+struct StationList {
+  id : Int
+  ws : String
+  holders : Map[String, Bool]
+  mut loading : Bool
+  mut error : Option[String]
+  mut following : Bool
+  // The list read out now ("-1" none), given up when the chain is let go.
+  mut read_req : Int
+  // The events' stream, and the lease generation it was opened under (only a refusal of the current lease tells the
+  // session).
+  mut stream : Int
+  mut stream_gen : Int
+  mut reader : comma_protocol::SseReader
+  mut backoff : Int
+  mut timer : Int
+  steps : Array[ListStep]
+  mut reading : Bool
+}
+
+///|
+/// A workspace's stations as its views show them (`stations` topic): still loading, why the first read failed, and
+/// the stations named: each one's id, its name (its id when it has none), whether it is online and where it may be
+/// reached. Electron's rows also carry the version, enrolment time and enroller, and the link's state: no Pion view
+/// reads them yet (there are no links yet), and the kept rows hold the first three for when one does.
+pub struct StationListView {
+  pub loading : Bool
+  pub error : Option[String]
+  pub stations : Array[comma_protocol::EnrolledStation]
+}
+
+///|
+/// Whether this host reaches stations (`host.stationMesh`): none held where it does not.
+pub fn Core::set_station_mesh(self : Core, on : Bool) -> Unit {
+  self.stations.mesh = on
+}
+
+fn station_row_key(ws : String, id : String) -> String {
+  "station:" + ws + "/" + id
+}
+
+/// `ws`'s stations as kept, in the list's order (`stationList`); None when it was never listed.
+fn Core::kept_station_rows(self : Core, ws : String) -> Option[Array[json::Json]] {
+  match self.stations.listed.get(ws) {
+    Some(rows) => return rows
+    None => ()
+  }
+  let prefix = self.acct_key(station_row_key(ws, ""))
+  let rows : Array[(Int64, json::Json)] = []
+  for k in self.kept.keys() {
+    if k.starts_with(prefix) {
+      match json::parse(self.kept.get(k).unwrap_or("")) {
+        Ok(v) =>
+          match (v.get("ord"), v.get("row")) {
+            (Some(json::Json::Int(n)), Some(row)) => rows.push((n, row))
+            _ => ()
+          }
+        Err(_) => ()
+      }
+    }
+  }
+  let list = if rows.length() == 0 && self.kept_json("stations.listed:" + ws) is None {
+    None
+  } else {
+    // (in the list's order: a few rows, put in place one by one)
+    let sorted : Array[(Int64, json::Json)] = []
+    for r in rows {
+      let mut at = sorted.length()
+      while at > 0 && sorted[at - 1].0 > r.0 {
+        at = at - 1
+      }
+      sorted.insert(at, r)
+    }
+    let out : Array[json::Json] = []
+    for r in sorted {
+      out.push(r.1)
+    }
+    Some(out)
+  }
+  self.stations.listed.set(ws, list)
+  list
+}
+
+/// A kept row: its place in the list and the row.
+fn station_row_doc(ord : Int, row : json::Json) -> json::Json {
+  json::Json::obj([("ord", json::Json::Int(ord.to_int64())), ("row", row)])
+}
+
+fn Core::put_station_row(self : Core, ws : String, ord : Int, row : json::Json) -> Unit {
+  let id = row.get_str("id").unwrap_or("")
+  self.put_kept(station_row_key(ws, id), station_row_doc(ord, row))
+}
+
+/// Keeps `ws`'s stations as listed now (`putStationList`), in one transaction: the rows that changed or moved
+/// written, those no longer listed removed, and that it was listed once. Stopped anywhere, the device keeps the list
+/// before or the list now, never a mix.
+fn Core::put_station_list(self : Core, ws : String, rows : Array[json::Json]) -> Unit {
+  let held = self.kept_station_rows(ws)
+  let was = held.unwrap_or([])
+  let ids : Map[String, Bool] = Map::new()
+  for r in rows {
+    ids.set(r.get_str("id").unwrap_or(""), true)
+  }
+  let ops : Array[StoreOp] = []
+  for r in was {
+    let id = r.get_str("id").unwrap_or("")
+    if !(ids.get(id) is Some(_)) {
+      ops.push(StoreOp::Delete(self.acct_key(station_row_key(ws, id))))
+    }
+  }
+  for ord, r in rows {
+    let id = r.get_str("id").unwrap_or("")
+    let mut same = false
+    for o, w in was {
+      if w.get_str("id") == Some(id) && o == ord && comma_protocol::encode(w) == comma_protocol::encode(r) {
+        same = true
+      }
+    }
+    if !same {
+      ops.push(StoreOp::Put(self.acct_key(station_row_key(ws, id)), comma_protocol::encode(station_row_doc(ord, r))))
+    }
+  }
+  if held is None {
+    ops.push(StoreOp::Put(self.acct_key("stations.listed:" + ws), comma_protocol::encode(json::Json::Int(self.now))))
+  }
+  if ops.length() > 0 {
+    for op in ops {
+      match op {
+        StoreOp::Put(k, v) => self.kept.set(k, v)
+        StoreOp::Delete(k) => self.kept.remove(k)
+        _ => ()
+      }
+    }
+    self.emit(Effect::StoreBatch(ops.to_imm()))
+  }
+  self.stations.listed.set(ws, Some(rows))
+}
+
+/// Changes one kept station's row (`updateStation`); nothing when it is not kept.
+fn Core::update_station_row(self : Core, ws : String, id : String, change : Array[(String, json::Json)]) -> Unit {
+  let rows = match self.kept_station_rows(ws) {
+    Some(rows) => rows
+    None => return
+  }
+  let next : Array[json::Json] = []
+  let mut found = false
+  for ord, r in rows {
+    if r.get_str("id") == Some(id) {
+      let changed = comma_protocol::station_row_with(r, change)
+      self.put_station_row(ws, ord, changed)
+      next.push(changed)
+      found = true
+    } else {
+      next.push(r)
+    }
+  }
+  if found {
+    self.stations.listed.set(ws, Some(next))
+  }
+}
+
+///|
+/// `ws`'s stations as kept, each named (`named`): its name, or its id when it has none.
+pub fn Core::stations_named(self : Core, ws : String) -> Array[comma_protocol::EnrolledStation] {
+  let named : Array[comma_protocol::EnrolledStation] = []
+  for r in self.kept_station_rows(ws).unwrap_or([]) {
+    named.push(comma_protocol::station_named_of(r))
+  }
+  named
+}
+
+///|
+/// `ws`'s stations as its views show them (the `stations` topic's value): whether its first list is still read and
+/// why it failed while held, and the stations named; None when neither held nor ever listed.
+pub fn Core::station_list_view(self : Core, ws : String) -> Option[StationListView] {
+  let kept = self.kept_station_rows(ws)
+  let named = self.stations_named(ws)
+  match self.stations.lists.get(ws) {
+    Some(l) => Some(StationListView::{ loading: l.loading, error: l.error, stations: named })
+    None => if kept is None { None } else { Some(StationListView::{ loading: false, error: None, stations: named }) }
+  }
+}
+
+/// `ws`'s station `id` as kept, named.
+fn Core::named_station(self : Core, ws : String, id : String) -> Option[comma_protocol::EnrolledStation] {
+  for r in self.kept_station_rows(ws).unwrap_or([]) {
+    if r.get_str("id") == Some(id) {
+      return Some(comma_protocol::station_named_of(r))
+    }
+  }
+  None
+}
+
+/// `holder` holds `ws`'s stations, or lets them go (`retain`, `release`). The first holder starts the workspace's
+/// chain (shown at once from what was kept); the last one gone stops it.
+fn Core::hold_stations(self : Core, ws : String, holder : String, on : Bool) -> Unit {
+  if ws == "" {
+    return
+  }
+  match self.stations.lists.get(ws) {
+    Some(l) =>
+      if on {
+        l.holders.set(holder, true)
+      } else {
+        l.holders.remove(holder)
+        if l.holders.length() == 0 {
+          self.let_go_station_list(l)
+          self.stations.lists.remove(ws)
+          self.stations.ver = self.stations.ver + 1
+        }
+      }
+    None =>
+      if on && self.stations.mesh {
+        self.stations.lists_made = self.stations.lists_made + 1
+        let l = StationList::{
+          id: self.stations.lists_made,
+          ws,
+          holders: Map::new(),
+          loading: self.kept_station_rows(ws) is None,
+          error: None,
+          following: false,
+          read_req: -1,
+          stream: -1,
+          stream_gen: -1,
+          reader: comma_protocol::SseReader::new(),
+          backoff: 0,
+          timer: -1,
+          steps: [],
+          reading: true,
+        }
+        l.holders.set(holder, true)
+        self.stations.lists.set(ws, l)
+        self.read_station_list(l)
+        self.stations.ver = self.stations.ver + 1
+      }
+  }
+}
+
+/// A chain stopped: its events' stream closed, its pause stopped.
+fn Core::let_go_station_list(self : Core, l : StationList) -> Unit {
+  // (what it still asked is given up: nothing of it reaches the session or the chain after)
+  if l.read_req >= 0 {
+    self.cancel_request(l.read_req)
+    l.read_req = -1
+  }
+  if l.stream >= 0 {
+    self.emit(Effect::CloseStream(l.stream))
+    l.stream = -1
+  }
+  if l.timer >= 0 {
+    self.cancel_timer(l.timer)
+    l.timer = -1
+  }
+  l.steps.clear()
+}
+
+/// The chain `id` of `ws`, while it is the one held.
+fn Core::station_list_of(self : Core, ws : String, id : Int) -> Option[StationList] {
+  match self.stations.lists.get(ws) {
+    Some(l) => if l.id == id { Some(l) } else { None }
+    None => None
+  }
+}
+
+/// Reads the list (`#readList`); signed out, nothing is asked and it fails as `#control` does.
+fn Core::read_station_list(self : Core, l : StationList) -> Unit {
+  l.reading = true
+  let mark = match self.lease() {
+    Some(lease) => self.request_mark(lease)
+    None => {
+      self.station_list_failed(l, "No one is signed in.")
+      return
+    }
+  }
+  match self.api_request("GET", comma_protocol::workspace_stations_path(l.ws), None, Pending::Stations(mark.gen, StationsReq::List(l.ws, l.id, mark))) {
+    Some(rid) => l.read_req = rid
+    None => self.station_list_failed(l, "No one is signed in.")
+  }
+}
+
+/// Why a list read failed, in Electron's words (`CoreError`'s message: the server's code, else what was asked and
+/// what came of it).
+fn station_list_why(ws : String, e : comma_protocol::ApiError) -> String {
+  let path = comma_protocol::workspace_stations_path(ws)
+  if e.code == "timeout" {
+    comma_protocol::api_timeout("GET", path).message
+  } else if e.code.starts_with("http_") {
+    comma_protocol::api_refusal("GET", path, e.status.unwrap_or(0), None).message
+  } else if e.message != "" {
+    e.message
+  } else {
+    e.code
+  }
+}
+
+/// The list read: kept and shown. The first read then starts following the workspace's station events; one read for a
+/// roster change lets the chain take its next event. A chain let go, or replaced, takes nothing of it.
+fn Core::station_list_read(self : Core, ws : String, id : Int, mark : RequestMark, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product_alive(mark, r, timed_out, fn(v : json::Json) {
+    let l = match self.station_list_of(ws, id) {
+      Some(l) => l
+      None => return
+    }
+    l.read_req = -1
+    match comma_protocol::decode_listed_stations(v) {
+      Ok(rows) => {
+        l.reading = false
+        self.put_station_list(ws, rows)
+        l.error = None
+        l.loading = false
+        self.stations.ver = self.stations.ver + 1
+        if l.following {
+          self.station_events_take(l)
+        } else {
+          l.following = true
+          self.open_station_events(l)
+        }
+      }
+      // (`#send`'s schema check: what was asked, and what zod says of the answer)
+      Err(detail) => self.station_list_failed(l, comma_protocol::api_bad_response("GET", comma_protocol::workspace_stations_path(ws), detail, 200).message)
+    }
+  }, fn(e : comma_protocol::ApiError) {
+    match self.station_list_of(ws, id) {
+      Some(l) => {
+        l.read_req = -1
+        self.station_list_failed(l, station_list_why(ws, e))
+      }
+      None => ()
+    }
+  })
+}
+
+/// A list read failed. The first: why is said and the chain stops (`retain`'s `catch`). One for a roster change: the
+/// events' stream ends, and opens again after its pause.
+fn Core::station_list_failed(self : Core, l : StationList, why : String) -> Unit {
+  l.reading = false
+  if l.following {
+    if l.stream >= 0 {
+      self.emit(Effect::CloseStream(l.stream))
+    }
+    self.station_events_ended(l)
+  } else {
+    l.error = Some(why)
+    l.loading = false
+    self.stations.ver = self.stations.ver + 1
+  }
+}
+
+/// Opens the workspace's station events (`#presence`).
+fn Core::open_station_events(self : Core, l : StationList) -> Unit {
+  l.timer = -1
+  l.steps.clear()
+  l.reader = comma_protocol::SseReader::new()
+  match self.open_stream(comma_protocol::workspace_station_events_path(l.ws)) {
+    Some(sid) => {
+      l.stream = sid
+      l.stream_gen = self.lease_gen()
+    }
+    None => ()
+  }
+}
+
+/// The chain whose events' stream is `sid`.
+fn Core::station_list_by_stream(self : Core, sid : Int) -> Option[StationList] {
+  for ws in self.stations.lists.keys() {
+    match self.stations.lists.get(ws) {
+      Some(l) => if l.stream == sid { return Some(l) }
+      None => ()
+    }
+  }
+  None
+}
+
+fn Core::station_events_opened(self : Core, sid : Int, status : Int, body : Bytes) -> Bool {
+  let l = match self.station_list_by_stream(sid) {
+    Some(l) => l
+    None => return false
+  }
+  if status < 200 || status >= 300 {
+    self.emit(Effect::CloseStream(sid))
+    // (a refusal of the lease it was opened under tells the session only while that lease is the current one: an
+    // older attempt's refusal only ends it, as `session.rejected` does)
+    if l.stream_gen == self.lease_gen() {
+      match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
+        comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+        comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+        comma_protocol::SessionRefusal::NotSession => ()
+      }
+    }
+    match self.station_list_by_stream(sid) {
+      Some(l) => self.station_events_ended(l)
+      None => ()
+    }
+  } else {
+    // (opened: the pauses start over)
+    l.backoff = 0
+  }
+  true
+}
+
+fn Core::station_events_chunk(self : Core, sid : Int, bytes : Bytes) -> Bool {
+  let l = match self.station_list_by_stream(sid) {
+    Some(l) => l
+    None => return false
+  }
+  let r = l.reader.feed(bytes, fn(e : comma_protocol::SseEvent) { l.steps.push(ListStep::Event(e)) }, fn(_id : String) { () })
+  match r {
+    Ok(_) => ()
+    // (a frame that is no JSON fails the stream once the events before it are taken)
+    Err(_) => l.steps.push(ListStep::End(true))
+  }
+  self.station_events_take(l)
+  true
+}
+
+fn Core::station_events_closed(self : Core, sid : Int) -> Bool {
+  let l = match self.station_list_by_stream(sid) {
+    Some(l) => l
+    None => return false
+  }
+  l.steps.push(ListStep::End(false))
+  self.station_events_take(l)
+  true
+}
+
+/// Takes the workspace's events in turn (`readEvents`, each event's work done before the next is read): the next only
+/// once a list read for the one before has ended.
+fn Core::station_events_take(self : Core, l : StationList) -> Unit {
+  while !l.reading && l.steps.length() > 0 && self.station_list_of(l.ws, l.id) is Some(_) {
+    match l.steps.remove(0) {
+      ListStep::Event(e) =>
+        if e.event == Some("stations") {
+          self.read_station_list(l)
+        } else if e.event == Some("station") {
+          match comma_protocol::decode_presence_change(e.value) {
+            Some((id, change)) => self.patch_station(l, id, change)
+            None => ()
+          }
+        }
+      ListStep::End(failed) => {
+        if failed && l.stream >= 0 {
+          self.emit(Effect::CloseStream(l.stream))
+        }
+        self.station_events_ended(l)
+      }
+    }
+  }
+}
+
+/// The events' stream ended: it opens again after its pause (a stream ended at once waits too: it must not spin).
+/// Signed out, it does not (`account.closed`).
+fn Core::station_events_ended(self : Core, l : StationList) -> Unit {
+  l.stream = -1
+  l.reader.finish()
+  l.steps.clear()
+  if self.lease() is None || l.timer >= 0 {
+    return
+  }
+  let at = if l.backoff < STATION_LIST_RETRY_MS.length() { l.backoff } else { STATION_LIST_RETRY_MS.length() - 1 }
+  l.timer = self.set_timer(Timer::StationEvents(l.ws, l.id), STATION_LIST_RETRY_MS[at])
+  l.backoff = l.backoff + 1
+}
+
+fn Core::station_events_again(self : Core, ws : String, id : Int) -> Unit {
+  match self.station_list_of(ws, id) {
+    Some(l) => self.open_station_events(l)
+    None => ()
+  }
+}
+
+/// One station's row changed (`#patch`): kept, and shown.
+fn Core::patch_station(self : Core, l : StationList, id : String, change : Array[(String, json::Json)]) -> Unit {
+  self.update_station_row(l.ws, id, change)
+  self.stations.ver = self.stations.ver + 1
+}
+
+/// The account changed: every chain stops and what was kept of the account before is no longer read; each holder is
+/// held again for the new account (`stations_rehold`).
+fn Core::forget_station_lists(self : Core) -> Unit {
+  for ws in self.stations.lists.keys() {
+    match self.stations.lists.get(ws) {
+      Some(l) => {
+        self.let_go_station_list(l)
+        for h in l.holders.keys() {
+          self.stations.rehold.push((ws, h))
+        }
+      }
+      None => ()
+    }
+  }
+  self.stations.lists.clear()
+  self.stations.listed.clear()
+}
+
+/// Each holder of the account before holds its workspace's stations again, for the account now signed in (or none).
+fn Core::stations_rehold(self : Core) -> Unit {
+  let again = self.stations.rehold.copy()
+  self.stations.rehold.clear()
+  for x in again {
+    self.hold_stations(x.0, x.1, true)
+  }
+}
+
+///|
+/// Whether workspace `ws` offers a person's own computers (`localComputers`, workspace-capabilities.ts): a listed
+/// workspace of a kind that grants it (a person's own, a guest's, a Team Workspace, or one an older server names no
+/// kind of); false while the workspace is not known.
+pub fn Core::workspace_local_computers(self : Core, ws : String) -> Bool {
+  let mut listed = false
+  for w in self.workspaces {
+    if w.id == ws {
+      listed = true
+    }
+  }
+  if !listed {
+    return false
+  }
+  let kind = match self.ws_meta.get(ws) {
+    Some((k, _, _)) => k
+    None => ""
+  }
+  kind == "" || kind == "standard" || kind == "guest" || kind == "team"
+}

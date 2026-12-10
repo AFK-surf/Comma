@@ -1750,10 +1750,23 @@ defmodule CommaWeb.SwarmTaskRequestTest do
   end
 
   defp limit_profile!(sandbox, account, until_ms) do
+    watermark =
+      case BridgeForTeams.Repo.get(BridgeForTeams.Schema.CmftSandbox, sandbox) do
+        %BridgeForTeams.Schema.CmftSandbox{binding_seq: seq, profile_revision: rev} ->
+          {seq || 0, rev || 0}
+
+        nil ->
+          nil
+      end
+
     :ok =
-      SalixAgent.CmftProfiles.record_managed_profiles_status(sandbox, [
-        %{"id" => account, "rate_limit_until_ms" => until_ms}
-      ])
+      SalixAgent.CmftProfiles.record_managed_profiles_status(
+        sandbox,
+        [
+          %{"id" => account, "rate_limit_until_ms" => until_ms}
+        ],
+        watermark
+      )
   end
 
   defp cleanup_cmft_profiles do

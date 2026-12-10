@@ -1,0 +1,103 @@
+// An Inbox row held to InboxGroup.tsx and TitleSwap.tsx: the keyboard's focus in a row hides its time and its "···"
+// is the next Tab stop, seen as it takes the focus (InboxGroup.tsx:142, :161); a Task renamed keeps its row, the old
+// title leaving as the new one arrives (InboxGroup.tsx:149, InboxItem.tsx:124, TitleSwap.tsx).
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+// (the most a drawn node's words are seen at, 0 where it is not drawn)
+fn ir_seen(t : ui::Tester, w : String) -> Double {
+  let mut most = 0.0
+  for d in t.drawn() {
+    if d.words == w && d.alpha > most {
+      most = d.alpha
+    }
+  }
+  most
+}
+
+// (whether a node of these words is drawn at all, seen or not)
+fn ir_drawn(t : ui::Tester, w : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == w {
+      return true
+    }
+  }
+  false
+}
+
+fn ir_focused_label(t : ui::Tester) -> String {
+  match t.focused() {
+    Some(s) => s.label
+    None => ""
+  }
+}
+
+fn ir_more_seen(t : ui::Tester) -> Double {
+  match t.drawn_by_name(msg("inbox_item_actions"), role=view::Role::Button) {
+    Some(d) => d.alpha
+    None => 0.0
+  }
+}
+
+// React: InboxGroup.tsx:142 (`group-focus-within/inbox-row:opacity-0` on the time) and :161 (the "···" a Tab stop of
+// its own, `focus-visible:opacity-100`), the pointer away from the row
+test "inbox: Tab to a row hides its time; Tab again focuses its ··· and shows it" {
+  let (m, _fx, t) = dp_inbox([dp_row("i1", "Kickoff sync", comma_app_state::TaskState::Done)], [])
+  let time = relative_words(comma_app_state::fixture_now_ms - 60000L, m.clock.get())
+  debug_assert(ir_seen(t, time) > 0.99, "the time at rest: \{time}")
+  debug_assert(ir_more_seen(t) < 0.01, "the ··· unseen at rest")
+  let mut tabs = 0
+  while ir_focused_label(t) != "Kickoff sync" && tabs < 80 {
+    t.tab()
+    t.run_for(50.0)
+    tabs += 1
+  }
+  debug_assert(ir_focused_label(t) == "Kickoff sync", "Tab reaches the row: \{ir_focused_label(t)}")
+  debug_assert(ir_seen(t, time) < 0.01, "the focus in the row hides its time")
+  debug_assert(ir_more_seen(t) < 0.01, "the ··· not yet seen: the focus is on the row")
+  t.tab()
+  t.run_for(50.0)
+  debug_assert(ir_focused_label(t) == msg("inbox_item_actions"), "the next Tab stop is the row's ···: \{ir_focused_label(t)}")
+  debug_assert(ir_more_seen(t) > 0.99, "the ··· seen with the focus on it")
+  debug_assert(ir_seen(t, time) < 0.01, "the time still hidden: the focus is still in the row")
+  t.dispose()
+}
+
+// React: InboxList.tsx `getItemKey: item.id`, InboxGroup.tsx:149 `titleIdentity={conversationId}`, TitleSwap.tsx (the
+// old title leaves over `--motion-duration-state-swap-exit` as the new one arrives after `--motion-duration-reveal-stagger`
+// over `--motion-duration-state-swap-enter`, then only the new one is there)
+test "inbox: a renamed Task keeps its row; the old title leaves as the new one arrives" {
+  let (m, _fx, t) = dp_inbox([dp_row("i1", "Draft launch notes", comma_app_state::TaskState::InProgress)], [])
+  let before = match t.drawn_by_name("Draft launch notes", role=view::Role::Button) {
+    Some(d) => Some(d.id)
+    None => None
+  }
+  debug_assert(before is Some(_), "the row")
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [dp_row("i1", "Launch checklist", comma_app_state::TaskState::InProgress)], unread: [], has_more: false, loading_more: false, more_error: "" }))
+  let mut both = false
+  let mut arriving = false
+  for _ in 0..<20 {
+    t.frame(ms=16.0)
+    let old = ir_seen(t, "Draft launch notes")
+    let new = ir_seen(t, "Launch checklist")
+    if old > 0.01 && ir_drawn(t, "Launch checklist") {
+      both = true
+    }
+    if new > 0.01 && new < 0.99 {
+      arriving = true
+    }
+  }
+  debug_assert(both, "the old title still there as the new one comes")
+  debug_assert(arriving, "the new title fades in")
+  t.run_for(400.0)
+  debug_assert(!ir_drawn(t, "Draft launch notes"), "the old title let go once the swap is over")
+  debug_assert(ir_seen(t, "Launch checklist") > 0.99, "the new title at rest")
+  let after = match t.drawn_by_name("Launch checklist", role=view::Role::Button) {
+    Some(d) => Some(d.id)
+    None => None
+  }
+  debug_assert(after is Some(_) && after == before, "the same row node, renamed")
+  t.dispose()
+}

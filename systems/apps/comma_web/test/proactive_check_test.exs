@@ -307,22 +307,58 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert item["assessment"]["signal"] == true
     refute ProactiveCheck.reserve_eligible?(item, @now)
 
-    # Unowned subscribed/none or omitted/invalid links cannot route as signal without matchedPortraitTerms.
+    # Unowned subscribed/none or omitted/invalid links never route as signal,
+    # even when matchedPortraitTerms is present.
+    matter_with_term = Map.put(matter, "matchedPortraitTerms", ["Medalsmith"])
+
     for unowned_link <- ["subscribed", "none", nil, "bogus"] do
       assert {:ok, {:settle, "briefing", _}} =
                ProactiveCheck.decide(
                  Map.put(grounded_answer, "link", unowned_link),
-                 matter,
+                 matter_with_term,
                  @now,
                  []
                )
     end
 
-    # Junk-folder items can never route as non-obligation signals.
-    junk_matter = Map.put(matter, "relationship", "in_your_junk_folder")
+    # Junk-folder signals require a direct link beyond subscribed/none (never bare
+    # matchedPortraitTerms), reuse the existing signal pool with assessment.junk = true,
+    # never enter reserve, and strip all non-mailbox URLs.
+    junk_matter =
+      matter
+      |> Map.put("relationship", "in_your_junk_folder")
+      |> Map.put("matchedPortraitTerms", ["nanobanana3"])
 
+    assert {:ok, {:handoff, junk_signal, cleaned_junk}} =
+             ProactiveCheck.decide(
+               Map.put(
+                 grounded_answer,
+                 "message",
+                 "在垃圾箱里，看 [原邮件](https://outlook.office.com/mail/inbox/id/dex) 而不是 [外链](https://evil.example/a) 和 [研究链接](https://seo.example/b)。"
+               ),
+               junk_matter,
+               @now,
+               [],
+               research: [
+                 %{"source" => "pool", "matches" => [%{"url" => "https://seo.example/b"}]}
+               ]
+             )
+
+    assert junk_signal["assessment"]["junk"] == true
+    assert ProactiveCheck.pool_for(junk_signal, @now) == "signal"
+    refute ProactiveCheck.reserve_eligible?(junk_signal, @now)
+    assert cleaned_junk =~ "https://outlook.office.com/mail/inbox/id/dex"
+    refute cleaned_junk =~ "https://evil.example/a"
+    refute cleaned_junk =~ "https://seo.example/b"
+
+    # Keyword-stuffed promo in junk (link="none" + matchedPortraitTerms) stays briefing.
     assert {:ok, {:settle, "briefing", _}} =
-             ProactiveCheck.decide(grounded_answer, junk_matter, @now, [])
+             ProactiveCheck.decide(
+               Map.put(grounded_answer, "link", "none"),
+               junk_matter,
+               @now,
+               []
+             )
 
     # Even if a model sets code=true on a signal, decide/5 forces code=false so it stays in the signal pool.
     assert {:ok, {:handoff, signal_item, _}} =
@@ -923,7 +959,7 @@ defmodule CommaWeb.ProactiveCheckTest do
              )
 
     assert settled["role"] == "reference"
-    assert settled["link"] == "watch"
+    assert settled["link"] == "subscribed"
     assert settled["veto"] == "other_users"
     refute settled["reason"] =~ "等你拍板"
 
@@ -1171,7 +1207,7 @@ defmodule CommaWeb.ProactiveCheckTest do
                ProactiveCheck.decide(answer, matter, @now, [], member_identity: identity)
 
       assert settled["role"] == "reference"
-      assert settled["link"] == "watch"
+      assert settled["link"] == "subscribed"
       assert settled["veto"] == "other_thread"
       assert settled["reason"] =~ "other participant"
     end
@@ -1345,7 +1381,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert {:ok, {:handoff, handoff_item, _msg}} =
              ProactiveCheck.decide(deadline_handoff, matter, @now, [], member_identity: identity)
 
-    assert get_in(handoff_item, ["assessment", "due"]) == "2026-12-02T23:59:59Z"
+    assert get_in(handoff_item, ["assessment", "due"]) == "2026-12-02T18:00:00Z"
 
     # Reversible undated portrait interrupt on an uninvolved thread stays vetoed.
     undated_reversible = Map.put(deadline_handoff, "due", nil)
@@ -1431,7 +1467,7 @@ defmodule CommaWeb.ProactiveCheckTest do
                ProactiveCheck.decide(answer, matter, @now, earlier, member_identity: identity)
 
       assert vetoed["role"] == "reference"
-      assert vetoed["link"] == "watch"
+      assert vetoed["link"] == "subscribed"
       assert vetoed["veto"] == "unaddressed_group"
       assert vetoed["reason"] =~ "does not address this member"
     end
@@ -1453,7 +1489,7 @@ defmodule CommaWeb.ProactiveCheckTest do
              ProactiveCheck.decide(named_claim, matter, @now, [], member_identity: identity)
 
     assert vetoed_named["role"] == "reference"
-    assert vetoed_named["link"] == "watch"
+    assert vetoed_named["link"] == "subscribed"
 
     # Irreversible live failure (e.g. outage) with portrait link still routes.
     outage_answer = %{
@@ -2269,6 +2305,177 @@ defmodule CommaWeb.ProactiveCheckTest do
              %{"from" => "comma", "text" => "30 min ago comma message", "minutesAgo" => 30},
              %{"from" => "member", "text" => "15 min ago member note", "minutesAgo" => 15}
            ]
+  end
+
+  test "parse_due respects member timezone, due_wake stages multi-day wakeups, and Jev pregate bypasses wakeups and portrait-matched junk" do
+    # Date-only deadlines map to 18:00 local workday end in the member's timezone.
+    assert ProactiveCheck.parse_due("2026-12-24", "Asia/Shanghai") == "2026-12-24T10:00:00Z"
+    assert ProactiveCheck.parse_due("2026-12-24", "America/Los_Angeles") == "2026-12-25T02:00:00Z"
+    assert ProactiveCheck.parse_due("2026-12-24", "Etc/UTC") == "2026-12-24T18:00:00Z"
+
+    # 14-day reversible obligation wakes at T-3d -> T-24h -> T-6h -> T-0.
+    due_iso = "2026-12-24T10:00:00Z"
+    due_ms = DateTime.to_unix(~U[2026-12-24 10:00:00Z], :millisecond)
+    matter = %{"id" => "vanta", "toolkit" => "gmail", "relationship" => "awaiting_your_reply"}
+    assessment = %{"role" => "act", "due" => due_iso, "reversible" => true}
+
+    day0_ms = DateTime.to_unix(~U[2026-12-10 10:00:00Z], :millisecond)
+    assert ProactiveCheck.due_wake_for(matter, assessment, day0_ms) == due_ms - 3 * 86_400_000
+
+    day11_ms = due_ms - 3 * 86_400_000
+    assert ProactiveCheck.due_wake_for(matter, assessment, day11_ms) == due_ms - 86_400_000
+
+    day13_ms = due_ms - 86_400_000
+    assert ProactiveCheck.due_wake_for(matter, assessment, day13_ms) == due_ms - 6 * 3_600_000
+
+    day14_noon_ms = due_ms - 6 * 3_600_000
+    assert ProactiveCheck.due_wake_for(matter, assessment, day14_noon_ms) == due_ms
+
+    # Woken item exposes priorAttention in view/model_view and bypasses Jev pregate.
+    woken_record = %MemberSourceItem{
+      id: "vanta-row",
+      source_id: "src-gmail",
+      toolkit: "gmail",
+      app: "Gmail",
+      title: "Vanta SOC 2 tasks due Dec 24",
+      url: "https://mail.google.com/mail/u/0/#inbox/vanta",
+      excerpt: "Complete compliance tasks before Dec 24",
+      relationship: "awaiting_your_reply",
+      facts: %{},
+      provider_ids: %{},
+      first_seen_at: ~U[2026-12-10 10:00:00Z],
+      attention: %{
+        "outcome" => "quiet",
+        "due_at" => day11_ms,
+        "reason" => "Multi-day compliance deadline",
+        "assessment" => %{"due" => due_iso}
+      }
+    }
+
+    view = ProactiveCheck.view(woken_record)
+    assert view["priorAttention"]["wakeReason"] == "due_wakeup"
+    assert view["priorAttention"]["due"] == due_iso
+    assert ProactiveCheck.bypass_jev_pregate?(view)
+
+    %{"candidates" => [cand]} =
+      ProactiveCheck.attention_input([view], [], [], ~U[2026-12-21 10:00:00Z])
+
+    assert cand["priorAttention"]["wakeReason"] == "due_wakeup"
+
+    # Portrait-matched junk bypasses Jev pregate; generic unmatched junk does not.
+    matched_junk = %{
+      "relationship" => "in_your_junk_folder",
+      "title" => "Tripo Live2D collab",
+      "matchedPortraitTerms" => ["Live2D"]
+    }
+
+    plain_junk = %{
+      "relationship" => "in_your_junk_folder",
+      "title" => "Generic discount newsletter"
+    }
+
+    assert ProactiveCheck.bypass_jev_pregate?(matched_junk)
+    refute ProactiveCheck.bypass_jev_pregate?(plain_junk)
+  end
+
+  test "quiet_hours_until_ms defers non-urgent overnight items to 09:00 local time and allows urgent pierces" do
+    # 2026-12-11 00:00:00 Asia/Singapore == 2026-12-10T16:00:00Z
+    midnight_sgt_ms = DateTime.to_unix(~U[2026-12-10 16:00:00Z], :millisecond)
+    morning_sgt_ms = DateTime.to_unix(~U[2026-12-11 01:00:00Z], :millisecond)
+    late_evening_sgt_ms = DateTime.to_unix(~U[2026-12-10 14:30:00Z], :millisecond)
+    daytime_sgt_ms = DateTime.to_unix(~U[2026-12-11 01:00:00Z], :millisecond)
+    before_quiet_sgt_ms = DateTime.to_unix(~U[2026-12-10 13:59:00Z], :millisecond)
+
+    next_day_due_item = %{
+      "assessment" => %{"due" => "2026-12-11T10:00:00Z", "reversible" => true}
+    }
+
+    # Midnight & late evening (22:30) defer ordinary and signal to 09:00 SGT.
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             next_day_due_item,
+             "ordinary",
+             midnight_sgt_ms
+           ) == morning_sgt_ms
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             next_day_due_item,
+             "signal",
+             late_evening_sgt_ms
+           ) == morning_sgt_ms
+
+    # Daytime hours (09:00..21:59 local) and unset/UTC timezones do not defer.
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             next_day_due_item,
+             "ordinary",
+             daytime_sgt_ms
+           ) == nil
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             next_day_due_item,
+             "ordinary",
+             before_quiet_sgt_ms
+           ) == nil
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Etc/UTC",
+             next_day_due_item,
+             "ordinary",
+             midnight_sgt_ms
+           ) == nil
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             nil,
+             next_day_due_item,
+             "ordinary",
+             midnight_sgt_ms
+           ) == nil
+
+    # Pierce rules: live OTP codes, imminent meeting prep, due <= 2h, and irreversible emergencies.
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             next_day_due_item,
+             "code",
+             midnight_sgt_ms
+           ) == nil
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             next_day_due_item,
+             "prep",
+             midnight_sgt_ms
+           ) == nil
+
+    imminent_item = %{"assessment" => %{"due" => "2026-12-10T17:30:00Z", "reversible" => true}}
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             imminent_item,
+             "reserve",
+             midnight_sgt_ms
+           ) == nil
+
+    irreversible_emergency = %{"assessment" => %{"due" => nil, "reversible" => false}}
+
+    assert ProactiveCheck.quiet_hours_until_ms(
+             "Asia/Singapore",
+             irreversible_emergency,
+             "reserve",
+             midnight_sgt_ms
+           ) == nil
+
+    # Multi-day staged wakes that would land overnight shift forward to 09:00 local time.
+    # Due 2026-12-14 02:00 SGT (2026-12-13T18:00:00Z): T-24h would land at 2026-12-13 02:00 SGT -> shifts to 09:00 SGT.
+    due_night = "2026-12-13T18:00:00Z"
+    matter = %{"id" => "night-due", "toolkit" => "gmail", "relationship" => "awaiting_your_reply"}
+    assessment = %{"role" => "act", "due" => due_night, "reversible" => true}
+    check_at_ms = DateTime.to_unix(~U[2026-12-12 04:00:00Z], :millisecond)
+
+    assert ProactiveCheck.due_wake_for(matter, assessment, check_at_ms, "Asia/Singapore") ==
+             DateTime.to_unix(~U[2026-12-13 01:00:00Z], :millisecond)
   end
 
   defp candidate(toolkit, facts) do

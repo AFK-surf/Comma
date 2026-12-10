@@ -2,7 +2,15 @@ import { realMainClock } from "../../../src/main/clock";
 import { SitePermissionMenuWindow } from "../../../src/main/site-permission-menu-window";
 // Test-only process composition. Real gateway, preload, owner and windows; audio
 // hardware/Drive transport are explicit controllable boundaries, never dev data.
-import { app, BrowserWindow, WebContentsView, session, ipcMain } from "electron";
+import {
+  app,
+  BrowserWindow,
+  WebContentsView,
+  screen,
+  session,
+  ipcMain,
+  webContents,
+} from "electron";
 import {
   BrowserSitePermissions,
   type SitePermissionChoice,
@@ -130,21 +138,77 @@ void app.whenReady().then(async () => {
     secure,
     logger: console,
   });
+  const observers = new Set<() => void>();
+  const notifyObservers = () => {
+    for (const observe of observers) observe();
+  };
+  const waitForCondition = <T>(read: () => T | undefined) => {
+    const initial = read();
+    if (initial !== undefined) return Promise.resolve(initial);
+    return new Promise<T>((done) => {
+      const observe = () => {
+        const value = read();
+        if (value === undefined) return;
+        observers.delete(observe);
+        done(value);
+      };
+      observers.add(observe);
+      observe();
+    });
+  };
+  app.on("web-contents-created", (_event, contents) => {
+    contents.on("did-finish-load", notifyObservers);
+    contents.on("did-navigate", notifyObservers);
+    contents.on("did-stop-loading", notifyObservers);
+    notifyObservers();
+  });
   let firstRecorderPaint: Promise<boolean> | undefined;
   app.on("browser-window-created", (_event, window) => {
     // macOS can showInactive without a show event (also covered by the client
     // visibility fixture below). Observe the first native presentation command,
     // before invoking it, rather than waiting for an optional notification.
-    for (const method of ["show", "showInactive"] as const) {
+    for (const method of ["show", "showInactive", "hide"] as const) {
       const invoke = window[method].bind(window);
       window[method] = () => {
-        if (window.isAlwaysOnTop() && !firstRecorderPaint)
+        if (
+          (method === "show" || method === "showInactive") &&
+          window.isAlwaysOnTop() &&
+          !firstRecorderPaint
+        ) {
           firstRecorderPaint = window.webContents.executeJavaScript(
             `!!document.querySelector('[data-slot="meeting-recorder"]') && getComputedStyle(document.body).backgroundColor === 'rgba(0, 0, 0, 0)'`
           );
+        }
         invoke();
+        notifyObservers();
       };
     }
+    const setBounds = window.setBounds.bind(window);
+    window.setBounds = (bounds, animate) => {
+      setBounds(bounds, animate);
+      notifyObservers();
+    };
+    const setSize = window.setSize.bind(window);
+    window.setSize = (width, height, animate) => {
+      setSize(width, height, animate);
+      notifyObservers();
+    };
+    const setPosition = window.setPosition.bind(window);
+    window.setPosition = (x, y, animate) => {
+      setPosition(x, y, animate);
+      notifyObservers();
+    };
+    for (const event of [
+      "show",
+      "hide",
+      "resize",
+      "resized",
+      "move",
+      "moved",
+    ] as const) {
+      window.on(event as "show", notifyObservers);
+    }
+    notifyObservers();
   });
   const accessory = new MeetingRecorderWindow({
     preloadPath: preload,
@@ -265,7 +329,7 @@ void app.whenReady().then(async () => {
   acceptVerified(gate, {
     audience: "https://recorder.example",
     email: "fixture@example.com",
-    expiresAtEpochSeconds: Math.floor(Date.now() / 1000) + 3600,
+    expiresAtEpochSeconds: 4_102_444_800,
     sessionId: "recorder-fixture",
     token: "test-only",
     userId: "test-user",
@@ -280,10 +344,12 @@ void app.whenReady().then(async () => {
         await accessory.prepare();
         starts++;
         captureState = capture;
+        notifyObservers();
         return capture;
       },
       stop: async (_input, afterSaved) => {
         stops++;
+        notifyObservers();
         const result = await new Promise<AudioCaptureStopResult>((resolve) => {
           finish = resolve;
         });
@@ -294,6 +360,7 @@ void app.whenReady().then(async () => {
             undefined as never,
             "/fixture/Drive/recording/fixture.wav"
           );
+        notifyObservers();
         return result;
       },
       pause: async () => (captureState = { ...capture, status: "paused" }),
@@ -345,7 +412,10 @@ void app.whenReady().then(async () => {
   // The recorder window follows the core's meeting recorder, as Main's does.
   fixtureCore.client.subscribe(
     { topic: "meetingRecorder" },
-    (state) => accessory.update(state as MeetingRecorderValue),
+    (state) => {
+      accessory.update(state as MeetingRecorderValue);
+      notifyObservers();
+    },
     () => undefined
   );
   const channels = new CoreChannelService({
@@ -389,11 +459,13 @@ void app.whenReady().then(async () => {
     })
   );
   const visibilityTimeline: unknown[] = [];
+  let visibilitySeq = 0;
   const nativeVisible = client.isVisible.bind(client);
   const recordVisibility = (trigger: string) => {
+    visibilitySeq += 1;
     visibilityTimeline.push({
       trigger,
-      at: Date.now(),
+      at: visibilitySeq,
       visible: !client.isDestroyed() && nativeVisible(),
       minimized: !client.isDestroyed() && client.isMinimized(),
       destroyed: client.isDestroyed(),
@@ -461,6 +533,7 @@ void app.whenReady().then(async () => {
     },
     prompt: async (input) => {
       prompt = { origin: input.origin, media: input.media };
+      notifyObservers();
       return new Promise((resolve) => {
         respond = resolve;
         input.signal.addEventListener("abort", () => resolve("ask"), { once: true });
@@ -468,6 +541,7 @@ void app.whenReady().then(async () => {
     },
     settings: async (input) => {
       settings = input.site;
+      notifyObservers();
       if (process.env.COMMA_RECORDER_FIXTURE_COMMA_MENU === "1")
         return sitePermissionMenu.open(input);
       return undefined;
@@ -585,6 +659,130 @@ void app.whenReady().then(async () => {
         await new Promise((resolve) => setImmediate(resolve));
         return recorderState();
       },
+      waitForCounts: (expected: { starts?: number; stops?: number }) =>
+        waitForCondition(() => {
+          if (expected.starts !== undefined && starts !== expected.starts)
+            return undefined;
+          if (expected.stops !== undefined && stops !== expected.stops)
+            return undefined;
+          return { starts, stops };
+        }),
+      waitForFirstRecorderPaint: async () => {
+        const paint = await waitForCondition(() => firstRecorderPaint);
+        return paint;
+      },
+      waitForRecorderBounds: (expected: {
+        approxHeight?: number;
+        approxWidth?: number;
+        maxHeight?: number;
+        minHeight?: number;
+        withinWorkArea?: boolean;
+      }) =>
+        waitForCondition(() => {
+          const recorderWindow = BrowserWindow.getAllWindows().find((w) =>
+            w.isAlwaysOnTop()
+          );
+          if (!recorderWindow) return undefined;
+          const bounds = recorderWindow.getBounds();
+          if (
+            expected.approxWidth !== undefined &&
+            Math.abs(bounds.width - expected.approxWidth) > 1
+          ) {
+            return undefined;
+          }
+          if (
+            expected.approxHeight !== undefined &&
+            Math.abs(bounds.height - expected.approxHeight) > 1
+          ) {
+            return undefined;
+          }
+          if (expected.minHeight !== undefined && bounds.height <= expected.minHeight) {
+            return undefined;
+          }
+          if (expected.maxHeight !== undefined && bounds.height >= expected.maxHeight) {
+            return undefined;
+          }
+          if (expected.withinWorkArea) {
+            const area = screen.getDisplayMatching(bounds).workArea;
+            if (
+              bounds.x < area.x ||
+              bounds.y < area.y ||
+              bounds.x + bounds.width > area.x + area.width ||
+              bounds.y + bounds.height > area.y + area.height
+            ) {
+              return undefined;
+            }
+          }
+          return bounds;
+        }),
+      waitForRecorderVisible: (expected: boolean) =>
+        waitForCondition(() => {
+          const recorderWindow = BrowserWindow.getAllWindows().find((w) =>
+            w.isAlwaysOnTop()
+          );
+          if (!recorderWindow) return undefined;
+          return recorderWindow.isVisible() === expected
+            ? recorderWindow.isVisible()
+            : undefined;
+        }),
+      waitForState: (expected: {
+        browserTabId?: string;
+        clientVisible?: boolean;
+        phase?: string;
+      }) =>
+        waitForCondition(() => {
+          const current = recorderState();
+          if (expected.phase !== undefined && current.phase !== expected.phase) {
+            return undefined;
+          }
+          if (
+            expected.clientVisible !== undefined &&
+            current.clientVisible !== expected.clientVisible
+          ) {
+            return undefined;
+          }
+          if (
+            expected.browserTabId !== undefined &&
+            current.meeting?.browserTabId !== expected.browserTabId
+          ) {
+            return undefined;
+          }
+          return current;
+        }),
+      waitForWebContents: (match: {
+        prefix?: string;
+        requireLoaded?: boolean;
+        suffix?: string;
+      }) =>
+        waitForCondition(() => {
+          const found = webContents.getAllWebContents().some((contents) => {
+            const currentUrl = contents.getURL();
+            if (match.prefix !== undefined && !currentUrl.startsWith(match.prefix)) {
+              return false;
+            }
+            if (match.suffix !== undefined && !currentUrl.endsWith(match.suffix)) {
+              return false;
+            }
+            if (match.requireLoaded && contents.isLoading()) return false;
+            return true;
+          });
+          return found ? true : undefined;
+        }),
+      waitForWebsitePermissions: (match: {
+        hasPrompt?: boolean;
+        hasSettings?: boolean;
+      }) =>
+        waitForCondition(() => {
+          if (match.hasPrompt && !prompt) return undefined;
+          if (match.hasSettings && !settings) return undefined;
+          return {
+            prompt,
+            settings: settings && {
+              origin: settings.origin,
+              choices: settings.choices,
+            },
+          };
+        }),
     },
   });
   app.on("before-quit", () => {

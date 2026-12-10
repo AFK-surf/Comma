@@ -4,6 +4,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -183,24 +184,31 @@ const RouterChatFloatingStateContext = createContext<RouterChatFloatingState | n
 );
 const RouterChatFloatingBridgeMetaContext =
   createContext<RouterChatFloatingBridgeMeta>(EMPTY_BRIDGE_META);
+const RouterChatHomeFocusContext = createContext<number>(0);
 
 export function RouterChatFloatingProvider({
   children,
   enabled = true,
+  onHome = false,
 }: {
   children: ReactNode;
   enabled?: boolean;
+  /** True while Home is active and embeds Router Chat directly (no floating launcher). */
+  onHome?: boolean;
 }) {
   const [isOpen, setIsOpenState] = useState(false);
   const [isExpanded, setIsExpandedState] = useState(() => readStoredExpanded(enabled));
   const [sessionMounted, setSessionMounted] = useState(false);
   const [focusRequest, setFocusRequest] = useState(0);
+  const [homeFocusRequest, setHomeFocusRequest] = useState(0);
   const [bridgeMeta, setBridgeMeta] =
     useState<RouterChatFloatingBridgeMeta>(EMPTY_BRIDGE_META);
   const isOpenRef = useRef(isOpen);
   isOpenRef.current = isOpen;
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
+  const onHomeRef = useRef(onHome);
+  onHomeRef.current = onHome;
   const bridgeRef = useRef<RouterChatFloatingBridge | null>(null);
   const pendingActionsRef = useRef<PendingRouterAction[]>([]);
 
@@ -211,6 +219,16 @@ export function RouterChatFloatingProvider({
       return resolved;
     });
   }, []);
+
+  // Entering Home hands Router Chat back to Home's embedded center column, so
+  // any open floating window closes and resets its lazy session mount until
+  // reopened on another route.
+  useEffect(() => {
+    if (onHome) {
+      if (isOpenRef.current) setIsOpen(false);
+      setSessionMounted(false);
+    }
+  }, [onHome, setIsOpen]);
 
   const drainPendingActions = useCallback((bridge: RouterChatFloatingBridge) => {
     const queued = pendingActionsRef.current;
@@ -267,6 +285,12 @@ export function RouterChatFloatingProvider({
 
   const open = useCallback(
     (options?: RouterChatOpenOptions) => {
+      if (onHomeRef.current) {
+        if (options?.focus !== false) {
+          setHomeFocusRequest((count) => count + 1);
+        }
+        return;
+      }
       setSessionMounted(true);
       setIsOpen(true);
       if (options?.expanded === true) {
@@ -280,9 +304,10 @@ export function RouterChatFloatingProvider({
   );
 
   // "Start chatting" at the end of first-launch onboarding hands focus to the
-  // Router chat; open the floating Router window and focus its composer.
+  // Router chat; Home handles its own embedded composer when active, while
+  // other routes open the floating Router window.
   useOnboardingHandoff(() => {
-    if (enabled) open({ focus: true });
+    if (enabled && !onHomeRef.current) open({ focus: true });
   });
 
   const close = useCallback(() => {
@@ -290,6 +315,10 @@ export function RouterChatFloatingProvider({
   }, [setIsOpen]);
 
   const toggle = useCallback(() => {
+    if (onHomeRef.current) {
+      setHomeFocusRequest((count) => count + 1);
+      return;
+    }
     if (isOpenRef.current) close();
     else open({ focus: true });
   }, [close, open]);
@@ -403,11 +432,18 @@ export function RouterChatFloatingProvider({
     <RouterChatFloatingActionsContext.Provider value={actions}>
       <RouterChatFloatingStateContext.Provider value={state}>
         <RouterChatFloatingBridgeMetaContext.Provider value={bridgeMeta}>
-          {children}
+          <RouterChatHomeFocusContext.Provider value={homeFocusRequest}>
+            {children}
+          </RouterChatHomeFocusContext.Provider>
         </RouterChatFloatingBridgeMetaContext.Provider>
       </RouterChatFloatingStateContext.Provider>
     </RouterChatFloatingActionsContext.Provider>
   );
+}
+
+/** Monotonic counter bumped when a shell action asks to focus Home's embedded Router composer. */
+export function useHomeRouterFocusRequest(): number {
+  return useContext(RouterChatHomeFocusContext);
 }
 
 /** Stable Router actions; never renders again for open/expand/focus changes. */

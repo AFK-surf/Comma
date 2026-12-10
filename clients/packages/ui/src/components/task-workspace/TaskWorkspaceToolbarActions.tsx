@@ -22,7 +22,6 @@ import {
   LayoutColumnIcon,
   ListBulletsIcon,
   OpenAiIcon,
-  PanelLeftIcon,
   SettingsSliderHorizontalIcon,
   SquareCursorIcon,
 } from "../icons";
@@ -275,20 +274,15 @@ function TaskViewPicker({
       >
         <AriaDialog
           aria-label={messages.tasks_view()}
-          className="w-72 rounded-xl bg-popup-secondary p-sm shadow-xs ring-1 ring-primary ring-inset outline-none"
+          className="w-56 rounded-xl bg-popup-secondary p-sm shadow-xs ring-1 ring-primary ring-inset outline-none"
           data-slot="task-view-panel"
         >
           <Menu
             aria-label={messages.tasks_view()}
-            className="grid grid-cols-4 gap-sm"
+            className="grid grid-cols-3 gap-sm"
             disallowEmptySelection
             onAction={(key) => {
-              if (
-                key === "board" ||
-                key === "list" ||
-                key === "feed" ||
-                key === "inbox"
-              ) {
+              if (key === "board" || key === "list" || key === "feed") {
                 onChange(key);
                 setIsOpen(false);
               }
@@ -297,15 +291,6 @@ function TaskViewPicker({
             selectionMode="single"
             variant="embedded"
           >
-            <MenuItem
-              contentClassName="[&_[data-slot=menu-item-icon]]:text-markdown-icon-primary"
-              gutter="none"
-              icon={<PanelLeftIcon />}
-              id="inbox"
-              layout="tile"
-            >
-              {messages.tasks_inbox()}
-            </MenuItem>
             <MenuItem
               contentClassName="[&_[data-slot=menu-item-icon]]:text-markdown-image-icon-primary"
               gutter="none"

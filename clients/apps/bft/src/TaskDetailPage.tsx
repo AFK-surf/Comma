@@ -1,7 +1,25 @@
-import { personalCommaSourceLabel } from "./SwarmTasksPage";
+import { AiInput } from "@comma/ui/components/ai-input";
+import { Avatar } from "@comma/ui/components/avatar";
+import { Button } from "@comma/ui/components/Button";
+import { CommaLogoAnimation } from "@comma/ui/components/comma-mascot";
+import { ContentHeader } from "@comma/ui/components/content-header";
 import { Dropdown } from "@comma/ui/components/dropdown";
-import { ScrollArea, ScrollAreaLoadMore } from "@comma/ui/components/scroll-area";
+import { FileTypeIcon, resolveFileType } from "@comma/ui/components/file-type-icon";
 import {
+  ArrowUpRightIcon,
+  CalendarRepeatIcon,
+  CheckIcon,
+  ChevronLeftSmallIcon,
+  CopyIcon,
+  DownloadIcon,
+  ListChecksIcon,
+  PlusSmallIcon,
+  SparklesIcon,
+} from "@comma/ui/components/icons";
+import { ScrollArea, ScrollAreaLoadMore } from "@comma/ui/components/scroll-area";
+import { taskStatusBucket, taskStatusIcon } from "@comma/ui/components/task-workspace";
+import {
+  Fragment,
   useCallback,
   useEffect,
   useId,
@@ -9,7 +27,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -28,7 +45,7 @@ import { showFlash } from "./flash";
 import { formatDateTime, formatRelative, humanize } from "./format";
 import { messages } from "./messages";
 import { projectHref } from "./navSpec";
-import { State } from "./ProjectOverviewPage";
+import { stateLabel } from "./ProjectOverviewPage";
 import { useApi, useLastReady, useStateFor, type Resource } from "./resource";
 import { spaLinkClick } from "./router";
 import {
@@ -38,10 +55,17 @@ import {
   useConfirm,
   useWrite,
 } from "./settingsForm";
-import { TaskKeepaliveSection } from "./TaskKeepaliveSection";
 import { ErrorState, Skeleton, StaleNotice } from "./states";
-import { kindLabel } from "./SwarmTasksPage";
-import { appendNewer, prependOlder, startThread, type Thread } from "./taskThread";
+import { kindLabel, personalCommaSourceLabel } from "./SwarmTasksPage";
+import { TaskKeepaliveSection } from "./TaskKeepaliveSection";
+import {
+  appendNewer,
+  computeMessageDisplayMeta,
+  prependOlder,
+  startThread,
+  type MessageDisplayMeta,
+  type Thread,
+} from "./taskThread";
 
 const t = messages.taskDetail;
 
@@ -96,13 +120,93 @@ function newRequestId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+const isRouterIdentity = (value: string | null | undefined) =>
+  value?.trim().toLowerCase() === "router";
+
+function TaskStatusGlyph({
+  status,
+  spins = true,
+  size = "sm",
+}: {
+  status: string;
+  spins?: boolean;
+  size?: "sm" | "md";
+}) {
+  const normalized = status.trim().toLowerCase();
+  const className =
+    size === "md"
+      ? "bft-td-status-glyph bft-td-status-glyph-md"
+      : "bft-td-status-glyph";
+  if (normalized === "failed") {
+    return (
+      <span aria-hidden className={className}>
+        {taskStatusIcon("cancelled", { spins: false })}
+      </span>
+    );
+  }
+  if (normalized === "paused") {
+    return (
+      <span aria-hidden className={className}>
+        {taskStatusIcon("in_progress", { loopStop: { failed: false } })}
+      </span>
+    );
+  }
+  const bucket = taskStatusBucket(status);
+  return (
+    <span aria-hidden className={className}>
+      {taskStatusIcon(bucket, { spins: spins && bucket === "in_progress" })}
+    </span>
+  );
+}
+
+function avatarName(label: string): string {
+  const tokens = label
+    .trim()
+    .split(/[\s·•|/]+/)
+    .filter((token) => /[\p{L}\p{N}]/u.test(token));
+  return tokens.length > 0 ? tokens.join(" ") : label;
+}
+
+function SenderAvatar({
+  label,
+  router,
+  compact = false,
+}: {
+  label: string;
+  router: boolean;
+  compact?: boolean;
+}) {
+  if (router) {
+    return (
+      <span
+        aria-hidden
+        className={
+          compact
+            ? "bft-td-router-avatar bft-td-router-avatar-compact"
+            : "bft-td-router-avatar"
+        }
+      >
+        <CommaLogoAnimation paused progress={0} size={compact ? 14 : 16} />
+      </span>
+    );
+  }
+  return (
+    <Avatar
+      className={compact ? "bft-td-avatar-compact" : undefined}
+      name={avatarName(label)}
+      size="xs"
+    />
+  );
+}
+
 export const taskTitle = (task: Pick<BftTaskHeader, "title">) =>
   task.title ?? t.untitled;
 
 /**
- * One task: its conversation with a steering composer, and a rail with the
- * task's schedule and participants. The conversation follows new messages by
- * polling while the tab is visible; scrolling up pages in older ones.
+ * One task: its conversation with a Comma-style steering composer, and a
+ * details rail with its properties, schedule and participants. The conversation
+ * follows new messages by polling while the tab is visible; scrolling up pages
+ * in older ones.
  */
 export function TaskDetailPage({
   detailRead,
@@ -123,55 +227,56 @@ export function TaskDetailPage({
 }) {
   const { data, resource, stale } = useLastReady(first);
   const tasksHref = projectHref(org, project, "/tasks");
-  const crumb = (
-    <div className="bft-crumb">
-      <a className="bft-link" href={tasksHref} onClick={spaLinkClick}>
-        {t.crumb}
-      </a>
-    </div>
+  const backLink = (
+    <a className="bft-td-back" href={tasksHref} onClick={spaLinkClick}>
+      <ChevronLeftSmallIcon aria-hidden className="size-4 shrink-0" />
+      <span>{t.crumb}</span>
+    </a>
   );
 
   if (!data) {
     return (
-      <div className="bft-page">
-        <div className="bft-page-header">
-          <div className="bft-page-heading">
-            {crumb}
-            <h1>
-              <Skeleton height={22} width={260} />
+      <div className="bft-task-page">
+        <ContentHeader className="bft-td-header" windowDragRegion={false}>
+          <div className="bft-td-header-start">
+            {backLink}
+            <span aria-hidden className="bft-td-header-sep">
+              /
+            </span>
+            <h1 className="bft-td-title">
+              <Skeleton height={16} width={220} />
             </h1>
           </div>
-        </div>
-        {resource.state === "error" ? (
-          resource.error instanceof BftApiError &&
-          resource.error.code === "runtime_unavailable" ? (
-            <output className="bft-quiet-row">
-              <p className="bft-quiet bft-quiet-inline">{resource.error.message}</p>
-              <button className="bft-btn bft-btn-sm" onClick={onRetry} type="button">
-                {messages.states.retry}
-              </button>
-            </output>
-          ) : (
-            <div className="bft-panel bft-panel-fill">
+        </ContentHeader>
+        <div className="bft-td-loading-body">
+          {resource.state === "error" ? (
+            resource.error instanceof BftApiError &&
+            resource.error.code === "runtime_unavailable" ? (
+              <output className="bft-quiet-row">
+                <p className="bft-quiet bft-quiet-inline">{resource.error.message}</p>
+                <Button hierarchy="secondary-gray" onPress={onRetry} size="xs">
+                  {messages.states.retry}
+                </Button>
+              </output>
+            ) : (
               <ErrorState onRetry={onRetry} />
+            )
+          ) : (
+            <div className="bft-td-skeleton-column">
+              <Skeleton height={14} width={110} />
+              <Skeleton height={68} />
+              <Skeleton height={14} width={90} />
+              <Skeleton height={44} width="65%" />
             </div>
-          )
-        ) : (
-          <div className="bft-panel bft-panel-fill">
-            <div className="bft-rows-skeleton">
-              {Array.from({ length: 4 }, (_, index) => (
-                <Skeleton height={14} key={index} />
-              ))}
-            </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     );
   }
 
   return (
     <LoadedTask
-      crumb={crumb}
+      backLink={backLink}
       data={data}
       detailRead={detailRead}
       onRefresh={onRefresh}
@@ -192,7 +297,7 @@ function LoadedTask({
   data,
   detailRead,
   stale,
-  crumb,
+  backLink,
   tasksHref,
   onRetry,
   onRefresh,
@@ -203,7 +308,7 @@ function LoadedTask({
   data: BftSwarmTaskDetail;
   detailRead: number;
   stale: boolean;
-  crumb: ReactNode;
+  backLink: ReactNode;
   tasksHref: string;
   onRetry: () => void;
   onRefresh: () => void;
@@ -319,46 +424,45 @@ function LoadedTask({
   }, [reviewWrite, tasksHref, onRefresh]);
 
   return (
-    <div className="bft-page bft-task-page">
-      <div className="bft-page-header">
-        <div className="bft-page-heading">
-          {crumb}
-          <h1 title={taskTitle(header)}>{taskTitle(header)}</h1>
-          <div className="bft-page-meta bft-task-meta">
-            <State value={header.status} />
-            <span>{kindLabel(header.kind)}</span>
-            {data.task.personal_comma_source ? (
-              <span>{personalCommaSourceLabel(data.task.personal_comma_source)}</span>
-            ) : null}
-            {header.scheduled ? (
-              <span className="bft-tag">{t.scheduledTag}</span>
-            ) : null}
-          </div>
+    <div className="bft-task-page">
+      <ContentHeader className="bft-td-header" windowDragRegion={false}>
+        <div className="bft-td-header-start">
+          {backLink}
+          <span aria-hidden className="bft-td-header-sep">
+            /
+          </span>
+          <TaskStatusGlyph status={header.status} />
+          <h1 className="bft-td-title" title={taskTitle(header)}>
+            {taskTitle(header)}
+          </h1>
         </div>
         {header.review_version !== null ? (
-          <div className="bft-page-actions">
-            <button
-              className="bft-btn bft-btn-primary"
-              disabled={reviewWrite.busy}
-              onClick={accept}
-              type="button"
+          <div className="bft-td-header-actions">
+            <Button
+              hierarchy="primary"
+              isDisabled={reviewWrite.busy}
+              onPress={accept}
+              size="sm"
             >
               {reviewWrite.busy ? t.completing : t.markComplete}
-            </button>
+            </Button>
           </div>
         ) : null}
-      </div>
+      </ContentHeader>
       {stale || pollFailed ? (
-        <StaleNotice
-          onRetry={() => {
-            setPollFailed(false);
-            if (stale) onRetry();
-            else wake();
-          }}
-        />
+        <div className="bft-td-stale-bar">
+          <StaleNotice
+            onRetry={() => {
+              setPollFailed(false);
+              if (stale) onRetry();
+              else wake();
+            }}
+          />
+        </div>
       ) : null}
-      <div className="bft-task-grid">
+      <div className="bft-td-body">
         <Conversation
+          generation={generation}
           jumpToLatest={jumpToLatest}
           onSent={wake}
           org={org}
@@ -366,9 +470,8 @@ function LoadedTask({
           setThread={setThread}
           task={task}
           thread={thread}
-          generation={generation}
         />
-        <aside aria-label={t.detailsLabel} className="bft-panel bft-task-rail">
+        <aside aria-label={t.detailsLabel} className="bft-td-rail">
           <ScrollArea
             className="bft-panel-scroll"
             edgeEffect="none"
@@ -376,7 +479,11 @@ function LoadedTask({
             scrollbarVisibility="hover"
             viewportClassName="bft-scroll-viewport"
           >
-            <div className="bft-rail-body">
+            <div className="bft-td-rail-inner">
+              <PropertiesSection
+                header={header}
+                personalCommaSource={data.task.personal_comma_source}
+              />
               {header.schedulable ? (
                 <>
                   <ScheduleSection
@@ -404,6 +511,53 @@ function LoadedTask({
         </aside>
       </div>
     </div>
+  );
+}
+
+function PropertiesSection({
+  header,
+  personalCommaSource,
+}: {
+  header: BftTaskHeader;
+  personalCommaSource: BftSwarmTaskDetail["task"]["personal_comma_source"];
+}) {
+  const titleId = useId();
+  return (
+    <section aria-labelledby={titleId} className="bft-td-section">
+      <h3 className="bft-td-section-heading" id={titleId}>
+        {t.propertiesTitle}
+      </h3>
+      <div className="bft-td-prop-list">
+        <div className="bft-td-row">
+          <span className="bft-td-pill">
+            <TaskStatusGlyph size="md" status={header.status} />
+            <span>{stateLabel(header.status)}</span>
+          </span>
+        </div>
+        <div className="bft-td-row">
+          <span className="bft-td-pill bft-td-pill-secondary">
+            <ListChecksIcon aria-hidden className="bft-td-prop-icon" />
+            <span>{kindLabel(header.kind)}</span>
+          </span>
+        </div>
+        {personalCommaSource ? (
+          <div className="bft-td-row">
+            <span className="bft-td-pill bft-td-pill-secondary">
+              <SparklesIcon aria-hidden className="bft-td-prop-icon" />
+              <span>{personalCommaSourceLabel(personalCommaSource)}</span>
+            </span>
+          </div>
+        ) : null}
+        {header.scheduled ? (
+          <div className="bft-td-row">
+            <span className="bft-td-pill bft-td-pill-secondary">
+              <CalendarRepeatIcon aria-hidden className="bft-td-prop-icon" />
+              <span>{t.scheduledTag}</span>
+            </span>
+          </div>
+        ) : null}
+      </div>
+    </section>
   );
 }
 
@@ -537,6 +691,11 @@ function Conversation({
   const first = thread.messages[0]?.id;
   const last = thread.messages.at(-1)?.id;
 
+  const displayMeta = useMemo(
+    () => computeMessageDisplayMeta(thread.messages),
+    [thread.messages]
+  );
+
   useLayoutEffect(() => {
     const element = viewport.current;
     if (!element) return;
@@ -583,13 +742,14 @@ function Conversation({
   };
 
   return (
-    <section aria-labelledby={titleId} className="bft-panel bft-task-thread">
-      <div className="bft-panel-header">
-        <h2 id={titleId}>{t.threadTitle}</h2>
-      </div>
+    <section aria-labelledby={titleId} className="bft-td-thread-pane">
+      <h2 className="bft-sr-only" id={titleId}>
+        {t.threadTitle}
+      </h2>
       <ScrollArea
         className="bft-panel-scroll"
-        edgeEffect="none"
+        edgeEffect="mask"
+        edgeMask={{ startSize: 20, endSize: 20 }}
         // Content that grows under a reader at the end (late layout, a new
         // message) keeps the end in view.
         onContentResize={() => {
@@ -607,57 +767,75 @@ function Conversation({
         scrollbarVisibility="hover"
         viewportClassName="bft-scroll-viewport bft-task-scroll"
       >
-        {thread.messages.length === 0 ? (
-          <p className="bft-quiet">{t.threadEmpty}</p>
-        ) : (
-          <>
-            <ScrollAreaLoadMore
-              edge="start"
-              failed={older.failed}
-              hasMore={thread.hasOlder}
-              loading={older.loading}
-              onLoadMore={loadOlder}
-              quiet
-            />
-            {older.loading ? (
-              <output className="bft-quiet">{t.loadingOlder}</output>
-            ) : null}
-            {older.failed ? (
-              <div className="bft-quiet-row" role="alert">
-                <p className="bft-quiet bft-quiet-inline">{t.loadOlderFailed}</p>
-                <button
-                  className="bft-btn bft-btn-sm"
-                  onClick={loadOlder}
-                  type="button"
-                >
-                  {messages.states.retry}
-                </button>
-              </div>
-            ) : null}
-            <ol className="bft-thread">
-              {thread.messages.map((message) => (
-                <Message key={message.id} message={message} />
-              ))}
-            </ol>
-            {thread.detached ? (
-              <div className="bft-quiet-row">
-                <p className="bft-quiet bft-quiet-inline">
-                  {thread.unseen > 0 ? t.newerHidden(thread.unseen) : t.olderTrimmed}
-                </p>
-                <button
-                  className="bft-btn bft-btn-sm"
-                  onClick={() => {
-                    atBottom.current = true;
-                    jumpToLatest();
-                  }}
-                  type="button"
-                >
-                  {t.showLatest}
-                </button>
-              </div>
-            ) : null}
-          </>
-        )}
+        <div className="bft-td-thread-wrap">
+          {thread.messages.length === 0 ? (
+            <p className="bft-td-empty">{t.threadEmpty}</p>
+          ) : (
+            <div className="bft-td-column">
+              <ScrollAreaLoadMore
+                edge="start"
+                failed={older.failed}
+                hasMore={thread.hasOlder}
+                loading={older.loading}
+                onLoadMore={loadOlder}
+                quiet
+              />
+              {older.loading ? (
+                <output className="bft-td-banner">{t.loadingOlder}</output>
+              ) : null}
+              {older.failed ? (
+                <div className="bft-td-banner-row" role="alert">
+                  <p className="bft-quiet bft-quiet-inline">{t.loadOlderFailed}</p>
+                  <Button hierarchy="secondary-gray" onPress={loadOlder} size="xs">
+                    {messages.states.retry}
+                  </Button>
+                </div>
+              ) : null}
+              <ol className="bft-td-messages">
+                {thread.messages.map((message, index) => {
+                  const meta = displayMeta[index]!;
+                  return (
+                    <Fragment key={message.id}>
+                      {meta.showTimestamp ? (
+                        <li aria-hidden={false} className="bft-td-timestamp-row">
+                          <time
+                            className="bft-td-timestamp"
+                            dateTime={message.created_at ?? undefined}
+                            title={
+                              message.created_at
+                                ? formatRelative(message.created_at)
+                                : undefined
+                            }
+                          >
+                            {formatDateTime(meta.time)}
+                          </time>
+                        </li>
+                      ) : null}
+                      <Message message={message} meta={meta} />
+                    </Fragment>
+                  );
+                })}
+              </ol>
+              {thread.detached ? (
+                <div className="bft-td-banner-row">
+                  <p className="bft-quiet bft-quiet-inline">
+                    {thread.unseen > 0 ? t.newerHidden(thread.unseen) : t.olderTrimmed}
+                  </p>
+                  <Button
+                    hierarchy="secondary-gray"
+                    onPress={() => {
+                      atBottom.current = true;
+                      jumpToLatest();
+                    }}
+                    size="xs"
+                  >
+                    {t.showLatest}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
       </ScrollArea>
       <Composer
         onSent={() => {
@@ -673,50 +851,146 @@ function Conversation({
   );
 }
 
-function Message({ message }: { message: BftTaskMessage }) {
-  const time = message.created_at ? Date.parse(message.created_at) : Number.NaN;
+function Message({
+  message,
+  meta,
+}: {
+  message: BftTaskMessage;
+  meta: MessageDisplayMeta;
+}) {
+  const isPerson = message.from_person;
+  const textBlocks = message.blocks.filter((block) => block.type === "text");
+  const attachmentBlocks = message.blocks.filter(
+    (block) => block.type === "attachment"
+  );
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+
+  const copyMessage = () => {
+    const text =
+      bubbleRef.current?.innerText?.trim() ?? bubbleRef.current?.textContent?.trim();
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).then(
+      () => {
+        setCopied(true);
+        window.clearTimeout(copyTimer.current);
+        copyTimer.current = window.setTimeout(() => setCopied(false), 1500);
+      },
+      () => undefined
+    );
+  };
+
   return (
-    <li className="bft-message" data-person={message.from_person ? "" : undefined}>
-      <div className="bft-message-head">
-        <span className="bft-message-author">{message.author}</span>
-        {Number.isNaN(time) ? null : (
-          <time dateTime={message.created_at ?? undefined} title={formatDateTime(time)}>
-            {formatRelative(message.created_at ?? "")}
-          </time>
-        )}
-      </div>
-      {message.blocks.map((block, index) =>
-        block.type === "text" ? (
-          <div
-            className="bft-markdown"
-            // Sanitized by the server (MDEx): no scripts or raw HTML.
-            dangerouslySetInnerHTML={{ __html: block.html }}
-            key={index}
+    <li
+      className="bft-td-msg"
+      data-continues={meta.groupFirst ? undefined : "true"}
+      data-person={isPerson ? "true" : undefined}
+    >
+      {!isPerson && meta.groupLast ? (
+        <span aria-hidden className="bft-td-msg-avatar">
+          <SenderAvatar
+            label={message.author}
+            router={isRouterIdentity(message.author)}
           />
-        ) : (
-          <div className="bft-attachment" key={index}>
-            <div className="bft-attachment-name">{block.name}</div>
-            <div className="bft-attachment-meta">
-              <span>
-                {block.kind === "image" ? t.attachmentImage : t.attachmentFile}
-              </span>
-              {block.mime ? <span>{block.mime}</span> : null}
-            </div>
-            {block.path ? (
-              <div className="bft-attachment-path">{block.path}</div>
-            ) : null}
-            {block.href ? (
-              <a
-                aria-label={t.downloadLabel(block.name)}
-                className="bft-link"
-                href={block.href}
-              >
-                {t.download}
-              </a>
-            ) : null}
+        </span>
+      ) : null}
+      <div className="bft-td-msg-stack">
+        {meta.groupFirst ? (
+          <div className="bft-td-msg-head">
+            <span className="bft-td-msg-author">{message.author}</span>
           </div>
-        )
-      )}
+        ) : null}
+        {textBlocks.length > 0 ? (
+          <div className="bft-td-bubble-row">
+            <div
+              className={
+                isPerson
+                  ? "bft-td-bubble bft-td-bubble-user"
+                  : "bft-td-bubble bft-td-bubble-assistant"
+              }
+              ref={bubbleRef}
+            >
+              {textBlocks.map((block, index) => (
+                <div
+                  className="bft-td-markdown"
+                  // Sanitized by the server (MDEx): no scripts or raw HTML.
+                  dangerouslySetInnerHTML={{ __html: block.html }}
+                  key={index}
+                />
+              ))}
+            </div>
+            <div className="bft-td-msg-actions">
+              <button
+                aria-label={copied ? t.copiedMessage : t.copyMessage}
+                className="bft-td-copy-btn"
+                onClick={copyMessage}
+                title={copied ? t.copiedMessage : t.copyMessage}
+                type="button"
+              >
+                {copied ? (
+                  <CheckIcon aria-hidden className="size-4 text-fg-success-primary" />
+                ) : (
+                  <CopyIcon aria-hidden className="size-4" />
+                )}
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {attachmentBlocks.length > 0 ? (
+          <div className="bft-td-attachments">
+            {attachmentBlocks.map((block, index) => {
+              const typeLabel = resolveFileType({
+                fileName: block.path ?? block.name,
+                mimeType: block.mime ?? undefined,
+              });
+              const kindFallback =
+                block.kind === "image" ? t.attachmentImage : t.attachmentFile;
+              return (
+                <article className="bft-td-file-card" key={index}>
+                  <span aria-hidden className="bft-td-file-icon">
+                    <FileTypeIcon
+                      className="size-8"
+                      fileName={block.path ?? block.name}
+                      mimeType={block.mime ?? undefined}
+                    />
+                  </span>
+                  <div className="bft-td-file-details">
+                    <p className="bft-td-file-name" title={block.name}>
+                      {block.name}
+                    </p>
+                    <p className="bft-td-file-meta">
+                      <span className="bft-td-file-type">
+                        {typeLabel !== "FILE" ? typeLabel : kindFallback}
+                      </span>
+                      {block.path ? (
+                        <span className="bft-td-file-path" title={block.path}>
+                          {block.path}
+                        </span>
+                      ) : block.mime ? (
+                        <span className="bft-td-file-path">{block.mime}</span>
+                      ) : null}
+                    </p>
+                  </div>
+                  {block.href ? (
+                    <a
+                      aria-label={t.downloadLabel(block.name)}
+                      className="bft-td-file-download"
+                      href={block.href}
+                      title={t.download}
+                    >
+                      <DownloadIcon aria-hidden className="size-3.5 shrink-0" />
+                      <span>{t.downloadShort}</span>
+                    </a>
+                  ) : null}
+                </article>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
     </li>
   );
 }
@@ -745,7 +1019,6 @@ function Composer({
   }>({ busy: false, error: undefined, sent: false });
   // One id per draft: a retry of the same text appends one message.
   const requestId = useRef<string | null>(null);
-  const hintId = useId();
 
   const change = (value: string) => {
     typed.current = value;
@@ -757,9 +1030,10 @@ function Composer({
   };
 
   const send = () => {
-    if (state.busy || text.trim() === "") return;
+    const current = typed.current;
+    if (state.busy || current.trim() === "") return;
     requestId.current ??= newRequestId();
-    const sent = text;
+    const sent = current;
     setState({ busy: true, error: undefined, sent: false });
     api
       .sendTaskMessage(org, project, task, {
@@ -784,52 +1058,33 @@ function Composer({
       );
   };
 
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      send();
-    }
-  };
-
   return (
-    <form
-      className="bft-composer"
-      onSubmit={(event) => {
-        event.preventDefault();
-        send();
-      }}
-    >
-      <textarea
-        aria-describedby={hintId}
-        aria-label={t.composerLabel}
-        className="bft-textarea bft-composer-input"
-        onChange={(event) => change(event.target.value)}
-        onKeyDown={onKeyDown}
-        placeholder={t.composerPlaceholder}
-        rows={3}
-        value={text}
-      />
-      <div className="bft-composer-actions">
+    <div className="bft-td-composer-zone">
+      <div className="bft-td-composer-frame">
         {state.error ? (
-          <p className="bft-dialog-error" role="alert">
+          <p className="bft-td-composer-error" role="alert">
             {state.error}
           </p>
         ) : state.sent ? (
-          <output className="bft-form-saved">{t.sent}</output>
-        ) : (
-          <small className="bft-quiet-inline bft-composer-hint" id={hintId}>
-            {t.composerHint}
-          </small>
-        )}
-        <button
-          className="bft-btn"
-          disabled={state.busy || text.trim() === ""}
-          type="submit"
-        >
-          {state.busy ? t.sending : t.send}
-        </button>
+          <output className="bft-td-composer-saved">{t.sent}</output>
+        ) : null}
+        <AiInput
+          aria-label={t.composerLabel}
+          className="bft-td-composer"
+          onSubmit={send}
+          onValueChange={change}
+          placeholder={t.composerPlaceholder}
+          sendLabel={t.send}
+          showAccessButton={false}
+          showAttachButton={false}
+          showVoiceButton={false}
+          size="small"
+          submitDisabled={state.busy || text.trim() === ""}
+          submitPending={state.busy}
+          value={text}
+        />
       </div>
-    </form>
+    </div>
   );
 }
 
@@ -859,62 +1114,79 @@ function ScheduleSection({
   const titleId = useId();
 
   return (
-    <section aria-labelledby={titleId} className="bft-rail-section bft-task-section">
-      <div className="bft-task-section-head">
-        <h3 id={titleId}>{t.scheduleTitle}</h3>
-        {manage && (schedule.status === "ok" || schedule.status === "none") ? (
-          <button
-            className="bft-btn bft-btn-sm"
-            onClick={() => setEditing(true)}
-            type="button"
-          >
-            {scheduled ? t.editSchedule : t.addSchedule}
-          </button>
-        ) : null}
-      </div>
+    <section aria-labelledby={titleId} className="bft-td-section">
+      <h3 className="bft-td-section-heading" id={titleId}>
+        {t.scheduleTitle}
+      </h3>
       {schedule.status === "none" ? (
-        <p className="bft-quiet-inline bft-task-note">{t.scheduleNone}</p>
+        <div className="bft-td-schedule-body">
+          <p className="bft-td-muted-note">{t.scheduleNone}</p>
+          {manage ? (
+            <div className="bft-td-row">
+              <button
+                className="bft-td-pill bft-td-pill-interactive bft-td-pill-secondary"
+                onClick={() => setEditing(true)}
+                type="button"
+              >
+                <PlusSmallIcon aria-hidden className="bft-td-prop-icon" />
+                <span>{t.addSchedule}</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
       ) : schedule.status === "missing" ? (
-        <p className="bft-quiet-inline bft-task-note" role="alert">
+        <p className="bft-td-muted-note" role="alert">
           {t.scheduleMissing}
         </p>
       ) : schedule.status === "unavailable" ? (
         <div className="bft-quiet-row bft-quiet-row-flush">
-          <p className="bft-quiet bft-quiet-inline">{t.scheduleUnavailable}</p>
-          <button className="bft-btn bft-btn-sm" onClick={onRetry} type="button">
+          <p className="bft-td-muted-note">{t.scheduleUnavailable}</p>
+          <Button hierarchy="secondary-gray" onPress={onRetry} size="xs">
             {messages.states.retry}
-          </button>
+          </Button>
         </div>
       ) : (
-        <>
-          <p className="bft-task-recurrence">{schedule.recurrence}</p>
+        <div className="bft-td-schedule-body">
+          <div className="bft-td-schedule-rule">
+            <CalendarRepeatIcon
+              aria-hidden
+              className="bft-td-prop-icon bft-td-prop-icon-top"
+            />
+            <span className="bft-td-schedule-recurrence">{schedule.recurrence}</span>
+          </div>
           {schedule.command ? (
-            <>
-              <span className="bft-task-label">{t.scheduleCommand}</span>
-              <p className="bft-prompt">{schedule.command}</p>
-            </>
+            <p className="bft-td-schedule-command-text">{schedule.command}</p>
           ) : null}
           {manage ? (
-            <button
-              className="bft-link bft-link-button bft-link-danger"
-              onClick={() =>
-                confirm.ask({
-                  title: t.deleteSchedule,
-                  description: t.deleteScheduleBody,
-                  confirmLabel: t.delete,
-                  action: () =>
-                    api.deleteTaskSchedule(org, project, task).then((reply) => {
-                      onApplied(reply);
-                      showFlash({ kind: "info", text: t.scheduleDeleted }, tasksHref);
-                    }),
-                })
-              }
-              type="button"
-            >
-              {t.deleteSchedule}
-            </button>
+            <div className="bft-td-inline-actions">
+              <button
+                className="bft-td-inline-action"
+                onClick={() => setEditing(true)}
+                type="button"
+              >
+                {t.editSchedule}
+              </button>
+              <button
+                className="bft-td-inline-action bft-td-inline-action-danger"
+                onClick={() =>
+                  confirm.ask({
+                    title: t.deleteSchedule,
+                    description: t.deleteScheduleBody,
+                    confirmLabel: t.delete,
+                    action: () =>
+                      api.deleteTaskSchedule(org, project, task).then((reply) => {
+                        onApplied(reply);
+                        showFlash({ kind: "info", text: t.scheduleDeleted }, tasksHref);
+                      }),
+                  })
+                }
+                type="button"
+              >
+                {t.deleteSchedule}
+              </button>
+            </div>
           ) : null}
-        </>
+        </div>
       )}
       {editing ? (
         <ScheduleDialog
@@ -1093,49 +1365,66 @@ function Participants({
 }) {
   const titleId = useId();
   return (
-    <section aria-labelledby={titleId} className="bft-rail-section bft-task-section">
-      <div className="bft-task-section-head">
-        <h3 id={titleId}>{t.participantsTitle}</h3>
-        <span className="bft-count">{participants.length}</span>
-      </div>
+    <section aria-labelledby={titleId} className="bft-td-section">
+      <h3 className="bft-td-section-heading" id={titleId}>
+        {t.participantsTitle}
+      </h3>
       {participants.length === 0 ? (
-        <p className="bft-quiet-inline bft-task-note">{t.participantsEmpty}</p>
+        <p className="bft-td-muted-note">{t.participantsEmpty}</p>
       ) : (
-        <ul className="bft-task-participants">
-          {participants.map((participant) => (
-            <li key={participant.id || participant.label}>
-              {participant.agent_href ? (
-                <a
-                  className="bft-link bft-truncate"
-                  href={participant.agent_href}
-                  onClick={spaLinkClick}
-                  title={participant.label}
-                >
-                  {participant.label}
-                </a>
-              ) : (
-                <span className="bft-truncate" title={participant.label}>
-                  {participant.label}
+        <ul className="bft-td-participants">
+          {participants.map((participant) => {
+            const router =
+              isRouterIdentity(participant.role_label) ||
+              isRouterIdentity(participant.id) ||
+              isRouterIdentity(participant.label);
+            return (
+              <li
+                className="bft-td-participant"
+                key={participant.id || participant.label}
+              >
+                <span aria-hidden className="bft-td-participant-avatar">
+                  <SenderAvatar compact label={participant.label} router={router} />
                 </span>
-              )}
-              {participant.role_label ? (
-                <span className="bft-task-role">
-                  {humanize(participant.role_label)}
-                </span>
-              ) : null}
-              {participant.thread_url ? (
-                <a
-                  aria-label={t.openThreadLabel(participant.label)}
-                  className="bft-link bft-task-thread-link"
-                  href={participant.thread_url}
-                  rel="noopener noreferrer"
-                  target="_blank"
-                >
-                  {t.openThread}
-                </a>
-              ) : null}
-            </li>
-          ))}
+                <div className="bft-td-participant-info">
+                  {participant.agent_href ? (
+                    <a
+                      className="bft-td-participant-link bft-truncate"
+                      href={participant.agent_href}
+                      onClick={spaLinkClick}
+                      title={participant.label}
+                    >
+                      {participant.label}
+                    </a>
+                  ) : (
+                    <span
+                      className="bft-td-participant-name bft-truncate"
+                      title={participant.label}
+                    >
+                      {participant.label}
+                    </span>
+                  )}
+                  {participant.role_label ? (
+                    <span className="bft-td-participant-role bft-truncate">
+                      {humanize(participant.role_label)}
+                    </span>
+                  ) : null}
+                </div>
+                {participant.thread_url ? (
+                  <a
+                    aria-label={t.openThreadLabel(participant.label)}
+                    className="bft-td-participant-external"
+                    href={participant.thread_url}
+                    rel="noopener noreferrer"
+                    target="_blank"
+                    title={t.openThread}
+                  >
+                    <ArrowUpRightIcon aria-hidden className="size-3.5" />
+                  </a>
+                ) : null}
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>

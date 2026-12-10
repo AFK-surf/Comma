@@ -3,6 +3,7 @@ import {
   commaClientSettingsSchema,
   defaultCommaClientSettings,
   getNativeBridge,
+  mergeProactivitySettings,
   retiredCommaClientSettings,
   withoutRetiredCommaClientSettings,
   type AppPreferences,
@@ -47,6 +48,9 @@ const mergeClientSettings = (
     appearance: patch.appearance
       ? { ...current.appearance, ...patch.appearance }
       : current.appearance,
+    proactivity: patch.proactivity
+      ? mergeProactivitySettings(current.proactivity, patch.proactivity)
+      : current.proactivity,
   });
 
 /** Main compares its own copies the same way; both are schema-ordered JSON. */

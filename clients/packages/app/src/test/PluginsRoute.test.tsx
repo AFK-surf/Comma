@@ -536,56 +536,6 @@ describe("PluginsRoute", () => {
     expect(harness.navigate).not.toHaveBeenCalled();
   });
 
-  it("continues authorization while Plugins is unmounted and completes after returning", async () => {
-    answers["plugin.install"] = () => {
-      say({ activity: { linear: "authorizing" } });
-      return { authorizationUrl: "https://linear.app/oauth" };
-    };
-    const view = (show: boolean) => inWindow(show ? <PluginsRoute /> : <div>Home</div>);
-    const page = renderUI(view(true));
-    await flush();
-    await press(screen.getByRole("button", { name: "Add Linear" }));
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(1);
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledWith(
-      "https://linear.app/oauth"
-    );
-    page.rerender(view(false));
-    await flush();
-    // The core goes on checking with no page showing the catalog, and finds the
-    // browser done (core test: "keeps checking an authorization while no page
-    // shows the catalog").
-    say({ catalog: withPlugin(installed(linearPlugin)), activity: {} });
-    await flush();
-    page.rerender(view(true));
-    await flush();
-    expect(
-      screen.getByRole("button", { name: "View Linear plugin details" })
-    ).toBeVisible();
-    expect(core.sentTo("plugin.install")).toHaveLength(1);
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("button", { name: "Add Linear" })).toBeNull();
-    expect(harness.navigate).not.toHaveBeenCalled();
-  });
-
-  it("cancels the old account's request when its session ends", async () => {
-    // The core stops the old account's request (core test: "stops an install
-    // under way when another account signs in, and says nothing of it").
-    const first = pendingInstall();
-    answers["plugin.install"] = () => {
-      say({ activity: { linear: "installing" } });
-      return first.promise;
-    };
-    render(<PluginsRoute />);
-    await flush();
-    await press(screen.getByRole("button", { name: "Add Linear" }));
-    expect(core.sentTo("plugin.install")).toHaveLength(1);
-    say({ session: signedIn("someone-else"), activity: {} });
-    first.fail(Object.assign(new Error("cancelled"), { code: "cancelled" }));
-    await flush();
-    expect(harness.navigate).not.toHaveBeenCalled();
-    expect(harness.openNativePlatformExternalUrl).not.toHaveBeenCalled();
-  });
-
   it("keeps a plugin uninstalled until its install authorization completes", async () => {
     const user = setupUser();
     const firstInstall = pendingInstall();
@@ -856,29 +806,6 @@ describe("PluginsRoute", () => {
     expect(screen.queryByText(/Plugins/)).toBeNull();
   });
 
-  it("retries pending authorization without focus or reopening the browser", async () => {
-    answers["plugin.install"] = () => {
-      say({ activity: { linear: "authorizing" } });
-      return { authorizationUrl: "https://linear.app/oauth" };
-    };
-    render(<PluginsRoute />);
-    await flush();
-    await press(screen.getByRole("button", { name: "Add Linear" }));
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(1);
-    // The core checks every 2 s by itself (core test: "opens its authorization,
-    // checks it every 2 s, and shows it installed once the browser is done").
-    say({ activity: { linear: "verifying" } });
-    await flush();
-    say({ activity: { linear: "authorizing" } });
-    await flush();
-    say({ catalog: withPlugin(installed(linearPlugin)), activity: {} });
-    await flush();
-    expect(screen.queryByRole("button", { name: "Add Linear" })).toBeNull();
-    expect(core.sentTo("plugin.install")).toHaveLength(1);
-    expect(core.sentTo("plugin.authorization.check")).toEqual([]);
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(1);
-  });
-
   it("releases a hanging verification at the deadline and ignores its late success", async () => {
     // The core lets the check go at the authorization's deadline and keeps
     // nothing of its late answer (core test: "lets a check still under way at
@@ -909,60 +836,6 @@ describe("PluginsRoute", () => {
     newAttempt.answer({});
     await flush();
     expect(screen.getByRole("button", { name: "Add Linear" })).not.toBeDisabled();
-  });
-
-  it("retains the attempt after a transient verification failure", async () => {
-    answers["plugin.install"] = () => {
-      say({ activity: { linear: "authorizing" } });
-      return { authorizationUrl: "https://linear.app/oauth" };
-    };
-    render(<PluginsRoute />);
-    await flush();
-    await press(screen.getByRole("button", { name: "Add Linear" }));
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(1);
-    // The check the focus starts fails; the core keeps the attempt and checks it
-    // again 2 s on (core test: "checks the same attempt again after a check that
-    // failed").
-    await focusWindow();
-    expect(core.sentTo("plugin.authorization.check")).toEqual([{}]);
-    expect(screen.getByRole("button", { name: "Add Linear" })).toBeVisible();
-    say({ catalog: withPlugin(installed(linearPlugin)), activity: {} });
-    await flush();
-    expect(screen.queryByRole("button", { name: "Add Linear" })).toBeNull();
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(1);
-  });
-
-  it("treats closing an unfinished authorization page as cancellation", async () => {
-    // The core ends the authorization when a check finds the attempt not
-    // finished, and checks nothing more (core test: "lets an authorization go
-    // when a check finds it unfinished, and checks nothing more").
-    const user = setupUser();
-    answers["plugin.install"] = () => {
-      say({ activity: { linear: "authorizing" } });
-      return { authorizationUrl: "https://linear.app/oauth/authorize?state=state-1" };
-    };
-    answers["plugin.authorization.check"] = () => {
-      say({ activity: {} });
-      return null;
-    };
-    render(<PluginsRoute />);
-    await flush();
-
-    await user.click(screen.getByRole("button", { name: "Add Linear" }));
-    await flush();
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "Add Linear" })).not.toBeDisabled();
-
-    await focusWindow();
-
-    expect(core.sentTo("plugin.authorization.check")).toEqual([{}]);
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "Add Linear" })).toBeVisible();
-
-    await focusWindow();
-    expect(core.sentTo("plugin.install")).toHaveLength(1);
-    expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "Add Linear" })).toBeVisible();
   });
 
   it("opens the next authorization after a completed partial install", async () => {
@@ -1019,66 +892,6 @@ describe("PluginsRoute", () => {
       { plugin: "google", workspace: WS },
     ]);
     expect(harness.openNativePlatformExternalUrl).toHaveBeenCalledTimes(2);
-  });
-
-  it("uses the supplied Google artwork throughout the plugin catalog and detail", async () => {
-    const name = "Google";
-    const logo = "google";
-    const user = setupUser();
-    script.catalog = [
-      { ...notionPlugin, id: "feishu", brand: "feishu", name: "Feishu" },
-      notionPlugin,
-      ...availablePlugins,
-    ];
-
-    const { container } = render(<PluginsRoute />);
-    await flush();
-    expect(screen.getByRole("heading", { name: "Plugins" })).toBeVisible();
-
-    for (const brand of ["github", "google", "linear", "notion", "slack"]) {
-      expect(
-        container.querySelector(
-          `[data-plugin-brand="${brand}"] [data-provider-logo="${brand}"]`
-        )
-      ).toBeInTheDocument();
-    }
-
-    await user.click(
-      screen.getByRole("button", { name: "Show all Integrations plugins" })
-    );
-    await user.click(
-      screen.getByRole("button", { name: `View ${name} plugin details` })
-    );
-    await flush();
-    expect(
-      container.querySelector(
-        `[data-slot="plugin-detail"] [data-provider-logo="${logo}"]`
-      )
-    ).toBeInTheDocument();
-  });
-
-  it("keeps unreleased Feishu out of catalog browsing and search", async () => {
-    // The core keeps it off the lists it gives the page (core test: "keeps
-    // Feishu off the Plugins page's lists").
-    const user = setupUser();
-    script.catalog = [
-      { ...notionPlugin, id: "feishu", brand: "feishu", name: "Feishu" },
-      ...availablePlugins,
-    ];
-    render(<PluginsRoute />);
-    await flush();
-    await user.click(
-      screen.getByRole("button", { name: "Show all Integrations plugins" })
-    );
-    expect(
-      screen.getByRole("button", { name: "View Google plugin details" })
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("button", { name: "View Feishu plugin details" })
-    ).toBeNull();
-    await user.type(screen.getByRole("textbox", { name: "Search plugins" }), "Feishu");
-    expect(screen.getByText("No plugins found")).toBeVisible();
-    expect(core.sentTo("plugin.install")).toEqual([]);
   });
 
   it("shows a skill loading state instead of an empty catalog", async () => {

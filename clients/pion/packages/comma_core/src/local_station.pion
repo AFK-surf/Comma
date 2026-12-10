@@ -1,0 +1,195 @@
+// Desktop host-only RPCs carried through Core's active session lease (`connector-credentials.ts` and `local-files.ts`):
+// - `connector.createToken` (`POST /v1/comma/workspaces/:ws/connector-token`, 10 s timeout)
+// - `connector.revokeToken` (`DELETE /v1/comma/workspaces/:ws/connector-token`, <= 10 s timeout)
+// - `localFiles.register` (`POST /v1/comma/workspaces/:ws/local-file-refs`, 15 s timeout)
+// And `SendLocalFiles` (`chat/http.ts:551-597`) for sending registered `lfi1_` local-file snapshots in chat.
+
+import "comma_protocol"
+import "json"
+
+pub enum HostRpcCmd {
+  // (req_id, workspace_id, name, expires_in_seconds, stable_device_id)
+  CreateConnectorToken(Int, String, Option[String], Option[Int64], Option[String])
+  // (req_id, workspace_id, token, timeout_ms)
+  RevokeConnectorToken(Int, String, String, Int64)
+  // (req_id, workspace_id, connector_run_id, local_file_ref, stable_device_id)
+  RegisterLocalFileRef(Int, String, String, String, String)
+}
+
+pub enum HostRpcResult {
+  ConnectorTokenCreated(Int, Result[comma_protocol::ConnectorToken, (Int, String)])
+  ConnectorTokenRevoked(Int, Result[Unit, (Int, String)])
+  LocalFileRefRegistered(Int, Result[Unit, (Int, String)])
+}
+
+enum HostRpcReq {
+  CreateConnectorToken(Int)
+  RevokeConnectorToken(Int)
+  RegisterLocalFileRef(Int, String)
+}
+
+struct HostRpcState {
+  results : Array[HostRpcResult]
+  mut ver : Int
+  local_file_sends : Map[String, Array[comma_protocol::LocalFileBlock]]
+}
+
+fn new_host_rpc_state() -> HostRpcState {
+  HostRpcState::{ results: [], ver: 0, local_file_sends: Map::new() }
+}
+
+pub fn Core::version_host_rpc(self : Core) -> Int {
+  self.host_rpc.ver
+}
+
+pub fn Core::drain_host_rpc(self : Core) -> Array[HostRpcResult] {
+  let out = self.host_rpc.results.copy()
+  self.host_rpc.results.clear()
+  out
+}
+
+pub fn Core::session_user_id(self : Core) -> String {
+  match self.snapshot.phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
+    _ => ""
+  }
+}
+
+pub fn Core::session_id(self : Core) -> String {
+  match self.snapshot.phase {
+    comma_protocol::SessionPhase::SignedIn(_, s) => s.session_id
+    _ => ""
+  }
+}
+
+pub fn Core::is_team_workspace(self : Core, ws : String) -> Bool {
+  if ws == "" {
+    return false
+  }
+  let kind = self.workspace_kind(ws)
+  kind != "" && kind != "standard" && kind != "guest"
+}
+
+fn Core::push_host_rpc(self : Core, r : HostRpcResult) -> Unit {
+  self.host_rpc.results.push(r)
+  self.host_rpc.ver = self.host_rpc.ver + 1
+}
+
+fn Core::on_host_rpc_cmd(self : Core, cmd : HostRpcCmd) -> Unit {
+  let gen = self.lease_gen()
+  match cmd {
+    HostRpcCmd::CreateConnectorToken(req_id, ws, name, ttl, stable_id) => {
+      if ws == "" {
+        self.push_host_rpc(HostRpcResult::ConnectorTokenCreated(req_id, Err((400, "invalid_workspace"))))
+        return
+      }
+      let body = comma_protocol::connector_token_create_body(name, ttl, stable_id)
+      match self.api_request_within("POST", comma_protocol::connector_token_path(ws), Some(body), Pending::HostRpc(gen, HostRpcReq::CreateConnectorToken(req_id)), comma_protocol::CONNECTOR_TIMEOUT_MS) {
+        Some(_) => ()
+        None => self.push_host_rpc(HostRpcResult::ConnectorTokenCreated(req_id, Err((401, "session_changed"))))
+      }
+    }
+    HostRpcCmd::RevokeConnectorToken(req_id, ws, token, timeout_ms) => {
+      if ws == "" || token == "" {
+        self.push_host_rpc(HostRpcResult::ConnectorTokenRevoked(req_id, Err((400, "invalid_params"))))
+        return
+      }
+      let ms = if timeout_ms > 0L && timeout_ms <= comma_protocol::CONNECTOR_TIMEOUT_MS { timeout_ms } else { comma_protocol::CONNECTOR_TIMEOUT_MS }
+      let body = comma_protocol::connector_token_revoke_body(token)
+      match self.api_request_within("DELETE", comma_protocol::connector_token_path(ws), Some(body), Pending::HostRpc(gen, HostRpcReq::RevokeConnectorToken(req_id)), ms) {
+        Some(_) => ()
+        None => self.push_host_rpc(HostRpcResult::ConnectorTokenRevoked(req_id, Err((401, "session_changed"))))
+      }
+    }
+    HostRpcCmd::RegisterLocalFileRef(req_id, ws, run_id, ref_id, device_id) => {
+      if ws == "" || run_id == "" || !comma_protocol::is_valid_local_file_ref(ref_id) || device_id == "" {
+        self.push_host_rpc(HostRpcResult::LocalFileRefRegistered(req_id, Err((400, "invalid_params"))))
+        return
+      }
+      let body = comma_protocol::local_file_register_body(run_id, ref_id, device_id)
+      match self.api_request_within("POST", comma_protocol::local_file_refs_path(ws), Some(body), Pending::HostRpc(gen, HostRpcReq::RegisterLocalFileRef(req_id, ref_id)), comma_protocol::LOCAL_FILE_REGISTER_TIMEOUT_MS) {
+        Some(_) => ()
+        None => self.push_host_rpc(HostRpcResult::LocalFileRefRegistered(req_id, Err((401, "session_changed"))))
+      }
+    }
+  }
+}
+
+fn Core::on_host_rpc_http(self : Core, gen : Int, req : HostRpcReq, r : HttpResult, timed_out : Bool) -> Unit {
+  if gen != self.lease_gen() {
+    match req {
+      HostRpcReq::CreateConnectorToken(id) => self.push_host_rpc(HostRpcResult::ConnectorTokenCreated(id, Err((401, "session_changed"))))
+      HostRpcReq::RevokeConnectorToken(id) => self.push_host_rpc(HostRpcResult::ConnectorTokenRevoked(id, Err((401, "session_changed"))))
+      HostRpcReq::RegisterLocalFileRef(id, _) => self.push_host_rpc(HostRpcResult::LocalFileRefRegistered(id, Err((401, "session_changed"))))
+    }
+    return
+  }
+  self.on_product(
+    gen,
+    r,
+    timed_out,
+    fn(v : json::Json) -> Unit {
+      match req {
+        HostRpcReq::CreateConnectorToken(id) =>
+          match comma_protocol::decode_connector_token(v, "$.connector_token") {
+            Ok(tok) => self.push_host_rpc(HostRpcResult::ConnectorTokenCreated(id, Ok(tok)))
+            Err(e) => self.push_host_rpc(HostRpcResult::ConnectorTokenCreated(id, Err((0, "bad_response:" + e.message))))
+          }
+        HostRpcReq::RevokeConnectorToken(id) => self.push_host_rpc(HostRpcResult::ConnectorTokenRevoked(id, Ok(())))
+        HostRpcReq::RegisterLocalFileRef(id, expected_ref) => {
+          let got_ref = v.get_str("local_file_ref").unwrap_or("")
+          let got_state = v.get_str("state").unwrap_or("")
+          if got_ref == expected_ref && got_state == "registered" {
+            self.push_host_rpc(HostRpcResult::LocalFileRefRegistered(id, Ok(())))
+          } else {
+            self.push_host_rpc(HostRpcResult::LocalFileRefRegistered(id, Err((0, "bad_response"))))
+          }
+        }
+      }
+    },
+    fn(e : comma_protocol::ApiError) -> Unit {
+      let status = e.status.unwrap_or(0)
+      let code = if e.code != "" { e.code } else if e.message != "" { e.message } else { "request_failed" }
+      match req {
+        HostRpcReq::CreateConnectorToken(id) => self.push_host_rpc(HostRpcResult::ConnectorTokenCreated(id, Err((status, code))))
+        HostRpcReq::RevokeConnectorToken(id) => self.push_host_rpc(HostRpcResult::ConnectorTokenRevoked(id, Err((status, code))))
+        HostRpcReq::RegisterLocalFileRef(id, _) => self.push_host_rpc(HostRpcResult::LocalFileRefRegistered(id, Err((status, code))))
+      }
+    },
+  )
+}
+
+fn Core::send_local_files(self : Core, conv : String, text : String, files : Array[comma_protocol::LocalFileBlock]) -> Unit {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  let trimmed = text.trim()
+  if trimmed == "" && files.length() == 0 {
+    return
+  }
+  let crid = self.random_id("cr")
+  if files.length() > 0 {
+    self.host_rpc.local_file_sends.set(crid, files.copy())
+  }
+  let display = if trimmed != "" { trimmed } else { comma_protocol::ATTACHED_ONLY_TEXT }
+  c.sends.push(PendingSend::{ client_request_id: crid, text: display, status: SendStatus::Sending, created_at: self.now, message_type: None })
+  match c.participant_status {
+    Some(ps) if ps.state != "active" => c.participant_status = None
+    _ => ()
+  }
+  match c.reply_to {
+    Some(r) => {
+      c.reply_for.set(crid, r)
+      c.reply_to = None
+    }
+    None => ()
+  }
+  self.set_composer(conv, "")
+  if self.conv_busy(conv, crid~) {
+    self.enqueue_ordered_send(conv, crid, trimmed)
+  } else {
+    self.post_send(c, crid, trimmed)
+  }
+  self.keep_sends(c)
+}

@@ -211,7 +211,7 @@ test "browser P2-278: a Team workspace the account no longer has loses its brows
   rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([], "")))
   rig.t.frame(ms=16.0)
   debug_assert(rig.t.browser_drops().length() == 0, "no list, no loss")
-  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w-here", name: "Here", kind: "standard", org_name: "", icon_hash: "" }, comma_app_state::WorkspaceRef::{ id: "personal", name: "Lin", kind: "standard", org_name: "", icon_hash: "" }], "w-here")))
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w-here", name: "Here", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }, comma_app_state::WorkspaceRef::{ id: "personal", name: "Lin", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w-here")))
   rig.t.frame(ms=16.0)
   debug_assert(rig.t.browser_drops() == ["comma-browser-ws-w-gone", "comma-browser-ws-w-gone.task-t-7"], "the lost Team's and its Task's: \{rig.t.browser_drops().length()}")
   debug_assert(rig.b.model.pref(browser_partitions_pref, "") == "comma-browser\ncomma-browser-ws-w-here", "the rest kept: \{rig.b.model.pref(browser_partitions_pref, "")}")
@@ -223,7 +223,7 @@ test "browser P2-278: a Team workspace the account no longer has loses its brows
 test "browser: installed again for another bridge, the one before is looked at no more" {
   let rig = browser_rig()
   let lost = "comma-browser\ncomma-browser-ws-w-gone"
-  let here = [comma_app_state::WorkspaceRef::{ id: "w-here", name: "Here", kind: "standard", org_name: "", icon_hash: "" }]
+  let here = [comma_app_state::WorkspaceRef::{ id: "w-here", name: "Here", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }]
   // (another bridge takes the browser: the first one's model is no longer tidied before a frame)
   let next = signed_in_bridge()
   install_surfaces(next, [])
@@ -259,7 +259,7 @@ test "browser P1-294, P1-298: what a site may use is the desk's book: read by or
 }
 
 // (the page of tab `tab` asks for `kinds`, as its host tells it: the host's name for the ask)
-fn BrowserRig::asks(self : BrowserRig, tab : Int, kinds : Array[String], from~ : String = "https://meet.google.com", main_frame~ : Bool = true) -> Int {
+fn BrowserRig::asks(self : BrowserRig, tab : Int, kinds : Array[String], from~ : String = "https://meet.google.com", main_frame~ : Option[Bool] = Some(true)) -> Int {
   let ask = self.t.browser_asks_media(self.view(tab), from, kinds, main_frame=main_frame)
   self.t.run_shown(400.0)
   ask
@@ -322,8 +322,8 @@ test "browser P1-298: the microphone and the camera asked apart with no frame na
   let rig = browser_rig()
   let tab = rig.open("https://meet.google.com/abc")
   let id = rig.view(tab)
-  let mic = rig.t.browser_asks_media(id, "https://meet.google.com", ["audio"], main_frame=false)
-  let cam = rig.t.browser_asks_media(id, "https://meet.google.com", ["video"], main_frame=false)
+  let mic = rig.t.browser_asks_media(id, "https://meet.google.com", ["audio"], main_frame=Some(false))
+  let cam = rig.t.browser_asks_media(id, "https://meet.google.com", ["video"], main_frame=Some(false))
   rig.t.run_shown(400.0)
   debug_assert(rig.t.browser_media_pending(id) == [mic, cam] && rig.asked("microphone") && !rig.asked("camera"), "both wait, the first asked")
   rig.t.click(view::Role::Button, label="Allow")
@@ -340,12 +340,16 @@ test "browser P1-298: a frame of another origin is refused, whatever the page or
   let rig = browser_rig()
   let tab = rig.open("https://meet.google.com/abc")
   rig.sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
-  let frame = rig.asks(tab, ["audio"], from="https://ads.example", main_frame=false)
+  let frame = rig.asks(tab, ["audio"], from="https://ads.example", main_frame=Some(false))
   rig.sites.change("https://ads.example", "microphone", comma_host::SiteChoice::Allow)
-  let allowed_frame = rig.asks(tab, ["audio"], from="https://ads.example", main_frame=false)
+  let allowed_frame = rig.asks(tab, ["audio"], from="https://ads.example", main_frame=Some(false))
   debug_assert(rig.answers(tab) == [(frame, false), (allowed_frame, false)] && rig.sites.waiting() == 0, "refused at once")
-  let page = rig.asks(tab, ["audio"], main_frame=false)
+  let page = rig.asks(tab, ["audio"], main_frame=Some(false))
   debug_assert(rig.answers(tab) == [(frame, false), (allowed_frame, false), (page, true)], "the page's own origin has what it is allowed")
+  // (a host that cannot tell the frame (None): judged as a frame's, as before Option[Bool])
+  let untold = rig.asks(tab, ["audio"], from="https://ads.example", main_frame=None)
+  let untold_page = rig.asks(tab, ["audio"], main_frame=None)
+  debug_assert(rig.answers(tab) == [(frame, false), (allowed_frame, false), (page, true), (untold, false), (untold_page, true)], "not told: another origin refused, the page's own as a frame of it")
   rig.done()
 }
 
@@ -373,6 +377,39 @@ test "browser P1-298: an ask withdrawn by its page, or whose tab closes, takes i
   let ask = rig.asks(again, ["audio"])
   rig.press("Allow")
   debug_assert(rig.answers(again) == [(ask, true)], "another tab's is asked and answered")
+  rig.done()
+}
+
+// (the Electron app's `browser-site-permissions.test.ts`: concurrent getUserMedia calls once the site has decided)
+test "browser P1-298: an ask already decided is answered at once, while another's dialog is open or beside another ask" {
+  let rig = browser_rig()
+  let tab = rig.open("https://meet.google.com/abc")
+  let id = rig.view(tab)
+  let cam = rig.asks(tab, ["video"])
+  rig.press("Allow")
+  let mic = rig.asks(tab, ["audio"])
+  let cam_again = rig.asks(tab, ["video"])
+  debug_assert(rig.answers(tab) == [(cam, true), (cam_again, true)] && rig.asked("microphone"), "the camera allowed before: at once, the microphone's dialog still open")
+  rig.press("Allow")
+  debug_assert(rig.answers(tab) == [(cam, true), (cam_again, true), (mic, true)], "then the microphone")
+  let both_mic = rig.t.browser_asks_media(id, "https://meet.google.com", ["audio"], main_frame=Some(false))
+  let both_cam = rig.t.browser_asks_media(id, "https://meet.google.com", ["video"], main_frame=Some(false))
+  rig.t.run_shown(400.0)
+  debug_assert(rig.answers(tab) == [(cam, true), (cam_again, true), (mic, true), (both_mic, true), (both_cam, true)] && rig.t.browser_media_pending(id) == [] && !rig.asked("microphone") && !rig.asked("camera"), "the microphone and the camera asked together: both at once, none asked")
+  rig.done()
+}
+
+// (a hash or pushState change of the page: its host withdraws nothing, nor does the browser)
+test "browser P1-298: an open dialog stays across the page's same-document navigation and its answer is kept" {
+  let rig = browser_rig()
+  let tab = rig.open("https://meet.google.com/abc-defg-hij")
+  let id = rig.view(tab)
+  let ask = rig.asks(tab, ["audio", "video"])
+  rig.t.browser_follows(id, "https://meet.google.com/abc-defg-hij?pli=1")
+  rig.t.run_shown(400.0)
+  debug_assert(rig.asked("microphone and camera") && rig.t.browser_media_pending(id) == [ask], "still asked, the page still waits")
+  rig.press("Allow")
+  debug_assert(rig.answers(tab) == [(ask, true)] && rig.sites.choices_for("https://meet.google.com") == comma_host::SiteChoices::{ microphone: comma_host::SiteChoice::Allow, camera: comma_host::SiteChoice::Allow }, "allowed and kept")
   rig.done()
 }
 

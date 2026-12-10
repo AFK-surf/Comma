@@ -3,12 +3,18 @@
 # app's updater runs (`--updated /S [--force-run]`: Invar's win_update.h; a release names it
 # `<Comma|Comma-Staging>-<code>-x64-win.exe`). Prints the DLLs the program imports and the sizes.
 #
-#   pwsh clients/pion/packages/comma_desktop/scripts/package-win.ps1 -OutDir <dir> [-Channel staging|prod]
+#   pwsh clients/pion/packages/comma_desktop/scripts/package-win.ps1 -OutDir <dir> [-Channel staging|prod] [-Identity own|inherit]
 #     [-Version <version>] [-VersionCode <n>] [-Exe <comma_desktop.exe>] [-FontDir <dir>]
 #
 # -Channel (COMMA_CHANNEL, default staging): the app's name, identity (MBUI_APP_ID), link scheme, icon
 # (clients/apps/electron/build/icons/<channel>), install folder and release feed: a staging build and a production
-# build are two apps side by side. -VersionCode (COMMA_VERSION_CODE, default 1): the build number the host updates by
+# build are two apps side by side. -Identity (COMMA_IDENTITY, default own): `inherit` takes the Electron app's
+# AppUserModelID (`surf.comma.desktop[.staging]`) and program name (`comma.exe`, `comma-staging.exe`:
+# clients/apps/electron/src/release-config.ts) for the build that replaces it in place, and makes the program folder and
+# no zip and no installer, removing those an earlier run left in -OutDir; it prints the program folder last
+# (`program_folder <path>`).
+# build.json's identity is what the program says it was built with (`comma_desktop --build-identity`, its MBUI_ENV),
+# never -Identity's word: a program that says otherwise (an own build given with -Exe) is not packed. -VersionCode (COMMA_VERSION_CODE, default 1): the build number the host updates by
 # (MBUI_BUILD in the program's settings). -Version (COMMA_VERSION, default 0.1.<code>): the version people see.
 # COMMA_FEED_BASE: the release feeds' public base URL (src/release.pion), written to `resources\build.json`.
 #
@@ -21,14 +27,22 @@
 # clients/packages/ui/src/fonts' Inter and Geist Mono, made TrueType here (python with fontTools and brotli) unless
 # -FontDir holds them (InterVariable.ttf, GeistMono-Variable.ttf), with their licence; they go to `resources\fonts`
 # beside the program, where it looks first (src/main.pion `use_fonts`). makensis comes from PATH or NSIS's default
-# install folder.
+# install folder. -MeshLib (COMMA_MESH_LIB): the clients' iroh the app reaches stations with (comma_mesh.dll, into
+# `resources\native\win32\x64`); without it R2's prebuilt one (systems/station/scripts/native.ts fetch client-mesh)
+# when there is one, else none, said so: that build reaches no station.
 param(
   [Parameter(Mandatory = $true)][string]$OutDir,
   [string]$Exe = "",
   [string]$FontDir = "",
   [string]$Channel = "",
+  [string]$Identity = "",
   [string]$Version = "",
   [string]$VersionCode = "",
+  [string]$SynchBin = "",
+  [string]$MeshLib = "",
+  [string]$StationBundle = "",
+  [string]$CuaDriverDir = "",
+  [switch]$StagingFull,
   [switch]$RawSetup
 )
 $ErrorActionPreference = "Stop"
@@ -39,15 +53,33 @@ $Clients = (Resolve-Path (Join-Path $Here "../../..")).Path
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 if (-not $Channel) { $Channel = if ($env:COMMA_CHANNEL) { $env:COMMA_CHANNEL } else { "staging" } }
+if (-not $Identity) { $Identity = if ($env:COMMA_IDENTITY) { $env:COMMA_IDENTITY } else { "own" } }
 if (-not $VersionCode) { $VersionCode = if ($env:COMMA_VERSION_CODE) { $env:COMMA_VERSION_CODE } else { "1" } }
 if ($VersionCode -notmatch '^[1-9][0-9]{0,8}$') { throw "package-win: -VersionCode must be a whole number from 1 (got '$VersionCode')" }
 if (-not $Version) { $Version = if ($env:COMMA_VERSION) { $env:COMMA_VERSION } else { "0.1.$VersionCode" } }
 # (written into the program's settings, the installer and the feed: three numbers and an optional suffix, nothing else)
 if ($Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') { throw "package-win: -Version must be <major>.<minor>.<patch>[-<suffix>] (got '$Version')" }
-switch ($Channel) {
+# (exact words: PowerShell's switch and -eq ignore case, and build.json's are read as written)
+if ($Channel -cnotin @("staging", "prod")) { throw "package-win: -Channel must be staging or prod (got '$Channel')" }
+if ($Identity -cnotin @("own", "inherit")) { throw "package-win: -Identity must be own or inherit (got '$Identity')" }
+switch -CaseSensitive ($Channel) {
   "staging" { $AppName = "Comma Staging"; $AppId = "surf.comma.desktop.pion.staging"; $Scheme = "comma-staging"; $InstallName = "Comma Pion Staging"; $UninstallKey = "CommaPionStaging" }
   "prod" { $AppName = "Comma"; $AppId = "surf.comma.desktop.pion"; $Scheme = "comma"; $InstallName = "Comma Pion"; $UninstallKey = "CommaPion" }
   default { throw "package-win: -Channel must be staging or prod (got '$Channel')" }
+}
+$ExeName = "Comma.exe"
+$ElectronId = if ($Channel -eq "prod") { "surf.comma.desktop" } else { "surf.comma.desktop.staging" }
+switch -CaseSensitive ($Identity) {
+  "own" { }
+  # (the Electron app's: its name and link scheme are the same as an own build's)
+  "inherit" {
+    $AppId = $ElectronId
+    $ExeName = if ($Channel -eq "prod") { "comma.exe" } else { "comma-staging.exe" }
+    # (what it keeps under %LOCALAPPDATA% goes where its data directory is, src/release.pion `data_dir_for`: never in
+    # %LOCALAPPDATA%\<app id>, the Electron app's Velopack install folder, which an uninstall removes whole)
+    $InstallName = "Comma\$AppId"
+  }
+  default { throw "package-win: -Identity must be own or inherit (got '$Identity')" }
 }
 # NSIS's VIProductVersion takes four numbers: the version's leading numbers, the build number last.
 $NumericVersion = (($Version -split '[^0-9]+' | Where-Object { $_ -ne "" } | Select-Object -First 3) + @("0", "0", "0") | Select-Object -First 3) -join "."
@@ -95,6 +127,55 @@ Copy-Item -LiteralPath $Unstripped -Destination $Program -Force
 $Strip = Find-Tool "llvm-strip" @("C:\Program Files\LLVM\bin\llvm-strip.exe")
 if ($Strip) { Invoke-Checked $Strip @("--strip-all", $Program) } else { Write-Host "package-win: no llvm-strip, the program is kept as built" }
 
+# Velopack's lifecycle hooks (`--veloapp-updated` and the others) answered with exit 0 before anything starts: no data
+# directory, no window, no station (src/opts.pion `velopack_hook`).
+$HookHome = Join-Path $OutDir "veloapp-hook-home"
+if (Test-Path -LiteralPath $HookHome) { Remove-Item -Recurse -Force -LiteralPath $HookHome }
+New-Item -ItemType Directory -Force -Path $HookHome | Out-Null
+# Runs the program with $Arguments, its home folders $HookHome and its own MBUI_ENV (none from this environment), for at
+# most 5 s (Velopack waits 15 s for a hook and kills it after): its exit code and what it wrote, or it is killed and
+# the packing stops.
+function Invoke-Program([string[]]$Arguments) {
+  $psi = [System.Diagnostics.ProcessStartInfo]::new()
+  $psi.FileName = $Program
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  foreach ($a in $Arguments) { $null = $psi.ArgumentList.Add($a) }
+  foreach ($k in @("LOCALAPPDATA", "APPDATA", "USERPROFILE")) { $psi.Environment[$k] = $HookHome }
+  foreach ($k in @("MBUI_APP_ID", "MBUI_APP_NAME", "MBUI_SCHEMES", "MBUI_SHADERS")) { $null = $psi.Environment.Remove($k) }
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $said = $p.StandardOutput.ReadToEndAsync()
+  if (-not $p.WaitForExit(5000)) {
+    $p.Kill($true)
+    throw "package-win: comma_desktop $($Arguments -join ' ') did not end within 5 s"
+  }
+  $p.WaitForExit()
+  @{ Code = $p.ExitCode; Said = $said.Result }
+}
+$hook = Invoke-Program @("--veloapp-updated", "0.0.0")
+if ($hook.Code -ne 0) { throw "package-win: comma_desktop --veloapp-updated exited with $($hook.Code)" }
+if (@(Get-ChildItem -LiteralPath $HookHome -Force).Count -ne 0) { throw "package-win: comma_desktop --veloapp-updated wrote into $HookHome" }
+# The identity the program was built with (src/release.pion packed_identity_report): its AppUserModelID, by which a
+# second launch finds the running one, and where it keeps its shaders. It must be this channel's, of -Identity.
+$said = Invoke-Program @("--build-identity")
+if ($said.Code -ne 0) { throw "package-win: comma_desktop --build-identity exited with $($said.Code)" }
+$SaidId = ""; $SaidShaders = ""
+foreach ($line in ($said.Said -split "`r?`n")) {
+  if ($line.StartsWith("app_id=")) { $SaidId = $line.Substring(7) }
+  if ($line.StartsWith("shaders=")) { $SaidShaders = $line.Substring(8) }
+}
+# (an own program given with -Exe keeps the committed assets' identity, the production one, whatever -Channel: as
+# before; an inheriting one must be this channel's)
+$Packed = if ($SaidId -cin @("surf.comma.desktop.pion", "surf.comma.desktop.pion.staging")) { "own" }
+  elseif ($SaidId -cin @("surf.comma.desktop", "surf.comma.desktop.staging")) { "inherit" }
+  else { throw "package-win: the program was built as '$SaidId', neither Comma's own identity nor the Electron app's" }
+if ($Packed -cne $Identity) { throw "package-win: -Identity $Identity, but the program says it is '$SaidId' ($Packed)" }
+if ($Packed -ceq "inherit" -and $SaidId -cne $ElectronId) { throw "package-win: -Channel $Channel, but the program was built as '$SaidId'" }
+if ($Packed -ceq "inherit" -and $SaidShaders -cne "%LOCALAPPDATA%\Comma\$ElectronId\shaders") {
+  throw "package-win: the program keeps its shaders in '$SaidShaders', not under %LOCALAPPDATA%\Comma\$ElectronId"
+}
+Remove-Item -Recurse -Force -LiteralPath $HookHome
+
 # Comma's fonts as TrueType, and their licence.
 $Fonts = Join-Path $OutDir "fonts"
 New-Item -ItemType Directory -Force -Path $Fonts | Out-Null
@@ -115,7 +196,7 @@ $Icon = Join-Path $Clients "apps/electron/build/icons/$(if ($Exe) { "prod" } els
 
 # The build's identity (src/release.pion), beside the fonts.
 $BuildJson = Join-Path $OutDir "build.json"
-$Build = [ordered]@{ version = $Version; versionCode = [int]$VersionCode; channel = $Channel; feedBase = $(if ($env:COMMA_FEED_BASE) { $env:COMMA_FEED_BASE } else { "" }) }
+$Build = [ordered]@{ version = $Version; versionCode = [int]$VersionCode; channel = $Channel; feedBase = $(if ($env:COMMA_FEED_BASE) { $env:COMMA_FEED_BASE } else { "" }); identity = $Packed }
 [System.IO.File]::WriteAllText($BuildJson, (($Build | ConvertTo-Json) + "`n"), $Utf8)
 
 # The portable folder and its zip.
@@ -123,7 +204,7 @@ $Name = "Comma-windows-x86_64"
 $Pkg = Join-Path $OutDir $Name
 if (Test-Path -LiteralPath $Pkg) { Remove-Item -Recurse -Force -LiteralPath $Pkg }
 New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources") | Out-Null
-Copy-Item -LiteralPath $Program -Destination (Join-Path $Pkg "Comma.exe")
+Copy-Item -LiteralPath $Program -Destination (Join-Path $Pkg $ExeName)
 Copy-Item -Recurse -LiteralPath $Fonts -Destination (Join-Path $Pkg "resources/fonts")
 # (the notification and request sounds: notificationSound.ts, played by src/desk.pion)
 New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources/sounds") | Out-Null
@@ -159,8 +240,115 @@ foreach ($n in @("intro", "click")) {
   }
 }
 Copy-Item -LiteralPath $BuildJson -Destination (Join-Path $Pkg "resources/build.json")
+
+# Bundle headless background daemons (comma-station, synch.exe, cua-driver.exe) aligned with helpers_host.pion & local_station.pion.
+$IsStagingFull = $StagingFull.IsPresent -or ($env:COMMA_STAGING_FULL -eq "1")
+$StationReq = $IsStagingFull -or ($env:COMMA_STATION_REQUIRED -eq "1")
+$SynchReq = $IsStagingFull -or ($env:COMMA_SYNCH_REQUIRED -eq "1")
+$CuaReq = $IsStagingFull -or ($env:COMMA_CUA_DRIVER_REQUIRED -eq "1")
+
+if (-not $StationBundle -and $env:COMMA_STATION_BUNDLE) { $StationBundle = $env:COMMA_STATION_BUNDLE }
+$StationBytes = [long]0
+if ($StationBundle) {
+  $stLauncher = Join-Path $StationBundle "mesh/target/release/comma-station.exe"
+  $stNode = Join-Path $StationBundle "node/node.exe"
+  $stMain = Join-Path $StationBundle "station/main.js"
+  if (-not (Test-Path -LiteralPath $stLauncher) -or -not (Test-Path -LiteralPath $stNode) -or -not (Test-Path -LiteralPath $stMain)) {
+    throw "package-win: incomplete comma-station bundle at $StationBundle (required: mesh/target/release/comma-station.exe, node/node.exe, station/main.js)"
+  }
+  $dstMesh = Join-Path $Pkg "resources/mesh/target/release"
+  New-Item -ItemType Directory -Force -Path $dstMesh | Out-Null
+  Copy-Item -LiteralPath $stLauncher -Destination (Join-Path $dstMesh "comma-station.exe") -Force
+  $stHidden = Join-Path $StationBundle "mesh/target/release/comma-station-w.exe"
+  if (Test-Path -LiteralPath $stHidden) {
+    Copy-Item -LiteralPath $stHidden -Destination (Join-Path $dstMesh "comma-station-w.exe") -Force
+  }
+  Copy-Item -Recurse -Force -LiteralPath (Join-Path $StationBundle "node") -Destination (Join-Path $Pkg "resources/node")
+  Copy-Item -Recurse -Force -LiteralPath (Join-Path $StationBundle "station") -Destination (Join-Path $Pkg "resources/station")
+  $stBin = Join-Path $StationBundle "bin"
+  if (Test-Path -LiteralPath $stBin) {
+    Copy-Item -Recurse -Force -LiteralPath $stBin -Destination (Join-Path $Pkg "resources/bin")
+  }
+  $stVer = Join-Path $StationBundle "VERSION"
+  if (Test-Path -LiteralPath $stVer) {
+    Copy-Item -LiteralPath $stVer -Destination (Join-Path $Pkg "resources/VERSION") -Force
+  }
+  $stDirs = @("resources/mesh", "resources/node", "resources/station", "resources/bin") | ForEach-Object { Join-Path $Pkg $_ } | Where-Object { Test-Path -LiteralPath $_ }
+  $StationBytes = ((Get-ChildItem -LiteralPath $stDirs -Recurse -File | Measure-Object -Sum Length).Sum)
+  if (Test-Path -LiteralPath (Join-Path $Pkg "resources/VERSION")) { $StationBytes += (SizeOf (Join-Path $Pkg "resources/VERSION")) }
+} elseif ($StationReq) {
+  throw "package-win: COMMA_STATION_REQUIRED / -StagingFull set but comma-station bundle not provided (-StationBundle / COMMA_STATION_BUNDLE)"
+}
+
+if (-not $SynchBin -and $env:COMMA_SYNCH_BIN) { $SynchBin = $env:COMMA_SYNCH_BIN }
+$SynchBytes = [long]0
+if ($SynchBin) {
+  if (-not (Test-Path -LiteralPath $SynchBin)) { throw "package-win: synch binary not found at $SynchBin" }
+  $nativeWin = Join-Path $Pkg "resources/native/win32/x64"
+  New-Item -ItemType Directory -Force -Path $nativeWin | Out-Null
+  $synchDst = Join-Path $nativeWin "synch.exe"
+  Copy-Item -LiteralPath $SynchBin -Destination $synchDst -Force
+  $SynchBytes = SizeOf $synchDst
+} elseif ($SynchReq) {
+  throw "package-win: COMMA_SYNCH_REQUIRED / -StagingFull set but synch.exe not provided (-SynchBin / COMMA_SYNCH_BIN)"
+}
+
+if (-not $MeshLib -and $env:COMMA_MESH_LIB) { $MeshLib = $env:COMMA_MESH_LIB }
+if (-not $MeshLib -and (Get-Command node -ErrorAction SilentlyContinue)) {
+  $meshDir = & node (Join-Path $Clients "../systems/station/scripts/native.ts") fetch client-mesh win32-x64 2>$null
+  if ($LASTEXITCODE -eq 0 -and $meshDir -and (Test-Path -LiteralPath (Join-Path $meshDir "comma_mesh.dll"))) { $MeshLib = Join-Path $meshDir "comma_mesh.dll" }
+  $global:LASTEXITCODE = 0
+}
+$MeshBytes = [long]0
+if ($MeshLib) {
+  if (-not (Test-Path -LiteralPath $MeshLib)) { throw "package-win: mesh library not found at $MeshLib" }
+  $nativeWin = Join-Path $Pkg "resources/native/win32/x64"
+  New-Item -ItemType Directory -Force -Path $nativeWin | Out-Null
+  $meshDst = Join-Path $nativeWin "comma_mesh.dll"
+  Copy-Item -LiteralPath $MeshLib -Destination $meshDst -Force
+  $MeshBytes = SizeOf $meshDst
+} else {
+  Write-Host "package-win: note: no mesh library (-MeshLib / COMMA_MESH_LIB): this build reaches no station"
+}
+
+if (-not $CuaDriverDir -and $env:COMMA_CUA_DRIVER_DIR) { $CuaDriverDir = $env:COMMA_CUA_DRIVER_DIR }
+$CuaBytes = [long]0
+if ($CuaDriverDir) {
+  $cuaExe = Join-Path $CuaDriverDir "cua-driver.exe"
+  if (-not (Test-Path -LiteralPath $cuaExe)) { throw "package-win: cua-driver.exe not found in $CuaDriverDir" }
+  $nativeWin = Join-Path $Pkg "resources/native/win32/x64"
+  New-Item -ItemType Directory -Force -Path $nativeWin | Out-Null
+  foreach ($f in @("cua-driver.exe", "cua-driver-uia.exe", "cua-cursor-theme.exe")) {
+    $src = Join-Path $CuaDriverDir $f
+    if (Test-Path -LiteralPath $src) {
+      $dst = Join-Path $nativeWin $f
+      Copy-Item -LiteralPath $src -Destination $dst -Force
+      $CuaBytes += SizeOf $dst
+    } elseif ($CuaReq) {
+      throw "package-win: COMMA_CUA_DRIVER_REQUIRED / -StagingFull set but required Cua helper '$f' missing in $CuaDriverDir"
+    }
+  }
+  $themesSrc = Join-Path $CuaDriverDir "cursor-themes"
+  $brandTheme = Join-Path $themesSrc "comma.brand.cua-theme"
+  if (Test-Path -LiteralPath $themesSrc) {
+    if ($CuaReq -and -not (Test-Path -LiteralPath $brandTheme)) {
+      throw "package-win: COMMA_CUA_DRIVER_REQUIRED / -StagingFull set but cursor-themes/comma.brand.cua-theme missing in $CuaDriverDir"
+    }
+    Copy-Item -Recurse -Force -LiteralPath $themesSrc -Destination (Join-Path $nativeWin "cursor-themes")
+    $CuaBytes += ((Get-ChildItem -LiteralPath (Join-Path $nativeWin "cursor-themes") -Recurse -File | Measure-Object -Sum Length).Sum)
+  } elseif ($CuaReq) {
+    throw "package-win: COMMA_CUA_DRIVER_REQUIRED / -StagingFull set but cursor-themes/comma.brand.cua-theme missing in $CuaDriverDir"
+  }
+} elseif ($CuaReq) {
+  throw "package-win: COMMA_CUA_DRIVER_REQUIRED / -StagingFull set but cua-driver directory not provided (-CuaDriverDir / COMMA_CUA_DRIVER_DIR)"
+}
+
 $Zip = Join-Path $OutDir "$Name.zip"
-if (Test-Path -LiteralPath $Zip) { Remove-Item -Force -LiteralPath $Zip }
+$Installer = $Identity -eq "own"
+$Setup = Join-Path $OutDir "$Name-Setup.exe"
+$RawSetupPath = Join-Path $OutDir "$Name-Setup.raw.exe"
+# (what an earlier packing in this folder left under these names: an inheriting build makes none of them)
+foreach ($f in @($Zip, $Setup, $RawSetupPath)) { if (Test-Path -LiteralPath $f) { Remove-Item -Force -LiteralPath $f } }
 # Explicitly use Windows System32 bsdtar (supports `-a` zip auto-format); never Git Bash's GNU tar on PATH.
 $SysTar = Join-Path $env:SystemRoot "System32\tar.exe"
 $TarExe = if (Test-Path -LiteralPath $SysTar) { $SysTar } else { "" }
@@ -168,10 +356,8 @@ $TarExe = if (Test-Path -LiteralPath $SysTar) { $SysTar } else { "" }
 # The installer: per user (%LOCALAPPDATA%\Programs\<install name>), Start menu shortcut, uninstaller, solid LZMA. It is
 # also what the app's updater runs (Invar's win_update.h): `--updated /S` puts the new build in place as the app quits,
 # waiting while the old program is still open; `--force-run` then opens it.
-$MakeNsis = Find-Tool "makensis" @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")
-if (-not $MakeNsis) { throw "package-win: makensis not found (install NSIS)" }
-$Setup = Join-Path $OutDir "$Name-Setup.exe"
-$RawSetupPath = Join-Path $OutDir "$Name-Setup.raw.exe"
+$MakeNsis = if ($Installer) { Find-Tool "makensis" @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe") } else { "" }
+if ($Installer -and -not $MakeNsis) { throw "package-win: makensis not found (install NSIS)" }
 $Nsi = Join-Path $OutDir "comma.nsi"
 @"
 Unicode true
@@ -255,14 +441,16 @@ function Start-Bg([string]$File, [string[]]$ArgList) {
   [System.Diagnostics.Process]::Start($psi)
 }
 $Procs = @()
-if ($TarExe) {
+if ($Installer -and $TarExe) {
   $Procs += @{ Name = "tar.zip"; Proc = (Start-Bg $TarExe @("-a", "-c", "-f", $Zip, "-C", $OutDir, $Name)) }
 }
-$Procs += @{ Name = "makensis"; Proc = (Start-Bg $MakeNsis @("/V2", $Nsi)) }
-if ($RawSetup) {
+if ($Installer) {
+  $Procs += @{ Name = "makensis"; Proc = (Start-Bg $MakeNsis @("/V2", $Nsi)) }
+}
+if ($Installer -and $RawSetup) {
   $Procs += @{ Name = "makensis-raw"; Proc = (Start-Bg $MakeNsis @("/V2", "/DRAW_SETUP", $Nsi)) }
 }
-if (-not $TarExe) {
+if ($Installer -and -not $TarExe) {
   Compress-Archive -Path $Pkg -DestinationPath $Zip -CompressionLevel Optimal
 }
 foreach ($item in $Procs) {
@@ -290,14 +478,22 @@ function Row([string]$What, [long]$Bytes) {
   $pct = 100.0 * $mib / $ElectronSetupMiB
   "{0,-34} {1,12:N0} B {2,9:N2} MiB {3,8:N2} % of {4} MiB" -f $What, $Bytes, $mib, $pct, $ElectronSetupMiB
 }
-Write-Host "== build $Version ($VersionCode, $Channel)"
+Write-Host "== build $Version ($VersionCode, $Channel, $Packed)"
 Write-Host "== sizes"
 Row "comma_desktop.exe (as built)" (SizeOf $Unstripped)
 Row "comma_desktop.exe (stripped)" (SizeOf $Program)
 foreach ($f in Get-ChildItem -LiteralPath $Fonts -File) { Row "font $($f.Name)" $f.Length }
 Row "icon.ico (in the program)" (SizeOf $Icon)
+if ($StationBytes -gt 0) { Row "comma-station bundle" $StationBytes }
+if ($SynchBytes -gt 0) { Row "synch.exe" $SynchBytes }
+if ($MeshBytes -gt 0) { Row "comma_mesh.dll" $MeshBytes }
+if ($CuaBytes -gt 0) { Row "cua-driver" $CuaBytes }
 Row "portable folder (all files)" ((Get-ChildItem -LiteralPath $Pkg -Recurse -File | Measure-Object -Sum Length).Sum)
-Row "$Name.zip" (SizeOf $Zip)
-Row "$Name-Setup.exe" (SizeOf $Setup)
-if ($RawSetup) { Row "$Name-Setup.raw.exe" (SizeOf $RawSetupPath) }
-Write-Host "release_file $Setup"
+if ($Installer) {
+  Row "$Name.zip" (SizeOf $Zip)
+  Row "$Name-Setup.exe" (SizeOf $Setup)
+  if ($RawSetup) { Row "$Name-Setup.raw.exe" (SizeOf $RawSetupPath) }
+  Write-Host "release_file $Setup"
+} else {
+  Write-Host "program_folder $Pkg"
+}

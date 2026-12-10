@@ -54,17 +54,17 @@ defmodule SalixCluster.Application do
              :timer.seconds(60)
            )},
         # Owners the ring places elsewhere are released; the owners of active
-        # station Tasks are started again, here or on their owner node, so
+        # Tasks are started again, here or on their owner node, so
         # their watches survive a restart and a placement change. Signal
         # accounts move with the ring too (its app depends on this one, so
         # the call is soft).
         {SalixCluster.Ring,
          on_change: fn ->
            SalixCluster.ConversationOwnerKeeper.ring_changed()
-           SalixIM.StationTaskWatchRecovery.ring_changed()
+           SalixIM.TaskWatchRecovery.ring_changed()
            soft_call(SalixSignal.Account.Keeper, :ring_changed)
          end,
-         on_ready: &SalixIM.StationTaskWatchRecovery.node_ready/0},
+         on_ready: &SalixIM.TaskWatchRecovery.node_ready/0},
         # Owns the non-linked housekeeping tasks (Recovery's async prune).
         # Started unconditionally — Recovery instances launched directly by
         # tests need it even where the production sweeps are disabled.

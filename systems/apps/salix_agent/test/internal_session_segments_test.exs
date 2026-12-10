@@ -369,7 +369,7 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
     key = segment_key(agent, 1)
     :ok = S3.Fake.set_fault({:pause, :put, key})
     task = SystemsRuntime.Task.async(fn -> InternalSessionStore.archive_captured(captured) end)
-    assert wait_until_paused(100)
+    assert wait_until_paused()
     assert {:ok, newer} = InternalSessionStore.commit(agent, @session, [deliver(4)])
     :ok = S3.Fake.release_pause()
     assert {:error, :session_changed} = settled_await(task)
@@ -670,7 +670,7 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
         InternalSessionStore.archive_pending(agent_id, @session, captured)
       end)
 
-    assert wait_until_paused(100)
+    assert wait_until_paused()
 
     assert {:ok, newer} =
              InternalSessionStore.commit(
@@ -725,7 +725,7 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
         InternalSessionStore.archive_pending(agent_id, @session)
       end)
 
-    assert wait_until_paused(100)
+    assert wait_until_paused()
     landed = SealedSegments.encode(shaped_window(compacted))
     assert {:ok, _} = S3.put(key, landed, if_none_match: "*")
     :ok = S3.Fake.release_pause()
@@ -775,16 +775,7 @@ defmodule SalixAgent.InternalSessionSegmentsTest do
     assert result["result_json"] == source_result["result_json"]
   end
 
-  defp wait_until_paused(0), do: false
-
-  defp wait_until_paused(attempts) do
-    if S3.Fake.paused?() do
-      true
-    else
-      SystemsClock.sleep(10)
-      wait_until_paused(attempts - 1)
-    end
-  end
+  defp wait_until_paused, do: settle_until(fn -> S3.Fake.paused?() end)
 
   defp stored_result_event(ref) do
     result_json = Jason.encode!(%{"items" => Enum.to_list(1..20)})

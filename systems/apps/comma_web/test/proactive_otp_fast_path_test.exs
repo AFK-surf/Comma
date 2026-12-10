@@ -175,4 +175,49 @@ defmodule CommaWeb.ProactiveOtpFastPathTest do
     assert ProactiveOtpFastPath.format_message("Nexitally", "4756CF", "en") ==
              "Your Nexitally verification code is 4756CF. If this wasn't you, ignore it and check your account security."
   end
+
+  test "freshness/2 classifies fresh, expired, future-skewed, and missing timestamps consistently" do
+    assert :fresh == ProactiveOtpFastPath.freshness(fresh_mail(%{}), @now_ms)
+
+    expired_ts =
+      DateTime.from_unix!(@now_ms - 10 * 60 * 1_000 - 1, :millisecond) |> DateTime.to_iso8601()
+
+    assert :expired ==
+             ProactiveOtpFastPath.freshness(
+               fresh_mail(%{"facts" => %{"messageTimestamp" => expired_ts}}),
+               @now_ms
+             )
+
+    future_ts =
+      DateTime.from_unix!(@now_ms + 60 * 1_000 + 1, :millisecond) |> DateTime.to_iso8601()
+
+    assert :unknown ==
+             ProactiveOtpFastPath.freshness(
+               fresh_mail(%{"facts" => %{"messageTimestamp" => future_ts}}),
+               @now_ms
+             )
+
+    assert :unknown == ProactiveOtpFastPath.freshness(fresh_mail(%{"facts" => %{}}), @now_ms)
+  end
+
+  test "evaluate_answer prefers canonical facts.sender when quote author is absent" do
+    matter =
+      fresh_mail(%{
+        "toolkit" => "outlook",
+        "title" => "Verification code",
+        "facts" => %{
+          "messageTimestamp" =>
+            DateTime.from_unix!(@now_ms - 30_000, :millisecond) |> DateTime.to_iso8601(),
+          "sender" => "Linear Security <no-reply@linear.app>"
+        },
+        "context" => %{"text" => "Your code is 654321"}
+      })
+
+    answer = %{"answers" => %{"active_login_code" => %{"probability_bp" => 9_500}}}
+
+    assert {:fast_pass, _item, msg} =
+             ProactiveOtpFastPath.evaluate_answer(matter, "654321", "zh-CN", answer)
+
+    assert msg =~ "Linear Security 验证码：654321"
+  end
 end

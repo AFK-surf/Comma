@@ -189,4 +189,86 @@ defmodule CommaWeb.RecommendationLarkMemberSourceTest do
     assert match["text"] == "Need your review"
     assert match["permalink"] =~ "openChatId=oc_open"
   end
+
+  test "read extracts text from interactive approval cards and non-text attachment messages" do
+    RecommendationLarkMemberSource.clear_cache()
+    now = ~U[2026-12-10 12:00:00Z]
+
+    card_content =
+      Jason.encode!(%{
+        "title" => "Vanta Security Approval",
+        "elements" => [
+          [
+            %{"tag" => "text", "text" => "Please approve production access before Dec 24."}
+          ]
+        ]
+      })
+
+    request = fn
+      :get, "/authen/v1/user_info", _opts ->
+        {:ok, %{"open_id" => "ou_me"}}
+
+      :post, "/im/v1/messages/search", opts ->
+        case get_in(Keyword.fetch!(opts, :json), ["filter"]) do
+          %{"chat_type" => "p2p"} ->
+            {:ok,
+             %{
+               "items" => [
+                 %{"meta_data" => %{"message_id" => "om_card"}},
+                 %{"meta_data" => %{"message_id" => "om_file"}}
+               ]
+             }}
+
+          _ ->
+            {:ok, %{"items" => []}}
+        end
+
+      :get, "/im/v1/messages/mget", _opts ->
+        {:ok,
+         %{
+           "items" => [
+             %{
+               "message_id" => "om_card",
+               "chat_id" => "oc_approval",
+               "msg_type" => "interactive",
+               "create_time" => "1796900000000",
+               "sender" => %{"id" => "ou_bot"},
+               "body" => %{"content" => card_content}
+             },
+             %{
+               "message_id" => "om_file",
+               "chat_id" => "oc_files",
+               "msg_type" => "file",
+               "create_time" => "1796900010000",
+               "sender" => %{"id" => "ou_peer"},
+               "body" => %{"content" => Jason.encode!(%{"file_name" => "soc2-checklist.pdf"})}
+             }
+           ]
+         }}
+
+      :post, "/im/v1/chats/batch_query", _opts ->
+        {:ok,
+         %{
+           "items" => [
+             %{"chat_id" => "oc_approval", "name" => "Approvals"},
+             %{"chat_id" => "oc_files", "name" => "Compliance"}
+           ]
+         }}
+
+      :get, "/calendar/v4/calendars/primary/events/instance_view", _opts ->
+        {:ok, %{"items" => []}}
+    end
+
+    assert {:ok, %{"messages" => %{"matches" => matches}}} =
+             RecommendationLarkMemberSource.read(
+               "feishu",
+               request,
+               now,
+               %{"provider_user_id" => "ou_me"}
+             )
+
+    texts = Enum.map(matches, & &1["text"])
+    assert Enum.any?(texts, &(&1 =~ "Vanta Security Approval" and &1 =~ "Dec 24"))
+    assert Enum.any?(texts, &(&1 =~ "soc2-checklist.pdf"))
+  end
 end

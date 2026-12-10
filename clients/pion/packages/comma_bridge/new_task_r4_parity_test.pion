@@ -4,7 +4,7 @@
 // 2. Inbox waiting request in Cloud with single named model (Claude B) -> direct Create sends
 //    POST /task-requests/:id/accept with {"to":"task","model":{"kind":"catalog","model":"claude-b"}}
 // 3. Ordinary New Task in Cloud with empty cloudTaskModels and non-empty text -> both Model & Create disabled, 0 POSTs
-// 4. Online Mac (TargetComputer) honest boundary until P1-121 Mesh -> both Model & Create disabled, 0 POSTs
+// 4. Online Mac (TargetComputer) waits for its station's runs over the device mesh -> both Model & Create disabled, 0 POSTs
 
 import "comma_app"
 import "comma_app_state"
@@ -95,7 +95,7 @@ test "R4 E2E: Inbox waiting request in Cloud with single named model Claude B se
   t.dispose()
 }
 
-test "R4 E2E: empty cloud model list disables both Model and Create and emits 0 POSTs even with non-empty text; TargetComputer stays honestly disabled" {
+test "R4 E2E: empty cloud model list disables both Model and Create and emits 0 POSTs even with non-empty text; TargetComputer waits for its station's runs" {
   let r = pcb_run()
   comma_app::set_locale(comma_i18n::Locale::En)
   ui::set_pointing(None)
@@ -117,12 +117,12 @@ test "R4 E2E: empty cloud model list disables both Model and Create and emits 0 
   pdt_frame(r, t)
   let tasks_path = "/v1/comma/workspaces/ws_1/tasks"
   debug_assert(r.asks("POST", tasks_path) == 0, "empty cloud models emits 0 POST /tasks")
-  // 2. Online Mac (TargetComputer): honest boundary — Model disabled, Create disabled, host unreachable, 0 POSTs
+  // 2. Online Mac (TargetComputer): Model and Create wait for its station's runs (asked over the device mesh), 0 POSTs
   pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_cloud"))
   pdt_click(r, t, view::Role::MenuItem, "MacBook Pro")
-  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_model")).disabled, "TargetComputer: Model disabled")
-  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled, "TargetComputer: Create disabled")
-  debug_assert(pdt_shown(t, comma_app::msg("compute_workload_problem_host_unreachable")), "TargetComputer shows host unreachable")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_model")).disabled, "TargetComputer: Model waits")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled, "TargetComputer: Create waits")
+  debug_assert(r.asks("GET", "/v1/comma/stations/me") == 1, "TargetComputer asks its station's runs over the mesh")
   r.b.act(comma_app_state::AppAction::NewTaskSubmit)
   pdt_frame(r, t)
   debug_assert(r.asks("POST", tasks_path) == 0, "TargetComputer emits 0 POST /tasks")
@@ -529,4 +529,24 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   debug_assert(t3.query(view::Role::Button, label="gpt-a") is Some(_), "withdrawn claude-b falls back cleanly to catalog first item gpt-a")
   t3.dispose()
   t2.dispose()
+}
+
+test "New Task model chip E2E: opened, it spins while the cloud models are read, then names the Workspace's default (Opus 5.5)" {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r, t)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  // (NewStationTaskDialog.tsx PropertyChip `loading={!shownModels?.catalog && !shownModels?.error}`)
+  debug_assert(r.asks("GET", "/v1/comma/model-catalog") == 1 && r.b.model.new_task_models_loading.get(), "asked: the chip spins")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_model")).disabled, "no choice yet: Model, disabled")
+  pdt_answer(r, t, "GET", "/v1/comma/model-catalog", 200, "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\"}},\"models\":[{\"id\":\"claude-opus-5-5\",\"name\":\"Opus 5.5\",\"family\":\"Opus\",\"vendor\":\"anthropic\",\"efforts\":[],\"routes\":{\"anthropic\":{\"protocol\":\"anthropic\"}}}]}")
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/agent-models", 200, "{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"selection\":{\"kind\":\"builtin\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus-5-5\",\"reasoning_effort\":null,\"allow_paid\":false}},\"cloud_task_model_ids\":[\"claude-opus-5-5\"]}")
+  debug_assert(!r.b.model.new_task_models_loading.get(), "read: no longer spinning")
+  let chip = t.get(view::Role::Button, label="Opus 5.5")
+  debug_assert(!chip.disabled, "the Workspace's default chosen: Opus 5.5")
+  t.dispose()
 }

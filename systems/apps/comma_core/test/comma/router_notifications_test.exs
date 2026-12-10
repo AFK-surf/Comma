@@ -123,10 +123,10 @@ defmodule Comma.RouterNotificationsTest do
 
     on_exit(fn -> SystemsRuntime.Telemetry.detach(handler_id) end)
     Process.put(:router_messages, [reply(ctx, 1)])
-    started = System.monotonic_time()
+    started = SystemsClock.monotonic_time()
     assert {:ok, %{"unread_count" => 0, "latest_seq" => 0}} = snapshot(ctx)
-    assert_receive {:router_projection_duration, duration}
-    assert duration >= 0 and duration <= System.monotonic_time() - started
+    assert_received {:router_projection_duration, duration}
+    assert duration >= 0 and duration <= SystemsClock.monotonic_time() - started
     user_message = reply(ctx, 2) |> Map.put("actor_type", "user")
     hidden = reply(ctx, 3) |> Map.put("visibility", "hidden")
     draft = reply(ctx, 4) |> Map.put("content", [])

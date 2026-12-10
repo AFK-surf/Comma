@@ -12,6 +12,7 @@ export type SettingsCategoryIcon =
   | "privacy"
   | "notifications"
   | "recommendations"
+  | "proactivity"
   | "channels"
   | "inbound-api"
   | "voice"

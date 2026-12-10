@@ -41,6 +41,7 @@ fn choice(
   width? : Double,
   placeholder~ : String = "",
   disabled~ : () -> Bool = fn() { false },
+  lead? : (view::View, String) -> Unit,
 ) -> view::View {
   let open = signals::signal(false)
   let value = fn() -> String {
@@ -61,6 +62,11 @@ fn choice(
       None => ()
     }
     comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { if disabled() { comma_ui::colors().bg_disabled } else { comma_ui::colors().bg_primary } }, edge=fn() { (comma_tokens::border_width_default, if open.get() { comma_ui::colors().border_brand } else { comma_ui::colors().border_primary }) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    // (an item's mark before its label (SelectRowContent's leading icon), the chosen one's on the trigger)
+    match lead {
+      Some(f) => b.switch_by(chosen, fn(slot : view::View, id : String) -> Unit { f(slot, id) })
+      None => ()
+    }
     let _ = b.box(fn(v : view::View) -> Unit {
       let _ = v.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
       let _ = words_node(v, value, comma_tokens::type_small, fn() { if disabled() { comma_ui::colors().text_disabled } else { comma_ui::colors().text_primary } }, max_lines=1)
@@ -73,19 +79,22 @@ fn choice(
   trigger.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
     if on && !made[0] {
       made[0] = true
-      menu_of(layer, trigger, open, label, items, chosen, pick)
+      menu_of(layer, trigger, open, label, items, chosen, pick, lead?=lead)
     }
   })
   trigger
 }
 
-fn menu_of(layer : comma_ui::Layer, trigger : view::View, open : signals::Signal[Bool], label : String, items : () -> Array[(String, String)], chosen : () -> String, pick : (String) -> Unit) -> Unit {
+fn menu_of(layer : comma_ui::Layer, trigger : view::View, open : signals::Signal[Bool], label : String, items : () -> Array[(String, String)], chosen : () -> String, pick : (String) -> Unit, lead? : (view::View, String) -> Unit) -> Unit {
   comma_ui::menu_node(layer, trigger, open, fn() {
     let c = chosen()
     let rows : Array[comma_ui::MenuRow] = []
     for it in items() {
       let id = it.0
-      rows.push(comma_ui::menu_item(it.1, fn() { pick(id) }, checked=id == c))
+      rows.push(match lead {
+        Some(f) => comma_ui::menu_item(it.1, fn() { pick(id) }, checked=id == c, leading=fn(v : view::View) { f(v, id) })
+        None => comma_ui::menu_item(it.1, fn() { pick(id) }, checked=id == c)
+      })
     }
     rows
   }, label=label, width=comma_ui::tw(56.0), ground_first=true)
@@ -131,19 +140,32 @@ fn time_hm_of(ms : Int64) -> String {
 
 fn privacy_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
   // (what this device sends about the person: its location with messages, its usage analytics and error reports)
+  let sys_loc_denied = fn() {
+    m.platform == comma_app_state::Platform::MacOS &&
+    m.host_permissions.get().location == comma_app_state::PermStatus::PermDenied
+  }
   section(c, "", fn(card : view::View) {
-    row_by(card, msg("settings_share_location"), fn() { workspace_scoped(m, msg("settings_share_location_description")) }, fn(x : view::View) { pref_toggle(x, m, "shareLocation", false, msg("settings_share_location")) })
+    row_by(card, msg("settings_share_location"), fn() {
+      if m.location_sharing_denied.get() && !sys_loc_denied() {
+        msg("settings_share_location_denied")
+      } else {
+        workspace_scoped(m, msg("settings_share_location_description"))
+      }
+    }, fn(x : view::View) {
+      x.switch_by(sys_loc_denied, fn(b : view::View, denied : Bool) -> Unit {
+        if denied {
+          row_button(b, fn() { msg("settings_permission_open_settings") }, fn() {
+            m.act(comma_app_state::AppAction::RequestHostPermission("location"))
+          })
+        } else {
+          let _ = comma_ui::toggle_node(b, fn() { m.location_sharing.get() }, fn(on : Bool) {
+            m.act(comma_app_state::AppAction::SetLocationSharing(on))
+          }, fn() { msg("settings_share_location") }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=fn() { m.location_sharing_pending.get() })
+        }
+      })
+    })
     row(card, msg("settings_usage_analytics"), msg("settings_usage_analytics_description"), fn(x : view::View) { pref_toggle(x, m, "usageAnalyticsEnabled", true, msg("settings_usage_analytics")) }, last=true)
   })
-  // (App Reset where this host has one (the desktop's): this device's data cleared and the app started again,
-  // confirmed first (`app.reset`, shell.pion `app_reset_dialog`); elsewhere Privacy is its two rows alone)
-  if signals::untracked(fn() { m.can("reset") }) {
-    section(c, en_zh("This device", "本设备"), fn(card : view::View) {
-      row(card, en_zh("Reset Comma on this device", "在本设备上重置 Comma"), en_zh("Sign out, clear this device's data and restart the app.", "退出登录、清除本设备的数据并重启应用。"), fn(x : view::View) {
-        row_button(x, fn() { en_zh("Reset", "重置") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Ask))) }, busy=fn() { m.more.reset.get() != comma_app_state::AppReset::Idle })
-      }, last=true)
-    })
-  }
 }
 
 // --- Profile -------------------------------------------------------------------------------------------------------
@@ -235,12 +257,14 @@ fn profile_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
           }, fn(b : view::View) {
             // (`size-10 rounded-full p-0`)
             let _ = b.radius(view::Live::Is(comma_tokens::radius_full))
-            let face = comma_ui::avatar_node(b, fn() { profile_shown_name(m) }, size=comma_ui::AvatarSize::AvatarMd, src=fn() { own_avatar_src(m) })
-            // (the saved picture's bytes read once it is named, as useProfileAvatarUrl.ts does)
-            face.reacts(fn() {
-              let id = m.settings_feed.get().avatar_id
-              if id != "" && m.media_of(own_avatar_key(id)) is None { id } else { "" }
-            }, fn(id : String) { if id != "" { more_do(m, comma_app_state::MoreCmd::LoadMedia(own_avatar_key(id))) } })
+            // (the picture being sent, else the saved one read once it is named, as useProfileAvatarUrl.ts does)
+            let saved = face_picture(b, m, fn() { let id = m.settings_feed.get().avatar_id; if id == "" { "" } else { own_avatar_key(id) } })
+            let _ = comma_ui::avatar_node(b, fn() { profile_shown_name(m) }, size=comma_ui::AvatarSize::AvatarMd, src=fn() {
+              match m.settings_feed.get().avatar_pending {
+                Some(_) => own_avatar_src(m)
+                None => saved()
+              }
+            })
           }, disabled=fn() { m.settings_busy("profile:avatar") })
         })
         row(card, msg("settings_profile_name"), msg("settings_profile_name_description"), fn(x : view::View) {
@@ -545,7 +569,9 @@ fn credits_words(n : Int64) -> String {
   b.to_string()
 }
 
-// Team credits are millionths of a US dollar ($1 = 1,000,000), formatted like React's `formatCredits` / `formatUsd`.
+// Team credits are millionths of a US dollar ($1 = 1,000,000), formatted like React's `formatCredits` / `formatUsd`
+// (`Intl.NumberFormat` USD: cents shown unless the amount is whole dollars, at most 2 places rounded half away from
+// zero: 5,000 credits is "$0.01", 1,000,100 is "$1.00", 4,000 is "$0.00").
 fn usd_words(credits : Int64, cents~ : Bool = false) -> String {
   let neg = credits < 0L
   let abs_c = if neg { -credits } else { credits }
@@ -554,7 +580,7 @@ fn usd_words(credits : Int64, cents~ : Bool = false) -> String {
   let rem = total_cents % 100L
   let prefix = if neg { "-$" } else { "$" }
   let base = prefix + credits_words(dollars)
-  if cents || rem != 0L {
+  if cents || abs_c % 1000000L != 0L {
     let frac = if rem < 10L { "0" + rem.to_string() } else { rem.to_string() }
     base + "." + frac
   } else {
@@ -1014,8 +1040,8 @@ fn two(n : Int) -> String {
 fn briefing_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
   let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() { let x = m.settings_feed.get(); (x.briefing, x.briefing_failed, x.failed) }, fn(s : view::View, k : (Option[comma_app_state::BriefingView], String, Option[(String, String)])) -> Unit {
-      let (b, failed, _last_failed) = k
+    col.switch_by(fn() { let x = m.settings_feed.get(); (x.briefing, x.briefing_failed, x.failed, x.proactive) }, fn(s : view::View, k : (Option[comma_app_state::BriefingView], String, Option[(String, String)], String)) -> Unit {
+      let (b, failed, _last_failed, proactive) = k
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
       match b {
         None =>
@@ -1030,14 +1056,31 @@ fn briefing_category(c : view::View, f : Frame) -> Unit {
           let set = fn(what : String, on : Bool) { act_do(m, comma_app_state::SettingsCmd::SetBriefing(what, if on { "true" } else { "false" })) }
           let now = fn() -> comma_app_state::BriefingView { match m.settings_feed.get().briefing { Some(x) => x; None => v } }
           section(s, msg("settings_routine_personalization"), fn(card : view::View) {
+            // (AppSettingsRoute.tsx:2464-2495: Proactive messages judge the member's own items, so they need "Only
+            // matters involving me"; only the workspace owner has them, so another person's workspace hides the row)
             row(card, msg("settings_routine_member_mode"), msg("settings_routine_member_mode_help"), fn(x : view::View) {
               model_toggle(x, fn() { now().member }, fn(on : Bool) { set("member", on) }, msg("settings_routine_member_mode"))
-            })
-            // (Proactive messages: the core reads no such setting here, so it says it could not load it, as React
-            // does when its read fails)
-            row(card, msg("settings_routine_proactive"), msg("settings_routine_proactive_load_failed"), fn(x : view::View) {
-              let _ = comma_ui::toggle_node(x, fn() { false }, fn(_on : Bool) { () }, fn() { msg("settings_routine_proactive") }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=fn() { true })
-            }, last=true)
+            }, last=proactive == "owner_only")
+            if proactive != "owner_only" {
+              let describe = if proactive == "failed" {
+                msg("settings_routine_proactive_load_failed")
+              } else if signals::untracked(fn() { m.settings_failed("proactive") }) {
+                msg("settings_routine_proactive_save_failed")
+              } else if !v.member {
+                msg("settings_routine_proactive_needs_member")
+              } else {
+                msg("settings_routine_proactive_help")
+              }
+              row(card, msg("settings_routine_proactive"), describe, fn(x : view::View) {
+                let _ = comma_ui::toggle_node(x, fn() { m.settings_feed.get().proactive == "on" }, fn(on : Bool) {
+                  act_do(m, comma_app_state::SettingsCmd::SetProactive(on))
+                }, fn() { msg("settings_routine_proactive") }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=fn() {
+                  let fe = m.settings_feed.get()
+                  let ready = fe.proactive == "on" || fe.proactive == "off"
+                  !ready || fe.busy.contains("proactive") || !now().member
+                })
+              }, last=true)
+            }
           })
           section(s, msg("settings_recommendations_schedule"), fn(card : view::View) {
             // (AppSettingsRoute.tsx: any briefing save refused says so here, under the schedule)
@@ -1192,20 +1235,6 @@ pub fn integration_row(
   })
 }
 
-// (a helper's name and what it adds)
-fn helper_text(name : String) -> (String, String) {
-  match name {
-    "synch" => ("Synchronicity", en_zh("Share folders between your devices and Agents.", "在你的设备与 Agent 之间同步文件夹。"))
-    "nearby" => (en_zh("Nearby", "附近"), en_zh("Find Comma on computers close by.", "发现附近电脑上的 Comma。"))
-    "notch-host" => (msg("settings_notch"), msg("settings_show_in_notch_description"))
-    "mac-apps" => (en_zh("Mac apps", "Mac 应用"), en_zh("Let Agents use the apps on this Mac.", "允许 Agent 使用这台 Mac 上的应用。"))
-    "opendropkit" => (msg("settings_airdrop"), msg("settings_show_in_airdrop_description"))
-    "computer-use" => (msg("settings_permission_computer_use"), msg("settings_allow_computer_use_description"))
-    "blender" => ("Blender", msg("plugins_blender_switch_note"))
-    other => (other, "")
-  }
-}
-
 // --- Team Workspace -------------------------------------------------------------------------------------------------
 
 // (a URL slug as the server takes one: 3 to 40 of lowercase letters, digits and single hyphens, no hyphen at an end)
@@ -1334,7 +1363,8 @@ fn browser_category(c : view::View, f : Frame) -> Unit {
   })
   c.show(browser_imports, at_once=true, fn(slot : view::View) -> Unit {
     section(slot, msg("settings_browser_import_title"), fn(card : view::View) {
-      row(card, msg("settings_browser_import_action"), msg("settings_browser_import_action_description"), fn(x : view::View) {
+      // ("on this Mac" is macOS's words; elsewhere the browsers are this computer's)
+      row(card, msg("settings_browser_import_action"), msg(if m.platform == comma_app_state::Platform::MacOS { "settings_browser_import_action_description" } else { "settings_browser_import_action_description_other" }), fn(x : view::View) {
         row_button(x, fn() { msg("settings_browser_import_button") }, fn() { comma_ui::cause(fn() { import_open.set(true) }) })
       }, last=true)
     })
@@ -1346,7 +1376,7 @@ fn browser_category(c : view::View, f : Frame) -> Unit {
 // (a label's swatch: `size-3 rounded-full` in its colour)
 fn swatch(parent : view::View, color : String) -> Unit {
   let _ = parent.box(fn(s : view::View) -> Unit {
-    let _ = s.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_full)).shrink(view::Live::Is(0.0)).ground(view::Live::Is(hex_color(color)))
+    let _ = s.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_full)).shrink(view::Live::Is(0.0)).ground(view::Live::Is(label_dot_color(color)))
   })
 }
 
@@ -1494,7 +1524,7 @@ fn labels_category(c : view::View, f : Frame) -> Unit {
               let _ = r.box(fn(dot : view::View) -> Unit {
                 let _ = dot.width(view::Live::Is(Some(comma_ui::tw(9.0)))).height(view::Live::Is(Some(comma_ui::tw(9.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("settings_labels_color")))))
                 let _ = dot.box(fn(d : view::View) -> Unit {
-                  let _ = d.width(view::Live::Is(Some(comma_tokens::space_lg - comma_tokens::space_xxs))).height(view::Live::Is(Some(comma_tokens::space_lg - comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(hex_color(l.color)))
+                  let _ = d.width(view::Live::Is(Some(comma_tokens::space_lg - comma_tokens::space_xxs))).height(view::Live::Is(Some(comma_tokens::space_lg - comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(label_dot_color(l.color)))
                 })
               })
               let _ = r.box(fn(nm : view::View) -> Unit {
@@ -1812,6 +1842,39 @@ fn voice_category(c : view::View, f : Frame) -> Unit {
 
 // --- Permissions ---------------------------------------------------------------------------------------------------
 
+fn host_perm_row_status(m : comma_app_state::AppModel, id : String) -> comma_app_state::PermStatus {
+  let hp = m.host_permissions.get()
+  if hp.available {
+    match id {
+      "notifications" => hp.notifications
+      "location" => hp.location
+      "microphone" => hp.microphone
+      "camera" => hp.camera
+      "calendar" => hp.calendar
+      "computerUse" =>
+        if hp.accessibility == comma_app_state::PermStatus::PermGranted && hp.screen_recording == comma_app_state::PermStatus::PermGranted {
+          comma_app_state::PermStatus::PermGranted
+        } else if hp.accessibility == comma_app_state::PermStatus::PermUnreadable || hp.screen_recording == comma_app_state::PermStatus::PermUnreadable {
+          comma_app_state::PermStatus::PermUnreadable
+        } else if hp.accessibility == comma_app_state::PermStatus::PermDenied || hp.screen_recording == comma_app_state::PermStatus::PermDenied {
+          comma_app_state::PermStatus::PermDenied
+        } else {
+          comma_app_state::PermStatus::PermUnknown
+        }
+      _ => comma_app_state::PermStatus::PermUnknown
+    }
+  } else if id == "location" && hp.location != comma_app_state::PermStatus::PermUnknown {
+    // Non-macOS hosts (e.g. Windows) still report real location status without masking it behind `available: false`.
+    hp.location
+  } else if id == "notifications" && hp.notifications != comma_app_state::PermStatus::PermUnknown {
+    hp.notifications
+  } else if !m.can(comma_app_state::web_sign_in) && m.pref_on("permission." + id, false) {
+    comma_app_state::PermStatus::PermGranted
+  } else {
+    comma_app_state::PermStatus::PermUnknown
+  }
+}
+
 fn permissions_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
   let ask_desktop = desktop_app_prompt_dialog(c, f.layer, m)
@@ -1819,23 +1882,53 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
     ("notifications", msg("settings_permission_notifications"), msg("settings_permission_notifications_description")),
     ("location", msg("settings_permission_location"), msg("settings_permission_location_description")),
     ("microphone", msg("settings_permission_microphone"), msg("settings_permission_microphone_description")),
+    ("camera", en_zh("Camera", "相机"), en_zh("Capture photos and video for Mini Apps.", "允许 Mini App 拍摄照片和视频。")),
+    ("calendar", en_zh("Calendar", "日历"), en_zh("Read calendar events for Mini Apps and Mac Apps.", "允许 Mini App 与 Mac 应用读取日历日程。")),
     ("computerUse", msg("settings_permission_computer_use"), msg("settings_permission_computer_use_description")),
   ]
   section(c, "", fn(card : view::View) {
     for i, r in rows {
-      let key = "permission." + r.0
-      row(card, r.1, r.2, fn(x : view::View) {
-        x.switch_by(fn() { !m.can(comma_app_state::web_sign_in) && m.pref_on(key, false) }, fn(b : view::View, granted : Bool) -> Unit {
-          if granted {
-            let _ = comma_ui::badge_node(b, fn() { msg("settings_permission_granted") }, tone=comma_ui::Tone::Success)
+      let id = r.0
+      let base_desc = r.2
+      let row_desc = fn() -> String {
+        if !m.can(comma_app_state::web_sign_in) && host_perm_row_status(m, id) == comma_app_state::PermStatus::PermUnreadable {
+          if id == "computerUse" {
+            msg("settings_permission_computer_use_unreadable")
           } else {
-            row_button(b, fn() { msg("settings_permission_allow") }, fn() {
-              if signals::untracked(fn() { m.can(comma_app_state::web_sign_in) }) {
-                ask_desktop("permissions")
-              } else {
-                act_do(m, comma_app_state::SettingsCmd::SetPref(key, "true"))
-              }
-            })
+            msg("settings_permission_unreadable")
+          }
+        } else {
+          base_desc
+        }
+      }
+      row_by(card, r.1, row_desc, fn(x : view::View) {
+        x.switch_by(fn() {
+          let is_web = m.can(comma_app_state::web_sign_in)
+          let st = if is_web { comma_app_state::PermStatus::PermUnknown } else { host_perm_row_status(m, id) }
+          let pending = !is_web && m.pref("permissionPending", "") == id
+          let checking = !is_web && !m.host_permissions.get().available && st == comma_app_state::PermStatus::PermUnknown && id != "location" && id != "notifications"
+          (st, pending, checking)
+        }, fn(b : view::View, k : (comma_app_state::PermStatus, Bool, Bool)) -> Unit {
+          let (st, pending, checking) = k
+          match st {
+            comma_app_state::PermStatus::PermGranted => {
+              let _ = comma_ui::badge_node(b, fn() { msg("settings_permission_granted") }, tone=comma_ui::Tone::Success)
+            }
+            comma_app_state::PermStatus::PermUnreadable => ()
+            comma_app_state::PermStatus::PermDenied => {
+              row_button(b, fn() { if pending { msg("settings_permission_waiting") } else { msg("settings_permission_open_settings") } }, fn() {
+                m.act(comma_app_state::AppAction::RequestHostPermission(id))
+              }, busy=fn() { pending || checking })
+            }
+            comma_app_state::PermStatus::PermUnknown => {
+              row_button(b, fn() { if pending { msg("settings_permission_waiting") } else { msg("settings_permission_allow") } }, fn() {
+                if signals::untracked(fn() { m.can(comma_app_state::web_sign_in) }) {
+                  ask_desktop("permissions")
+                } else {
+                  m.act(comma_app_state::AppAction::RequestHostPermission(id))
+                }
+              }, busy=fn() { pending || checking })
+            }
           }
         })
       }, last=i == rows.length() - 1)
@@ -1845,9 +1938,16 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
 
 // --- Archived and Shared tasks -------------------------------------------------------------------------------------
 
+// (a Task list's section title: the workspace's name as the workspaces' list names it (the account's while that is
+// not read), else the category's own (useArchivedTasksCategory.tsx `value?.workspace?.name ?? settings_archived_tasks`))
+fn task_list_title(m : comma_app_state::AppModel, fallback : String) -> String {
+  let name = match current_workspace(m) { Some(x) => x.name; None => m.account.get().workspace }
+  if name != "" { name } else { fallback }
+}
+
 fn archived_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
   let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() { let x = m.settings_feed.get(); (x.archived, x.archived_more, x.archived_failed, m.account.get().workspace) }, fn(s : view::View, k : (Option[Array[comma_app_state::ArchivedRow]], Bool, String, String)) -> Unit {
+    col.switch_by(fn() { let x = m.settings_feed.get(); (x.archived, x.archived_more, x.archived_failed, task_list_title(m, msg("settings_archived_tasks"))) }, fn(s : view::View, k : (Option[Array[comma_app_state::ArchivedRow]], Bool, String, String)) -> Unit {
       let (rows, more, failed, ws) = k
       section(s, ws, fn(card : view::View) {
         match rows {
@@ -1875,7 +1975,7 @@ fn archived_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
 
 fn shared_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
   let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() { let x = m.settings_feed.get(); (x.shared, x.shared_more, x.shared_failed, x.failed, m.account.get().workspace) }, fn(s : view::View, k : (Option[Array[comma_app_state::SharedRow]], Bool, String, Option[(String, String)], String)) -> Unit {
+    col.switch_by(fn() { let x = m.settings_feed.get(); (x.shared, x.shared_more, x.shared_failed, x.failed, task_list_title(m, msg("settings_shared_tasks"))) }, fn(s : view::View, k : (Option[Array[comma_app_state::SharedRow]], Bool, String, Option[(String, String)], String)) -> Unit {
       let (rows, more, failed, _last_failed, ws) = k
       section(s, ws, fn(card : view::View) {
         match rows {
@@ -2259,6 +2359,170 @@ pub fn settings_dialogs(f : Frame) -> Unit {
       }
     },
   )
+  // (Local model server Connect/Edit & Detail dialogs for Settings › Models (P1-118))
+  let lm_connect_rt = fn() -> String {
+    match m.settings_dialog.get() {
+      comma_app_state::SettingsDialog::LocalModelConnect(rt) => rt
+      _ => ""
+    }
+  }
+  let lm_detail_rt = fn() -> String {
+    match m.settings_dialog.get() {
+      comma_app_state::SettingsDialog::LocalModelDetail(rt) => rt
+      _ => ""
+    }
+  }
+  let lm_find = fn(rt : String) -> Option[comma_app_state::LocalModelRuntimeView] {
+    for r in m.local_models.get().runtimes.to_array() {
+      if r.runtime == rt {
+        return Some(r)
+      }
+    }
+    None
+  }
+  let lm_agent_label = fn(rt : String) -> String { if rt == "claude" { "Claude Code" } else { "Codex" } }
+  let lm_protocol_label = fn(rt : String) -> String { if rt == "claude" { "Anthropic" } else { "OpenAI" } }
+  let lm_url = ui::Field::new()
+  let lm_key = ui::Field::new()
+  let lm_invalid = signals::signal(false)
+  let lm_models_text = fn(models : ImmArray[String]) -> String {
+    let arr = models.to_array()
+    let mut out = ""
+    for i, name in arr {
+      if i > 0 {
+        out = out + ", "
+      }
+      out = out + name
+    }
+    out
+  }
+  settings_dialog(
+    f,
+    fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::LocalModelConnect(_) => true; _ => false } },
+    fn() {
+      let rt = lm_connect_rt()
+      match lm_find(rt) {
+        Some(r) if r.source == "endpoint" => msg("settings_providers_local_model_edit_title")
+        _ => msg("settings_providers_local_model_connect_title")
+      }
+    },
+    fn() {
+      let rt = lm_connect_rt()
+      msg("settings_providers_local_model_edit_hint", args=[("agent", lm_agent_label(rt)), ("protocol", lm_protocol_label(rt))])
+    },
+    fn(b : view::View) {
+      let rt = signals::untracked(lm_connect_rt)
+      let _ = words_node(b, fn() { msg("settings_providers_local_model_address") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      let _ = comma_ui::input_node(b, lm_url, placeholder="http://127.0.0.1:11434/v1", label=msg("settings_providers_local_model_address"))
+      let _ = words_node(b, fn() { msg("settings_providers_local_model_address_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      let _ = words_node(b, fn() { msg("settings_providers_local_model_key_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      let key_ph = match signals::untracked(fn() { lm_find(rt) }) {
+        Some(r) if r.source == "endpoint" =>
+          match r.local {
+            Some(ep) if ep.has_api_key => msg("settings_providers_local_model_key_kept")
+            _ => "sk-..."
+          }
+        _ => "sk-..."
+      }
+      let _ = comma_ui::input_node(b, lm_key, placeholder=key_ph, label="API key", secret=true)
+      match signals::untracked(fn() { lm_find(rt) }) {
+        Some(r) if r.source == "endpoint" =>
+          match r.local {
+            Some(ep) if ep.models.length() > 0 => {
+              let discovered = lm_models_text(ep.models)
+              let _ = words_node(b, fn() { "Models: " + discovered }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+      b.show(fn() { lm_invalid.get() || m.local_models.get().action_error != "" }, fn(eb : view::View) -> Unit {
+        let _ = words_node(eb, fn() {
+          if lm_invalid.get() {
+            msg("settings_providers_local_model_invalid")
+          } else {
+            msg("settings_providers_local_model_save_failed")
+          }
+        }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      })
+    },
+    fn() { msg("settings_providers_save") },
+    fn() {
+      let rt = signals::untracked(lm_connect_rt)
+      let raw_url = lm_url.text().trim(" \t\r\n").to_string()
+      if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+        lm_invalid.set(true)
+        return
+      }
+      lm_invalid.set(false)
+      act_do(m, comma_app_state::SettingsCmd::SetLocalModelEndpoint(rt, raw_url, lm_key.text().trim(" \t\r\n").to_string()))
+    },
+    on_open=fn() {
+      let rt = signals::untracked(lm_connect_rt)
+      lm_invalid.set(false)
+      lm_key.set("")
+      match signals::untracked(fn() { lm_find(rt) }) {
+        Some(r) if r.source == "endpoint" =>
+          match r.local {
+            Some(ep) => lm_url.set(ep.base_url)
+            None => lm_url.set("")
+          }
+        _ => lm_url.set("")
+      }
+      act_do(m, comma_app_state::SettingsCmd::ClearLocalModelError)
+    },
+    busy=fn() { m.local_models.get().saving },
+    disabled=fn() { lm_url.text().trim(" \t\r\n").to_string() == "" },
+  )
+  settings_dialog(
+    f,
+    fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::LocalModelDetail(_) => true; _ => false } },
+    fn() {
+      let rt = lm_detail_rt()
+      msg("settings_providers_local_model_named", args=[("agent", lm_agent_label(rt))])
+    },
+    fn() {
+      let rt = lm_detail_rt()
+      msg("settings_providers_local_model_detail_subtitle", args=[("protocol", lm_protocol_label(rt))])
+    },
+    fn(b : view::View) {
+      let rt = signals::untracked(lm_detail_rt)
+      match signals::untracked(fn() { lm_find(rt) }) {
+        Some(r) if r.source == "endpoint" =>
+          match r.local {
+            Some(ep) => {
+              let _ = words_node(b, fn() { msg("settings_providers_local_model_row_address", args=[("address", ep.base_url)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+              if ep.models.length() > 0 {
+                let discovered = lm_models_text(ep.models)
+                let _ = words_node(b, fn() { "Models: " + discovered }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+              }
+              if ep.has_api_key {
+                let _ = words_node(b, fn() { msg("settings_providers_local_model_key_saved") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+              }
+              if ep.error != "" {
+                let _ = words_node(b, fn() { msg("settings_providers_local_model_failed_detail", args=[("address", ep.base_url), ("detail", ep.error)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+              }
+              let _ = words_node(b, fn() { msg("settings_providers_local_model_runs_here") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+              let _ = words_node(b, fn() { msg("settings_providers_local_model_remove_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+              let _ = b.box(fn(acts : view::View) -> Unit {
+                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+                let _ = comma_ui::button_node(acts, fn() { msg("settings_providers_local_model_edit_address") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::LocalModelConnect(rt)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+              })
+            }
+            None => ()
+          }
+        _ => ()
+      }
+    },
+    fn() { msg("common_remove") },
+    fn() {
+      let rt = signals::untracked(lm_detail_rt)
+      act_do(m, comma_app_state::SettingsCmd::DisableLocalModel(rt))
+      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+    },
+    destructive=true,
+    busy=fn() { m.local_models.get().saving },
+  )
   // (a profile's page (useModelsCategory.tsx `view.kind === "profile"`): how it stands or what needs the person, each
   // window its provider reported (what is left, when it resets), turning it on or off (not while a sign-in lapsed), its
   // name, a key's replacement, reading it again and removing it (asked again first); a refused change said in it, the
@@ -2441,7 +2705,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
         for col in all {
           let cc = col
           let _ = plain_button(row_box, fn() { msg("settings_labels_color") + " " + cc }, fn() { lcolor.set(cc) }, fn(k : view::View) {
-            let _ = k.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(hex_color(cc))).ring(view::Live::By(fn() { if lcolor.get() == cc { (2.0, 1.0, comma_ui::colors().border_brand) } else { (0.0, 0.0, 0L) } }))
+            let _ = k.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(label_dot_color(cc))).ring(view::Live::By(fn() { if lcolor.get() == cc { (2.0, 1.0, comma_ui::colors().border_brand) } else { (0.0, 0.0, 0L) } }))
           })
         }
       })
@@ -2449,7 +2713,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     let _ = b.box(fn(hx : view::View) -> Unit {
       let _ = hx.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
       let _ = hx.box(fn(sw : view::View) -> Unit {
-        let _ = sw.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { hex_color(lcolor.get()) }))
+        let _ = sw.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { label_dot_color(lcolor.get()) }))
       })
       let _ = hx.box(fn(w : view::View) -> Unit {
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -3309,7 +3573,7 @@ fn locale_id(l : comma_i18n::Locale) -> String {
 // --- Shared: Requests and Apps -------------------------------------------------------------------------------------
 
 // (a section's label with an action at its end: SettingsPanel's section `titleAction`)
-fn section_with(parent : view::View, label : String, action : (view::View) -> Unit, rows : (view::View) -> Unit) -> Unit {
+fn section_with(parent : view::View, label : String, action : (view::View) -> Unit, rows : (view::View) -> Unit, note_of? : () -> String) -> Unit {
   let _ = parent.box(fn(s : view::View) -> Unit {
     let _ = s.gap(view::Live::Is(comma_tokens::space_md))
     let _ = s.box(fn(l : view::View) -> Unit {
@@ -3320,7 +3584,7 @@ fn section_with(parent : view::View, label : String, action : (view::View) -> Un
       })
       action(l)
     })
-    section(s, "", rows)
+    section(s, "", rows, note_of?=note_of)
   })
 }
 
@@ -3376,6 +3640,8 @@ fn task_requests_category(c : view::View, f : Frame) -> Unit {
   })
   let people = fn() { match m.settings_feed.get().people { Some(p) => p; None => [] } }
   let entering = signals::signal(false)
+  let nearby = NearbyPeople::new()
+  nearby_people_node(f, nearby)
   let _ = c.box(fn(col : view::View) -> Unit {
     let _ = col.gap(view::Live::Is(comma_tokens::space_3xl))
     col.switch_by(fn() { (people(), locale()) }, fn(s : view::View, k : (Array[comma_app_state::PersonRow], comma_i18n::Locale)) -> Unit {
@@ -3391,7 +3657,22 @@ fn task_requests_category(c : view::View, f : Frame) -> Unit {
         }
       }
       section_with(s, msg("task_requests_senders"), fn(a : view::View) {
-        let _ = comma_ui::button_node(a, fn() { msg("task_requests_create_invite") }, fn() { act_do(m, comma_app_state::SettingsCmd::CreateInvite) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=fn() { m.settings_busy("invite:create") })
+        // (where this computer can look nearby, and the workspace is a personal one, one Add offers both ways of giving
+        // an invite: someone nearby, a link (useTaskRequestsCategory.tsx))
+        a.switch_by(fn() { nearby_available(m) && !m.settings_feed.get().team }, fn(x : view::View, both : Bool) -> Unit {
+          if both {
+            let open = signals::signal(false)
+            let add = comma_ui::button_node(x, fn() { msg("task_requests_add") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=fn() { m.settings_busy("invite:create") })
+            comma_ui::menu_node(f.layer, add, open, fn() {
+              [
+                comma_ui::menu_item(msg("nearby_dialog_title"), fn() { nearby.show(m) }),
+                comma_ui::menu_item(msg("task_requests_create_invite"), fn() { act_do(m, comma_app_state::SettingsCmd::CreateInvite) }),
+              ]
+            }, label=msg("task_requests_add"), along=view::Along::End)
+          } else {
+            let _ = comma_ui::button_node(x, fn() { msg("task_requests_create_invite") }, fn() { act_do(m, comma_app_state::SettingsCmd::CreateInvite) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=fn() { m.settings_busy("invite:create") })
+          }
+        })
       }, fn(card : view::View) {
         if senders.length() == 0 {
           note_row(card, msg("task_requests_senders_empty"))
@@ -3609,8 +3890,9 @@ fn cft_links_section(c : view::View, m : comma_app_state::AppModel) -> Unit {
   })
 }
 
-// (Chat accounts (useTaskRequestsCategory.tsx `linkRows`): each linked account, its chat app, email, organization
-// and bot, with Unlink; then whether the person's own requests from them become Tasks at once, as the server keeps it
+// (Chat accounts (useTaskRequestsCategory.tsx `linkRows`): each linked account by its name else its chat app's, with
+// the chat app's logo (`providerLogo`: Slack, Feishu, Lark) and its chat app, email, organization and bot, with Unlink;
+// then whether the person's own requests from them become Tasks at once, as the server keeps it
 // (`task-request-own`), the switch going back where the server refused)
 fn linked_accounts_section(c : view::View, m : comma_app_state::AppModel) -> Unit {
   c.switch_by(fn() { let f = m.settings_feed.get(); (f.linked_accounts, f.own_auto, f.busy) }, fn(s : view::View, k : (Option[Array[comma_app_state::LinkedAccountRow]], Option[Bool], Array[String])) -> Unit {
@@ -3626,9 +3908,18 @@ fn linked_accounts_section(c : view::View, m : comma_app_state::AppModel) -> Uni
             let id = l.id
             let provider = provider_label(l.provider)
             let title = if l.title != "" { l.title } else { provider }
-            row(card, title, msg("task_requests_link_account", args=[("provider", provider)]), fn(x : view::View) {
+            let parts : Array[String] = []
+            for w in [msg("task_requests_link_account", args=[("provider", provider)]), l.email, l.workspace, l.bot] {
+              if w != "" {
+                parts.push(w)
+              }
+            }
+            let logo = l.provider == "slack" || l.provider == "feishu" || l.provider == "lark"
+            // (SettingsPanel's item icon: `inline-flex size-2xl shrink-0 items-center justify-center`)
+            let mark = fn(g : view::View) { let _ = g.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))); let _ = comma_ui::brand_logo_node(g, l.provider, comma_tokens::space_2xl) }
+            row(card, title, parts.join(" · "), fn(x : view::View) {
               row_button(x, fn() { msg("task_requests_unlink") }, fn() { act_do(m, comma_app_state::SettingsCmd::Unlink(id)) }, busy=fn() { k.2.contains("link:" + id) })
-            }, last=!own_shown && i == links.length() - 1)
+            }, last=!own_shown && i == links.length() - 1, leading?=if logo { Some(mark) } else { None })
           }
         }
       }
@@ -3675,7 +3966,6 @@ fn debug_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
     ("session_history_title", "settings_debug_session_history", "settings_debug_session_history_description", "sessionHistoryEnabled", false),
     ("settings_debug_computer_use_screen_title", "settings_debug_computer_use_screen", "settings_debug_computer_use_screen_description", "computerUseScreenEnabled", false),
     ("settings_condensed_workspace", "settings_debug_condensed_workspace", "settings_debug_condensed_workspace_description", "condensedWorkspaceSettingsVisible", false),
-    ("settings_debug_home_desk_title", "settings_debug_home_desk", "settings_debug_home_desk_description", "homeDeskEnabled", true),
     ("settings_debug_people_title", "settings_debug_people", "settings_debug_people_description", "peopleEnabled", false),
     ("settings_debug_personal_meeting_bot_title", "settings_debug_personal_meeting_bot", "settings_debug_personal_meeting_bot_description", "personalMeetingBotEnabled", false),
   ]
@@ -3990,23 +4280,7 @@ fn pair_of(xs : Array[(String, String)], key : String) -> String {
 fn member_face(parent : view::View, m : comma_app_state::AppModel, p : comma_app_state::TeamMemberRow) -> Unit {
   let key = p.avatar
   let name = p.name
-  let face = comma_ui::avatar_node(parent, fn() { name }, size=comma_ui::AvatarSize::AvatarSm, src=fn() {
-    if key == "" {
-      None
-    } else {
-      match m.media_of(key) {
-        Some(comma_app_state::MediaState::MediaHere(bytes, _)) => {
-          let held = mem_key(key)
-          ui::add_image(held, bytes)
-          Some(held)
-        }
-        _ => None
-      }
-    }
-  })
-  if key != "" {
-    face.reacts(fn() { m.media_of(key) is None }, fn(unread : Bool) { if unread { more_do(m, comma_app_state::MoreCmd::LoadMedia(key)) } })
-  }
+  let _ = comma_ui::avatar_node(parent, fn() { name }, size=comma_ui::AvatarSize::AvatarSm, src=face_picture(parent, m, fn() { key }))
 }
 
 // (TeamMemberDialogs.tsx `MemberCard`: the member a dialog acts on, set apart from the copy: `flex min-w-0 items-center
@@ -4845,31 +5119,39 @@ fn org_security_category(c : view::View, m : comma_app_state::AppModel) -> Unit 
         }
         section(s, msg("team_settings_sign_in"), fn(card : view::View) {
           row(card, msg("team_settings_sso"), sso_desc, fn(x : view::View) {
-            let _ = comma_ui::badge_node(x, fn() { msg(if sso_on { "team_settings_sso_on" } else { "team_settings_sso_off" }) }, tone=if sso_on { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+            // (a compact panel's status: coloured words alone (`<Badge type="status" className="gap-xs text-xs">`))
+            let _ = comma_ui::badge_node(x, fn() { msg(if sso_on { "team_settings_sso_on" } else { "team_settings_sso_off" }) }, tone=if sso_on { comma_ui::Tone::Success } else { comma_ui::Tone::Gray }, kind=comma_ui::BadgeKind::Status)
             if admin && t.sso_manage_url != "" {
               let url = t.sso_manage_url
               row_button(x, fn() { msg(if sso_on { "team_settings_sso_manage" } else { "team_settings_sso_set_up" }) }, fn() { open_url(url) })
             }
           }, last=!show_details)
           if show_details {
-            row(card, msg("team_settings_sso_domains"), "", fn(x : view::View) {
-              if t.sso_domains.length() == 0 {
-                row_value(x, fn() { msg("team_settings_none") })
-              } else {
-                let _ = x.box(fn(tags : view::View) -> Unit {
+            if t.sso_domains.length() == 0 {
+              row(card, msg("team_settings_sso_domains"), "", fn(x : view::View) { row_value(x, fn() { msg("team_settings_none") }) })
+            } else {
+              // (an item of `content` alone: its title, and under it across the row (`SettingsRowContent`, `pt-xl`)
+              // the domains as gray sm Tags, `flex flex-wrap gap-xs`)
+              let _ = card.box(fn(r : view::View) -> Unit {
+                let _ = r.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + comma_tokens::border_width_0_5))).gap(view::Live::Is(comma_tokens::space_xl))
+                let _ = words_node(r, fn() { msg("team_settings_sso_domains") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+                let _ = r.box(fn(tags : view::View) -> Unit {
                   let _ = tags.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).gap(view::Live::Is(comma_tokens::space_xs))
                   for d in t.sso_domains {
                     let dom = d
-                    let _ = comma_ui::badge_node(tags, fn() { dom }, tone=comma_ui::Tone::Gray)
+                    let _ = comma_ui::tag_node(tags, fn() { dom }, size=comma_ui::BadgeSize::BadgeSm)
                   }
                 })
-              }
-            })
+                let _ = r.box(fn(rule : view::View) -> Unit {
+                  let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+                })
+              })
+            }
             row(card, msg("team_settings_sso_default_role"), "", fn(x : view::View) {
               row_value(x, fn() { team_role_label(t.sso_default_role) })
             })
             row(card, msg("team_settings_sso_secret"), "", fn(x : view::View) {
-              let _ = comma_ui::badge_node(x, fn() { msg(if t.sso_secret_configured { "team_settings_sso_secret_set" } else { "team_settings_sso_secret_unset" }) }, tone=if t.sso_secret_configured { comma_ui::Tone::Success } else { comma_ui::Tone::Warning })
+              let _ = comma_ui::badge_node(x, fn() { msg(if t.sso_secret_configured { "team_settings_sso_secret_set" } else { "team_settings_sso_secret_unset" }) }, tone=if t.sso_secret_configured { comma_ui::Tone::Success } else { comma_ui::Tone::Warning }, kind=comma_ui::BadgeKind::Status)
             })
             let verified = format_sso_day(t.sso_last_verified_at)
             row(card, msg("team_settings_sso_verified"), "", fn(x : view::View) {

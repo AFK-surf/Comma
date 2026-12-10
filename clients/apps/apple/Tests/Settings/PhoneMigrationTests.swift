@@ -276,8 +276,11 @@ import CommaCore
         XCTAssertEqual(m.mergedStations.map(\.subtitle), ["ID 1111", "ID 2222"])
     }
 
-    func testTeamWorkspaceSkipsLocalMachinesAndSendsExplicitBuiltInModel() async throws {
+    func testTeamWorkspaceAllowsLocalMachinesAndDefaultsToSalixWhenOnlineStationHasNoProfiles() async throws {
         let h = try StoreHarness(); PhoneMigrationFixtures.configure(h.core)
+        h.core.serve("stations") { _ in
+            ["workspace": "w_team", "loading": false, "stations": [["id": "st_studio", "name": "Studio", "link": ["state": "online"]]]]
+        }
         h.core.serve("models") { _ in
             ["workspace": "w_team", "catalog": PhoneFeatureFixtures.catalog, "presets": [], "profiles": [], "models": [],
              "cloudTaskModels": [["id": NSNull(), "explicit": true], ["id": "gpt-5.5", "name": "GPT-5.5", "vendor": "openai"]],
@@ -287,16 +290,15 @@ import CommaCore
         let team = Workspace(id: "w_team", groupID: "g_team", name: "Acme Team", kind: "team")
         h.store.workspace = team
         let store = PhoneNewTaskChoiceStore.ephemeral()
-        store.update("w_team") { $0.machine = "plain_sandbox" }
         let m = PhoneNewTaskModel(store: h.store, workspace: team, choiceStore: store)
         let models = Task { await m.models.follow() }, places = Task { await m.followEnvironments() }
         defer { models.cancel(); places.cancel() }
         try await ready { m.environmentsLoaded && m.models.loaded }
-        XCTAssertFalse(m.localMachines)
+        XCTAssertTrue(m.localMachines)
         XCTAssertEqual(m.environmentID, "salix")
-        XCTAssertEqual(m.environments.map(\.id), ["salix", "sandbox"])
-        XCTAssertTrue(h.core.topics("stations").isEmpty)
-        XCTAssertTrue(h.core.topics("pluginStations").isEmpty)
+        XCTAssertEqual(m.environments.map(\.id), ["salix", "sandbox", "st_studio"])
+        XCTAssertFalse(h.core.topics("stations").isEmpty)
+        XCTAssertFalse(h.core.topics("pluginStations").isEmpty)
         m.text = "Run team check"
         XCTAssertTrue(m.canStart)
         let created = await m.start()

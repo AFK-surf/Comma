@@ -228,8 +228,8 @@ defmodule CommaWeb.ProactiveNotebookTest do
                   evidence_at: at.(9)
                 }),
                 thread.("past_due_stale", %{
-                  due_on: ~D[2026-09-25],
-                  evidence_at: at.(9)
+                  due_on: ~D[2026-09-10],
+                  evidence_at: at.(25)
                 }),
                 thread.("dated", %{due_on: ~D[2026-10-02], evidence_at: at.(20)}),
                 thread.("dismissed", %{status: "dismissed"})
@@ -463,5 +463,172 @@ defmodule CommaWeb.ProactiveNotebookTest do
              15 * 60,
              now
            ) == ["failed", "expired", "missing"]
+  end
+
+  test "MemberSourceIngest.next_interval_s/4 handles first-ever reconnect without KeyError and ignores partial warnings" do
+    now = ~U[2026-12-10 12:00:00Z]
+
+    profile = %Comma.Data.RecommendationProfile{
+      sources: [%{"connectionId" => "s1", "enabled" => true}]
+    }
+
+    # First-ever permanent reconnect failure has nil collected_at and nil baseline_at.
+    first_reconnect_recent = %MemberSourceState{
+      source_id: "s1",
+      failure: %{"class" => "reconnect", "message" => "401"},
+      collected_at: nil,
+      baseline_at: nil,
+      attempted_at: DateTime.add(now, -30 * 60, :second)
+    }
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile,
+             [first_reconnect_recent],
+             false,
+             now
+           ) == 3_600
+
+    first_reconnect_old = %{
+      first_reconnect_recent
+      | attempted_at: DateTime.add(now, -14 * 3_600, :second)
+    }
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile,
+             [first_reconnect_old],
+             false,
+             now
+           ) == 24 * 3_600
+
+    # Partial warning keeps collected_at == attempted_at: must stay on active 15m cadence.
+    partial_warn = %MemberSourceState{
+      source_id: "s1",
+      failure: %{"class" => "reconnect", "message" => "missing_scope_optional"},
+      collected_at: DateTime.add(now, -5 * 60, :second),
+      attempted_at: DateTime.add(now, -5 * 60, :second)
+    }
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile,
+             [partial_warn],
+             false,
+             now
+           ) == 15 * 60
+  end
+
+  test "ProactiveNotebook.source_health/1 and render/1 surface reconnect and partial read status" do
+    now = ~U[2026-12-10 12:00:00Z]
+
+    states = [
+      %MemberSourceState{
+        source_id: "s-ok",
+        toolkit: "gmail",
+        app: "Gmail",
+        collected_at: DateTime.add(now, -120, :second),
+        attempted_at: DateTime.add(now, -120, :second),
+        failure: nil
+      },
+      %MemberSourceState{
+        source_id: "s-reconnect",
+        toolkit: "slack",
+        app: "Slack",
+        collected_at: DateTime.add(now, -7_200, :second),
+        attempted_at: DateTime.add(now, -60, :second),
+        failure: %{"class" => "reconnect", "message" => "token_revoked"}
+      },
+      %MemberSourceState{
+        source_id: "s-partial",
+        toolkit: "feishu",
+        app: "Feishu",
+        collected_at: DateTime.add(now, -60, :second),
+        attempted_at: DateTime.add(now, -60, :second),
+        failure: %{"class" => "reconnect", "message" => "99991679"}
+      }
+    ]
+
+    health = ProactiveNotebook.source_health(states) |> Map.new(&{&1["source_id"], &1["status"]})
+    assert health == %{"s-ok" => "ok", "s-reconnect" => "reconnect", "s-partial" => "partial"}
+
+    facts = %{
+      now: DateTime.to_unix(now, :millisecond),
+      locale: "zh-CN",
+      timezone: "UTC",
+      automatic: true,
+      notifications: {:open, 3},
+      urgent: {:open, 2},
+      matters: [],
+      monitors: [],
+      sources: states,
+      judged: [],
+      briefing: nil,
+      portrait: [],
+      open_threads: []
+    }
+
+    zh = ProactiveNotebook.render(facts)
+    assert zh =~ "Slack — 需要重新授权连接"
+    assert zh =~ "Feishu — 上次读取约 12-10 11:00（部分读取受限）"
+
+    en = ProactiveNotebook.render(%{facts | locale: "en"})
+    assert en =~ "Slack — needs reconnection"
+    assert en =~ "Feishu — last read around 12-10 11:00 (partial read error)"
+  end
+
+  test "ProactiveNotebook renders assigned/overdue open threads and due-dated next_actions from obligations" do
+    now = ~U[2026-12-26 02:00:00Z]
+
+    overdue_assigned = %Comma.Data.OpenThread{
+      id: "ot-overdue",
+      kind: "assigned",
+      status: "open",
+      summary: "Complete Vanta SOC 2 compliance tasks",
+      counterpart: "Vanta",
+      url: "https://mail.google.com/mail/u/0/#inbox/vanta",
+      due_on: ~D[2026-12-24],
+      evidence_at: ~U[2026-12-10 02:00:00Z]
+    }
+
+    obligation_item = %Comma.Data.MemberSourceItem{
+      id: "item-due",
+      title: "Submit Q4 security review",
+      url: "https://mail.google.com/mail/u/0/#inbox/q4-sec",
+      facts: %{},
+      attention: %{
+        "role" => "act",
+        "outcome" => "quiet",
+        "urgency" => "normal",
+        "due_at" => DateTime.to_unix(~U[2026-12-28 10:00:00Z], :millisecond),
+        "assessment" => %{"link" => "assigned", "due" => "2026-12-31T10:00:00Z"}
+      }
+    }
+
+    facts = %{
+      now: DateTime.to_unix(now, :millisecond),
+      locale: "zh-CN",
+      timezone: "Asia/Shanghai",
+      automatic: true,
+      notifications: {:open, 3},
+      urgent: {:open, 2},
+      matters: [],
+      monitors: [],
+      sources: [],
+      judged: [],
+      obligations: [obligation_item],
+      briefing: nil,
+      portrait: [],
+      open_threads: [overdue_assigned]
+    }
+
+    zh = ProactiveNotebook.render(facts)
+    assert zh =~ "Complete Vanta SOC 2 compliance tasks"
+    assert zh =~ "待办任务"
+    assert zh =~ "已逾期（12-24 截止）"
+    assert zh =~ "Submit Q4 security review"
+    assert zh =~ "12-31 截止"
+
+    en = ProactiveNotebook.render(%{facts | locale: "en"})
+    assert en =~ "assigned to you"
+    assert en =~ "overdue (due 12-24)"
+    assert en =~ "due 12-31"
   end
 end

@@ -1,5 +1,5 @@
 import { uiClock } from "@comma/ui/clock";
-import { createContext, memo, useContext, useRef } from "react";
+import { memo, useRef } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   formatDate,
@@ -10,28 +10,22 @@ import {
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type { ProductInboxItem } from "@comma/core-client";
 import { MoreHorizontalIcon } from "@comma/ui/components/icons";
-import { TaskListItem } from "@comma/ui/components/TaskListItem";
-import { taskStatusBucket, taskStatusIcon } from "@comma/ui/components/task-workspace";
+import { InboxItem } from "@comma/ui/components/inbox-item";
+import { taskStatusBucket, taskStatusLabel } from "@comma/ui/components/task-workspace";
 import { cx } from "@comma/ui/components/utils";
-import { taskLoopFilterKey, taskLoopLabel } from "../tasks/taskLoopLabels";
-import { requestPersonKey } from "../tasks/requestPeople";
+import { taskLoopLabel } from "../tasks/taskLoopLabels";
 import {
-  TaskRequestChip,
-  TaskScheduleChip,
-  useOpenTasksFilter,
-} from "../tasks/taskChips";
+  InboxOriginAvatar,
+  InboxPersonAvatar,
+  inboxOriginLabel,
+  inboxStatusBadge,
+} from "./InboxAvatars";
 import {
   inboxItemMenuTrigger,
   InboxItemMenuPopover,
   useInboxItemMenu,
   type InboxItemMenuAction,
 } from "./InboxItemMenu";
-
-/**
- * Where a Task's row opens it: beside the Inbox rail on the Inbox page, or the Task's own page from the Notifications
- * popover, which has no detail pane of its own.
- */
-export const InboxRowDestinationContext = createContext<"inbox" | "task">("inbox");
 
 export type InboxGroupModel<T extends { updatedAt: number } = ProductInboxItem> = {
   items: T[];
@@ -82,10 +76,11 @@ export const InboxRow = memo(function InboxRow({
   const rowRef = useRef<HTMLAnchorElement | null>(null);
   const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const menu = useInboxItemMenu();
-  const openTasksFilter = useOpenTasksFilter();
-  const destination = useContext(InboxRowDestinationContext);
   // Every Inbox row is a Task, so it draws the same status glyph as Properties.
   const statusBucket = taskStatusBucket(status, { loopState: loop?.state });
+  // Who asked for it, when it came from a request: its avatar shows them.
+  const requester =
+    origin === "task_request" && requestedBy ? requestedBy.name : undefined;
   const relativeTime = formatCompactRelative(updatedAt, locale);
   const menuActions: InboxItemMenuAction[] = [
     unread ? "mark-read" : "mark-unread",
@@ -97,7 +92,11 @@ export const InboxRow = memo(function InboxRow({
     <div className="group/inbox-row relative min-w-0">
       <Link
         aria-current={selected ? "page" : undefined}
-        aria-label={[title, loop ? taskLoopLabel(loop, messages) : undefined]
+        aria-label={[
+          title,
+          requester ? messages.task_requests_from({ name: requester }) : undefined,
+          loop ? taskLoopLabel(loop, messages) : undefined,
+        ]
           .filter(Boolean)
           .join(", ")}
         className="block rounded-xl no-underline outline-none focus-visible:shadow-focus-gray"
@@ -111,57 +110,30 @@ export const InboxRow = memo(function InboxRow({
           workspaceId,
         }}
         ref={rowRef}
-        to={
-          destination === "task"
-            ? "/tasks/$workspaceId/$groupId/$conversationId"
-            : "/inbox/$workspaceId/$groupId/$conversationId"
-        }
+        to="/inbox/$workspaceId/$groupId/$conversationId"
       >
-        <TaskListItem
-          badges={
-            loop || (origin === "task_request" && requestedBy) ? (
-              <>
-                {loop ? (
-                  <TaskScheduleChip
-                    loop={loop}
-                    iconOnly
-                    nested
-                    onOpen={() =>
-                      openTasksFilter({ schedule: taskLoopFilterKey(loop) })
-                    }
-                    testId="inbox-item-schedule"
-                  />
-                ) : null}
-                {origin === "task_request" && requestedBy ? (
-                  <TaskRequestChip
-                    avatar={
-                      requestedBy.avatar
-                        ? { source: "sender-avatar", ...requestedBy.avatar }
-                        : undefined
-                    }
-                    direction="from"
-                    iconOnly
-                    name={requestedBy.name}
-                    nested
-                    onOpen={() =>
-                      openTasksFilter({
-                        request: requestPersonKey("from", requestedBy),
-                      })
-                    }
-                    testId="inbox-item-request"
-                  />
-                ) : null}
-              </>
-            ) : undefined
+        <InboxItem
+          avatar={
+            requester && requestedBy ? (
+              <InboxPersonAvatar
+                name={requestedBy.name}
+                source={
+                  requestedBy.avatar
+                    ? { source: "sender-avatar", ...requestedBy.avatar }
+                    : undefined
+                }
+              />
+            ) : (
+              <InboxOriginAvatar origin={origin} />
+            )
           }
+          avatarLabel={requester ?? inboxOriginLabel(messages, origin)}
+          {...inboxStatusBadge(statusBucket)}
           className="group-hover/inbox-row:bg-sidebar-bg-item"
-          dot={unread}
-          icon={taskStatusIcon(statusBucket)}
-          iconKey={statusBucket}
-          layout="sidebar"
           selected={selected || menu.isOpen}
-          subtitle={latestAgentText}
-          tail={
+          // What the Task's Worker last said; before it said anything, where the Task stands.
+          subtitle={latestAgentText || taskStatusLabel(statusBucket, locale)}
+          time={
             <span
               className={cx(
                 "transition-opacity duration-[50ms]",
@@ -175,6 +147,7 @@ export const InboxRow = memo(function InboxRow({
           }
           title={title}
           titleIdentity={conversationId}
+          unread={unread}
         />
       </Link>
       <button
@@ -182,7 +155,7 @@ export const InboxRow = memo(function InboxRow({
         aria-haspopup="menu"
         aria-label={messages.inbox_item_actions()}
         className={cx(
-          "absolute right-lg top-md inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-quaternary-hover hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-quaternary-hover aria-expanded:text-sidebar-icon-primary",
+          "absolute bottom-md right-lg inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-quaternary-hover hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-quaternary-hover aria-expanded:text-sidebar-icon-primary",
           menu.isOpen
             ? "opacity-100"
             : "pointer-events-none opacity-0 group-hover/inbox-row:pointer-events-auto group-hover/inbox-row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"

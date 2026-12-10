@@ -4,6 +4,7 @@ defmodule SalixIM.EndedTaskDeliveryTest do
   use SalixAgent.TestSupport.Settle
 
   alias SalixIM.{Conversations, ConversationServer}
+  alias SalixIM.TestSupport.ReplyLedger
   alias SalixStore.{Ids, S3}
 
   defmodule AgentDelivery do
@@ -203,6 +204,53 @@ defmodule SalixIM.EndedTaskDeliveryTest do
              )
 
     assert_agent_input(worker_id, "@Worker please reopen this")
+  end
+
+  # Staging, 2026-12-09: a Worker answered a follow-up in a completed Task with
+  # `end_turn`. The Task kept its Workers out of the delivery, the send result
+  # named that as a narrowed audience, and the person stayed waiting. The turn
+  # stayed open, and the runaway guard reported a failure after the answer.
+  test "a reply in an ended Task answers the person who wrote there", ctx do
+    worker_id = ctx.worker["agent_id"]
+    task = create_task(ctx, "Answered after done")
+    assert_agent_input(worker_id, "Work on Answered after done")
+    set_status(ctx, task, "completed")
+
+    {:ok, %{"participants" => participants}} =
+      Conversations.list_group_conversation_participants(ctx.group, task)
+
+    worker_participant = Enum.find(participants, &(&1["agent_id"] == worker_id))
+
+    assert {:ok, _} =
+             ConversationServer.append_group_conversation_message(ctx.group, task, %{
+               "kind" => "message",
+               "actor_type" => "user",
+               "user_id" => "user-1",
+               "content" => "One more question",
+               "delivery_filter" => %{
+                 "participant_ids" => [worker_participant["participant_id"]]
+               },
+               "client_request_id" => "req-answered-1"
+             })
+
+    {payload, opts} = agent_input(worker_id, "One more question")
+    scope = %{tenant_id: ctx.tenant, group_id: ctx.group}
+
+    for {agent, request_id} <- [{ctx.worker, "req-answered-2"}, {ctx.router, "req-answered-3"}] do
+      assert ReplyLedger.waiting_after_reply(agent, scope, task, payload, opts, request_id) == [],
+             agent["role"]
+    end
+  end
+
+  defp agent_input(agent, text, attempts \\ 10)
+  defp agent_input(_, text, 0), do: flunk("Agent did not receive message: #{text}")
+
+  defp agent_input(agent, text, attempts) do
+    settle_receive({:agent_input, ^agent, payload, opts})
+
+    if String.contains?(inspect(payload[:content]), text),
+      do: {payload, opts},
+      else: agent_input(agent, text, attempts - 1)
   end
 
   defp create_task(ctx, title, extra \\ %{}) do

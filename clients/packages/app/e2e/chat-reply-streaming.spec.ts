@@ -191,45 +191,64 @@ test("chat bubbles group blocks, keep actions beside messages, and tighten conse
           body.getAnimations().map((animation) => animation.finished)
         );
       });
-      await expect
-        .poll(() =>
-          page.evaluate(() => {
-            const composer = document
-              .querySelector(".comma-chat-composer")!
-              .getBoundingClientRect();
-            // On narrow panes `.comma-chat-composer-frame` reserves trailing
-            // padding for the Floating Router FAB, so compare message actions
-            // against the shared frame's right edge while keeping the leading
-            // edge aligned with `.comma-chat-composer`.
-            const composerFrame = document
-              .querySelector(".comma-chat-composer-frame")!
-              .getBoundingClientRect();
-            const viewport = document
-              .querySelector(".comma-chat-scroll-viewport")!
-              .getBoundingClientRect();
-            return Array.from(
-              document.querySelectorAll(".comma-chat-message-assistant")
-            ).reduce((error, row) => {
-              const bubble = row
-                .querySelector(".markdown-stream-bubble")!
-                .getBoundingClientRect();
-              const avatar = row
-                .querySelector(".comma-chat-assistant-source-avatar")!
-                .getBoundingClientRect();
-              const actions = row
-                .querySelector(".comma-chat-message-actions")!
-                .getBoundingClientRect();
-              return Math.max(
-                error,
-                Math.abs(bubble.left - composer.left),
-                viewport.left - avatar.left,
-                avatar.right - bubble.left,
-                actions.right - composerFrame.right
-              );
-            }, 0);
-          })
+      expect(
+        await page.evaluate(
+          () =>
+            new Promise<number>((done) => {
+              const check = () => {
+                const composer = document
+                  .querySelector(".comma-chat-composer")!
+                  .getBoundingClientRect();
+                // On narrow panes `.comma-chat-composer-frame` reserves trailing
+                // padding for the Floating Router FAB, so compare message actions
+                // against the shared frame's right edge while keeping the leading
+                // edge aligned with `.comma-chat-composer`.
+                const composerFrame = document
+                  .querySelector(".comma-chat-composer-frame")!
+                  .getBoundingClientRect();
+                const viewport = document
+                  .querySelector(".comma-chat-scroll-viewport")!
+                  .getBoundingClientRect();
+                const maxError = Array.from(
+                  document.querySelectorAll(".comma-chat-message-assistant")
+                ).reduce((error, row) => {
+                  const bubble = row
+                    .querySelector(".markdown-stream-bubble")!
+                    .getBoundingClientRect();
+                  const avatar = row
+                    .querySelector(".comma-chat-assistant-source-avatar")!
+                    .getBoundingClientRect();
+                  const actions = row
+                    .querySelector(".comma-chat-message-actions")!
+                    .getBoundingClientRect();
+                  return Math.max(
+                    error,
+                    Math.abs(bubble.left - composer.left),
+                    viewport.left - avatar.left,
+                    avatar.right - bubble.left,
+                    actions.right - composerFrame.right
+                  );
+                }, 0);
+                if (maxError > 1) return false;
+                observer.disconnect();
+                done(maxError);
+                return true;
+              };
+              const observer = new ResizeObserver(() => {
+                check();
+              });
+              for (const selector of [
+                ".comma-chat-body",
+                ".comma-chat-composer",
+                ".comma-chat-scroll-viewport",
+              ]) {
+                const element = document.querySelector(selector);
+                if (element) observer.observe(element);
+              }
+              check();
+            })
         )
-        .toBeLessThanOrEqual(1);
+      ).toBeLessThanOrEqual(1);
       inputWidths.set(
         width,
         (await page.locator(".comma-chat-composer").boundingBox())!.width
@@ -489,9 +508,7 @@ test("streamed prefixes stay sharp and keep settled characters in place", async 
     // Start the geometry baseline after the initial text has settled. The
     // observer below starts before any new prefix and catches transient motion;
     // waiting for a final screenshot alone would miss the reported defect.
-    await expect
-      .poll(() => draft.locator(".markdown-stream-char-enter").count())
-      .toBe(0);
+    await expect(draft.locator(".markdown-stream-char-enter")).toHaveCount(0);
     const stability = await observeSettledText(draft, settledPrefix);
     let cumulative = settledPrefix;
     for (const addition of additions) {
@@ -810,13 +827,7 @@ async function expectCurrentSummary(slot: Locator, text: string, timeout = 8_000
 async function observeActivityContinuity(slot: Locator) {
   // Ignore the first appearance's intentional fade; all subsequent transitions
   // must preserve the visible row, mark and its running CSS animation.
-  await expect
-    .poll(() =>
-      slot.locator(".comma-chat-thinking-logo").evaluate((avatar) => {
-        return getComputedStyle(avatar).opacity;
-      })
-    )
-    .toBe("1");
+  await expect(slot.locator(".comma-chat-thinking-logo")).toHaveCSS("opacity", "1");
   return slot.evaluateHandle((element) => {
     const row = element.querySelector(".comma-chat-activity-row")!;
     const activity = element.querySelector('[data-slot="ai-activity"]')!;

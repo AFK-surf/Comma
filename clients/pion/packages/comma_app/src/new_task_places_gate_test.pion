@@ -58,15 +58,15 @@ fn nt_example_repos(n : Int) -> Array[NewTaskRepo] {
 
 fn nt_open(m : comma_app_state::AppModel, t : ui::Tester) -> Unit {
   m.act(comma_app_state::AppAction::OpenNewTask)
-  t.run_shown(400.0)
+  t.run_for(400.0)
 }
 
 // (Code chosen from the Machine chip)
 fn nt_choose_code(t : ui::Tester) -> Unit {
   t.click(view::Role::Button, label=msg("station_task_cloud"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.click(view::Role::MenuItem, label=msg("coding_sandbox"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
 }
 
 fn nt_stage_editing(m : comma_app_state::AppModel) -> Bool {
@@ -85,23 +85,23 @@ test "New task places: Code shows the GitHub repository picker, the most recentl
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("example", "repo", "")), "the most recently pushed is taken")
   debug_assert(shows(t, "example/repo") && shows(t, msg("coding_from_branch", args=[("branch", "main")])), "the repository chip and its default branch: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label="example/repo")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, "example/older") && shows(t, "example/r3") && t.query(view::Role::TextField, label=msg("coding_repo_search_placeholder")) is Some(_), "the picker: its search and the repositories in their order: \{joined(drawn_words(t))}")
   t.click(view::Role::TextField, label=msg("coding_repo_search_placeholder"))
   t.type_text("R12")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "example/r12") && !shows(t, "example/older"), "searched, any case: \{joined(drawn_words(t))}")
   t.key(ui::key_enter)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("example", "r12", "")), "↵ took the one left")
   debug_assert(!shows(t, "example/older"), "and the picker closed")
   // (a next page there: it is asked for once the list's end comes into view, not before)
   src.repos.set(nt_repos_of(nt_example_repos(28), more=true))
   t.click(view::Role::Button, label="example/r12")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(src.more_asked.v == 0, "its end far below: nothing asked yet")
   let _ = t.scroll_all_to_end()
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(src.more_asked.v == 1, "the next page asked at the list's end: \{src.more_asked.v}")
   set_new_task_source(None)
   t.dispose()
@@ -113,14 +113,14 @@ test "New task places: the base branch chip lists the repository's branches; one
   let t = page(m)
   nt_open(m, t)
   m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("example", "older", "")))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let from = fn(b : String) { msg("coding_from_branch", args=[("branch", b)]) }
   debug_assert(shows(t, from("trunk")), "the repository's default branch: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=from("trunk"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, from("main")) && shows(t, from("dev")), "its branches, the default first: \{joined(drawn_words(t))}")
   t.click(view::Role::MenuItem, label=from("dev"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("example", "older", "dev")), "the branch chosen")
   set_new_task_source(None)
   t.dispose()
@@ -137,7 +137,7 @@ test "New task places: GitHub not connected says so, and Create waits" {
   nt_choose_code(t)
   debug_assert(shows(t, msg("coding_github_not_connected")) && shows(t, msg("coding_repo_none")), "the words: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("station_task_create"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let mut started = false
   for e in fx {
     match e {
@@ -159,15 +159,15 @@ test "New task places: what runs the sandbox is chosen in the model chip; Create
   nt_choose_code(t)
   debug_assert(shows(t, msg("coding_runtime_codex")), "Codex first: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("coding_runtime_codex"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("coding_runtime_claude")) && shows(t, "Opus 5.5"), "each run: \{joined(drawn_words(t))}")
   t.click(view::Role::MenuItem, label="Opus 5.5")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(src.chosen.get() == "claude\tpf_cl\tclaude-opus-5-5" && shows(t, "Opus 5.5"), "Opus 5.5 on Lin's Claude chosen")
   m.act(comma_app_state::AppAction::NewTaskType("Fix the footer"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   t.click(view::Role::Button, label=msg("station_task_create"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let mut asked = false
   for e in fx {
     match e {
@@ -180,44 +180,74 @@ test "New task places: what runs the sandbox is chosen in the model chip; Create
   t.dispose()
 }
 
-test "New task places: Your devices lists the account's stations; one this app cannot reach holds Create back; a computer without its station opens Settings › Devices" {
+test "New task places: Your devices lists the account's stations; a computer's runs come from its station over the mesh, one it cannot reach holds Create back; a computer without its station opens Settings › Devices" {
   let src = nt_source([])
   src.machines.set((true, [
     NewTaskMachine::{ id: "st_lab", name: "Lab Mac", online: true },
     NewTaskMachine::{ id: "st_off", name: "Lab Mac", online: false },
   ], [
-    NewTaskInstall::{ device_id: "dev_air", name: "Air", outdated: false },
-    NewTaskInstall::{ device_id: "dev_old", name: "Old Mac", outdated: true },
+    NewTaskInstall::{ device_id: "dev_air", name: "Air", outdated: false, needs_access: false },
+    NewTaskInstall::{ device_id: "dev_old", name: "Old Mac", outdated: true, needs_access: false },
+    NewTaskInstall::{ device_id: "dev_ro", name: "Read-only Mac", outdated: false, needs_access: true },
   ]))
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let fx = effects_of(m)
   let t = page(m)
   nt_open(m, t)
   t.click(view::Role::Button, label=msg("station_task_cloud"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("devices_section")) && shows(t, "Air") && shows(t, "Old Mac"), "Your devices: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "ID lab") && shows(t, "ID off · " + msg("station_task_offline")), "two of one name told apart; the offline one says so")
-  debug_assert(shows(t, msg("station_task_device_needs_station")) && shows(t, msg("station_task_device_outdated")), "install and update")
+  debug_assert(shows(t, msg("station_task_device_needs_station")) && shows(t, msg("station_task_device_outdated")) && shows(t, msg("station_task_device_needs_access")), "install, update, and raise access")
   t.click(view::Role::MenuItem, label="Lab Mac", disabled=false)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "the online station chosen")
   m.act(comma_app_state::AppAction::NewTaskType("Run the tests"))
-  t.run_shown(300.0)
-  debug_assert(shows(t, msg("compute_workload_problem_host_unreachable")), "it cannot be reached from here: \{joined(drawn_words(t))}")
+  t.run_for(300.0)
+  // (its station's runs not said yet: Model and Create wait, and nothing is said wrong)
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Create waits for the station's runs")
+  debug_assert(!shows(t, msg("compute_workload_problem_host_unreachable")), "nothing wrong said while they are read")
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "machine_offline", runs: [] }))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_workload_problem_host_unreachable")), "it cannot be reached: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("station_task_create"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let mut started = false
   for e in fx {
     match e {
-      comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::StartTask(_, _) => started = true
+      comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::StartTask(_, _) | comma_app_state::Effect::StartComputerTask(_, _, _, _, _, _) => started = true
       _ => ()
     }
   }
   debug_assert(!started && nt_stage_editing(m), "Create holds back")
+  // Its station said its runs: the first is chosen, another can be, and Create makes the Task there.
+  let runs = [
+    comma_app_state::NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet" },
+    comma_app_state::NewTaskComputerRun::{ key: "default\topus", profile: "default", profile_name: "Default", runtime: "claude", model: "opus" },
+  ]
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs }))
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("compute_workload_problem_host_unreachable")) && shows(t, "sonnet"), "its first run shown: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label="sonnet")
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label="opus")
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_for(300.0)
+  let mut made = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::StartComputerTask(_, words, station, runtime, profile, model) => made = words == "Run the tests" && station == "st_lab" && runtime == "claude" && profile == "default" && model == "opus"
+      _ => ()
+    }
+  }
+  debug_assert(made, "the Task goes to the computer on the run chosen")
+  m.act(comma_app_state::AppAction::NewTaskFailed(signals::untracked(fn() { match m.new_task.get() { Some(d) => d.key; None => "" } }), "machine_offline"))
+  t.run_for(300.0)
   t.click(view::Role::Button, label="Lab Mac")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.click(view::Role::MenuItem, label="Air")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.new_task.get() is None && m.settings.get() == Some(comma_app_state::SettingsTab::Devices), "the window closed, Settings › Devices open")
   set_new_task_source(None)
   t.dispose()

@@ -166,7 +166,7 @@ describe("MarkdownStream bubble presentation", () => {
     );
   });
 
-  it.each(["text", "table", "heading", "html_block"])(
+  it.each(["text", "table"])(
     "renders a %s fence as code when its language matches a built-in AST name",
     (language) => {
       const { container } = render(

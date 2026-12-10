@@ -220,6 +220,7 @@ import {
   copyTextToClipboard,
   openUrlInExternalBrowser,
   resolveHttpLinkFromEventTarget,
+  resolveSystemFileLinkFromEventTarget,
 } from "../thread/inline/linkActions";
 import {
   composeMessageWithAttachedTexts,
@@ -1790,6 +1791,15 @@ export const ConversationView = memo(function ConversationView({
     (event: ReactMouseEvent<HTMLElement>) => {
       longPress.onClickCapture(event);
       if (event.defaultPrevented || !onOpenInCommaBrowser) return;
+      const systemFileUrl = resolveSystemFileLinkFromEventTarget(
+        event.target,
+        event.currentTarget
+      );
+      if (systemFileUrl) {
+        event.preventDefault();
+        onOpenInCommaBrowser(systemFileUrl);
+        return;
+      }
       const url = resolveHttpLinkFromEventTarget(event.target, event.currentTarget);
       if (!url) return;
       try {

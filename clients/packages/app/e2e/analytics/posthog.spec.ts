@@ -20,13 +20,14 @@ test.afterEach(async () => {
 test("hosted web build joins website first touch without an injected project token", async ({
   page,
 }) => {
-  const { events } = await captureEvents(page);
+  const { events, waitForEvent, waitForEvents } = await captureEvents(page);
   // Different origins have separate localStorage but share the SDK's cookie.
   // Exercise the real website and app entry points, not a replacement SDK fixture.
   await page.goto(
     `${websiteOrigin}/?utm_source=slack&utm_medium=social&utm_campaign=launch&email=private@example.com&utm_content=private-content`
   );
-  await expect.poll(() => events.filter((e) => e.event === "$pageview").length).toBe(1);
+  await waitForEvents("$pageview", 1);
+  expect(events.filter((e) => e.event === "$pageview")).toHaveLength(1);
   const visitor = events[0]!.properties.distinct_id;
   await page.goto(
     `${websiteOrigin}/download?utm_source=overwrite&utm_campaign=overwrite`,
@@ -40,18 +41,13 @@ test("hosted web build joins website first touch without an injected project tok
   await page.locator(".download-cta:visible").click();
   // Both events of this page reach the test's PostHog before the test leaves
   // it: the pageview leaves in a beacon of its own as the page goes.
-  await expect
-    .poll(
-      () =>
-        events.some((e) => e.event === "comma_website_download_clicked") &&
-        events.some(
-          (e) => e.event === "$pageview" && e.properties.route === "/download"
-        )
-    )
-    .toBe(true);
+  await Promise.all([
+    waitForEvent((e) => e.event === "comma_website_download_clicked"),
+    waitForEvent((e) => e.event === "$pageview" && e.properties.route === "/download"),
+  ]);
   await installSession(page);
   await page.goto("/?utm_source=overwrite#/settings");
-  await expect.poll(() => events.some((e) => e.event === "$identify")).toBe(true);
+  await waitForEvents("$identify", 1);
   const identity = events.find((e) => e.event === "$identify")!;
   expect(identity.properties).toMatchObject({
     distinct_id: "analytics-user",
@@ -96,10 +92,11 @@ test("hosted web build joins website first touch without an injected project tok
     userId: other.id,
   });
   await page.route(`${apiBaseUrl}/v1/comma/me/profile`, (route) =>
-    fulfillApi(route, other)
+    fulfillApi(page, route, other)
   );
   await page.reload();
-  await expect.poll(() => events.filter((e) => e.event === "$identify").length).toBe(2);
+  await waitForEvents("$identify", 2);
+  expect(events.filter((e) => e.event === "$identify")).toHaveLength(2);
   const next = events.filter((e) => e.event === "$identify")[1]!;
   expect(next.properties.distinct_id).toBe(other.id);
   expect(next.properties.$anon_distinct_id).not.toBe(visitor);
@@ -193,6 +190,7 @@ async function captureEvents(
     requests,
     waitForInitialPageview,
     releaseInitialPageview,
+    waitForEvent: capture.waitForEvent,
     waitForEvents: capture.waitForEvents,
   };
 }
@@ -205,8 +203,8 @@ const privateProfile = {
   locale: "en",
 };
 
-function fulfillApi(route: Route, body: unknown) {
-  const origin = route.request().headers().origin ?? "http://127.0.0.1:4187";
+function fulfillApi(page: Page, route: Route, body: unknown) {
+  const origin = route.request().headers().origin ?? new URL(page.url()).origin;
   return route.fulfill({
     status: route.request().method() === "OPTIONS" ? 204 : 200,
     headers: {
@@ -221,7 +219,9 @@ function fulfillApi(route: Route, body: unknown) {
 }
 
 async function installSession(page: Page) {
-  await page.route(`${apiBaseUrl}/v1/**`, (route) => fulfillApi(route, { data: [] }));
+  await page.route(`${apiBaseUrl}/v1/**`, (route) =>
+    fulfillApi(page, route, { data: [] })
+  );
   await installBrowserTestSession(page, {
     apiBaseUrl,
     email: "private@example.com",
@@ -231,7 +231,7 @@ async function installSession(page: Page) {
   // The session helper serves the profile from a reachable backend only. This
   // backend is the page's routes, so the profile route goes last and wins.
   await page.route(`${apiBaseUrl}/v1/comma/me/profile`, (route) =>
-    fulfillApi(route, privateProfile)
+    fulfillApi(page, route, privateProfile)
   );
 }
 
@@ -248,17 +248,21 @@ for (const deferInitialPageview of [false, true]) {
       )
         documentRequests++;
     });
-    const { events, requests, waitForInitialPageview, releaseInitialPageview } =
-      await captureEvents(page, false, deferInitialPageview);
+    const {
+      events,
+      requests,
+      waitForInitialPageview,
+      releaseInitialPageview,
+      waitForEvent,
+      waitForEvents,
+    } = await captureEvents(page, false, deferInitialPageview);
     await installSession(page);
     await page.goto("/?private_query=private-value#/settings");
     await page.getByRole("button", { name: "Profile", exact: true }).click();
     await expect(
       page.getByRole("button", { name: "Edit name: Private Person" })
     ).toBeVisible();
-    await expect
-      .poll(() => ({ events: events.map((event) => event.event), requests }))
-      .toMatchObject({ events: expect.arrayContaining(["$identify"]) });
+    await waitForEvents("$identify", 1);
     expect(
       events.find((event) => event.event === "$identify")?.properties.distinct_id
     ).toBe("analytics-user");
@@ -271,24 +275,20 @@ for (const deferInitialPageview of [false, true]) {
       location.hash =
         "/tasks/workspace-private/group-private/conversation-private?text=private-value";
     });
-    await expect
-      .poll(() =>
-        events.some(
-          (event) =>
-            event.event === "$pageview" &&
-            event.properties.route === "/tasks/:workspaceId/:groupId/:conversationId"
-        )
-      )
-      .toBe(true);
+    await waitForEvent(
+      (event) =>
+        event.event === "$pageview" &&
+        event.properties.route === "/tasks/:workspaceId/:groupId/:conversationId"
+    );
     releaseInitialPageview();
-    await expect
-      .poll(() =>
-        events.filter(
-          (event) =>
-            event.event === "$pageview" && event.properties.route === "/settings"
-        )
+    await waitForEvent(
+      (event) => event.event === "$pageview" && event.properties.route === "/settings"
+    );
+    expect(
+      events.filter(
+        (event) => event.event === "$pageview" && event.properties.route === "/settings"
       )
-      .toHaveLength(1);
+    ).toHaveLength(1);
     expect(documentRequests).toBe(1);
     const payload = JSON.stringify(events);
     for (const event of events) {
@@ -323,19 +323,17 @@ for (const deferInitialPageview of [false, true]) {
 test("real SDK exceptions are redacted, readiness is emitted once, and a fatal React error is critical", async ({
   page,
 }) => {
-  const { events } = await captureEvents(page);
+  const { events, waitForEvents } = await captureEvents(page);
   await installSession(page);
   await page.goto("/#/settings");
-  await expect
-    .poll(() => events.filter(({ event }) => event === "comma_client_ready").length)
-    .toBe(1);
+  await waitForEvents("comma_client_ready", 1);
+  expect(events.filter(({ event }) => event === "comma_client_ready")).toHaveLength(1);
   await page.evaluate(async (fixtureUrl) => {
     const { crashRenderer } = await import(fixtureUrl);
     crashRenderer();
   }, "/assets/fatal-fixture.js");
-  await expect
-    .poll(() => events.filter(({ event }) => event === "$exception").length)
-    .toBe(1);
+  await waitForEvents("$exception", 1);
+  expect(events.filter(({ event }) => event === "$exception")).toHaveLength(1);
   const exception = events.find(({ event }) => event === "$exception")!;
   expect(exception.properties).toMatchObject({
     error_kind: "react_uncaught",
@@ -376,19 +374,18 @@ test("the app remains usable when PostHog is unreachable", async ({ page }) => {
 test("visible replies reach PostHog with the committed message ID and no conversation content", async ({
   page,
 }) => {
-  const { events } = await captureEvents(page);
+  const { events, waitForEvents } = await captureEvents(page);
   await installSession(page);
   await page.goto("/#/settings");
-  await expect.poll(() => events.some(({ event }) => event === "$identify")).toBe(true);
+  await waitForEvents("$identify", 1);
   await page.evaluate(async (fixtureUrl) => {
     const { showReply } = await import(fixtureUrl);
     showReply();
   }, "/assets/reply-fixture.js");
-  await expect
-    .poll(
-      () => events.filter(({ event }) => event === "comma_reply_first_visible").length
-    )
-    .toBe(1);
+  await waitForEvents("comma_reply_first_visible", 1);
+  expect(
+    events.filter(({ event }) => event === "comma_reply_first_visible")
+  ).toHaveLength(1);
   const reply = events.find(({ event }) => event === "comma_reply_first_visible")!;
   expect(reply.properties).toMatchObject({
     distinct_id: "analytics-user",

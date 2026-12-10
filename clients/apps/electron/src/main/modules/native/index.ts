@@ -70,6 +70,7 @@ import type { LocalFilePickerProvider } from "../local-files/picker";
 import type { RecommendationMediaProvider } from "../recommendation-media";
 import type { AudioCaptureProvider } from "../audio-capture";
 import type { MeetingPresenceProvider } from "../meeting-presence";
+import type { ProactivityProvider } from "../../proactivity/proactivity-service";
 import type { MeetingRecorderWindowProvider } from "../meeting-recorder";
 import type { NearbyProvider } from "../airdrop/nearby";
 import type { AirDropReceptionProvider } from "../airdrop/reception";
@@ -477,6 +478,7 @@ export function registerNativeBridgeHandlers({
   audioCapture,
   browserSidebar,
   meetingPresence,
+  proactivity,
   sitePermissionMenu = unavailableSitePermissionMenu,
   onboardingWindow = unavailableOnboardingWindow,
   meetingRecorder,
@@ -515,6 +517,7 @@ export function registerNativeBridgeHandlers({
   audioCapture: AudioCaptureProvider;
   browserSidebar: BrowserSidebarProvider;
   meetingPresence: MeetingPresenceProvider;
+  proactivity: ProactivityProvider;
   sitePermissionMenu?: SitePermissionMenuProvider;
   onboardingWindow?: OnboardingWindowProvider;
   meetingRecorder: MeetingRecorderWindowProvider;
@@ -556,6 +559,7 @@ export function registerNativeBridgeHandlers({
       audioCapture,
       browserSidebar,
       meetingPresence,
+      proactivity,
       sitePermissionMenu,
       onboardingWindow,
       meetingRecorder,

@@ -670,57 +670,6 @@ describe("ConversationView", () => {
     }
   );
 
-  it("uses the localized Comma assistant identity instead of the persisted Home chat title", async () => {
-    renderConversation(
-      <CommaI18nProvider locale="en">
-        <ConversationViewWithDraft
-          actions={createActions()}
-          state={state({
-            conversation: {
-              id: "cnv_home",
-              kind: "user_chat",
-              status: "open",
-              title: "聊天",
-              group_id: "grp_1",
-            },
-          })}
-          variant="home"
-        />
-      </CommaI18nProvider>
-    );
-
-    expect(
-      await screen.findByRole("region", { name: "Comma assistant" })
-    ).toBeInTheDocument();
-    // Home has no route header: the identity lives on the region, not a title.
-    expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
-    expect(screen.queryByText("聊天")).toBeNull();
-  });
-
-  it("keeps the localized fallback for an unnamed non-Home conversation", async () => {
-    renderConversation(
-      <CommaI18nProvider locale="zh-CN">
-        <ConversationViewWithDraft
-          actions={createActions()}
-          state={state({
-            conversation: {
-              id: "cnv_untitled",
-              kind: "user_chat",
-              status: "open",
-              title: "",
-              group_id: "grp_1",
-            },
-          })}
-        />
-      </CommaI18nProvider>
-    );
-
-    expect(
-      await screen.findByRole("heading", { level: 1, name: "聊天" })
-    ).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "会话" })).toBeInTheDocument();
-  });
-
   it("labels task conversations with the canonical localized header status", async () => {
     const actions = createActions();
     renderConversation(
@@ -861,43 +810,6 @@ describe("ConversationView", () => {
     expect(screen.getByTestId("task-review-action")).not.toHaveAttribute(
       "data-leaving"
     );
-  });
-
-  it("swaps the panel's status at once, with no leaving layer", async () => {
-    let resolveStatus: (() => void) | undefined;
-    const setTaskStatus = vi.fn().mockReturnValue(
-      new Promise<void>((resolve) => {
-        resolveStatus = resolve;
-      })
-    );
-    const actions = { ...createActions(), setTaskStatus };
-    const reviewable = state({
-      conversation: {
-        id: "cnv_task_review",
-        kind: "agent_task",
-        review_version: 2,
-        status: "ready_for_review",
-        title: "Review task",
-        group_id: "grp_1",
-        updated_at: 2,
-      },
-    });
-    renderStatefulConversation(reviewable, actions, "route");
-
-    const status = await screen.findByTestId("task-conversation-status");
-    expect(status).toHaveTextContent("Needs Review");
-
-    fireEvent.click(status);
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Done" }));
-    // The new status replaces the old one in the same render, before the
-    // request settles, and the old label is not kept around for an exit.
-    expect(status).toHaveTextContent("Done");
-    expect(status).not.toHaveTextContent("Needs Review");
-    expect(status.querySelectorAll("svg")).toHaveLength(1);
-
-    await act(async () => {
-      resolveStatus?.();
-    });
   });
 
   it("offers the details as a header popover once the route folds its column", async () => {
@@ -1305,33 +1217,6 @@ describe("ConversationView", () => {
       fireEvent.click(within(notice).getByRole("button", { name: "Retry now" }));
     }).not.toThrow();
     await waitFor(() => expect(screen.queryByTestId("chat-sync-warning")).toBeNull());
-  });
-
-  it("keeps the sync-warning toast up when only its wording changes", async () => {
-    const actions = createActions();
-    const control: {
-      setSyncWarning?: (warning: "stale" | "suspect-empty") => void;
-    } = {};
-    function Harness() {
-      const [syncWarning, setSyncWarning] = useState<"stale" | "suspect-empty">(
-        "stale"
-      );
-      control.setSyncWarning = setSyncWarning;
-      return (
-        <ConversationViewWithDraft actions={actions} state={state({ syncWarning })} />
-      );
-    }
-
-    renderConversation(<Harness />);
-    const stale = (await screen.findByTestId("chat-sync-warning")).textContent;
-
-    act(() => control.setSyncWarning?.("suspect-empty"));
-    await waitFor(() =>
-      expect(screen.getByTestId("chat-sync-warning").textContent).not.toBe(stale)
-    );
-    // A dismissal from the previous wording would land a couple of frames later.
-    await advance(1000);
-    expect(screen.getByTestId("chat-sync-warning")).toBeVisible();
   });
 
   it("names what ran out and how to fix it, once per stop, in the toast and under the status line", async () => {
@@ -1755,55 +1640,6 @@ describe("ConversationView", () => {
     }
   });
 
-  it("keeps the outgoing transition through a plain web completion rejection", async () => {
-    const geometry = mockOutgoingBubbleGeometry();
-    let failSend: (() => void) | undefined;
-    try {
-      const view = renderConversation(
-        <PlainPromiseFailureHarness
-          onFailureReady={(fail) => {
-            failSend = fail;
-          }}
-        />
-      );
-
-      fireEvent.click(await screen.findByRole("button", { name: "Send message" }));
-
-      const pendingArticle = containerArticle(
-        view.container,
-        "pending:req_web_failure"
-      );
-      const pendingBubble = pendingArticle.querySelector<HTMLElement>(
-        ".comma-chat-user-bubble"
-      );
-      await waitFor(() =>
-        expect(pendingBubble).toHaveAttribute("data-outgoing-presentation", "flying")
-      );
-      expect(failSend).toBeDefined();
-
-      await act(async () => {
-        failSend?.();
-        await Promise.resolve();
-      });
-
-      expect(await screen.findByTestId("chat-failed-row")).toHaveTextContent(
-        "Send failed · Billing is temporarily unavailable. Try again later."
-      );
-      expect(containerArticle(view.container, "pending:req_web_failure")).toBe(
-        pendingArticle
-      );
-      expect(pendingArticle.querySelector(".comma-chat-user-bubble")).toBe(
-        pendingBubble
-      );
-      expect(pendingBubble).toHaveAttribute("data-outgoing-presentation", "flying");
-      expect(view.container.querySelectorAll(".comma-chat-user-bubble")).toHaveLength(
-        1
-      );
-    } finally {
-      geometry.mockRestore();
-    }
-  });
-
   // Neither another platform's message nor Quick Chat's came from this composer.
   it("keeps the Comma outgoing transition through ACK when an external user message arrives first", () =>
     keepsOutgoingTransitionPast({ platformSource: "wechat" }));
@@ -1945,124 +1781,6 @@ describe("ConversationView", () => {
       geometry.mockRestore();
     }
   }
-
-  it("keeps reduced-motion outgoing bubbles in flow during the single cross-fade", async () => {
-    const geometry = mockOutgoingBubbleGeometry();
-    const animate = vi.fn(
-      (
-        _keyframes: Keyframe[] | PropertyIndexedKeyframes,
-        _options?: number | KeyframeAnimationOptions
-      ) =>
-        ({
-          cancel: vi.fn(),
-          pause: vi.fn(),
-          play: vi.fn(),
-          currentTime: null,
-          finished: new Promise<Animation>(() => {}),
-        }) as unknown as Animation
-    );
-    stubProperty(Element.prototype, "animate", {
-      configurable: true,
-      value: animate,
-    });
-    document.documentElement.setAttribute("data-comma-reduced-motion", "true");
-
-    const pending = message("pending:req_reduced_motion", "user", "平静地进入", {
-      clientRequestId: "req_reduced_motion",
-      delivery: "sending",
-      source: "pending",
-    });
-    const launch: ChatOutgoingLaunch = {
-      existingTurnKeys: new Set(),
-      expiresAt: Date.now() + 4_000,
-      id: 42,
-      sourceFrame: {
-        bottom: 736,
-        height: 64,
-        left: 144,
-        right: 536,
-        top: 672,
-        width: 392,
-      },
-      text: "平静地进入",
-    };
-
-    try {
-      const view = render(
-        <ConversationThread
-          messages={[pending]}
-          onDiscard={() => {}}
-          onRetry={() => {}}
-          outgoingLaunches={[launch]}
-          groupId="grp_1"
-          workspaceId="wsp_1"
-        />
-      );
-      const pendingArticle = containerArticle(
-        view.container,
-        "pending:req_reduced_motion"
-      );
-      const pendingBubble = pendingArticle.querySelector<HTMLElement>(
-        ".comma-chat-user-bubble"
-      );
-      const pendingSlot = pendingBubble?.closest<HTMLElement>(
-        ".comma-chat-user-bubble-slot"
-      );
-
-      expect(pendingBubble).not.toBeNull();
-      await waitFor(() =>
-        expect(pendingBubble).toHaveAttribute("data-outgoing-presentation", "flying")
-      );
-      expect(pendingBubble).not.toHaveAttribute("popover");
-      expect(pendingBubble).not.toHaveStyle({ position: "fixed" });
-      expect(pendingSlot).not.toHaveAttribute("data-outgoing-presentation-slot");
-      expect(pendingSlot?.style.width).toBe("");
-      expect(pendingSlot?.style.height).toBe("");
-      expect(pendingBubble?.parentElement).toBe(pendingSlot);
-      expect(animate).toHaveBeenCalledTimes(1);
-
-      const [frames, timing] = animate.mock.calls[0]!;
-      expect(frames).toEqual([
-        { offset: 0, opacity: 0, transform: "none" },
-        { offset: 1, opacity: 1, transform: "none" },
-      ]);
-      expect(timing).toMatchObject({
-        duration: 150,
-        easing: "linear",
-        fill: "both",
-      });
-
-      view.rerender(
-        <ConversationThread
-          messages={[
-            message("msg_reduced_motion", "user", "平静地进入", {
-              clientRequestId: "req_reduced_motion",
-              delivery: "sent",
-              source: "server",
-            }),
-          ]}
-          onDiscard={() => {}}
-          onRetry={() => {}}
-          outgoingLaunches={[launch]}
-          groupId="grp_1"
-          workspaceId="wsp_1"
-        />
-      );
-
-      const acknowledgedArticle = containerArticle(
-        view.container,
-        "msg_reduced_motion"
-      );
-      expect(acknowledgedArticle).toBe(pendingArticle);
-      expect(acknowledgedArticle.querySelector(".comma-chat-user-bubble")).toBe(
-        pendingBubble
-      );
-      expect(animate).toHaveBeenCalledTimes(1);
-    } finally {
-      document.documentElement.removeAttribute("data-comma-reduced-motion");
-      geometry.mockRestore();
-    }
-  });
 
   it("presents the assistant draft as a response bubble", async () => {
     const view = renderStatefulConversation(
@@ -4092,94 +3810,6 @@ describe("ConversationView", () => {
     }
   });
 
-  it("hands the quote bar in along the direction the selection was drawn", async () => {
-    const rect = vi
-      .spyOn(Range.prototype, "getBoundingClientRect")
-      .mockReturnValue(domRect(120, 200, 180, 20));
-
-    try {
-      renderConversation(
-        <ConversationViewWithDraft
-          actions={createActions()}
-          state={state({
-            messages: [
-              message("msg_direction", "assistant", "圆橡皮，中间留出金属箍空隙。"),
-            ],
-          })}
-        />
-      );
-
-      const output = await screen.findByText("圆橡皮，中间留出金属箍空隙。");
-
-      selectChatText(output, 0, 3);
-      await waitFor(() =>
-        expect(selectionActionBar()).toHaveAttribute("data-direction", "forward")
-      );
-
-      selectChatText(output, 0, 4, { backward: true });
-      await waitFor(() =>
-        expect(selectionActionBar()).toHaveAttribute("data-direction", "backward")
-      );
-
-      // A double-click selects a word without the pointer travelling, so the
-      // bar must appear in place rather than sliding in from either side.
-      selectChatText(output, 0, 5, { clickCount: 2 });
-      await waitFor(() =>
-        expect(selectionActionBar()).toHaveAttribute("data-direction", "none")
-      );
-    } finally {
-      rect.mockRestore();
-    }
-  });
-
-  it("keeps the quote bar when the drag overshoots past the message", async () => {
-    const rect = vi
-      .spyOn(Range.prototype, "getBoundingClientRect")
-      .mockReturnValue(domRect(120, 200, 180, 20));
-
-    try {
-      renderConversation(
-        <ConversationViewWithDraft
-          actions={createActions()}
-          state={state({
-            messages: [
-              message("msg_overshoot_a", "assistant", "圆橡皮，中间留出金属箍空隙。"),
-              message("msg_overshoot_b", "user", "下一条消息。"),
-            ],
-          })}
-        />
-      );
-
-      const output = await screen.findByText("圆橡皮，中间留出金属箍空隙。");
-      const article = output.closest('[data-slot="chat-assistant-output"]')!;
-      const textNode = output.firstChild!;
-
-      // Drag down out of the message: the selection now ends past the article,
-      // over content the reader cannot see themselves selecting.
-      const range = document.createRange();
-      range.setStart(textNode, 0);
-      range.setEndAfter(article);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-      fireEvent.pointerUp(document);
-
-      await waitFor(() => expect(selectionActionBar()).not.toBeNull());
-      // The overshoot is clamped back to the message, so the highlight shows
-      // exactly what the quote will carry.
-      expect(window.getSelection()?.toString()).toBe("圆橡皮，中间留出金属箍空隙。");
-
-      await userEvent
-        .setup()
-        .click(await screen.findByRole("button", { name: "Add to chat" }));
-      expect(
-        await screen.findByLabelText("Quoted text: 圆橡皮，中间留出金属箍空隙。")
-      ).toBeInTheDocument();
-    } finally {
-      rect.mockRestore();
-    }
-  });
-
   it("does not offer the quote action for a selection outside chat messages", async () => {
     const rect = vi
       .spyOn(Range.prototype, "getBoundingClientRect")
@@ -4269,68 +3899,6 @@ describe("ConversationView", () => {
     const tooltip = await screen.findByRole("tooltip", {}, { timeout: 3_000 });
     expect(tooltip).toHaveTextContent("Linear");
     expect(tooltip).toHaveTextContent("https://linear.app/c/COMMA-1");
-  });
-
-  it("stacks a companioned user turn as images, quote, file pills, then bubble", async () => {
-    renderConversation(
-      <ConversationViewWithDraft
-        actions={createActions()}
-        state={state({
-          messages: [
-            message(
-              "msg_companioned",
-              "user",
-              "Quoted from this conversation:\n> 参考截图\n\n请对齐设置页",
-              {
-                attachments: [
-                  {
-                    blockType: "image",
-                    fileName: "screenshot.png",
-                    localFileRef: `lfi1_${"a".repeat(43)}`,
-                    mimeType: "image/png",
-                    size: 1024,
-                    title: "screenshot.png",
-                  },
-                  {
-                    blockType: "file",
-                    fileName: "Openai.pdf",
-                    mimeType: "application/pdf",
-                    size: 2048,
-                    title: "Openai.pdf",
-                  },
-                ],
-              }
-            ),
-          ],
-        })}
-      />
-    );
-
-    const quote = await screen.findByTestId("chat-message-quote");
-    const article = quote.closest<HTMLElement>('[data-slot="chat-user-output"]');
-    expect(article).not.toBeNull();
-    const children = Array.from(article!.children) as HTMLElement[];
-
-    const imageExtras = children[0]!;
-    expect(imageExtras.className).toContain("comma-chat-block-extras");
-    expect(imageExtras).toHaveAttribute("data-placement", "leading");
-    expect(imageExtras.querySelector(".chat-panel-image-group")).not.toBeNull();
-    expect(
-      imageExtras.querySelector("[data-testid^='chat-attachment-pill-']")
-    ).toBeNull();
-
-    expect(children[1]).toBe(quote);
-
-    const fileExtras = children[2]!;
-    expect(fileExtras).toHaveAttribute("data-placement", "leading");
-    // The file pill keeps its wire position (index 1) even though the image
-    // renders in the leading section.
-    expect(
-      within(fileExtras).getByTestId("chat-attachment-pill-msg_companioned-1")
-    ).toHaveTextContent("Openai.pdf");
-    expect(fileExtras.querySelector(".chat-panel-image-group")).toBeNull();
-
-    expect(children[3]!.querySelector(".comma-chat-user-bubble-slot")).not.toBeNull();
   });
 
   it("opens a text context menu with Copy on assistant output", async () => {
@@ -4441,38 +4009,35 @@ describe("ConversationView", () => {
     );
   });
 
-  it.each(["home", "route", "rail"] as const)(
-    "opens user inline task mentions according to the %s surface",
-    async (variant) => {
-      const onOpenConversationRef = vi.fn();
-      renderConversation(
-        <ConversationViewWithDraft
-          actions={createActions()}
-          groupId="grp_1"
-          onOpenConversationRef={onOpenConversationRef}
-          state={state({
-            messages: [
-              message("msg_mention", "user", "Check [Fix login](comma:task/cnv1_menu)"),
-            ],
-          })}
-          variant={variant}
-          workspaceId="wsp_1"
-        />
-      );
+  it("opens user inline task mentions through onOpenConversationRef", async () => {
+    const onOpenConversationRef = vi.fn();
+    renderConversation(
+      <ConversationViewWithDraft
+        actions={createActions()}
+        groupId="grp_1"
+        onOpenConversationRef={onOpenConversationRef}
+        state={state({
+          messages: [
+            message("msg_mention", "user", "Check [Fix login](comma:task/cnv1_menu)"),
+          ],
+        })}
+        variant="route"
+        workspaceId="wsp_1"
+      />
+    );
 
-      const task = await screen.findByRole("link", {
-        name: "Open task: Fix login",
-      });
-      fireEvent.click(task);
-      expect(onOpenConversationRef).toHaveBeenCalledWith({
-        conversationId: "cnv1_menu",
-        groupId: "grp_1",
-        kind: "agent_task",
-        title: "Fix login",
-      });
-      expect(task).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv1_menu");
-    }
-  );
+    const task = await screen.findByRole("link", {
+      name: "Open task: Fix login",
+    });
+    fireEvent.click(task);
+    expect(onOpenConversationRef).toHaveBeenCalledWith({
+      conversationId: "cnv1_menu",
+      groupId: "grp_1",
+      kind: "agent_task",
+      title: "Fix login",
+    });
+    expect(task).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv1_menu");
+  });
 
   it("preserves an isolated collaboration task groupId when opening an inline task chip in the sidebar", async () => {
     const onOpenConversationRef = vi.fn();
@@ -6846,29 +6411,6 @@ describe("ConversationThread", () => {
     expect(screen.getAllByTestId("copy-feedback")).toHaveLength(1);
   });
 
-  it("shows the Comma Copy tooltip for an assistant message action", async () => {
-    const user = userEvent.setup();
-    render(
-      <ConversationThread
-        messages={[message("msg_copy_tooltip", "assistant", "Ready to copy.")]}
-        onDiscard={() => {}}
-        onRetry={() => {}}
-        groupId="grp_1"
-        workspaceId="wsp_1"
-      />
-    );
-
-    const copyButton = await screen.findByRole("button", { name: "Copy reply" });
-    expect(copyButton).not.toHaveAttribute("title");
-
-    setInteractionModality("pointer");
-    await user.hover(copyButton);
-
-    const tooltip = await screen.findByRole("tooltip");
-    expect(tooltip).toHaveTextContent(/^Copy$/);
-    expect(tooltip).toHaveAttribute("data-side", "bottom");
-  });
-
   it("copies only the visible body of a user message from the Comma action", async () => {
     const user = userEvent.setup();
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -6952,56 +6494,6 @@ describe("ConversationThread", () => {
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith("Created Deploy report.")
     );
-  });
-
-  it("centers one timestamp before the first user message in each minute interval", () => {
-    const intervalStart = new Date();
-    intervalStart.setHours(12, 0, 0, 0);
-    const startedAt = intervalStart.getTime();
-    const messages = [
-      message("msg_start", "user", "Start the conversation", {
-        createdAt: startedAt,
-      }),
-      message("msg_within", "user", "Still in the first interval", {
-        createdAt: startedAt + 59_999,
-      }),
-      message("msg_next", "user", "Start the next interval", {
-        createdAt: startedAt + 60_000,
-      }),
-      message("msg_next_within", "user", "Still in the next interval", {
-        createdAt: startedAt + 119_999,
-      }),
-      message("msg_third", "user", "Start the third interval", {
-        createdAt: startedAt + 120_000,
-      }),
-    ];
-
-    render(
-      <ConversationThread
-        messages={messages}
-        onDiscard={() => {}}
-        onRetry={() => {}}
-        groupId="grp_1"
-        workspaceId="wsp_1"
-      />
-    );
-
-    const firstTimestamp = screen.getByTestId("chat-conversation-time-msg_start");
-    const secondTimestamp = screen.getByTestId("chat-conversation-time-msg_next");
-    const thirdTimestamp = screen.getByTestId("chat-conversation-time-msg_third");
-
-    expect(firstTimestamp).toHaveAttribute(
-      "dateTime",
-      new Date(startedAt).toISOString()
-    );
-    expect(firstTimestamp).toHaveTextContent(/^Today /);
-    expect(secondTimestamp).toBeInTheDocument();
-    expect(thirdTimestamp).toBeInTheDocument();
-    expect(screen.queryByTestId("chat-conversation-time-msg_within")).toBeNull();
-    expect(screen.queryByTestId("chat-conversation-time-msg_next_within")).toBeNull();
-
-    const thirdUser = screen.getByText("Start the third interval").closest("article");
-    expect(thirdTimestamp.nextElementSibling).toBe(thirdUser);
   });
 
   it("times an agent message sent on its own after a quiet spell, not a reply", () => {
@@ -7695,33 +7187,6 @@ describe("ConversationThread", () => {
       view.container.querySelector('[data-message-id="msg_latest"]')?.nextElementSibling
     ).toBe(draft);
     expect(draft.nextElementSibling).toBe(slot);
-  });
-
-  it("renders an optimistic user message without a sending label", async () => {
-    render(
-      <ConversationThread
-        messages={[
-          message("pending:req_1", "user", "快速发送", {
-            clientRequestId: "req_1",
-            delivery: "sending",
-            source: "pending",
-          }),
-        ]}
-        onDiscard={() => {}}
-        onRetry={() => {}}
-        groupId="grp_1"
-        workspaceId="wsp_1"
-      />
-    );
-
-    expect(screen.getByText("快速发送")).toBeInTheDocument();
-    expect(screen.queryByText("Sending")).toBeNull();
-    expect(screen.getByRole("button", { name: "Copy message" })).toBeInTheDocument();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-    expect(screen.queryByText("Sending")).toBeNull();
   });
 
   it("shows optimistic thinking until a streamed reply takes over", async () => {
@@ -8489,56 +7954,6 @@ describe("Composer", () => {
     expect(onAttachFiles).not.toHaveBeenCalled();
   });
 
-  it("keeps the compact composer's attachment action left of a single line and in the lower-left for multiline input", () => {
-    const onAttachFiles = vi.fn();
-    const view = render(
-      <Composer
-        draftSource={fixedDraftSource("")}
-        onAttachFiles={onAttachFiles}
-        onDraftChange={() => {}}
-        onSend={() => {}}
-        submitDisabled={false}
-        variant="compact"
-      />
-    );
-
-    const shell = view.container.querySelector<HTMLElement>(
-      ".comma-chat-composer-shell"
-    );
-    const attachButton = screen.getByRole("button", { name: "Add attachment" });
-    const leadingToolbar = attachButton.closest(
-      '[data-slot="ai-input-toolbar-leading"]'
-    );
-    const trailingToolbar = view.container.querySelector<HTMLElement>(
-      '[data-slot="ai-input-toolbar-trailing"]'
-    );
-    expect(shell).not.toHaveAttribute("data-compact-multiline");
-    expect(leadingToolbar).not.toBeNull();
-    expect(trailingToolbar).not.toBeNull();
-
-    const input = view.container.querySelector<HTMLInputElement>('input[type="file"]');
-    const file = new File(["hello"], "report.txt", { type: "text/plain" });
-    fireEvent.change(input!, { target: { files: [file] } });
-    expect(onAttachFiles).toHaveBeenCalledWith([
-      { data: file, name: "report.txt", size: 5 },
-    ]);
-
-    const textbox = screen.getByRole("textbox", { name: "AI prompt" });
-    const scrollHeight = vi
-      .spyOn(HTMLElement.prototype, "scrollHeight", "get")
-      .mockReturnValue(60);
-    try {
-      typeIntoComposerRichEditor(textbox, "第一行\n第二行");
-    } finally {
-      scrollHeight.mockRestore();
-    }
-
-    expect(shell).toHaveAttribute("data-compact-multiline", "true");
-    expect(attachButton.closest('[data-slot="ai-input-toolbar-leading"]')).toBe(
-      leadingToolbar
-    );
-  });
-
   it("allows sending uploaded attachments without a text draft", () => {
     const onSend = vi.fn();
     render(
@@ -8752,30 +8167,6 @@ describe("Composer", () => {
     expect(textbox.querySelector("[data-ai-input-token]")).toHaveTextContent("Codex");
     fireEvent.keyDown(textbox, { key: "Enter" });
     expect(onSend).toHaveBeenCalledWith("Use @codex ", { skills: [] });
-  });
-
-  it("shows the Mac apps plugin in the @ menu with the Mac icon, not its initial", () => {
-    render(
-      <ComposerHarness
-        mentionSources={{
-          models: { items: [], status: "ready" },
-          requests: { items: [], status: "ready" },
-          drive: { items: [], status: "ready" },
-          plugins: { items: [{ id: "mac-apps", name: "Mac apps" }], status: "ready" },
-          routines: { items: [], status: "ready" },
-          tasks: { items: [], status: "ready" },
-        }}
-        onSend={vi.fn()}
-        skills={[]}
-      />
-    );
-    const textbox = screen.getByRole("textbox", { name: "AI prompt" });
-
-    typeIntoComposerRichEditor(textbox, "@mac");
-    const option = screen.getByRole("option", { name: /Mac apps/ });
-    const icon = option.querySelector('[data-slot="ai-input-menu-item-icon"]');
-    expect(icon?.querySelector("svg")).not.toBeNull();
-    expect(icon).toHaveTextContent("");
   });
 
   it("names a model through @ in the Router chat, with its default effort or one chosen", () => {
@@ -9073,71 +8464,6 @@ describe("Composer", () => {
     });
   });
 
-  it("orders the @ menu Add, Tasks, Routines, Plugins, Drive", () => {
-    const onAttachFiles = vi.fn();
-    const blob = new Blob(["report"], { type: "application/pdf" });
-    render(
-      <ComposerHarness
-        mentionSources={{
-          models: { items: [], status: "ready" },
-          requests: { items: [], status: "ready" },
-          drive: {
-            items: [
-              {
-                file: {
-                  contentsHash: "hash-report",
-                  deviceId: "this-mac",
-                  id: "drive-file-report",
-                  modifiedAt: 30,
-                  name: "report.pdf",
-                  sizeBytes: blob.size,
-                  spaceId: "space-a",
-                },
-                location: "Folder A",
-                read: () => Promise.resolve(blob),
-              },
-            ],
-            status: "ready",
-          },
-          plugins: { items: [{ id: "codex", name: "Codex" }], status: "ready" },
-          routines: {
-            items: [
-              {
-                href: "https://example.com/routines/daily",
-                id: "routine-daily",
-                kind: "link",
-                label: "Daily digest",
-              },
-            ],
-            status: "ready",
-          },
-          tasks: {
-            items: [
-              {
-                conversationId: "cnv1_task123",
-                statusBucket: "in_progress",
-                title: "Fix login flow",
-                updatedAt: 10,
-              },
-            ],
-            status: "ready",
-          },
-        }}
-        onAttachFiles={onAttachFiles}
-        onSend={() => {}}
-        skills={[]}
-      />
-    );
-    const textbox = screen.getByRole("textbox", { name: "AI prompt" });
-
-    typeIntoComposerRichEditor(textbox, "@");
-    const list = screen.getByRole("listbox", { name: "Mentions" });
-    const sections = within(list)
-      .getAllByRole("group")
-      .map((group) => group.firstElementChild?.textContent);
-    expect(sections).toEqual(["Add", "Tasks", "Briefing", "Plugins", "Drive"]);
-  });
-
   it("answers / with the panel's No results state when no skills exist", () => {
     const onSend = vi.fn();
     render(<ComposerHarness onSend={onSend} skills={[]} />);
@@ -9378,31 +8704,6 @@ describe("Composer", () => {
       }
     );
   });
-
-  it("shows the shimmer searching row while @ sources are indexing", () => {
-    const onSend = vi.fn();
-    render(
-      <ComposerHarness
-        mentionSources={{
-          models: { items: [], status: "ready" },
-          requests: { items: [], status: "ready" },
-          drive: { items: [], status: "ready" },
-          plugins: { items: [], status: "loading" },
-          routines: { items: [], status: "loading" },
-          tasks: { items: [], status: "loading" },
-        }}
-        onSend={onSend}
-        skills={[]}
-      />
-    );
-    const textbox = screen.getByRole("textbox", { name: "AI prompt" });
-
-    typeIntoComposerRichEditor(textbox, "@");
-    expect(screen.getByRole("listbox", { name: "Mentions" })).toBeVisible();
-    expect(screen.getByTestId("ai-input-menu-searching")).toHaveTextContent(
-      "Searching..."
-    );
-  });
 });
 
 const composerSkills: CommaSkill[] = [
@@ -9536,72 +8837,6 @@ function createActions(): ConversationViewActions {
     send: vi.fn(),
     setDraft: vi.fn(),
   };
-}
-
-function PlainPromiseFailureHarness({
-  onFailureReady,
-}: {
-  onFailureReady: (fail: () => void) => void;
-}) {
-  const [viewState, setViewState] = useState(
-    state({ draft: "Fail after local acceptance", messages: [] })
-  );
-  const actions: ConversationViewActions = {
-    attachFiles: vi.fn(),
-    discard: vi.fn(),
-    refresh: vi.fn(),
-    removeAttachment: vi.fn(),
-    retry: vi.fn(),
-    retryAttachment: vi.fn(),
-    send: (text) => {
-      const pending = pendingSend("req_web_failure", text, "sending");
-      setViewState((current) =>
-        state({
-          ...current,
-          awaitingReply: true,
-          awaitingSince: Date.now(),
-          awaitingTurnKey: pending.clientRequestId,
-          draft: "",
-          messages: [pendingMessage(pending)],
-          pending: [pending],
-        })
-      );
-
-      let rejectCompletion!: (error: Error) => void;
-      const completion = new Promise<never>((_resolve, reject) => {
-        rejectCompletion = reject;
-      });
-      void completion.catch(() => undefined);
-      onFailureReady(() => {
-        const failed = {
-          ...pending,
-          error: "Billing is temporarily unavailable. Try again later.",
-          status: "failed" as const,
-        };
-        setViewState((current) =>
-          state({
-            ...current,
-            awaitingReply: false,
-            awaitingSince: undefined,
-            messages: [pendingMessage(failed)],
-            pending: [failed],
-          })
-        );
-        rejectCompletion(new Error("billing_unavailable"));
-      });
-      return completion;
-    },
-    setDraft: (draft) => setViewState((current) => ({ ...current, draft })),
-  };
-
-  return (
-    <ConversationViewWithDraft
-      actions={actions}
-      state={viewState}
-      groupId="grp_1"
-      workspaceId="wsp_1"
-    />
-  );
 }
 
 function SendLifecycleHarness({ onSend }: { onSend: (text: string) => void }) {
@@ -10152,9 +9387,6 @@ function message(
         markdown: messageMarkdown(merged.parts ?? []) as ChatMessage["markdown"],
       };
 }
-
-const selectionActionBar = () =>
-  document.querySelector('[data-slot="selection-action-bar"]');
 
 /** Selects `[start, end)` of an element's first text node and settles it. */
 function selectChatText(

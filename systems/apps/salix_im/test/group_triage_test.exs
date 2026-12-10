@@ -662,7 +662,7 @@ defmodule SalixIM.GroupTriageTest do
       decide(fn request, _identity ->
         ctx = request["expression_context"]
         assert "JIAYI" in ctx["standard_emojis"]
-        assert "FIRE" in ctx["standard_emojis"]
+        assert "Fire" in ctx["standard_emojis"]
         assert "ShipIt" in ctx["custom_emojis"]
         refute "BotOnlyEmoji" in ctx["custom_emojis"]
         assert "ShipIt" in request["allowed_emoji"]

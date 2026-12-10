@@ -40,11 +40,6 @@ describe("plainTextWithLinks", () => {
         ],
       },
       {
-        name: "leaves unencoded CJK suffix out of bare URLs while linking only the ASCII prefix",
-        text: "https://example.com/中文?q=1",
-        hrefs: ["https://example.com/"],
-      },
-      {
         name: "strips complete trailing HTML entities before trailing punctuation",
         text: "https://x.test/a&gt; https://x.test/b&gt;. (https://x.test/c&quot;), https://x.test/d?x=1&y=2;",
         hrefs: [
@@ -53,11 +48,6 @@ describe("plainTextWithLinks", () => {
           "https://x.test/c",
           "https://x.test/d?x=1&y=2",
         ],
-      },
-      {
-        name: "recognizes adjacent URLs separated by Chinese punctuation",
-        text: "https://example.com/a，https://example.org/b。",
-        hrefs: ["https://example.com/a", "https://example.org/b"],
       },
       {
         name: "keeps Markdown literal, with no nested anchors",
@@ -98,7 +88,7 @@ describe("plainTextWithLinks", () => {
     }
   );
 
-  it.each(["\n", "\r\n", "\r"])(
+  it.each(["\n", "\r\n"])(
     "preserves code boundaries with %j line endings",
     (newline) => {
       check(

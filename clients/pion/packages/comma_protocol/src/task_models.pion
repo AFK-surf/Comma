@@ -41,6 +41,10 @@ pub struct CloudTaskModel {
 /// models, else those a usable profile serves; Comma's built-in one where the Workspace chose it, or last in a Team
 /// Workspace that chose a catalog model.
 pub fn cloud_task_models(catalog : ModelCatalog, profiles : Array[ModelProfile], agents : TaskAgents) -> Array[CloudTaskModel] {
+  let (catalog_chosen, preferred) = match agents.selection {
+    ModelChoice::Catalog(id, _, _, _) => (true, id)
+    _ => (false, "")
+  }
   let team = agents.platform_ids is Some(_)
   let models : Array[CatalogModel] = []
   match agents.platform_ids {
@@ -53,6 +57,9 @@ pub fn cloud_task_models(catalog : ModelCatalog, profiles : Array[ModelProfile],
     }
     None => {
       for m in choosable(catalog, profiles) {
+        if !m.listed && !(catalog_chosen && m.id == preferred) {
+          continue
+        }
         let mut served = false
         for p in profiles {
           if profile_usable(p) && !p.disabled_models.contains(m.id) && servable(m, p, catalog) {
@@ -64,10 +71,6 @@ pub fn cloud_task_models(catalog : ModelCatalog, profiles : Array[ModelProfile],
         }
       }
     }
-  }
-  let (catalog_chosen, preferred) = match agents.selection {
-    ModelChoice::Catalog(id, _, _, _) => (true, id)
-    _ => (false, "")
   }
   let builtin_chosen = agents.selection == ModelChoice::Builtin
   let mut known = false

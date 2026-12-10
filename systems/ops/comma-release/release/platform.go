@@ -2082,6 +2082,10 @@ func (p KubectlPlatform) Restore(ctx context.Context, state State) error {
 	if target <= 0 {
 		return errors.New("no known Helm revision is available for recovery")
 	}
+	deactivateErr := p.deactivateCmftGenerationProtocol(ctx)
+	if deactivateErr != nil && !state.CutoverMayHaveStarted {
+		return fmt.Errorf("refusing rollback to serving snapshot without confirmed CMFT protocol deactivation: %w", deactivateErr)
+	}
 	if _, err := p.Helm.Rollback(ctx, target, RollbackAuthorization{ReleaseID: state.ReleaseID, ExpectedRelease: state.ReleaseID, Allowed: true}); err != nil {
 		return err
 	}
@@ -2091,6 +2095,9 @@ func (p KubectlPlatform) Restore(ctx context.Context, state State) error {
 		}
 		if _, err := p.Kubectl.Run(ctx, nil, "-n", p.Spec.Namespace, "rollout", "status", "deployment/comma-otel-collector", "--timeout=15m"); err != nil {
 			return fmt.Errorf("maintenance diagnostics did not become ready: %w", err)
+		}
+		if deactivateErr != nil {
+			return fmt.Errorf("maintenance writers isolated, but CMFT protocol deactivation failed before rollback: %w", deactivateErr)
 		}
 		return nil
 	}
@@ -2115,6 +2122,9 @@ func (p KubectlPlatform) Restore(ctx context.Context, state State) error {
 		}
 	} else if !containsNotFound(err.Error()) {
 		return fmt.Errorf("inspect restored Alert Router workload: %w", err)
+	}
+	if err := p.reconcileCmftProtocolAfterRestore(ctx); err != nil {
+		return fmt.Errorf("reconcile CMFT generation protocol after restore: %w", err)
 	}
 	return nil
 }

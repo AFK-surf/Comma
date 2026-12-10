@@ -1,5 +1,5 @@
 // Structured station turn failure cards (#6927), Router reply style settings (#6943),
-// English Alerts rail/popover labels (#6853), and composer frame / chat actions alignment (#6937).
+// Standalone Inbox rail labels and composer frame / chat actions alignment (#6937).
 
 import "comma_app_state"
 import "comma_i18n"
@@ -32,6 +32,7 @@ fn ttf_detail(id : String, turn_failed : Option[(String, comma_app_state::TurnFa
     blocked: None,
     turn_failed,
     activity: [],
+    activity_earlier: "",
     files: [],
     files_status: "ready",
   }
@@ -65,7 +66,7 @@ test "task turn failed: standing Claude outdated card renders alert, copies upda
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(ttf_detail("t-q4", Some(("m-fail", outdated))))))))
 
   let t = page(m, w=1440.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
 
   // Standing card is announced as Alert with both recovery buttons; non-standing OOM card renders title + detail without Alert.
   debug_assert(t.query(view::Role::Alert, label=msg("task_turn_failed_claude_outdated_title")) is Some(_), "standing card has Alert role")
@@ -76,20 +77,20 @@ test "task turn failed: standing Claude outdated card renders alert, copies upda
 
   // Clicking Copy claude update writes to clipboard, shows toast and Copied label, then resets after 800ms.
   t.click(view::Role::Button, label=msg("task_turn_failed_copy_update"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(t.query(view::Role::Button, label=msg("chat_copied")) is Some(_), "button flips to Copied")
   debug_assert(shows(t, msg("task_turn_failed_copied_command_title")), "toast confirms command copied")
-  t.run_shown(900.0)
+  t.run_for(900.0)
   debug_assert(t.query(view::Role::Button, label=msg("task_turn_failed_copy_update")) is Some(_), "button resets after 800ms")
 
   // Clicking Switch model opens the Run on another model dialog.
   t.click(view::Role::Button, label=msg("task_run_switch"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("task_run_title")), "Switch model opens TaskRunDialog")
 
   // Clearing standing failure removes recovery actions and Alert role.
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(ttf_detail("t-q4", None))))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Alert, label=msg("task_turn_failed_claude_outdated_title")) is None, "cleared card drops Alert role")
   debug_assert(t.query(view::Role::Button, label=msg("task_turn_failed_copy_update")) is None, "cleared card omits Copy button")
   t.dispose()
@@ -109,7 +110,7 @@ test "task turn failed: no_result renders localized fallback detail in zh-CN wit
   )
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(ttf_detail("t-q4", Some(("m-nr", no_res))))))))
   let t = page(m, w=1440.0, reset_locale=false)
-  t.run_shown(400.0)
+  t.run_for(400.0)
 
   debug_assert(shows(t, "这一轮未返回结果"), "zh-CN no_result title")
   debug_assert(shows(t, "回复一条消息即可继续。"), "zh-CN no_result fallback detail")
@@ -118,7 +119,7 @@ test "task turn failed: no_result renders localized fallback detail in zh-CN wit
   set_locale(comma_i18n::Locale::En)
 }
 
-test "settings reply style: search keywords include chat/standard and English Alerts rail/popover labels stay aligned" {
+test "settings reply style: search keywords include chat/standard and standalone Inbox rail navigates to Inbox" {
   set_locale(comma_i18n::Locale::En)
   let m = comma_app_state::AppModel::new()
   let items = settings_items(m, [comma_app_state::SettingsTab::General])
@@ -134,18 +135,18 @@ test "settings reply style: search keywords include chat/standard and English Al
   }
   debug_assert(has_chat_kw && has_std_kw && has_zh_kw, "reply style search keywords include chat/standard/聊天感/标准")
 
-  // English rail and popover labels use Alerts (zh-CN stays 通知).
-  debug_assert(msg("nav_notifications") == "Alerts" && msg("notifications_title") == "Alerts", "English rail and popover label is Alerts")
+  // Standalone Inbox rail button uses Inbox (zh-CN uses 收件箱) and navigates to Place(Nav::Inbox).
+  debug_assert(msg("nav_inbox") == "Inbox", "English rail label is Inbox")
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(400.0)
-  debug_assert(t.query(view::Role::Button, label="Alerts") is Some(_), "left rail renders Alerts button")
-  t.click(view::Role::Button, label="Alerts")
-  t.run_shown(400.0)
-  debug_assert(t.query(view::Role::Group, label="Alerts") is Some(_), "popover opens with Alerts heading")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label="Inbox") is Some(_), "left rail renders Inbox button")
+  t.click(view::Role::Button, label="Inbox")
+  t.run_for(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "clicking Inbox rail navigates to standalone Inbox page")
   t.dispose()
 
   set_locale(comma_i18n::Locale::ZhCn)
-  debug_assert(msg("nav_notifications") == "通知" && msg("notifications_title") == "通知", "zh-CN stays 通知")
+  debug_assert(msg("nav_inbox") == "收件箱", "zh-CN rail label is 收件箱")
   set_locale(comma_i18n::Locale::En)
 }
 
@@ -162,9 +163,9 @@ test "task turn failed: cold switch reads run choices, repo sandbox hides switch
   m1.on_effect(fn(e : comma_app_state::Effect) { fx1.push(e) })
   tfd_fed(m1, ttf_detail("t-q4", Some(("m1", tf))))
   let t1 = page(m1)
-  t1.run_shown(400.0)
+  t1.run_for(400.0)
   t1.click(view::Role::Button, label=msg("task_run_switch"))
-  t1.run_shown(400.0)
+  t1.run_for(400.0)
   debug_assert(shows(t1, msg("task_run_title")), "dialog opens from standing failure card")
   debug_assert(tfd_did(fx1, comma_app_state::MoreCmd::ReadTaskRunChoices), "cold switch dispatches ReadTaskRunChoices")
   t1.dispose()
@@ -187,7 +188,7 @@ test "task turn failed: cold switch reads run choices, repo sandbox hides switch
   }
   tfd_fed(m2, comma_app_state::TaskDetail::{ ..ttf_detail("t-q4", Some(("m1", tf))), run: Some(sandbox_run) })
   let t2 = page(m2)
-  t2.run_shown(400.0)
+  t2.run_for(400.0)
   debug_assert(t2.query(view::Role::Alert, label=msg("task_turn_failed_auth_title")) is Some(_), "repo sandbox still renders standing Alert")
   debug_assert(t2.query(view::Role::Button, label=msg("task_run_switch")) is None, "repo sandbox hides Switch model")
   t2.dispose()
@@ -202,12 +203,12 @@ test "task turn failed: cold switch reads run choices, repo sandbox hides switch
   let t3 = page(m3, w=1920.0)
   m3.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-q4")))
   tcm_work(m3, comma_app_state::WorkFeed::SideDetail(Some(ttf_detail("t-q4", Some(("m1", side_tf))))))
-  t3.run_shown(500.0)
+  t3.run_for(500.0)
   debug_assert(shows(t3, "sidebar token expired"), "sidebar renders failure detail")
   debug_assert(t3.query(view::Role::Alert, label=msg("task_turn_failed_auth_title")) is Some(_), "sidebar failure has Alert role")
   debug_assert(t3.query(view::Role::Button, label=msg("task_run_switch")) is Some(_), "sidebar failure exposes Switch model")
   t3.click(view::Role::Button, label=msg("task_run_switch"))
-  t3.run_shown(400.0)
+  t3.run_for(400.0)
   debug_assert(tfd_did(fx3, comma_app_state::MoreCmd::ReadTaskRunChoices), "sidebar switch dispatches ReadTaskRunChoices")
   t3.dispose()
 
@@ -222,7 +223,7 @@ test "task turn failed: cold switch reads run choices, repo sandbox hides switch
     workers: [worker, comma_app_state::TaskWorkerRow::{ ..worker, label: "Second", primary: false }],
   })
   let t4 = page(m4)
-  t4.run_shown(400.0)
+  t4.run_for(400.0)
   debug_assert(t4.query(view::Role::Alert, label=msg("task_turn_failed_auth_title")) is Some(_), "multi-worker task renders standing Alert")
   debug_assert(t4.query(view::Role::Button, label=msg("task_run_switch")) is None, "multi-worker task hides task-level Switch model")
   t4.dispose()
@@ -237,11 +238,11 @@ test "task turn failed: cold switch reads run choices, repo sandbox hides switch
   m5.on_effect(fn(e : comma_app_state::Effect) { fx5.push(e) })
   tfd_fed(m5, ttf_detail("t-q4", Some(("m1", inbox_tf))))
   let t5 = page(m5)
-  t5.run_shown(400.0)
+  t5.run_for(400.0)
   debug_assert(shows(t5, "Token expired in Inbox") && t5.query(view::Role::Alert, label=msg("task_turn_failed_auth_title")) is Some(_), "InboxOpen renders standing Alert")
   debug_assert(t5.query(view::Role::Button, label=msg("task_run_switch")) is Some(_), "InboxOpen exposes Switch model")
   t5.click(view::Role::Button, label=msg("task_run_switch"))
-  t5.run_shown(400.0)
+  t5.run_for(400.0)
   debug_assert(shows(t5, msg("task_run_title")), "InboxOpen Switch model opens TaskRunDialog")
   debug_assert(tfd_did(fx5, comma_app_state::MoreCmd::ReadTaskRunChoices), "InboxOpen Switch model dispatches ReadTaskRunChoices")
   t5.dispose()

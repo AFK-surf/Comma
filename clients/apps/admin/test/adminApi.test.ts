@@ -39,7 +39,7 @@ describe("AdminApi", () => {
       })
     );
     const api = createAdminApi({
-      baseUrl: "http://127.0.0.1:4200/",
+      baseUrl: "https://salix.example/",
       fetch: fetchMock,
       sessionTransport: transport,
     });
@@ -65,7 +65,7 @@ describe("AdminApi", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledWith(
-      "http://127.0.0.1:4200/v1/comma/admin/users?cursor=opaque-page-1&email=person%40example.com&limit=50",
+      "https://salix.example/v1/comma/admin/users?cursor=opaque-page-1&email=person%40example.com&limit=50",
       expect.objectContaining({
         credentials: "include",
         headers: expect.objectContaining({
@@ -369,14 +369,14 @@ describe("AdminApi", () => {
         ...metadata,
         confidential: false,
         name: "Native Helper",
-        redirectUris: ["http://127.0.0.1:4812/callback"],
+        redirectUris: ["myapp://auth/callback"],
       })
     ).resolves.toEqual({
       ...client,
       id: "oauth_created",
       name: "Native Helper",
       confidential: false,
-      redirect_uris: ["http://127.0.0.1:4812/callback"],
+      redirect_uris: ["myapp://auth/callback"],
     });
     await expect(
       api.rotateOauthClientSecret("oauth_sync", metadata)
@@ -411,7 +411,7 @@ describe("AdminApi", () => {
           idempotency_key: "oauth-command:12345678",
           name: "Native Helper",
           reason: "Approved integration lifecycle change",
-          redirect_uris: ["http://127.0.0.1:4812/callback"],
+          redirect_uris: ["myapp://auth/callback"],
         },
         method: "POST",
         path: "/v1/comma/admin/oauth-clients",

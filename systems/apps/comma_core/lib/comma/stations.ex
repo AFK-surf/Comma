@@ -74,27 +74,24 @@ defmodule Comma.Stations do
     do: StationMembers.manager?(tenant_id, group_id, user_id)
 
   # Who may enroll a station: any member but a read-only one. The station is
-  # theirs (`enrolled_by`), with access Full until they change it. A Team
-  # Workspace runs only in the cloud: no one enrolls a computer there
-  # (`Comma.Workspaces.team_group?/1`).
+  # theirs (`enrolled_by`), with access Full until they change it.
   defp enroller(user, session, workspace_id) do
     with {:ok, workspace, role} <- member(user, session, workspace_id) do
-      if Comma.Stations.Members.read_only_role?(role) or workspace.kind == "team",
+      if Comma.Stations.Members.read_only_role?(role),
         do: {:error, :forbidden},
         else: {:ok, workspace, role}
     end
   end
 
-  # Also what a redeemed token, a device-install enrollment and a device's
-  # own station mesh are admitted by, so none reaches a Team Workspace.
   defp enroller?(tenant_id, group_id, user_id),
-    do:
-      StationMembers.enroller?(tenant_id, group_id, user_id) and
-        not Comma.Workspaces.team_group?(group_id)
+    do: StationMembers.enroller?(tenant_id, group_id, user_id)
 
   defp unrestricted(%{"restricted" => true}), do: {:error, :forbidden}
   defp unrestricted(%{"id" => id}) when is_binary(id), do: :ok
   defp unrestricted(_session), do: {:error, :forbidden}
+
+  @doc "Protocol version of generation-stamped CMFT station enrollment supported by this node."
+  def cmft_generation_protocol_version, do: 1
 
   defp available do
     if Config.enabled?(), do: :ok, else: {:error, :stations_unavailable}
@@ -112,30 +109,41 @@ defmodule Comma.Stations do
          {:ok, workspace, _role} <- enroller(user, session, workspace_id),
          :ok <- Roster.room_for(workspace.salix_tenant_id, workspace.salix_group_id),
          {:ok, name} <- enrollment_name(attrs["name"]) do
+      binding_version = if(workspace.kind == "team", do: workspace.binding_version)
+
       issue_enrollment(
         workspace.salix_tenant_id,
         workspace.salix_group_id,
         user["id"],
         name,
-        origin
+        origin,
+        binding_version
       )
     end
   end
 
-  defp issue_enrollment(_tenant_id, _group_id, _user_id, _name, origin)
+  defp issue_enrollment(_tenant_id, _group_id, _user_id, _name, origin, _binding_version)
        when not is_binary(origin),
        do: {:error, :stations_unavailable}
 
-  defp issue_enrollment(tenant_id, group_id, user_id, name, origin) do
+  defp issue_enrollment(tenant_id, group_id, user_id, name, origin, binding_version) do
+    payload =
+      %{
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "user_id" => user_id,
+        "name" => name
+      }
+      |> then(fn p ->
+        if is_integer(binding_version),
+          do: Map.put(p, "binding_version", binding_version),
+          else: p
+      end)
+
     with {:ok, grant} <-
            OneTimeCredentials.issue(
              @enroll_purpose,
-             %{
-               "tenant_id" => tenant_id,
-               "group_id" => group_id,
-               "user_id" => user_id,
-               "name" => name
-             },
+             payload,
              @enroll_ttl_seconds,
              user_id
            ) do
@@ -182,20 +190,16 @@ defmodule Comma.Stations do
                Signature.enroll_message(origin, token, station)
              ) || {:error, :invalid_signature},
            {:ok, kind, group, user_id, id, secret} <- parse_token(token),
-           :ok <- local_computers_allowed(group),
            :ok <- admissible(kind, group, user_id, station),
-           {:ok, grant} <- consume_enrollment(kind, group, user_id, id, secret),
-           {:ok, row, moved_from} <- admit(kind, group, grant, station, input["version"]),
-           :ok <- maybe_unregister_moved_cmft_station(moved_from, row),
-           :ok <- maybe_register_cmft_station(kind, grant, row) do
+           {:ok, grant} <- consume_enrollment(kind, group, user_id, id, secret, station),
+           {:ok, row, moved_from, {place, connector}} <-
+             admit_and_mint_connector(kind, group, grant, station, input["version"]),
+           :ok <- maybe_revoke_moved_station_connectors(moved_from, row) do
         with {_tenant_id, left} <- moved_from, do: Events.roster_changed(left)
         Events.roster_changed(row.group_id)
         Events.station_changed(row.id)
 
-        with {:ok, place} <- placement(row),
-             {:ok, connector} <- device_connector(row, grant["user_id"]) do
-          {:ok, Map.put(place, "connector", connector)}
-        end
+        {:ok, Map.put(place, "connector", connector)}
       end
 
     emit(:station_enroll, result, started)
@@ -227,33 +231,48 @@ defmodule Comma.Stations do
     end
   end
 
-  # A token issued for a Team Workspace's Group is refused before it is
-  # consumed: a Team Workspace never takes a computer.
-  defp local_computers_allowed({_tenant_id, group_id}) do
-    if Comma.Workspaces.team_group?(group_id), do: {:error, :forbidden}, else: :ok
-  end
-
   # Admission as the token's enroller, read without consuming the token.
   defp admissible(:cmft, {tenant_id, group_id}, _user_id, station_id) do
-    :ok = Window.station(station_id)
-    :ok = Window.group(tenant_id, group_id)
-    Roster.room_for(tenant_id, group_id, station_id)
+    with :ok <- CmftControl.cmft_registration_ready?(station_id) do
+      :ok = Window.station(station_id)
+      :ok = Window.group(tenant_id, group_id)
+      Roster.room_for(tenant_id, group_id, station_id)
+    end
   end
 
   defp admissible(:standard, {tenant_id, group_id}, user_id, station_id) do
-    :ok = Window.station(station_id)
-    :ok = Window.group(tenant_id, group_id)
+    with :ok <- check_standard_bft_ready(station_id) do
+      :ok = Window.station(station_id)
+      :ok = Window.group(tenant_id, group_id)
 
-    if enroller?(tenant_id, group_id, user_id),
-      do: Roster.room_for(tenant_id, group_id, station_id),
-      else: {:error, :token_expired_or_used}
+      if enroller?(tenant_id, group_id, user_id),
+        do: Roster.room_for(tenant_id, group_id, station_id),
+        else: {:error, :token_expired_or_used}
+    end
   end
 
-  defp consume_enrollment(:cmft, {tenant_id, group_id}, _user_id, id, secret) do
-    CmftControl.consume_enroll_token(tenant_id, group_id, id, secret)
+  defp check_standard_bft_ready(station_id) do
+    if bft_subsystem_enabled?() do
+      CmftControl.standard_unregister_supported?(station_id)
+    else
+      :ok
+    end
   end
 
-  defp consume_enrollment(:standard, {tenant_id, group_id}, user_id, id, secret) do
+  defp consume_enrollment(:cmft, {tenant_id, group_id}, _user_id, id, secret, station_id) do
+    with {:ok, grant} <-
+           CmftControl.validate_enroll_token_v2(tenant_id, group_id, id, secret, station_id) do
+      {:ok,
+       Map.put(grant, "_cmft_enroll_token", %{
+         tenant_id: tenant_id,
+         group_id: group_id,
+         token_id: id,
+         secret: secret
+       })}
+    end
+  end
+
+  defp consume_enrollment(:standard, {tenant_id, group_id}, user_id, id, secret, _station_id) do
     case OneTimeCredentials.consume(@enroll_purpose, id, secret) do
       {:ok, %{"tenant_id" => ^tenant_id, "group_id" => ^group_id, "user_id" => ^user_id} = grant} ->
         {:ok, grant}
@@ -267,20 +286,22 @@ defmodule Comma.Stations do
   end
 
   # The enroller must still be a member who may enroll when the token is redeemed.
-  defp admit(:cmft, {tenant_id, group_id}, grant, station_id, version) do
+  defp admit(:cmft, {tenant_id, group_id}, grant, station_id, version, on_admit) do
     Roster.admit(tenant_id, group_id, station_id, %{
       name: grant["name"],
       version: version,
-      enrolled_by: grant["user_id"]
+      enrolled_by: grant["user_id"],
+      on_admit: on_admit
     })
   end
 
-  defp admit(:standard, {tenant_id, group_id}, grant, station_id, version) do
+  defp admit(:standard, {tenant_id, group_id}, grant, station_id, version, on_admit) do
     if enroller?(tenant_id, group_id, grant["user_id"]) do
       Roster.admit(tenant_id, group_id, station_id, %{
         name: grant["name"],
         version: version,
-        enrolled_by: grant["user_id"]
+        enrolled_by: grant["user_id"],
+        on_admit: on_admit
       })
     else
       {:error, :token_expired_or_used}
@@ -290,53 +311,343 @@ defmodule Comma.Stations do
   # If a station moved from another Group, immediately revoke any stale CMFT
   # sandbox binding belonging to its previous Group so the old Swarm can no
   # longer push credentials or authorize MCP for this station.
-  defp maybe_unregister_moved_cmft_station({_old_tenant_id, old_group_id}, %Station{} = row)
-       when is_binary(old_group_id) and old_group_id != row.group_id do
-    _ = CmftControl.unregister_managed_station_outside_group(row.id, row.group_id)
-    :ok
-  end
+  defp unregister_cmft_on_standard_admit(%Station{} = row, enroll_xid) do
+    enrolled_at_us =
+      if match?(%DateTime{}, row.enrolled_at),
+        do: DateTime.to_unix(row.enrolled_at, :microsecond)
 
-  defp maybe_unregister_moved_cmft_station(_moved_from, _row), do: :ok
+    opts = if is_binary(enroll_xid), do: [enroll_xid: enroll_xid], else: []
 
-  defp maybe_register_cmft_station(:cmft, %{"sandbox_id" => sandbox_id}, %Station{} = row)
-       when is_binary(sandbox_id) and sandbox_id != "" do
-    case CmftControl.register_managed_station(sandbox_id, row.id) do
-      {:ok, _sandbox} ->
-        :ok
+    case CmftControl.unregister_managed_station_with_rollback(row.id, enrolled_at_us, opts) do
+      {:ok, snapshot} ->
+        {:ok, snapshot}
 
       :ok ->
-        :ok
+        {:ok, nil}
+
+      {:error, :bft_subsystem_unavailable} ->
+        if bft_subsystem_enabled?() do
+          # Defer BFT rollback until AFTER `Roster.admit/4`'s PostgreSQL
+          # transaction rolls back so `pg_xact_status(enroll_xid)` is already
+          # `aborted` (`:uncommitted`) when BFT executes the rollback!
+          {:error,
+           {:cmft_post_tx_rollback, :bft_subsystem_unavailable,
+            {:standard_unregister, row.id, enrolled_at_us, opts}}}
+        else
+          {:ok, nil}
+        end
 
       {:error, reason} ->
-        _ = Roster.remove(row.tenant_id, row.group_id, row.id)
         {:error, reason}
     end
   end
 
-  defp maybe_register_cmft_station(_kind, _grant, _row), do: :ok
+  defp bft_subsystem_enabled? do
+    cond do
+      SystemsRuntime.get_env(:comma_core, :cmft_disabled_for_standalone_test, false) == true ->
+        false
+
+      CmftControl.bft_present?() ->
+        true
+
+      true ->
+        :bridge_for_teams in deployed_subsystems()
+    end
+  end
+
+  defp deployed_subsystems do
+    case SystemsRuntime.fetch_env(:comma, :deployed_subsystems) do
+      {:ok, list} when is_list(list) ->
+        list
+
+      _ ->
+        case SystemsRuntime.fetch_env(:comma, :enabled_subsystems) do
+          {:ok, enabled} when is_list(enabled) ->
+            if Enum.any?(enabled, &(&1 in [:comma_product, :bridge_for_teams])),
+              do: enabled,
+              else: [:alert_router, :salix, :comma_product, :bridge_for_teams]
+
+          _ ->
+            [:alert_router, :salix, :comma_product, :bridge_for_teams]
+        end
+    end
+  end
+
+  defp maybe_revoke_moved_station_connectors({old_tenant_id, old_group_id}, %Station{} = row)
+       when is_binary(old_tenant_id) and is_binary(old_group_id) and
+              (old_tenant_id != row.tenant_id or old_group_id != row.group_id) do
+    max_enrolled_at_us =
+      if match?(%DateTime{}, row.enrolled_at),
+        do: DateTime.to_unix(row.enrolled_at, :microsecond) - 1
+
+    _ = revoke_station_connectors(old_tenant_id, old_group_id, row.id, max_enrolled_at_us)
+    :ok
+  end
+
+  defp maybe_revoke_moved_station_connectors(_moved_from, _row), do: :ok
+
+  defp revoke_station_connectors(tenant_id, group_id, station_id, max_enrolled_at_us)
+       when is_binary(tenant_id) and is_binary(group_id) and is_binary(station_id) do
+    _ =
+      SalixEnv.ConnectorTokens.revoke_station_devices(
+        tenant_id,
+        group_id,
+        station_id,
+        max_enrolled_at_us
+      )
+
+    :ok
+  end
+
+  defp revoke_station_connectors(_tenant_id, _group_id, _station_id, _max_enrolled_at_us), do: :ok
+
+  defp register_cmft_station_on_admit(
+         :cmft,
+         %{"sandbox_id" => sandbox_id} = grant,
+         %Station{} = row,
+         enroll_xid
+       )
+       when is_binary(sandbox_id) and sandbox_id != "" do
+    enrolled_at_us =
+      if match?(%DateTime{}, row.enrolled_at),
+        do: DateTime.to_unix(row.enrolled_at, :microsecond)
+
+    opts =
+      case Map.get(grant, "_cmft_enroll_token") do
+        %{} = tok -> [enroll_token: tok]
+        _ -> []
+      end
+
+    opts = if is_binary(enroll_xid), do: [{:enroll_xid, enroll_xid} | opts], else: opts
+
+    case CmftControl.register_managed_station_with_rollback(
+           sandbox_id,
+           row.id,
+           enrolled_at_us,
+           opts
+         ) do
+      {:ok, snapshot} ->
+        {:ok, snapshot}
+
+      :ok ->
+        {:ok, nil}
+
+      {:error, :bft_subsystem_unavailable} ->
+        # Defer rollback until AFTER `Roster.admit/4`'s PostgreSQL transaction
+        # rolls back so `pg_xact_status(enroll_xid)` is already `aborted`.
+        {:error,
+         {:cmft_post_tx_rollback, :bft_subsystem_unavailable,
+          {:cmft_enroll, sandbox_id, row.id, enrolled_at_us}}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp register_cmft_station_on_admit(_kind, _grant, _row, _enroll_xid), do: {:ok, nil}
+
+  defp admit_and_mint_connector(
+         :standard,
+         {_tenant_id, group_id} = group,
+         grant,
+         station_id,
+         version
+       ) do
+    case Comma.Workspaces.get_by_group(group_id) do
+      {:ok, %{"kind" => "team", "id" => workspace_id}} ->
+        # Team Workspace enrollment tokens are pinned to the workspace's
+        # `binding_version` and serialized with suspension under the group's
+        # credential lifecycle lock so pre-suspension tokens cannot survive
+        # suspend -> reactivate and concurrent mint/suspend cannot race.
+        # Connector minting runs inside `Roster.admit/4`'s transaction via
+        # `:on_admit` so mint failures roll back cleanly without deleting
+        # existing station rows, Task/Stats indexes, or prior group ownership.
+        Comma.TeamWorkspaces.with_active_team_connector_lock(
+          group_id,
+          workspace_id,
+          grant["user_id"],
+          fn locked_ws ->
+            admit_standard_with_connector(
+              group,
+              grant,
+              station_id,
+              version,
+              locked_ws.binding_version
+            )
+          end,
+          expected_binding_version: grant["binding_version"],
+          refuse_reason: :token_expired_or_used
+        )
+
+      _non_team ->
+        admit_standard_with_connector(group, grant, station_id, version, nil)
+    end
+  end
+
+  defp admit_and_mint_connector(kind, group, grant, station_id, version) do
+    case admit(kind, group, grant, station_id, version, fn row, enroll_xid ->
+           with {:ok, place} <- placement(row),
+                {:ok, cmft_snapshot} <-
+                  register_cmft_station_on_admit(kind, grant, row, enroll_xid) do
+             case device_connector(row, grant["user_id"], nil) do
+               {:ok, connector} ->
+                 {:ok, {place, connector}}
+
+               {:error, reason} ->
+                 if kind == :cmft and not is_nil(cmft_snapshot) do
+                   {:error, {:cmft_post_tx_rollback, reason, {:snapshot, cmft_snapshot}}}
+                 else
+                   {:error, reason}
+                 end
+             end
+           end
+         end) do
+      {:ok, %Station{} = committed_row, _moved_from, _extra} = result when kind == :cmft ->
+        sandbox_id = grant["sandbox_id"]
+
+        if is_binary(sandbox_id) and sandbox_id != "" and
+             match?(%DateTime{}, committed_row.enrolled_at) do
+          _ =
+            CmftControl.confirm_managed_station_enrollment(
+              sandbox_id,
+              committed_row.id,
+              DateTime.to_unix(committed_row.enrolled_at, :microsecond)
+            )
+        end
+
+        result
+
+      {:error, {:cmft_post_tx_rollback, reason, action}} ->
+        run_post_tx_cmft_rollback(action)
+        {:error, reason}
+
+      other ->
+        other
+    end
+  end
+
+  # Unregister any prior CMFT sandbox binding BEFORE minting/rotating the S3
+  # Connector credential so a BFT failure rolls back Postgres cleanly without
+  # invalidating an existing device's active S3 token. All BFT rollbacks run
+  # AFTER `Roster.admit/4` exits its PostgreSQL transaction so `pg_xact_status`
+  # has already transitioned to `aborted` (`:uncommitted`).
+  defp admit_standard_with_connector(group, grant, station_id, version, binding_version) do
+    case admit(:standard, group, grant, station_id, version, fn row, enroll_xid ->
+           with {:ok, place} <- placement(row),
+                {:ok, cmft_snapshot} <- unregister_cmft_on_standard_admit(row, enroll_xid) do
+             case device_connector(row, grant["user_id"], binding_version) do
+               {:ok, connector} ->
+                 {:ok, {place, connector}}
+
+               {:error, reason} ->
+                 if not is_nil(cmft_snapshot) do
+                   enrolled_at_us =
+                     if match?(%DateTime{}, row.enrolled_at),
+                       do: DateTime.to_unix(row.enrolled_at, :microsecond)
+
+                   opts = if is_binary(enroll_xid), do: [enroll_xid: enroll_xid], else: []
+
+                   {:error,
+                    {:cmft_post_tx_rollback, reason,
+                     {:standard_unregister, row.id, enrolled_at_us, opts}}}
+                 else
+                   {:error, reason}
+                 end
+             end
+           end
+         end) do
+      {:ok, %Station{} = committed_row, _moved_from, _extra} = result ->
+        if match?(%DateTime{}, committed_row.enrolled_at) do
+          _ =
+            CmftControl.confirm_standard_unregister(
+              committed_row.id,
+              DateTime.to_unix(committed_row.enrolled_at, :microsecond)
+            )
+        end
+
+        result
+
+      {:error, {:cmft_post_tx_rollback, reason, action}} ->
+        run_post_tx_cmft_rollback(action)
+        {:error, reason}
+
+      other ->
+        other
+    end
+  end
+
+  defp run_post_tx_cmft_rollback({:snapshot, snapshot}) when not is_nil(snapshot) do
+    _ = CmftControl.restore_managed_station(snapshot)
+    :ok
+  end
+
+  defp run_post_tx_cmft_rollback({:standard_unregister, station_id, enrolled_at_us, opts}) do
+    _ = CmftControl.rollback_standard_unregister(station_id, enrolled_at_us, opts)
+    :ok
+  end
+
+  defp run_post_tx_cmft_rollback({:cmft_enroll, sandbox_id, station_id, enrolled_at_us}) do
+    _ = CmftControl.rollback_managed_station_enrollment(sandbox_id, station_id, enrolled_at_us)
+    :ok
+  end
+
+  defp run_post_tx_cmft_rollback(_), do: :ok
 
   # A computer has no Comma session to mint short-lived credentials with, so
   # its credential lasts until the device is removed. A station enrolled again
   # stays the device it already is.
-  defp device_connector(%Station{} = station, user_id) do
+  defp device_connector(%Station{} = station, user_id, binding_version) do
     {workspace_id, surface} = device_home(station)
 
-    with {:ok, token} <-
+    enrolled_at_us =
+      if match?(%DateTime{}, station.enrolled_at),
+        do: DateTime.to_unix(station.enrolled_at, :microsecond)
+
+    meta =
+      device_meta(user_id, workspace_id, surface)
+      |> Map.put("enrolled_station_id", station.id)
+      |> then(fn m ->
+        if is_integer(enrolled_at_us),
+          do: Map.put(m, "enrolled_station_at", enrolled_at_us),
+          else: m
+      end)
+      |> then(fn m ->
+        if is_integer(binding_version),
+          do: Map.put(m, "workspace_binding_version", binding_version),
+          else: m
+      end)
+
+    lookup_owner =
+      if is_binary(user_id) and user_id != "",
+        do: user_id,
+        else: StationMembers.group_enroller()
+
+    with {:ok, stable_device_id} <-
+           enrolled_station_device_id(
+             station.tenant_id,
+             station.group_id,
+             station.id,
+             user_id
+           ),
+         {:ok, token} <-
            SalixEnv.ConnectorTokens.create_group_connector_token(
              station.group_id,
              station.tenant_id,
              %{
                "name" => station.name,
-               "stable_device_id" =>
-                 SalixStore.StationDeviceLookup.device_of(
-                   station.tenant_id,
-                   station.group_id,
-                   station.id,
-                   user_id
-                 ),
-               "meta" => device_meta(user_id, workspace_id, surface)
+               "stable_device_id" => stable_device_id,
+               "meta" => meta
              }
            ) do
+      _ =
+        SalixStore.StationDeviceLookup.record(
+          station.tenant_id,
+          station.group_id,
+          token["device_id"],
+          station.id,
+          lookup_owner
+        )
+
       {:ok,
        %{
          "server" => token["server"],
@@ -346,6 +657,41 @@ defmodule Comma.Stations do
        }}
     end
   end
+
+  defp enrolled_station_device_id(tenant_id, group_id, station_id, user_id) do
+    expected_owner = normalize_device_owner(user_id)
+
+    SalixStore.StationDeviceLookup.devices_of_station(tenant_id, group_id, station_id)
+    |> Enum.reduce_while({:ok, nil}, fn device_id, {:ok, nil} ->
+      case SalixEnv.Registry.get_device(tenant_id, group_id, device_id) do
+        {:ok, %{"meta" => %{"enrolled_station_id" => ^station_id} = meta}} ->
+          if normalize_device_owner(meta["owner_user_id"]) == expected_owner do
+            {:halt, {:ok, device_id}}
+          else
+            {:cont, {:ok, nil}}
+          end
+
+        {:ok, _other_device} ->
+          {:cont, {:ok, nil}}
+
+        {:error, :not_found} ->
+          {:cont, {:ok, nil}}
+
+        {:error, _reason} ->
+          {:halt, {:error, :stations_unavailable}}
+      end
+    end)
+  end
+
+  defp normalize_device_owner(user_id) when is_binary(user_id) do
+    trimmed = String.trim(user_id)
+
+    if trimmed == "" or trimmed == StationMembers.group_enroller(),
+      do: nil,
+      else: trimmed
+  end
+
+  defp normalize_device_owner(_user_id), do: nil
 
   defp device_meta(user_id, workspace_id, surface) do
     meta = %{"workspace_id" => workspace_id, "surface" => surface}
@@ -477,7 +823,16 @@ defmodule Comma.Stations do
          true <- enroller?(tenant_id, group_id, user_id) || {:error, :forbidden},
          :ok <- Roster.room_for(tenant_id, group_id),
          {:ok, name} <- enrollment_name(name) do
-      issue_enrollment(tenant_id, group_id, user_id, name, origin)
+      binding_version =
+        Repo.one(
+          from(w in Workspace,
+            where: w.salix_group_id == ^group_id and w.kind == "team",
+            select: w.binding_version,
+            limit: 1
+          )
+        )
+
+      issue_enrollment(tenant_id, group_id, user_id, name, origin, binding_version)
     end
   end
 
@@ -611,8 +966,21 @@ defmodule Comma.Stations do
   @doc "Removes a station: its socket closes with 4004 and it is told `station_removed`."
   def remove(user, session, workspace_id, station_id) do
     with {:ok, workspace, _role} <- manager(user, session, workspace_id),
-         :ok <- Roster.remove(workspace.salix_tenant_id, workspace.salix_group_id, station_id) do
-      _ = CmftControl.unregister_managed_station(station_id)
+         {:ok, removed_enrolled_at_us} <-
+           Roster.remove_returning_enrolled_at(
+             workspace.salix_tenant_id,
+             workspace.salix_group_id,
+             station_id
+           ) do
+      _ =
+        revoke_station_connectors(
+          workspace.salix_tenant_id,
+          workspace.salix_group_id,
+          station_id,
+          removed_enrolled_at_us
+        )
+
+      _ = CmftControl.unregister_managed_station(station_id, removed_enrolled_at_us)
       Events.station_removed(station_id)
       Window.tell_removed(station_id)
       Events.roster_changed(workspace.salix_group_id)
@@ -630,6 +998,11 @@ defmodule Comma.Stations do
         Comma.Stations.Members.with_credential_lock(workspace.salix_group_id, fn ->
           with :ok <- verify_session_active(user, session),
                {:ok, locked_workspace, _role} <- member(user, session, workspace_id),
+               :ok <-
+                 Comma.TeamWorkspaces.sync_pending_member_revocation!(
+                   locked_workspace,
+                   user["id"]
+                 ),
                {:ok, issued} <-
                  Roster.issue_credential(
                    locked_workspace.salix_tenant_id,

@@ -1,0 +1,64 @@
+// Open in from Drive's preview (open_with.pion, more_host.pion): the system's applications for the file's name listed
+// in the Download menu, the default first; one chosen gets the file once it is saved to Downloads, by its absolute
+// path; one the system no longer takes is said, never swapped for another.
+
+import "comma_app"
+import "comma_app_state"
+import "ui"
+
+test "P2-197 open with: the listing's lines become the menu's apps, the system's default first; a broken line left out" {
+  let apps = open_with_lines("/Applications/Preview.app\tPreview\t0\n/Applications/Pixelmator Pro.app\tPixelmator Pro\t1\nbad line\n\tNo id\t0\n")
+  debug_assert(apps.length() == 2, "two apps: \{apps.length()}")
+  debug_assert(apps[0].name == "Pixelmator Pro" && apps[0].default && apps[1].id == "/Applications/Preview.app", "the default first")
+  let port = open_with_port(fn(_f : String, _a : String) { () }, apps=fn(_n : String) { apps })
+  debug_assert((port.apps)("shot.png") == [("/Applications/Pixelmator Pro.app", "Pixelmator Pro"), ("/Applications/Preview.app", "Preview")], "the menu's rows")
+}
+
+test "P2-197 open with: the file chosen is saved to Downloads, then handed to the app by its path; a refusal is said" {
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")])
+  let b = signed_in_bridge()
+  install_surfaces(b, [])
+  let opened : Array[(String, String)] = []
+  let takes = [true]
+  let h = MoreHost::new(b, open_app=fn(p : String, a : String) { opened.push((p, a)); takes[0] })
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  h.open_with("synch:comma-drive:greet.ts", "code.desktop")
+  debug_assert(opened.length() == 0 && h.waits(), "not before it is saved")
+  for _ in 0..<4 {
+    t.draw()
+    tick_keeps()
+    h.tick()
+  }
+  debug_assert(opened == [("/home/lin/Downloads/greet.ts", "code.desktop")], "handed to the app by its saved path: \{opened.length()}")
+  debug_assert(!h.waits(), "nothing left waiting")
+  // (an app the system no longer lists for the saved file: said, nothing else opened)
+  takes[0] = false
+  h.open_with("synch:comma-drive:greet.ts", "gone.desktop")
+  for _ in 0..<4 {
+    t.draw()
+    tick_keeps()
+    h.tick()
+  }
+  let said = match b.model.ui.notice.get() { Some(n) => n.title == comma_app::msg("ui_file_open_failed"); None => false }
+  debug_assert(opened.length() == 2 && said, "the failure said")
+  t.dispose()
+}
+
+test "P2-197 open with: two Open in picks of one file open each app once, with its own save" {
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")])
+  let b = signed_in_bridge()
+  install_surfaces(b, [])
+  let opens : Array[String] = []
+  let h = MoreHost::new(b, open_app=fn(_p : String, app : String) { opens.push(app); true })
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  h.open_with("synch:comma-drive:greet.ts", "first")
+  h.open_with("synch:comma-drive:greet.ts", "second")
+  for _ in 0..<4 {
+    t.draw()
+    tick_keeps()
+    h.tick()
+  }
+  // (old: each open took every save of the file after it was asked: first, first, second)
+  debug_assert(opens == ["first", "second"], "each once: " + opens.join(","))
+  t.dispose()
+}

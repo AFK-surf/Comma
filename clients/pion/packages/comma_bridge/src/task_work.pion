@@ -435,11 +435,6 @@ fn Bridge::work_shown(self : Bridge) -> Array[String] {
   }
   match self.model.route.get() {
     comma_app_state::Route::Tasks(_, _, Some(id)) => add(id)
-    comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, _, None) =>
-      match self.model.split.selected.get() {
-        Some(id) => add(id)
-        None => ()
-      }
     comma_app_state::Route::InboxOpen(id) => if comma_app_state::inbox_request_of(id) is None { add(id) }
     _ => ()
   }
@@ -644,11 +639,6 @@ fn Bridge::side_chat_from_core(self : Bridge) -> Unit {
   let asked = m.side_task()
   let routed = match m.route.get() {
     comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::Chat(id) | comma_app_state::Route::InboxOpen(id) => id
-    comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, _, None) =>
-      match m.split.selected.get() {
-        Some(id) => id
-        None => ""
-      }
     _ => ""
   }
   let want = if asked == routed { "" } else { asked }

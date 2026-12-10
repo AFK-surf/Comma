@@ -93,9 +93,8 @@ defmodule Comma.Plugins do
     end
   end
 
-  defp offered_to_client?(workspace, client, definition) do
-    ClientCapabilities.allows?(client, definition) and
-      (workspace["kind"] != "team" or not device_local?(definition))
+  defp offered_to_client?(_workspace, client, definition) do
+    ClientCapabilities.allows?(client, definition)
   end
 
   @doc """

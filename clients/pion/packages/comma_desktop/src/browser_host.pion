@@ -28,6 +28,7 @@ import "comma_app_state"
 import "comma_bridge"
 import "comma_host"
 import "comma_tokens"
+import "comma_ui"
 import "hostapi"
 import "signals"
 import "ui"
@@ -322,6 +323,14 @@ pub fn browser_page_icon(tab : Int) -> String {
   }
 }
 
+///|
+/// What a sidebar web view shows before its page paints and around it (`NativeView::set_background`, `0xRRGGBBAA`): the
+/// sidebar's own surface, main-panel-bg (`.comma-chat-sidebar-browser-viewport`), opaque, never the window's clear
+/// ground.
+pub fn browser_background() -> Int64 {
+  comma_ui::colors().main_panel_bg
+}
+
 // (tab `tab`'s web view, made at `url` in the partition the model names where it has none yet; None: this host has no
 // such view, or the address is refused)
 fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String) -> Option[BrowserView] {
@@ -330,7 +339,7 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String) -> Op
     None => ()
   }
   let partition = signals::untracked(fn() { bridge.model.browser_partition() })
-  let view = ui::NativeView::browser(url, leave_gesture=fn(u : String, gesture : Bool) { browser_leaves(bridge, u, gesture) }, partition~, persistent=true, download=fn(u : String, _name : String) { browser_downloads(bridge, u) }, media_ask=fn(ask : Int, origin : String, main_frame : Bool, kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, user_agent_app=browser_user_agent_app(hostapi::platform()))
+  let view = ui::NativeView::browser(url, leave_gesture=fn(u : String, gesture : Bool) { browser_leaves(bridge, u, gesture) }, partition~, persistent=true, download=fn(u : String, _name : String) { browser_downloads(bridge, u) }, media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(hostapi::platform()))
   if !view.here() {
     hostapi::log("browser: no web view (" + view.page_error() + ")")
     view.close()
@@ -424,7 +433,13 @@ pub fn install_browser(bridge : comma_bridge::Bridge) -> Unit {
           // (kept past its slot: hidden while another tab or panel shows, the same view when this one shows again)
           // (a view there already is shown where it is: a page that went on of its own while it was hidden is never
           // sent back to the address its tab last knew)
-          let _ = ui::native(slot, v.view, corners=fn() { (0.0, 0.0, comma_tokens::radius_md, comma_tokens::radius_md) }, kept=true).fill().fills_across(view::Live::Is(true))
+          // (the slot reaches the sidebar card's foot, so the view takes the card's bottom corners
+          // (`.comma-chat-sidebar-browser-viewport`: `--comma-window-inner-corner-radius`, radius-xl): the host's view
+          // paints over the card's clip)
+          let _ = ui::native(slot, v.view, corners=fn() { (0.0, 0.0, comma_tokens::radius_xl, comma_tokens::radius_xl) }, kept=true).fill().fills_across(view::Live::Is(true))
+          // (what the web view shows before and around its page follows the theme, light or dark, as the slot's own
+          // ground does)
+          slot.reacts(browser_background, fn(c : Int64) { v.view.set_background(c) })
           true
         }
         None => false

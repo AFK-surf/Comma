@@ -181,7 +181,7 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
   # Owner decision, 2026-12-01: a Team Workspace runs only in the cloud. Its
   # agents get no tool that installs, reaches or configures a member's own
   # computer or its network; the sandbox's `env.*` tools stay.
-  test "a Team Workspace's agents get no tool that reaches a member's own computer" do
+  test "a Team Workspace's agents get local-computer tools while unknown kinds fail closed" do
     local =
       ~w(device.list device.get device.screens
          device.create_station_install_command device.ask_local_account device.use_local_account
@@ -207,14 +207,12 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
 
       assert local_in_standard != [], "#{role} has no local-computer tool to withhold"
 
-      for allowed <- [guest, standalone] do
+      for allowed <- [guest, standalone, team] do
         assert Enum.filter(allowed, &(&1 in local or String.starts_with?(&1, "station."))) ==
                  local_in_standard
       end
 
-      for denied <- [team, unknown] do
-        assert Enum.filter(denied, &(&1 in local or String.starts_with?(&1, "station."))) == []
-      end
+      assert Enum.filter(unknown, &(&1 in local or String.starts_with?(&1, "station."))) == []
 
       assert Enum.filter(standard, &String.starts_with?(&1, "env.")) ==
                Enum.filter(team, &String.starts_with?(&1, "env."))
@@ -317,7 +315,7 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     refute Map.has_key?(cleared, :binding_version)
   end
 
-  test "Team Workspace prompts declare cloud-only boundary and omit local-computer guidance" do
+  test "Team Workspace prompts declare org-managed boundary and include local-computer guidance" do
     for role <- ["router", "worker"] do
       team_disclosure =
         ToolDisclosure.materialize_static(role, :internal, %{
@@ -339,13 +337,11 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
       std_prompt = ToolPolicy.session_prompt(role, %{}, nil, :internal, std_disclosure, %{})
 
       assert team_prompt =~ "organization-managed Team Workspace"
-      assert team_prompt =~ "runs only in the cloud"
-      assert team_prompt =~ "Never tell the person to install or open the Comma desktop app"
-      refute team_prompt =~ "station.list lists the workspace's Stations"
-      refute team_prompt =~ "opening the Comma desktop app lets you retry from their computer"
-      refute team_prompt =~ "## Showing a screen"
-      refute team_prompt =~ "Attached local files on the sender's computer:"
-      refute team_prompt =~ "stillfail_stations"
+      assert team_prompt =~ "supports connecting the member's own computers"
+      assert team_prompt =~ "no local Drive, Voice calls, personal Model & API"
+      refute team_prompt =~ "runs only in the cloud"
+      assert team_prompt =~ "station.list lists the workspace's Stations"
+      assert team_prompt =~ "opening the Comma desktop app lets you retry from their computer"
 
       refute std_prompt =~ "organization-managed Team Workspace"
       assert std_prompt =~ "station.list lists the workspace's Stations"
@@ -353,7 +349,7 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     end
   end
 
-  test "Team Workspace skill prompt section omits local-computer built-in skills but keeps comma-settings" do
+  test "Team Workspace skill prompt section includes local-computer built-in skills and comma-settings" do
     {:ok, %{skills: skills}} = SalixAgent.BuiltinSkills.snapshot()
     sorted = skills |> Map.values() |> Enum.sort_by(&(&1["skill_id"] || ""))
 
@@ -361,6 +357,7 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
       SalixAgent.WorkspacePolicy.tool_grants(%{workspace_kind: "team", org_id: "org_1"})
 
     std_grants = SalixAgent.WorkspacePolicy.tool_grants(%{workspace_kind: "standard"})
+    unknown_grants = SalixAgent.WorkspacePolicy.tool_grants(%{workspace_kind: "unknown"})
 
     team_section =
       SalixAgent.SkillProjection.render_prompt_section(sorted,
@@ -374,10 +371,19 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
         workspace_grants: std_grants
       )
 
+    unknown_section =
+      SalixAgent.SkillProjection.render_prompt_section(sorted,
+        role: "router",
+        workspace_grants: unknown_grants
+      )
+
     for local_skill <-
           ~w(connect-device comma-client computer-use show-screen shared-screen browser-use) do
       assert std_section =~ local_skill, "Expected #{local_skill} in standard workspace"
-      refute team_section =~ local_skill, "Expected #{local_skill} omitted in team workspace"
+      assert team_section =~ local_skill, "Expected #{local_skill} in team workspace"
+
+      refute unknown_section =~ local_skill,
+             "Expected #{local_skill} omitted in unknown workspace"
     end
 
     worker_team_section =
@@ -394,7 +400,7 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
 
     for local_worker_skill <- ~w(comma-client computer-use show-screen shared-screen browser-use) do
       assert worker_std_section =~ local_worker_skill
-      refute worker_team_section =~ local_worker_skill
+      assert worker_team_section =~ local_worker_skill
     end
 
     for miniskill <- ~w(home-gateway lan-printer apple-pim) do
@@ -402,5 +408,71 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     end
 
     assert team_section =~ "comma-settings"
+  end
+
+  test "CloudVM.allowed?/1 and Sandboxes.cloud_vm_retired_status/1 fail closed when Team Workspace lookup is unavailable on a legacy group" do
+    tenant_id = SalixStore.Ids.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+
+    assert {:ok, _} =
+             SalixStore.S3.put(
+               SalixStore.Keys.ctl_group(group_id),
+               Jason.encode!(%{
+                 "id" => group_id,
+                 "tenant_id" => tenant_id,
+                 "name" => "Legacy Team Group"
+               })
+             )
+
+    defmodule AlwaysAvailableCloudVMStub do
+      @behaviour SalixAgent.CloudVM
+      @impl true
+      def available?(_tenant_id, _group_id), do: true
+      @impl true
+      def ensure_provisioning(_agent), do: {:ok, %{"status" => "creating"}}
+      @impl true
+      def mark_agent_settled(_agent_id), do: :ok
+      @impl true
+      def start(_agent_id, _worker_id, _budget_ms), do: {:error, :not_configured, []}
+    end
+
+    defmodule UnavailableWorkspacesLookupStub do
+      def team_group?(_group_id), do: raise("comma db unavailable")
+      def get_by_group(_group_id), do: {:error, :unavailable}
+    end
+
+    defmodule UnavailableSuspendedLookupStub do
+      def team_group?(_group_id), do: false
+      def get_by_group(_group_id), do: {:error, :unavailable}
+    end
+
+    prev_retired = SystemsRuntime.get_env(:salix_agent, :cloud_vm_retired)
+    prev_cloud_vm = SystemsRuntime.get_env(:salix_agent, :cloud_vm_mod)
+    prev_workspaces_mod = SystemsRuntime.get_env(:salix_agent, :workspaces_mod)
+
+    SystemsRuntime.put_env(:salix_agent, :cloud_vm_retired, false)
+    SystemsRuntime.put_env(:salix_agent, :cloud_vm_mod, AlwaysAvailableCloudVMStub)
+    SystemsRuntime.put_env(:salix_agent, :workspaces_mod, UnavailableWorkspacesLookupStub)
+
+    try do
+      assert {:error, :unavailable} = SalixAgent.Sandboxes.cloud_vm_retired_status(group_id)
+      refute SalixAgent.CloudVM.allowed?(%{"group_id" => group_id, "tenant_id" => tenant_id})
+
+      SystemsRuntime.put_env(:salix_agent, :workspaces_mod, UnavailableSuspendedLookupStub)
+      assert {:ok, false} = SalixAgent.Sandboxes.cloud_vm_retired_status(group_id)
+      refute SalixAgent.CloudVM.allowed?(%{"group_id" => group_id, "tenant_id" => tenant_id})
+    after
+      if is_nil(prev_retired),
+        do: SystemsRuntime.delete_env(:salix_agent, :cloud_vm_retired),
+        else: SystemsRuntime.put_env(:salix_agent, :cloud_vm_retired, prev_retired)
+
+      if is_nil(prev_cloud_vm),
+        do: SystemsRuntime.delete_env(:salix_agent, :cloud_vm_mod),
+        else: SystemsRuntime.put_env(:salix_agent, :cloud_vm_mod, prev_cloud_vm)
+
+      if is_nil(prev_workspaces_mod),
+        do: SystemsRuntime.delete_env(:salix_agent, :workspaces_mod),
+        else: SystemsRuntime.put_env(:salix_agent, :workspaces_mod, prev_workspaces_mod)
+    end
   end
 end

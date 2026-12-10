@@ -37,6 +37,7 @@ import {
   runtimeAccountB,
   startChatRuntimeStub,
 } from "./chat-runtime-stub";
+import { waitForImageDimensions } from "./e2e-wait-helpers";
 
 const clientsRoot = resolve(process.cwd());
 const electronAppDir = resolve(clientsRoot, "apps/electron");
@@ -181,22 +182,25 @@ test("a renderer-selected file over 10 MB uploads from Main as it is attached an
       appWindow.getByRole("heading", { name: /ownership fixture/i })
     ).toBeVisible();
     await appWindow.getByLabel("Attachment").setInputFiles(sourcePath);
-    await expect
-      .poll(async () => (await fixtureSnapshot(appWindow)).draftAttachments)
-      .toMatchObject([
-        {
-          name: "large-report.pdf",
-          path: "/uploads/0000000000000000000001-large-report.pdf",
-          status: "uploaded",
-          size: chatAttachmentUploadMaxBytes + 1,
-        },
-      ]);
+    const uploadedAttachments = await waitForFixtureDraftAttachments(
+      appWindow,
+      "large-report.pdf"
+    );
+    expect(uploadedAttachments).toMatchObject([
+      {
+        name: "large-report.pdf",
+        path: "/uploads/0000000000000000000001-large-report.pdf",
+        status: "uploaded",
+        size: chatAttachmentUploadMaxBytes + 1,
+      },
+    ]);
     // The core sent it in parts, each read from Main; the server got no route to read it from this device.
     expect(stub.uploads).toMatchObject([{ filename: "large-report.pdf", parts: 3 }]);
     expect(stub.uploads[0]?.bytes.byteLength).toBe(chatAttachmentUploadMaxBytes + 1);
     expect(stub.localFileRegistrations).toHaveLength(0);
     await appWindow.getByRole("button", { name: "Send immediately" }).click();
-    await expect.poll(() => stub.messageAttempts.length).toBe(1);
+    await stub.waitForMessageAttempts(1);
+    expect(stub.messageAttempts).toHaveLength(1);
     const sent = JSON.stringify(stub.messageAttempts[0]?.body);
     expect(sent).toContain(
       "large-report.pdf (workspace file: /uploads/0000000000000000000001-large-report.pdf)"
@@ -323,7 +327,8 @@ test(
       const content = await openFloatingRouter(appWindow);
       await content.getByRole("button", { name: "Add attachment" }).click();
 
-      await expect.poll(() => stub.uploads.length).toBe(4);
+      await stub.waitForUploads(4);
+      expect(stub.uploads).toHaveLength(4);
       expect(stub.localFileRegistrations).toHaveLength(0);
       const uploadsByFilename = new Map(
         stub.uploads.map((upload) => [upload.filename, upload])
@@ -346,34 +351,15 @@ test(
         .locator(".comma-chat-composer-frame")
         .getByRole("img", { name: /^product-image-\d\.png$/ });
       await expect(composerImages).toHaveCount(4);
-      await expect
-        .poll(() =>
-          composerImages.evaluateAll((images) =>
-            images.map((image) => image.getAttribute("alt"))
-          )
-        )
-        .toEqual(selectedImageNames);
-      await expect
-        .poll(() =>
-          composerImages.evaluateAll((images) =>
-            images.map((image) => image.getAttribute("src"))
-          )
-        )
-        .toEqual([
-          expect.stringMatching(/^blob:/),
-          expect.stringMatching(/^blob:/),
-          expect.stringMatching(/^blob:/),
-          expect.stringMatching(/^blob:/),
-        ]);
+      for (const [index, filename] of selectedImageNames.entries()) {
+        await expect(composerImages.nth(index)).toHaveAttribute("alt", filename);
+        await expect(composerImages.nth(index)).toHaveAttribute("src", /^blob:/);
+      }
       // The upload remains full size. Only its decoded preview is reduced.
-      await expect
-        .poll(() =>
-          composerImages.nth(1).evaluate((image: HTMLImageElement) => ({
-            height: image.naturalHeight,
-            width: image.naturalWidth,
-          }))
-        )
-        .toEqual({ height: 2_142, width: 2_856 });
+      expect(await waitForImageDimensions(composerImages.nth(1))).toEqual({
+        height: 2_142,
+        width: 2_856,
+      });
       // The picker opens as a sheet in front of the window whose + was clicked. Asked of Main once it has drawn the
       // previews: an evaluate in Main while it decodes a phone-sized image can lose its promise to the collector
       // ("Promise was collected").
@@ -386,7 +372,8 @@ test(
       ).toBe(true);
 
       await content.getByRole("button", { name: "Send", exact: true }).click();
-      await expect.poll(() => stub.messageAttempts.length).toBe(1);
+      await stub.waitForMessageAttempts(1);
+      expect(stub.messageAttempts).toHaveLength(1);
 
       const sentMessage = content.locator('[data-message-id="runtime-user-message-1"]');
       await expect(sentMessage).toBeVisible();
@@ -398,27 +385,16 @@ test(
       await expect(imageGroup.locator(".chat-panel-image-group-card")).toHaveCount(4);
       const sentImages = imageGroup.locator(".chat-panel-image-group-card img");
       await expect(sentImages).toHaveCount(3);
-      await expect
-        .poll(() =>
-          sentImages.evaluateAll((images) =>
-            images.map((image) => image.getAttribute("alt"))
-          )
-        )
-        .toEqual(selectedImageNames.slice(0, 3));
+      for (const [index, filename] of selectedImageNames.slice(0, 3).entries()) {
+        await expect(sentImages.nth(index)).toHaveAttribute("alt", filename);
+      }
       const highResolutionCardImage = imageGroup.getByRole("img", {
         name: highResolutionImageName,
       });
-      await expect
-        .poll(() =>
-          highResolutionCardImage.evaluate((image) => {
-            const renderedImage = image as HTMLImageElement;
-            return {
-              height: renderedImage.naturalHeight,
-              width: renderedImage.naturalWidth,
-            };
-          })
-        )
-        .toEqual(highResolutionPreviewDimensions);
+      await expect(highResolutionCardImage).toHaveAttribute("src", /\S+/);
+      expect(await waitForImageDimensions(highResolutionCardImage)).toEqual(
+        highResolutionPreviewDimensions
+      );
       const cardPresentation = await highResolutionCardImage.evaluate((image) => {
         const renderedImage = image as HTMLImageElement;
         const card = renderedImage.closest<HTMLElement>(".chat-panel-image-group-card");
@@ -461,23 +437,11 @@ test(
       const previewImage = previewDialog.locator(
         `.chat-panel-image-filmstrip-slide[alt="${highResolutionImageName}"]`
       );
-      await expect
-        .poll(() =>
-          previewImage.evaluate((image) => {
-            const renderedImage = image as HTMLImageElement;
-            return {
-              height: renderedImage.naturalHeight,
-              objectFit: getComputedStyle(renderedImage).objectFit,
-              source: renderedImage.getAttribute("src"),
-              width: renderedImage.naturalWidth,
-            };
-          })
-        )
-        .toEqual({
-          ...highResolutionPreviewDimensions,
-          objectFit: "contain",
-          source: cardSource,
-        });
+      await expect(previewImage).toHaveAttribute("src", cardSource!);
+      await expect(previewImage).toHaveCSS("object-fit", "contain");
+      expect(await waitForImageDimensions(previewImage)).toEqual(
+        highResolutionPreviewDimensions
+      );
       await previewDialog.getByRole("button", { name: "Close preview" }).click();
       await expect(previewDialog).toBeHidden();
       await expect(imageGroup.locator('[data-stack-pos="0"]')).toHaveCount(1);
@@ -488,13 +452,9 @@ test(
       await expect(imageGroupToggle).toHaveAttribute("aria-expanded", "true");
       await expect(imageGroupToggle).toHaveAccessibleName("Hide");
       await expect(sentImages).toHaveCount(4);
-      await expect
-        .poll(() =>
-          sentImages.evaluateAll((images) =>
-            images.map((image) => image.getAttribute("alt"))
-          )
-        )
-        .toEqual(selectedImageNames);
+      for (const [index, filename] of selectedImageNames.entries()) {
+        await expect(sentImages.nth(index)).toHaveAttribute("alt", filename);
+      }
       await expect(
         sentMessage.locator('[data-testid^="chat-attachment-preview-"]')
       ).toHaveCount(0);
@@ -617,30 +577,32 @@ test("Google login uses the Main-owned auth origin", { tag: "@mac" }, async () =
           request.method === "POST" && request.path === "/v1/comma/auth/email/verify"
       )
     ).toEqual([]);
-    await expect.poll(() => sessionSignedIn(appWindow)).toBe(false);
+    expect((await waitForSessionState(appWindow, { signedIn: false })).signedIn).toBe(
+      false
+    );
 
     // A failed Google start and its retry are the core's (electron-session.test.ts) and the login screen's
     // (LoginScreen.test.tsx); here the sign-in goes through Main's origin only.
     await appWindow.getByRole("button", { name: "Sign in with Google" }).click();
-    await expect.poll(() => sessionSignedIn(appWindow)).toBe(true);
+    expect((await waitForSessionState(appWindow, { signedIn: true })).signedIn).toBe(
+      true
+    );
 
     expect(rendererTarget.requests).toEqual([]);
-    await expect
-      .poll(() => trustedStub.googleAttempts)
-      .toEqual([{ platform: "electron" }]);
-    await expect
-      .poll(() => trustedStub.googleCompletions)
-      .toEqual([
-        expect.objectContaining({
-          attempt_id: "runtime-google-attempt",
-          authorization_code: "runtime-google-id-token",
-          client_kind: "electron",
-          client_platform: "macos",
-          code_verifier: "runtime-google-code-verifier-01234567890123456789",
-          nonce: "runtime-google-nonce",
-          redirect_uri: "http://127.0.0.1:43123/oauth2/callback",
-        }),
-      ]);
+    await trustedStub.waitForGoogleAttempts(1);
+    expect(trustedStub.googleAttempts).toEqual([{ platform: "electron" }]);
+    await trustedStub.waitForGoogleCompletions(1);
+    expect(trustedStub.googleCompletions).toEqual([
+      expect.objectContaining({
+        attempt_id: "runtime-google-attempt",
+        authorization_code: "runtime-google-id-token",
+        client_kind: "electron",
+        client_platform: "macos",
+        code_verifier: "runtime-google-code-verifier-01234567890123456789",
+        nonce: "runtime-google-nonce",
+        redirect_uri: "http://127.0.0.1:43123/oauth2/callback",
+      }),
+    ]);
     await expect(
       appWindow.getByRole("complementary", { name: "App sidebar" })
     ).toBeVisible();
@@ -659,17 +621,20 @@ test("Google login uses the Main-owned auth origin", { tag: "@mac" }, async () =
       session: { audience: trustedStub.baseUrl },
     });
     expect(JSON.stringify(rendererSession)).not.toContain(runtimeAccountB.token);
-    await expect
-      .poll(
-        () =>
-          trustedStub.requests.filter(
-            (request) =>
-              request.method === "POST" &&
-              request.path === "/v1/comma/me/bootstrap" &&
-              request.token === runtimeAccountB.token
-          ).length
-      )
-      .toBeGreaterThan(0);
+    await trustedStub.waitForRequest(
+      (request) =>
+        request.method === "POST" &&
+        request.path === "/v1/comma/me/bootstrap" &&
+        request.token === runtimeAccountB.token
+    );
+    expect(
+      trustedStub.requests.filter(
+        (request) =>
+          request.method === "POST" &&
+          request.path === "/v1/comma/me/bootstrap" &&
+          request.token === runtimeAccountB.token
+      ).length
+    ).toBeGreaterThan(0);
     expect(rendererTarget.requests).toEqual([]);
   } finally {
     await closeElectronTestApp(launched.app);
@@ -727,16 +692,14 @@ test(
 
       await installShutdownBlockedProbe(launched.app);
       await quitElectronApp(launched.app);
-      await expect
-        .poll(() => shutdownBlockedMessages(launched.app))
-        .toEqual([
-          {
-            message: expect.stringContaining(
-              "Session credential that could not be safely stored or revoked"
-            ),
-            title: `${electronProductName} could not quit safely`,
-          },
-        ]);
+      expect(await waitForShutdownBlockedMessages(launched.app)).toEqual([
+        {
+          message: expect.stringContaining(
+            "Session credential that could not be safely stored or revoked"
+          ),
+          title: `${electronProductName} could not quit safely`,
+        },
+      ]);
       expect(launched.app.process().exitCode).toBeNull();
       expect(await sessionState(appWindow)).toMatchObject({
         phase: "indeterminate",
@@ -847,9 +810,9 @@ test(
       expect(await serverSessionStatus(apiBaseUrl, capturedBearer)).toBe(200);
 
       await openFloatingRouter(appWindow);
-      await expect
-        .poll(async () => (await chatState(appWindow)).sessions[0]?.workspaceId)
-        .not.toBeUndefined();
+      expect(
+        (await waitForChatSession(appWindow, false)).sessions[0]?.workspaceId
+      ).not.toBeUndefined();
 
       expect(await attemptRendererAuthBypass(appWindow)).toEqual({
         body: { error: "not_found" },
@@ -882,15 +845,14 @@ test(
       await expect(
         appWindow.getByRole("heading", { name: "Welcome to Comma" })
       ).toBeVisible();
-      await expect
-        .poll(async () => {
-          const state = await sessionState(appWindow);
-          return {
-            revocationPending: state.revocationPending,
-            signedIn: state.signedIn,
-          };
-        })
-        .toEqual({ revocationPending: false, signedIn: false });
+      const signedOutState = await waitForSessionState(appWindow, {
+        revocationPending: false,
+        signedIn: false,
+      });
+      expect({
+        revocationPending: signedOutState.revocationPending,
+        signedIn: signedOutState.signedIn,
+      }).toEqual({ revocationPending: false, signedIn: false });
       expect(await serverSessionStatus(apiBaseUrl, capturedBearer)).toBe(401);
     } finally {
       if (launched) await closeElectronTestApp(launched.app).catch(() => {});
@@ -952,26 +914,43 @@ test.describe("real Comma chat streaming smoke", () => {
       );
 
       const content = await openFloatingRouter(appWindow);
-      await expect
-        .poll(async () => {
-          const runtime = await chatState(appWindow!);
-          return Boolean(
-            runtime.sessions[0]?.workspaceId && runtime.sessions[0]?.conversationId
-          );
-        })
-        .toBe(true);
+      const readyRuntime = await waitForChatSession(appWindow, true);
+      expect(
+        Boolean(
+          readyRuntime.sessions[0]?.workspaceId &&
+          readyRuntime.sessions[0]?.conversationId
+        )
+      ).toBe(true);
 
       const composer = content.getByRole("textbox", { name: "AI prompt" });
       await expect(composer).toBeVisible();
       await appWindow.bringToFront();
-      await expect
-        .poll(() =>
-          appWindow!.evaluate(() => ({
-            focused: document.hasFocus(),
-            visibility: document.visibilityState,
-          }))
+      expect(
+        await appWindow.evaluate(
+          () =>
+            new Promise<{ focused: boolean; visibility: DocumentVisibilityState }>(
+              (done) => {
+                const check = () => {
+                  const state = {
+                    focused: document.hasFocus(),
+                    visibility: document.visibilityState,
+                  };
+                  if (state.focused && state.visibility === "visible") {
+                    cleanup();
+                    done(state);
+                  }
+                };
+                const cleanup = () => {
+                  window.removeEventListener("focus", check);
+                  document.removeEventListener("visibilitychange", check);
+                };
+                window.addEventListener("focus", check);
+                document.addEventListener("visibilitychange", check);
+                check();
+              }
+            )
         )
-        .toEqual({ focused: true, visibility: "visible" });
+      ).toEqual({ focused: true, visibility: "visible" });
       await installRealChatStreamProbe(appWindow, await currentProductLease(appWindow));
 
       await composer.fill(
@@ -981,14 +960,12 @@ test.describe("real Comma chat streaming smoke", () => {
 
       await waitForRealChatStreamTerminal(appWindow, 240_000);
       try {
-        await expect
-          .poll(() => realChatStreamTerminalState(appWindow!))
-          .toMatchObject({
-            activityCollapsed: true,
-            activityComplete: true,
-            canonicalSeen: true,
-            generationFailed: false,
-          });
+        expect(await waitForRealChatStreamSettled(appWindow)).toMatchObject({
+          activityCollapsed: true,
+          activityComplete: true,
+          canonicalSeen: true,
+          generationFailed: false,
+        });
       } catch (error) {
         const diagnostics = await realChatStreamTerminalState(appWindow);
         throw new Error(
@@ -1078,18 +1055,21 @@ test(
       permissionsRestricted = true;
       await signOutFromSettings(appWindow);
 
-      await expect
-        .poll(() => sessionState(appWindow))
-        .toMatchObject({
+      expect(
+        await waitForSessionState(appWindow, {
           phase: "indeterminate",
-          principal: null,
-          problem: {
-            code: "credential_mutation_uncertain",
-            operation: "sign_out",
-          },
-          session: null,
           signedIn: false,
-        });
+        })
+      ).toMatchObject({
+        phase: "indeterminate",
+        principal: null,
+        problem: {
+          code: "credential_mutation_uncertain",
+          operation: "sign_out",
+        },
+        session: null,
+        signedIn: false,
+      });
       await expect(
         appWindow.getByRole("heading", { name: "Comma can’t continue" })
       ).toBeVisible();
@@ -1114,7 +1094,9 @@ test(
       });
       const restartedWindow = await productWindow(restarted.app);
       await expectSignedInShellAs(restartedWindow, runtimeAccountB.email);
-      await expect.poll(() => sessionSignedIn(restartedWindow)).toBe(true);
+      expect(
+        (await waitForSessionState(restartedWindow, { signedIn: true })).signedIn
+      ).toBe(true);
     } finally {
       if (permissionsRestricted) {
         await chmod(launched.userDataDir, 0o700).catch(() => {});
@@ -1175,19 +1157,25 @@ test(
 
     try {
       const appWindow = await loadedMainWindow(launched.app);
-      await expect
-        .poll(
-          () =>
-            stub.requests.filter(
-              (request) =>
-                request.method === "POST" &&
-                request.path ===
-                  `/v1/comma/groups/${runtimeAccountB.groupId}/assistant-chat` &&
-                request.token === runtimeAccountB.token
-            ).length
-        )
-        .toBeGreaterThan(0);
-      await expect.poll(() => sessionSignedIn(appWindow)).toBe(false);
+      await stub.waitForRequest(
+        (request) =>
+          request.method === "POST" &&
+          request.path ===
+            `/v1/comma/groups/${runtimeAccountB.groupId}/assistant-chat` &&
+          request.token === runtimeAccountB.token
+      );
+      expect(
+        stub.requests.filter(
+          (request) =>
+            request.method === "POST" &&
+            request.path ===
+              `/v1/comma/groups/${runtimeAccountB.groupId}/assistant-chat` &&
+            request.token === runtimeAccountB.token
+        ).length
+      ).toBeGreaterThan(0);
+      expect((await waitForSessionState(appWindow, { signedIn: false })).signedIn).toBe(
+        false
+      );
       await expect(
         appWindow.getByRole("heading", { name: "Welcome to Comma" })
       ).toBeVisible();
@@ -1280,14 +1268,15 @@ test(
       await stub.aResolutionStarted;
       stub.settleAResolution("success");
 
-      await expect
-        .poll(
-          () =>
-            stub.messageAttempts.filter(
-              (attempt) => attempt.token === runtimeAccountA.token
-            ).length
-        )
-        .toBe(1);
+      await stub.waitForMessageAttempts(
+        1,
+        (attempt) => attempt.token === runtimeAccountA.token
+      );
+      expect(
+        stub.messageAttempts.filter(
+          (attempt) => attempt.token === runtimeAccountA.token
+        ).length
+      ).toBe(1);
       await expect(secondContent.locator('input[type="file"]')).toBeAttached();
 
       const accountAPrivateDraft = "Account A private draft must be revoked";
@@ -1299,7 +1288,9 @@ test(
       await expect(
         firstWindow.getByRole("heading", { name: "Welcome to Comma" })
       ).toBeVisible();
-      await expect.poll(() => sessionSignedIn(firstWindow)).toBe(false);
+      expect(
+        (await waitForSessionState(firstWindow, { signedIn: false })).signedIn
+      ).toBe(false);
 
       // Main broadcasts the signed-out snapshot to every product renderer. The
       // second window must revoke A before it can issue another bridge command.
@@ -1310,7 +1301,9 @@ test(
       await signInAsAccountB(firstWindow);
       await expectSignedInShellAs(firstWindow, runtimeAccountB.email);
       await expectSignedInShellAs(secondWindow, runtimeAccountB.email);
-      await expect.poll(() => sessionSignedIn(secondWindow)).toBe(true);
+      expect(
+        (await waitForSessionState(secondWindow, { signedIn: true })).signedIn
+      ).toBe(true);
       await openFloatingRouter(secondWindow);
 
       const accountBPrompt = "Account B remains writable in the second window";
@@ -1321,14 +1314,15 @@ test(
       await accountBComposer.fill(accountBPrompt);
       await accountBComposer.press("Enter");
 
-      await expect
-        .poll(
-          () =>
-            stub.messageAttempts.filter(
-              (attempt) => attempt.token === runtimeAccountB.token
-            ).length
-        )
-        .toBe(1);
+      await stub.waitForMessageAttempts(
+        1,
+        (attempt) => attempt.token === runtimeAccountB.token
+      );
+      expect(
+        stub.messageAttempts.filter(
+          (attempt) => attempt.token === runtimeAccountB.token
+        ).length
+      ).toBe(1);
       expect(
         stub.requests.filter(
           (request) =>
@@ -1386,14 +1380,16 @@ test(
       await expect(failedRow.getByRole("button", { name: "Retry" })).toBeVisible();
 
       await failedRow.getByRole("button", { name: "Retry" }).click();
-      await expect.poll(() => stub.messageAttempts.length).toBe(2);
+      await stub.waitForMessageAttempts(2);
+      expect(stub.messageAttempts).toHaveLength(2);
       expect(stub.messageAttempts[0]?.body.client_request_id).toBeTruthy();
       expect(stub.messageAttempts[1]?.body.client_request_id).toBe(
         stub.messageAttempts[0]?.body.client_request_id
       );
 
       // Main must carry an upstream EOF to the utility process, then deliver the new stream.
-      await expect.poll(() => stub.accountBEventClientCount).toBe(1);
+      await stub.waitForAccountBEventClientCount(1);
+      expect(stub.accountBEventClientCount).toBe(1);
       const snapshot = {
         conversation_id: runtimeAccountB.conversationId,
         group_id: runtimeAccountB.groupId,
@@ -1417,10 +1413,10 @@ test(
       await expect(participantStatus).toHaveAttribute("data-state", "active");
       const streamCount = stub.accountBEventStreamCount;
       stub.disconnectAccountBEvents();
-      await expect
-        .poll(() => stub.accountBEventStreamCount)
-        .toBeGreaterThan(streamCount);
-      await expect.poll(() => stub.accountBEventClientCount).toBe(1);
+      await stub.waitForAccountBEventStreamCount(streamCount + 1);
+      expect(stub.accountBEventStreamCount).toBeGreaterThan(streamCount);
+      await stub.waitForAccountBEventClientCount(1);
+      expect(stub.accountBEventClientCount).toBe(1);
       stub.emitAccountBEvent("snapshot", snapshot);
       stub.emitAccountBEvent("participant_status", {
         ...participant,
@@ -1473,7 +1469,8 @@ test(
       const appWindow = await productWindow(launched.app);
       const content = await openFloatingRouter(appWindow);
       await expect(content.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
-      await expect.poll(() => stub.accountBEventClientCount).toBe(1);
+      await stub.waitForAccountBEventClientCount(1);
+      expect(stub.accountBEventClientCount).toBe(1);
 
       stub.emitAccountBEvent("snapshot", {
         conversation_id: runtimeAccountB.conversationId,
@@ -1583,12 +1580,18 @@ test(
           const counts = { samples: 0, detached: 0, missing: 0, moved: 0 };
           const top = original.getBoundingClientRect().top;
           let raf = 0;
+          const waiters: { min: number; done: () => void }[] = [];
           const sample = () => {
             counts.samples++;
             if (!original.isConnected) counts.detached++;
             const current = turn.querySelector('[data-testid="chat-assistant-draft"]');
             if (!current?.getClientRects().length) counts.missing++;
             if (current && current.getBoundingClientRect().top !== top) counts.moved++;
+            for (const waiter of waiters.slice()) {
+              if (counts.samples <= waiter.min) continue;
+              waiters.splice(waiters.indexOf(waiter), 1);
+              waiter.done();
+            }
           };
           const observer = new MutationObserver(sample);
           observer.observe(turn, { childList: true, subtree: true });
@@ -1598,8 +1601,11 @@ test(
           };
           frame();
           return {
-            sampleCount() {
-              return counts.samples;
+            waitForSamples(min: number) {
+              if (counts.samples > min) return Promise.resolve(counts.samples);
+              return new Promise<number>((done) => {
+                waiters.push({ min, done: () => done(counts.samples) });
+              });
             },
             stop() {
               sample();
@@ -1633,10 +1639,10 @@ test(
           event: "message_draft_delta",
         },
       ]);
-      await expect
-        .poll(() => stub.accountBEventStreamCount)
-        .toBeGreaterThan(streamsBeforeInvalidation);
-      await expect.poll(() => stub.accountBEventClientCount).toBe(1);
+      await stub.waitForAccountBEventStreamCount(streamsBeforeInvalidation + 1);
+      expect(stub.accountBEventStreamCount).toBeGreaterThan(streamsBeforeInvalidation);
+      await stub.waitForAccountBEventClientCount(1);
+      expect(stub.accountBEventClientCount).toBe(1);
       stub.emitAccountBEvent("snapshot", {
         conversation_id: runtimeAccountB.conversationId,
         group_id: runtimeAccountB.groupId,
@@ -1677,9 +1683,9 @@ test(
       // A wall-clock gap does not guarantee animation frames on a busy runner.
       // Keep observing until the probe has enough samples; do not weaken the
       // continuity assertions or discard failures recorded during reconnect.
-      await expect
-        .poll(() => reconnectProbe.evaluate(({ sampleCount }) => sampleCount()))
-        .toBeGreaterThan(5);
+      expect(
+        await reconnectProbe.evaluate(({ waitForSamples }) => waitForSamples(5))
+      ).toBeGreaterThan(5);
       const reconnectCounts = await reconnectProbe.evaluate(({ stop }) => stop());
       expect(reconnectCounts.samples).toBeGreaterThan(5);
       expect(reconnectCounts).toMatchObject({ detached: 0, missing: 0, moved: 0 });
@@ -1706,10 +1712,10 @@ test(
       // The mismatched cancel makes the conversation listen again; the snapshot goes to the stream it opens (the
       // client core's goes through Main, so it is open a moment later than one Main held itself). The stream before
       // can still be counted while it closes: wait for the new one, and for it alone.
-      await expect
-        .poll(() => stub.accountBEventStreamCount)
-        .toBeGreaterThan(streamsBeforeCancel);
-      await expect.poll(() => stub.accountBEventClientCount).toBe(1);
+      await stub.waitForAccountBEventStreamCount(streamsBeforeCancel + 1);
+      expect(stub.accountBEventStreamCount).toBeGreaterThan(streamsBeforeCancel);
+      await stub.waitForAccountBEventClientCount(1);
+      expect(stub.accountBEventClientCount).toBe(1);
       stub.emitAccountBEvent("snapshot", {
         conversation_id: runtimeAccountB.conversationId,
         group_id: runtimeAccountB.groupId,
@@ -1769,7 +1775,8 @@ test(
       const appWindow = await productWindow(launched.app);
       let content = await openFloatingRouter(appWindow);
       await expect(content.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
-      await expect.poll(() => stub.accountBEventClientCount).toBe(1);
+      await stub.waitForAccountBEventClientCount(1);
+      expect(stub.accountBEventClientCount).toBe(1);
 
       stub.emitAccountBEvent("snapshot", {
         conversation_id: runtimeAccountB.conversationId,
@@ -2145,26 +2152,35 @@ async function installShutdownBlockedProbe(
 ) {
   await app.evaluate(({ dialog }) => {
     const messages: { message: string; title: string }[] = [];
-    (
-      globalThis as unknown as {
-        commaShutdownBlockedMessages?: typeof messages;
-      }
-    ).commaShutdownBlockedMessages = messages;
+    let notifyMessage: (() => void) | undefined;
+    const messageObserved = new Promise<void>((done) => {
+      notifyMessage = done;
+    });
+    const scope = globalThis as unknown as {
+      commaShutdownBlockedMessages?: typeof messages;
+      commaShutdownBlockedObserved?: Promise<void>;
+    };
+    scope.commaShutdownBlockedMessages = messages;
+    scope.commaShutdownBlockedObserved = messageObserved;
     dialog.showErrorBox = (title, message) => {
       messages.push({ message, title });
+      notifyMessage?.();
+      notifyMessage = undefined;
     };
   });
 }
 
-function shutdownBlockedMessages(app: Awaited<ReturnType<typeof electron.launch>>) {
-  return app.evaluate(
-    () =>
-      (
-        globalThis as unknown as {
-          commaShutdownBlockedMessages?: { message: string; title: string }[];
-        }
-      ).commaShutdownBlockedMessages ?? []
-  );
+function waitForShutdownBlockedMessages(
+  app: Awaited<ReturnType<typeof electron.launch>>
+) {
+  return app.evaluate(async () => {
+    const scope = globalThis as unknown as {
+      commaShutdownBlockedMessages?: { message: string; title: string }[];
+      commaShutdownBlockedObserved?: Promise<void>;
+    };
+    await scope.commaShutdownBlockedObserved;
+    return scope.commaShutdownBlockedMessages ?? [];
+  });
 }
 
 function sessionState(appWindow: Page): Promise<CommaSessionState> {
@@ -2436,9 +2452,7 @@ async function expectSignedInShellAs(appWindow: Page, email: string) {
   await expect(
     appWindow.getByRole("button", { exact: true, name: "Account" })
   ).toBeVisible();
-  await expect
-    .poll(() => sessionState(appWindow).then((state) => state.email))
-    .toBe(email);
+  expect((await waitForSessionState(appWindow, { email })).email).toBe(email);
 }
 
 // Sign out lives on Settings -> Profile (the account menu is gone). Settings
@@ -2460,8 +2474,112 @@ async function signOutFromSettings(appWindow: Page) {
   }, previousHash);
 }
 
-function sessionSignedIn(appWindow: Page) {
-  return sessionState(appWindow).then((state) => state.signedIn);
+function waitForSessionState(
+  appWindow: Page,
+  expected: {
+    email?: string;
+    phase?: SessionLifecycleSnapshot["phase"];
+    revocationPending?: boolean;
+    signedIn?: boolean;
+  }
+): Promise<CommaSessionState> {
+  return appWindow.evaluate(
+    (target) =>
+      new Promise<CommaSessionState>((done) => {
+        const bridge = (
+          window as unknown as {
+            commaNative: { session: SessionBridge };
+          }
+        ).commaNative.session.state;
+        let settled = false;
+        const stop = bridge.subscribe((lifecycle) => {
+          if (settled) return;
+          const state: CommaSessionState = {
+            ...lifecycle,
+            apiBaseUrl:
+              lifecycle.phase === "signed_in" ? lifecycle.session.audience : undefined,
+            email: lifecycle.principal?.email,
+            revocationPending: lifecycle.cleanup.revocation === "pending",
+            signedIn: lifecycle.phase === "signed_in",
+            userId: lifecycle.principal?.userId,
+          };
+          if (target.email !== undefined && state.email !== target.email) return;
+          if (target.phase !== undefined && state.phase !== target.phase) return;
+          if (
+            target.revocationPending !== undefined &&
+            state.revocationPending !== target.revocationPending
+          ) {
+            return;
+          }
+          if (target.signedIn !== undefined && state.signedIn !== target.signedIn) {
+            return;
+          }
+          settled = true;
+          queueMicrotask(() => stop());
+          done(state);
+        });
+      }),
+    expected
+  );
+}
+
+function waitForChatSession(
+  appWindow: Page,
+  requireConversationId: boolean
+): Promise<ChatRuntimeSnapshot> {
+  return appWindow.evaluate(async (needConversationId) => {
+    const host = window as unknown as {
+      commaNative: { session: SessionBridge; self: { windowId: string } };
+      commaCore: {
+        subscribe(
+          topic: object,
+          onValue: (value: unknown) => void,
+          onError: (error: unknown) => void
+        ): () => void;
+      };
+    };
+    const now = await host.commaNative.session.state.get();
+    const lifecycle =
+      now.phase !== "initializing" && now.phase !== "authenticating"
+        ? now
+        : await new Promise<
+            Awaited<ReturnType<typeof host.commaNative.session.state.get>>
+          >((settle) => {
+            const stop = host.commaNative.session.state.subscribe((current) => {
+              if (
+                current.phase === "initializing" ||
+                current.phase === "authenticating"
+              )
+                return;
+              queueMicrotask(() => stop());
+              settle(current);
+            });
+          });
+    if (lifecycle.phase !== "signed_in") {
+      throw new Error("Chat state requires a signed-in Session.");
+    }
+    return new Promise<ChatRuntimeSnapshot>((settle, fail) => {
+      let settled = false;
+      const stop = host.commaCore.subscribe(
+        { topic: "chat", surface: host.commaNative.self.windowId },
+        (shown) => {
+          if (settled) return;
+          const value = shown as {
+            session: { sessionId: string; audience: string } | null;
+            snapshot: ChatRuntimeSnapshot;
+          };
+          if (value.session?.sessionId !== lifecycle.session.sessionId) return;
+          const first = value.snapshot.sessions[0];
+          if (!first?.workspaceId) return;
+          if (needConversationId && !first.conversationId) return;
+          settled = true;
+          settle(value.snapshot);
+          queueMicrotask(() => stop());
+        },
+        fail
+      );
+    });
+  }, requireConversationId);
 }
 
 function chatState(appWindow: Page) {
@@ -2521,8 +2639,33 @@ function chatState(appWindow: Page) {
   });
 }
 
-function fixtureSnapshot(appWindow: Page) {
-  return appWindow.evaluate(() => window.chatRuntimeFixture.getSnapshot());
+function waitForFixtureDraftAttachments(appWindow: Page, filename: string) {
+  return appWindow.evaluate(
+    (name) =>
+      new Promise<
+        ReturnType<typeof window.chatRuntimeFixture.getSnapshot>["draftAttachments"]
+      >((done) => {
+        let settled = false;
+        const check = () => {
+          if (settled) return false;
+          const attachments = window.chatRuntimeFixture.getSnapshot().draftAttachments;
+          if (
+            attachments.some((item) => item.name === name && item.status === "uploaded")
+          ) {
+            settled = true;
+            done(attachments);
+            return true;
+          }
+          return false;
+        };
+        if (check()) return;
+        const stop = window.chatRuntimeFixture.subscribe(() => {
+          if (check()) queueMicrotask(() => stop());
+        });
+        if (check()) queueMicrotask(() => stop());
+      }),
+    filename
+  );
 }
 
 function installRealChatStreamProbe(
@@ -2978,16 +3121,43 @@ function realChatStreamTerminalState(appWindow: Page) {
 }
 
 async function waitForRealChatStreamTerminal(appWindow: Page, timeout: number) {
-  await appWindow.waitForFunction(
-    () => {
-      const probe = (
-        window as typeof window & { commaRealChatStreamProbe?: RealChatStreamProbe }
-      ).commaRealChatStreamProbe;
-      probe?.sample();
-      return Boolean(probe?.canonicalSeen || probe?.generationFailed);
-    },
-    undefined,
-    { polling: 100, timeout }
+  await appWindow.evaluate(
+    (timeoutMs) =>
+      new Promise<void>((done, reject) => {
+        const probe = (
+          window as typeof window & { commaRealChatStreamProbe?: RealChatStreamProbe }
+        ).commaRealChatStreamProbe;
+        if (!probe) {
+          reject(new Error("Real chat stream probe was not installed."));
+          return;
+        }
+        const isTerminal = () => {
+          probe.sample();
+          return Boolean(probe.canonicalSeen || probe.generationFailed);
+        };
+        if (isTerminal()) {
+          done();
+          return;
+        }
+        let settled = false;
+        const origSample = probe.sample;
+        const cleanup = () => {
+          probe.sample = origSample;
+        };
+        probe.sample = () => {
+          origSample();
+          if (!settled && (probe.canonicalSeen || probe.generationFailed)) {
+            settled = true;
+            cleanup();
+            done();
+          }
+        };
+        if (timeoutMs <= 0) {
+          cleanup();
+          reject(new Error("Timed out waiting for real chat stream terminal state."));
+        }
+      }),
+    timeout
   );
   const terminal = await realChatStreamTerminalState(appWindow);
   if (terminal.generationFailed) {
@@ -2995,6 +3165,51 @@ async function waitForRealChatStreamTerminal(appWindow: Page, timeout: number) {
       "Real Comma generation failed before a canonical reply; inspect sanitized provider/server telemetry."
     );
   }
+}
+
+async function waitForRealChatStreamSettled(appWindow: Page) {
+  await appWindow.evaluate(
+    () =>
+      new Promise<void>((done, reject) => {
+        const probe = (
+          window as typeof window & { commaRealChatStreamProbe?: RealChatStreamProbe }
+        ).commaRealChatStreamProbe;
+        if (!probe) {
+          reject(new Error("Real chat stream probe was not installed."));
+          return;
+        }
+        const isSettled = () => {
+          probe.sample();
+          return Boolean(
+            probe.activityCollapsedSeen &&
+            probe.activityCompleteSeen &&
+            probe.canonicalSeen &&
+            !probe.generationFailed
+          );
+        };
+        if (isSettled()) {
+          done();
+          return;
+        }
+        let settled = false;
+        const origSample = probe.sample;
+        probe.sample = () => {
+          origSample();
+          if (
+            !settled &&
+            probe.activityCollapsedSeen &&
+            probe.activityCompleteSeen &&
+            probe.canonicalSeen &&
+            !probe.generationFailed
+          ) {
+            settled = true;
+            probe.sample = origSample;
+            done();
+          }
+        };
+      })
+  );
+  return realChatStreamTerminalState(appWindow);
 }
 
 function finishRealChatStreamProbe(appWindow: Page) {

@@ -316,6 +316,75 @@ defmodule SalixIM.ConversationPGStore do
     end
   end
 
+  # The predicate of the partial index `salix_conversations_activity`: only
+  # open Tasks are in it, so the two reads below never touch ended Tasks,
+  # chats, or deleted rows.
+  @open_task """
+  revision > 0 AND deleted_at IS NULL AND kind = 'agent_task'
+    AND status IN ('active','in_progress','running','working','needs_review',
+                   'ready_for_review','escalated','review','waiting_for_review')
+  """
+
+  @doc """
+  The first Group after `after_group` (nil from the first) that has an open
+  Task, or nil when none is left: one index seek.
+  """
+  def next_open_task_group(after_group) do
+    case query(
+           """
+           SELECT group_id FROM salix_conversations
+           WHERE #{@open_task} AND group_id > $1
+           ORDER BY group_id LIMIT 1
+           """,
+           [after_group || ""]
+         ) do
+      {:ok, %{rows: [[group_id]]}} -> {:ok, group_id}
+      {:ok, %{rows: []}} -> {:ok, nil}
+      {:error, _} -> {:error, :unavailable}
+    end
+  end
+
+  @doc """
+  At most `limit` of `group_id`'s `active` Tasks with no station updated at
+  or after `since` (a `DateTime`), newest first, after `cursor` (the last one
+  read, or nil from the first), as `{updated_at, conversation_id}`. A Task
+  with a station is read through `SalixStore.StationTaskSessions`.
+  """
+  def recent_active_tasks(group_id, %DateTime{} = since, cursor, limit)
+      when is_binary(group_id) and limit in 1..1_000 do
+    {after_key, params} =
+      case cursor do
+        nil ->
+          {"", [group_id, since, limit]}
+
+        {updated_at, conversation_id} ->
+          {"""
+           AND (COALESCE(updated_at, to_timestamp(0)) < $4
+             OR (COALESCE(updated_at, to_timestamp(0)) = $4
+               AND conversation_id COLLATE "C" < $5))
+           """, [group_id, since, limit, updated_at, conversation_id]}
+      end
+
+    case query(
+           """
+           SELECT COALESCE(updated_at, to_timestamp(0)), conversation_id
+           FROM salix_conversations c
+           WHERE group_id = $1 AND #{@open_task} AND status = 'active'
+             AND COALESCE(updated_at, to_timestamp(0)) >= $2 #{after_key}
+             AND NOT EXISTS (
+               SELECT 1 FROM station_task_sessions s
+               WHERE s.group_id = c.group_id AND s.conversation_id = c.conversation_id
+             )
+           ORDER BY COALESCE(updated_at, to_timestamp(0)) DESC, conversation_id COLLATE "C" DESC
+           LIMIT $3
+           """,
+           params
+         ) do
+      {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, fn [updated, id] -> {updated, id} end)}
+      {:error, _} -> {:error, :unavailable}
+    end
+  end
+
   def create(scope, record), do: execute(prepare_create(scope, record))
 
   def prepare_create(%__MODULE__{} = scope, record) when is_map(record) do

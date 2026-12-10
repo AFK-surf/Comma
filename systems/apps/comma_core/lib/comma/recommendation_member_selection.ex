@@ -57,6 +57,21 @@ defmodule Comma.RecommendationMemberSelection do
 
         case Map.get(references, {fact["sourceId"], record[url_key]}) do
           id when is_binary(id) and title != "" ->
+            relationship = record["memberRelation"] || data["memberRelation"]
+            quote = get_in(fact, ["quotes", record[url_key]])
+
+            base_facts =
+              Map.take(
+                record,
+                ~w(identifier number dueDate priority start end attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus channelName userNames botUserIds channelNames groupDm updated_at updatedAt modifiedTime ts messageTimestamp)
+              )
+
+            facts =
+              Map.merge(
+                base_facts,
+                envelope_facts(fact["toolkit"], record, quote, relationship)
+              )
+
             [
               %{
                 "id" => id,
@@ -68,18 +83,14 @@ defmodule Comma.RecommendationMemberSelection do
                     do: String.slice(record["text"], 0, 1_200),
                     else: title
                   ),
-                "relationship" => record["memberRelation"] || data["memberRelation"],
+                "relationship" => relationship,
                 "recipient" =>
                   if(fact["toolkit"] == "slack",
                     do: get_in(fact, ["memberSubject", "provider_user_id"])
                   ),
                 "context" => get_in(fact, ["contexts", record[url_key]]),
-                "quote" => get_in(fact, ["quotes", record[url_key]]),
-                "facts" =>
-                  Map.take(
-                    record,
-                    ~w(identifier number dueDate priority start end attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus channelName userNames botUserIds channelNames groupDm updated_at updatedAt modifiedTime ts messageTimestamp)
-                  )
+                "quote" => quote,
+                "facts" => facts
               }
             ]
 
@@ -108,7 +119,7 @@ defmodule Comma.RecommendationMemberSelection do
       display_facts =
         Map.drop(
           facts,
-          ~w(userNames channelNames botUserIds meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus)
+          ~w(kind trust userNames channelNames botUserIds meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus)
         )
 
       candidate
@@ -468,20 +479,142 @@ defmodule Comma.RecommendationMemberSelection do
     # Prefer the source sentence addressed to this member over a long diagnostic
     # preamble. This remains a verbatim source span, not a generated task.
     mention = "<@#{user}>"
+    segments = String.split(value, ~r/[\n。！？!?]+/u)
 
     sentence =
-      value
-      |> String.split(~r/[\n。！？!?]+/u)
-      |> Enum.find(&(String.trim_leading(&1) |> String.starts_with?(mention)))
+      Enum.find(segments, fn seg ->
+        trimmed = String.trim_leading(seg)
 
-    (sentence || value)
-    |> String.trim_leading()
-    |> String.replace_prefix("<@#{user}>", "")
-    |> String.replace("<@#{user}>", "you")
-    |> String.trim_leading()
+        String.starts_with?(trimmed, mention) and
+          trimmed |> String.replace_prefix(mention, "") |> String.trim() != ""
+      end)
+
+    cleaned =
+      (sentence || value)
+      |> String.trim_leading()
+      |> String.replace_prefix(mention, "")
+      |> String.replace(mention, "you")
+      |> String.trim()
+
+    if cleaned == "", do: String.trim(value), else: cleaned
   end
 
   defp display_title(value, _fact), do: value
+
+  defp envelope_facts(toolkit, record, quote, relationship) do
+    %{
+      "kind" => envelope_kind(toolkit, record),
+      "trust" => if(relationship == "in_your_junk_folder", do: "untrusted", else: "trusted"),
+      "sender" => envelope_sender(record, quote),
+      "occurredAt" => envelope_occurred_at(record)
+    }
+    |> Map.reject(fn {_k, v} -> is_nil(v) or v == "" end)
+  end
+
+  defp envelope_kind("gmail", _record), do: "mail"
+  defp envelope_kind("googlecalendar", _record), do: "event"
+
+  defp envelope_kind("outlook", record) do
+    if is_binary(record["start"]) or Map.has_key?(record, "organizerSelf"),
+      do: "event",
+      else: "mail"
+  end
+
+  defp envelope_kind(toolkit, _record) when toolkit in ~w(slack feishu lark), do: "message"
+  defp envelope_kind(toolkit, _record) when toolkit in ~w(github linear), do: "issue"
+  defp envelope_kind(toolkit, _record) when toolkit in ~w(notion googledrive), do: "doc"
+  defp envelope_kind(_toolkit, _record), do: "item"
+
+  defp envelope_sender(record, quote) do
+    candidates = [
+      record["sender"],
+      record["from"],
+      case record["user"] do
+        %{"login" => login} -> login
+        %{"name" => name} -> name
+        %{"email" => email} -> email
+        _ -> nil
+      end,
+      case record["author"] do
+        %{"login" => login} -> login
+        %{"name" => name} -> name
+        %{"email" => email} -> email
+        val -> val
+      end,
+      case record["organizer"] do
+        %{"emailAddress" => %{"name" => name, "address" => addr}}
+        when is_binary(name) and name != "" and is_binary(addr) and addr != "" ->
+          "#{name} <#{addr}>"
+
+        %{"emailAddress" => %{"address" => addr}} when is_binary(addr) ->
+          addr
+
+        %{"displayName" => name, "email" => email}
+        when is_binary(name) and name != "" and is_binary(email) and email != "" ->
+          "#{name} <#{email}>"
+
+        %{"email" => email} when is_binary(email) ->
+          email
+
+        val when is_binary(val) ->
+          val
+
+        _ ->
+          nil
+      end,
+      record["username"],
+      record["user"],
+      if(is_map(quote), do: quote["author_email"] || quote["author"])
+    ]
+
+    Enum.find_value(candidates, fn
+      val when is_binary(val) ->
+        trimmed = String.trim(val)
+        if trimmed != "", do: String.slice(trimmed, 0, 160)
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp envelope_occurred_at(record) do
+    iso_keys = ~w(messageTimestamp updated_at updatedAt modifiedTime last_edited_time start)
+
+    Enum.find_value(iso_keys, fn k ->
+      raw =
+        case record[k] do
+          %{"dateTime" => dt} when is_binary(dt) -> dt
+          %{"date" => d} when is_binary(d) -> d <> "T00:00:00Z"
+          val when is_binary(val) -> val
+          _ -> nil
+        end
+
+      if is_binary(raw) do
+        case DateTime.from_iso8601(raw) do
+          {:ok, dt, _} ->
+            DateTime.to_iso8601(dt)
+
+          _ ->
+            case NaiveDateTime.from_iso8601(raw) do
+              {:ok, ndt} -> NaiveDateTime.to_iso8601(ndt) <> "Z"
+              _ -> nil
+            end
+        end
+      end
+    end) || parse_unix_ts_iso(record["ts"])
+  end
+
+  defp parse_unix_ts_iso(ts) when is_binary(ts) do
+    case Float.parse(ts) do
+      {secs, _} when secs > 1_000_000_000 ->
+        secs |> trunc() |> DateTime.from_unix!(:second) |> DateTime.to_iso8601()
+
+      _ ->
+        nil
+    end
+  end
+
+  defp parse_unix_ts_iso(_), do: nil
 
   defp title(parts) when is_list(parts),
     do:

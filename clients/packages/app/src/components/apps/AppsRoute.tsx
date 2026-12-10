@@ -1,7 +1,11 @@
 import { useCall, useTopic, type MiniApp } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock } from "@comma/ui/clock";
-import { Button } from "@comma/ui/components/Button";
+import {
+  Button,
+  SegmentedIndicator,
+  useSegmentedIndicator,
+} from "@comma/ui/components/Button";
 import {
   LayoutGridIcon,
   ListBulletsIcon,
@@ -41,6 +45,7 @@ import {
 import { animateSuggestionAcceptance } from "../chat/suggestions/suggestionAcceptanceMotion";
 import { useMiniAppHomeDraft } from "./miniAppHomeDraft";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
+import { findActiveRouterComposerEditor } from "../router-floating/useSyncRouterCreatedTasks";
 import { useMiniAppIcon, useMiniAppImage } from "./miniAppIcon";
 import { useMiniAppOpenActions, type MiniAppOpenTarget } from "./miniAppOpen";
 import {
@@ -204,25 +209,13 @@ export function AppsRoute({
                 </Button>
               </div>
               {apps.length > 0 ? (
-                <fieldset
-                  aria-label={messages.mini_apps_view()}
-                  className="m-0 flex items-center justify-end gap-xxs border-0 p-0"
-                >
-                  <ViewButton
-                    current={view}
-                    icon={<LayoutGridIcon className="size-4" />}
-                    label={messages.mini_apps_view_gallery()}
-                    onPress={chooseView}
-                    view="gallery"
-                  />
-                  <ViewButton
-                    current={view}
-                    icon={<ListBulletsIcon className="size-4" />}
-                    label={messages.mini_apps_view_list()}
-                    onPress={chooseView}
-                    view="list"
-                  />
-                </fieldset>
+                <AppsViewToggle
+                  ariaLabel={messages.mini_apps_view()}
+                  galleryLabel={messages.mini_apps_view_gallery()}
+                  listLabel={messages.mini_apps_view_list()}
+                  onSelect={chooseView}
+                  view={view}
+                />
               ) : null}
             </header>
             {body}
@@ -248,17 +241,65 @@ export function AppsRoute({
   );
 }
 
+function AppsViewToggle({
+  ariaLabel,
+  galleryLabel,
+  listLabel,
+  onSelect,
+  view,
+}: {
+  ariaLabel: string;
+  galleryLabel: string;
+  listLabel: string;
+  onSelect: (view: AppsView) => void;
+  view: AppsView;
+}) {
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(view);
+  return (
+    <fieldset
+      aria-label={ariaLabel}
+      className="comma-segmented-track m-0 flex items-center justify-end gap-xxs border-0 p-0"
+      data-segmented-ready={ready ? "true" : undefined}
+      ref={containerRef}
+    >
+      <SegmentedIndicator
+        className="rounded-full bg-secondary"
+        indicatorRef={indicatorRef}
+      />
+      <ViewButton
+        current={view}
+        icon={<LayoutGridIcon className="size-4" />}
+        indicatorReady={ready}
+        label={galleryLabel}
+        onPress={onSelect}
+        view="gallery"
+      />
+      <ViewButton
+        current={view}
+        icon={<ListBulletsIcon className="size-4" />}
+        indicatorReady={ready}
+        label={listLabel}
+        onPress={onSelect}
+        view="list"
+      />
+    </fieldset>
+  );
+}
+
 /** One of the two view buttons: icon only, named for screen readers, gray while chosen. */
 function ViewButton({
   view,
   current,
   icon,
+  indicatorReady = false,
   label,
   onPress,
 }: {
   view: AppsView;
   current: AppsView;
   icon: ReactNode;
+  indicatorReady?: boolean;
   label: string;
   onPress: (view: AppsView) => void;
 }) {
@@ -270,7 +311,9 @@ function ViewButton({
       className={cx(
         "flex size-8 cursor-pointer items-center justify-center rounded-full border-0 outline-none transition-colors focus-visible:shadow-focus-gray",
         pressed
-          ? "bg-secondary text-primary"
+          ? indicatorReady
+            ? "bg-transparent text-primary"
+            : "bg-secondary text-primary"
           : "bg-transparent text-quaternary hover:text-secondary"
       )}
       onClick={() => onPress(view)}
@@ -304,9 +347,7 @@ function useNewApp() {
       })
       .then(() =>
         uiClock.frame(() => {
-          const editor = document.querySelector<HTMLElement>(
-            '.comma-chat-composer-frame [contenteditable="true"]'
-          );
+          const editor = findActiveRouterComposerEditor();
           if (!editor) return;
           editor.focus();
           // The composer may write the draft into the editor after this frame, which would leave the caret before it:

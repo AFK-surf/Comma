@@ -56,6 +56,7 @@ import {
   resolveStationDir,
 } from "./connector";
 import { LocalStation } from "./station";
+import { prepareComputerUseHelperApp, proactivitySampleThumbnail } from "./proactivity";
 import { resolveSynchBinaryPath } from "./synchronicity-paths";
 import { resolveAirDropBinaryPath } from "./airdrop-paths";
 import { createLanNearbyPlatform } from "./modules/airdrop/lan-platform";
@@ -228,6 +229,22 @@ if (process.env.NODE_ENV === "test" && !app.commandLine.hasSwitch("lang")) {
 app.commandLine.appendSwitch(
   "enable-features",
   [app.commandLine.getSwitchValue("enable-features"), "SkiaGraphitePrecompilation"]
+    .filter(Boolean)
+    .join(",")
+);
+// Electron 45 (Chromium 156) exposes `<usermedia>` (`UserMediaElement`) and
+// `<geolocation>` (`GeolocationElement`) by default, but Electron's
+// permission manager does not complete their embedded-permission flow
+// (`setPermissionRequestHandler` receives requests without `mediaTypes` and
+// `<usermedia>` never delivers a stream). Disable both so sites such as
+// Google Meet fall back to `getUserMedia` and `BrowserSitePermissions`.
+app.commandLine.appendSwitch(
+  "disable-features",
+  [
+    app.commandLine.getSwitchValue("disable-features"),
+    "UserMediaElement",
+    "GeolocationElement",
+  ]
     .filter(Boolean)
     .join(",")
 );
@@ -1884,6 +1901,49 @@ async function createElectronMainContext() {
         : app.isPackaged
           ? join(process.resourcesPath, "native", "macos", "MicCaptureHost")
           : join(app.getAppPath(), "dist", "native", "macos", "MicCaptureHost"),
+    // Lane F of cross-space proactivity (macOS): its sensor reads the focused field through Accessibility, so
+    // launched test apps run without it. It stays off until Settings turns it on.
+    ...(process.platform === "darwin" && process.env.NODE_ENV !== "test"
+      ? {
+          proactivity: {
+            prepareHelperApp: () =>
+              prepareComputerUseHelperApp(resolveComputerUseHelperApp()),
+            cardHostPath: app.isPackaged
+              ? join(process.resourcesPath, "native", "macos", "ProactiveFileCardHost")
+              : join(
+                  app.getAppPath(),
+                  "dist",
+                  "native",
+                  "macos",
+                  "ProactiveFileCardHost"
+                ),
+            createThumbnail: (path: string, size: { width: number; height: number }) =>
+              nativeImage.createThumbnailFromPath(path, size),
+            chooseApp: async () => {
+              const result = await dialog.showOpenDialog({
+                defaultPath: "/Applications",
+                filters: [{ name: "Applications", extensions: ["app"] }],
+                properties: ["openFile"],
+              });
+              return result.canceled ? null : (result.filePaths[0] ?? null);
+            },
+            previewAnchor: () => {
+              const window =
+                BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+              if (!window) return undefined;
+              const bounds = window.getBounds();
+              const width = Math.min(480, Math.max(240, bounds.width - 96));
+              return {
+                x: bounds.x + (bounds.width - width) / 2,
+                y: bounds.y + bounds.height - 120,
+                width,
+                height: 36,
+              };
+            },
+            sampleThumbnail: () => proactivitySampleThumbnail(nativeImage),
+          },
+        }
+      : {}),
     // Quick Chat watches ⌘ and takes the microphone on the machine running the
     // suite, so launched test apps run without it.
     ...(process.env.NODE_ENV === "test"

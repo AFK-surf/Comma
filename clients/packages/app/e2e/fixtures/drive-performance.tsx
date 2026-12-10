@@ -24,6 +24,7 @@ declare global {
 }
 
 const thumbnails: string[] = [];
+let revealSeq = 0;
 const noAction = () => {};
 const requestThumbnail = (file: DriveFile) => thumbnails.push(file.id);
 const seed: DriveValue = {
@@ -77,7 +78,7 @@ function Fixture() {
       setSearch({
         space: "space",
         path: [file.folderPath, file.name].filter(Boolean).join("/"),
-        reveal: String(Date.now()),
+        reveal: String(++revealSeq),
       });
     },
     load(count, folders = false) {

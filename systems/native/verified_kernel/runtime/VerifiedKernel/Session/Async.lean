@@ -68,6 +68,17 @@ def asyncStart (state event : Term) : KernelM Term := do
 def businessOutput (content output : Term) : Term :=
   if output == nil || output.numericEq content then content else .tuple [content, output]
 
+/-- The transcript id of the latest model round in the window, else `nil`. -/
+def latestRound (messages : Term) : Term :=
+  let key := fun (message : Term) (name : String) => (message.get (a name)).default (message.get (b name))
+  match (wrap messages).reverse.find? (fun message => key message "role" == b "assistant") with
+  | some message => key message "id"
+  | none => nil
+
+/-- A result repeats the one before it once for each model round: the model
+repeats a result only after it saw it. Identical results of the calls of one
+response, or of background calls that end with no model round between them,
+are one repeat. A window that holds no round counts each result. -/
 def noteResult (state tool input status errorClass message content : Term) : KernelM Term := do
   if !tool.isBinary || tool == b "wait_for" || tool == b "tool_call.get_result" ||
       status == b "async_running" || status == b "running" then return state
@@ -77,10 +88,14 @@ def noteResult (state tool input status errorClass message content : Term) : Ker
   let input := if status == b "guidance" then nil else input
   let hash ← fingerprint (.tuple [tool, input, outcome, errorClass, message, content])
   let previous ← field state "repeated_tool_result_streak"
+  let round := latestRound (← field state "messages")
   let oldCount := previous.get (b "count")
-  let count ← if previous.get (b "fingerprint") == hash && oldCount.isInteger && integerValue oldCount > 0 then
-    add oldCount (i 1) else pure (i 1)
-  write state [("repeated_tool_result_streak", .map [(b "fingerprint", hash), (b "tool_name", tool), (b "count", count)])]
+  let repeats := previous.get (b "fingerprint") == hash && oldCount.isInteger && integerValue oldCount > 0
+  let count ← if !repeats then pure (i 1)
+    else if round.isInteger && previous.get (b "round") == round then pure oldCount
+    else add oldCount (i 1)
+  write state [("repeated_tool_result_streak",
+    .map [(b "fingerprint", hash), (b "tool_name", tool), (b "count", count), (b "round", round)])]
 
 def noteAsyncResult (state existing event status : Term) : KernelM Term := do
   let result ← Data.event event "result"

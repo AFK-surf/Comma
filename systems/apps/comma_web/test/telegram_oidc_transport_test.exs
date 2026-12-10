@@ -75,14 +75,13 @@ defmodule CommaWeb.TelegramOIDC.TransportTest do
         )
 
       conn = if gzip?, do: put_resp_header(conn, "content-encoding", "gzip"), else: conn
-      conn = send_resp(conn, 200, wire_body)
 
       SystemsRuntime.Proc.send(
         snapshot.test_pid,
         {:provider_response, conn.request_path, encoding, wire_body}
       )
 
-      conn
+      send_resp(conn, 200, wire_body)
     end
   end
 
@@ -161,12 +160,12 @@ defmodule CommaWeb.TelegramOIDC.TransportTest do
       assert verified["sub"] == "telegram-opaque-subject"
 
       for path <- paths do
-        assert_receive {:provider_response, ^path, ^encoding, body}
+        assert_received {:provider_response, ^path, ^encoding, body}
 
         assert_wire_body(encoding, body)
       end
 
-      assert_receive {:token_request, [authorization], params}
+      assert_received {:token_request, [authorization], params}
       assert authorization == "Basic " <> Base.encode64(@client_id <> ":" <> @client_secret)
       assert params["grant_type"] == "authorization_code"
       assert params["code"] == "telegram-authorization-code"
@@ -197,7 +196,7 @@ defmodule CommaWeb.TelegramOIDC.TransportTest do
       assert log =~ "event=telegram_oidc_exchange_rejected"
       assert log =~ "reason_class="
       refute log =~ @client_secret
-      assert_receive {:provider_response, "/token", :gzip, <<31, 139, 8, _::binary>>}
+      assert_received {:provider_response, "/token", :gzip, <<31, 139, 8, _::binary>>}
     end
   end
 

@@ -8,6 +8,7 @@ import { getCommaReleaseConfig } from "../src/release-config";
 export const notchBinaryName = "NotchHost";
 export const micCaptureBinaryName = "MicCaptureHost";
 export const quickChatBinaryName = "QuickChatHost";
+export const proactiveFileCardBinaryName = "ProactiveFileCardHost";
 /** Quick Chat on Windows (native/windows/QuickChatHost), with the face it sets words in beside it. */
 export const windowsQuickChatBinaryName = "QuickChatHost.exe";
 export const windowsQuickChatFontName = "InterVariable.woff2";
@@ -137,6 +138,14 @@ export function packagedQuickChatHostPath(appBundle: string) {
   return resolve(appBundle, "Contents/Resources/native/macos", quickChatBinaryName);
 }
 
+export function packagedProactiveFileCardHostPath(appBundle: string) {
+  return resolve(
+    appBundle,
+    "Contents/Resources/native/macos",
+    proactiveFileCardBinaryName
+  );
+}
+
 export function packagedMenuBarHostAppPath(appBundle: string) {
   return resolve(appBundle, "Contents/Resources/native/macos", `${menuBarAppName}.app`);
 }
@@ -189,6 +198,10 @@ export function windowsQuickChatDistPath(appDir: string, arch: string = currentA
 
 export function quickChatHostDistPath(appDir: string) {
   return resolve(sharedMacOSNativeDistDir(appDir), quickChatBinaryName);
+}
+
+export function proactiveFileCardHostDistPath(appDir: string) {
+  return resolve(sharedMacOSNativeDistDir(appDir), proactiveFileCardBinaryName);
 }
 
 /** The Mac apps MCP server (native/macos/MacAppsHost). */

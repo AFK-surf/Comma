@@ -1,0 +1,65 @@
+// Protocol tests for upcoming calendar meetings decoding (#6856 / #6908) and station task archive availability (#6919).
+
+import "json"
+
+fn um_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "station_task_archive_availability: active cannot archive, finished/cancelled can, archived is already_archived" {
+  debug_assert(station_task_archive_availability("active") == (false, "not_finished"), "active blocked")
+  debug_assert(station_task_archive_availability("in_progress") == (false, "not_finished"), "in_progress blocked")
+  debug_assert(station_task_archive_availability("archived") == (false, "already_archived"), "archived blocked")
+  debug_assert(station_task_archive_availability("ready_for_review") == (true, ""), "ready_for_review allowed")
+  debug_assert(station_task_archive_availability("escalated") == (true, ""), "escalated allowed")
+  debug_assert(station_task_archive_availability("completed") == (true, ""), "completed allowed")
+  debug_assert(station_task_archive_availability("failed") == (true, ""), "failed allowed")
+  debug_assert(station_task_archive_availability("cancelled") == (true, ""), "cancelled allowed")
+
+  let row = StationTaskRow::{
+    station_id: "st_1",
+    device_id: None,
+    thread: "7",
+    task: None,
+    title: Some("Fix CI"),
+    status: "done",
+    created_by: None,
+    created_at: None,
+    last_activity_at: None,
+    runtime: None,
+    model: None,
+    labels: [],
+    url: None,
+    rev: None,
+    asking: None,
+  }
+  let conv = station_task_to_conversation("grp_1", row)
+  debug_assert(conv.updated_at == Some(1.0), "fallback updated_at = 1.0 when timestamps absent")
+  debug_assert(conv.status == "completed", "done maps to completed")
+}
+
+test "upcoming meetings: path, ISO-8601 timestamp parsing, and payload decode" {
+  debug_assert(upcoming_meetings_path("grp_1") == "/v1/comma/groups/grp_1/upcoming-meetings", "path")
+  let t0 = parse_iso_timestamp_ms("2026-12-09T10:00:00Z")
+  let t1 = parse_iso_timestamp_ms("2026-12-09T11:30:00+01:30")
+  debug_assert(t0.is_some() && t0 == t1, "UTC and +01:30 resolve to same epoch ms")
+
+  let raw = um_json("{\"calendar_connected\":true,\"meetings\":[{\"id\":\"ev_1\",\"title\":\"Design Sync\",\"start_at\":\"2026-12-09T10:00:00Z\",\"end_at\":\"2026-12-09T10:30:00Z\",\"attendee_count\":4,\"meeting_url\":\"https://meet.google.com/abc-defg-hij\",\"meeting_platform\":\"google_meet\",\"source_toolkit\":\"googlecalendar\",\"organizer_self\":true,\"bot_eligible\":true}]}")
+  match decode_upcoming_meetings(raw, "$") {
+    Ok(p) => {
+      debug_assert(p.calendar_connected, "calendar_connected")
+      debug_assert(p.meetings.length() == 1, "one meeting")
+      let m = p.meetings[0]
+      debug_assert(m.occurrence_key == "ev_1:2026-12-09T10:00:00Z", "occurrence_key")
+      debug_assert(m.meeting_platform == "google_meet" && m.attendee_count == 4 && m.bot_eligible, "fields decoded")
+      debug_assert(m.start_ms > 0L && m.end_ms > m.start_ms, "epoch ms parsed")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}

@@ -718,4 +718,60 @@ defmodule CommaWeb.RecommendationGoogleMemberSourceTest do
     assert hd(items)["to"] == "Apple Review <review@apple.com>"
     assert hd(items)["url"] == "https://mail.google.com/mail/?authuser=kai%40example.com#sent/s2"
   end
+
+  test "Gmail ignores unsent DRAFT messages when deciding whether the member already replied" do
+    now = SystemsClock.utc_now()
+    at = DateTime.to_unix(now, :millisecond) - 60_000
+
+    peer_msg = %{
+      "id" => "m_peer",
+      "internalDate" => Integer.to_string(at - 10_000),
+      "labelIds" => ~w(INBOX UNREAD),
+      "snippet" => "Can you confirm the SOC2 deadline?",
+      "payload" => %{
+        "mimeType" => "text/plain",
+        "headers" => [
+          %{"name" => "From", "value" => "Alice <alice@example.com>"},
+          %{"name" => "To", "value" => "member@example.com"},
+          %{"name" => "Subject", "value" => "SOC2 confirmation"}
+        ],
+        "body" => %{
+          "data" => Base.url_encode64("Can you confirm the SOC2 deadline?", padding: false)
+        }
+      }
+    }
+
+    unsent_draft = %{
+      "id" => "m_draft",
+      "internalDate" => Integer.to_string(at),
+      "labelIds" => ~w(DRAFT),
+      "snippet" => "Sure, let me check...",
+      "payload" => %{
+        "mimeType" => "text/plain",
+        "headers" => [
+          %{"name" => "From", "value" => "member@example.com"},
+          %{"name" => "To", "value" => "Alice <alice@example.com>"},
+          %{"name" => "Subject", "value" => "Re: SOC2 confirmation"}
+        ],
+        "body" => %{"data" => Base.url_encode64("Sure, let me check...", padding: false)}
+      }
+    }
+
+    routes = [
+      {@gmail <> "/profile", {:ok, %{"emailAddress" => "member@example.com"}}},
+      {@gmail <> "/threads",
+       fn query ->
+         if query["q"] =~ "in:inbox" and not (query["q"] =~ "is:important") do
+           {:ok, %{"threads" => [%{"id" => "t_draft"}]}}
+         else
+           {:ok, %{"threads" => []}}
+         end
+       end},
+      {@gmail <> "/threads/t_draft", thread("t_draft", [peer_msg, unsent_draft])}
+    ]
+
+    assert {:ok, %{"messages" => [item]}, _} = Source.read("gmail", request(routes), now)
+    assert item["messageId"] == "m_peer"
+    assert item["subject"] == "SOC2 confirmation"
+  end
 end

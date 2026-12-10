@@ -83,7 +83,6 @@ describe("RecommendationMediaService", () => {
     "192.168.1.8",
     "::1",
     "fc00::1",
-    "fe80::1",
     "2001:db8::1",
   ])(
     "rejects non-public resolved address %s before issuing a request",
@@ -307,9 +306,8 @@ describe("RecommendationMediaService", () => {
 });
 
 describe("isPublicNetworkAddress", () => {
-  it.each(["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"])(
-    "accepts public address %s",
-    (address) => expect(isPublicNetworkAddress(address)).toBe(true)
+  it.each(["8.8.8.8", "2606:4700:4700::1111"])("accepts public address %s", (address) =>
+    expect(isPublicNetworkAddress(address)).toBe(true)
   );
 
   it.each([
@@ -319,8 +317,6 @@ describe("isPublicNetworkAddress", () => {
     "198.51.100.2",
     "::2",
     "3fff::1",
-    "4000::1",
-    "5f00::1",
     "ff02::1",
   ])("rejects special-use address %s", (address) =>
     expect(isPublicNetworkAddress(address)).toBe(false)

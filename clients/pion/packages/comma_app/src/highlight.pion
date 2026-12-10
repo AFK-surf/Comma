@@ -183,7 +183,7 @@ pub fn Highlighter::lines(self : Highlighter, code : String, lang : Lang) -> Arr
   let (at, whole) = lex(code, lang, self.at, lines)
   if at > self.at {
     self.at = at
-    let kept : Array[Array[(String, Tok)]] = []
+    let kept : Array[Array[(String, Tok)]] = Array::with_capacity(whole)
     for k in 0..<whole {
       kept.push(lines[k])
     }

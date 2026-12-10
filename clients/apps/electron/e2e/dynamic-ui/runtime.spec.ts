@@ -2,6 +2,7 @@
 /* eslint-disable no-underscore-dangle -- Checks the actual private preload sentinel. */
 import { createElement } from "react";
 import { closeElectronTestApp } from "../close-electron-test-app";
+import { waitForImageDimensions } from "../e2e-wait-helpers";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IconCircleInfo } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconCircleInfo";
 import { IconSun } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconSun";
@@ -261,6 +262,49 @@ async function stopped() {
       })
   );
 }
+async function waitForUiMessage(predicateSource: {
+  type: "error" | "request";
+  reason?: string;
+  minCount?: number;
+}) {
+  return page.evaluate(
+    (filter) =>
+      new Promise<Record<string, unknown>[]>((settle) => {
+        const host = window as unknown as {
+          uiMessages: Record<string, unknown>[];
+        };
+        const matches = () => {
+          if (filter.type === "error") {
+            return host.uiMessages.some(
+              (message) =>
+                message.type === "error" &&
+                (filter.reason === undefined || message.reason === filter.reason)
+            );
+          }
+          const count = host.uiMessages.filter(
+            (message) => message.type === "request"
+          ).length;
+          return count >= (filter.minCount ?? 1);
+        };
+        if (matches()) {
+          settle(host.uiMessages);
+          return;
+        }
+        const onUi = () => {
+          if (!matches()) return;
+          window.removeEventListener("ui", onUi);
+          settle(host.uiMessages);
+        };
+        window.addEventListener("ui", onUi);
+        if (matches()) {
+          window.removeEventListener("ui", onUi);
+          settle(host.uiMessages);
+        }
+      }),
+    predicateSource
+  );
+}
+
 async function messages() {
   return page.evaluate(
     () => (window as unknown as { uiMessages: Record<string, unknown>[] }).uiMessages
@@ -310,13 +354,8 @@ test("loads HTTPS presentation resources while external scripts stay inside the 
   const frame = page.frameLocator("iframe");
   await expect(frame.locator("#result")).toHaveText("undefined:undefined");
   await expect(frame.locator("#result")).toHaveCSS("font-style", "italic");
-  await expect
-    .poll(() =>
-      frame
-        .locator("#photo")
-        .evaluate((node) => (node as HTMLImageElement).naturalWidth)
-    )
-    .toBe(12);
+  await expect(frame.locator("#photo")).toHaveAttribute("src", /\S+/);
+  expect((await waitForImageDimensions(frame.locator("#photo"))).width).toBe(12);
   expect(requests).toEqual([]);
 });
 
@@ -328,6 +367,10 @@ test("loads declared HTTPS resources but blocks dependency and authored script e
     authorization: string | undefined;
     referer: string | undefined;
   }[] = [];
+  let notifyFontRequested: (() => void) | undefined;
+  const fontRequested = new Promise<void>((done) => {
+    notifyFontRequested = done;
+  });
   await launch();
   // The app trusts the TLS test server's certificate from its launch.
   const resources = await startElectronTlsTestServer((request, response) => {
@@ -338,6 +381,10 @@ test("loads declared HTTPS resources but blocks dependency and authored script e
       authorization: request.headers.authorization,
       referer: request.headers.referer,
     });
+    if (path === "/font") {
+      notifyFontRequested?.();
+      notifyFontRequested = undefined;
+    }
     response.setHeader("Access-Control-Allow-Origin", "*");
     if (path === "/downgrade") {
       response.writeHead(302, { location: target });
@@ -403,25 +450,21 @@ test("loads declared HTTPS resources but blocks dependency and authored script e
     await expect(page.frameLocator("iframe").locator("#result")).toHaveText(
       "undefined"
     );
-    await expect
-      .poll(() =>
-        page
-          .frameLocator("iframe")
-          .locator("#photo")
-          .evaluate((node) => (node as HTMLImageElement).naturalWidth)
-      )
-      .toBe(12);
-    await expect
-      .poll(() => received.some((entry) => entry.path === "/font"))
-      .toBe(true);
+    const photo = page.frameLocator("iframe").locator("#photo");
+    await expect(photo).toHaveAttribute("src", /\S+/);
+    expect((await waitForImageDimensions(photo)).width).toBe(12);
+    await fontRequested;
+    expect(received.some((entry) => entry.path === "/font")).toBe(true);
     await page.frameLocator("iframe").locator("#secret").fill("user-private");
-    await expect
-      .poll(async () =>
-        (await messages())
-          .filter((message) => message.type === "request")
-          .map((message) => message.value)
-      )
-      .toEqual(["dependency:true", "authored:true", "input:true"]);
+    const recordedMessages = await waitForUiMessage({
+      type: "request",
+      minCount: 3,
+    });
+    expect(
+      recordedMessages
+        .filter((message) => message.type === "request")
+        .map((message) => message.value)
+    ).toEqual(["dependency:true", "authored:true", "input:true"]);
     expect(received.filter((entry) => entry.path.startsWith("/leak?"))).toEqual([]);
     expect(
       received.every((entry) => !entry.cookie && !entry.authorization && !entry.referer)
@@ -459,16 +502,29 @@ test("bounds simultaneous resource loading without blocking the chat", async () 
       (_, i) => `<img src="https://widget.test/${i}.svg" alt="Test">`
     ).join("") + '<p id="result">Responsive</p>'
   );
-  await expect
-    .poll(() =>
-      page
-        .frameLocator("iframe")
-        .locator("img")
-        .evaluateAll((nodes) =>
-          nodes.every((node) => (node as HTMLImageElement).complete)
-        )
-    )
-    .toBe(true);
+  const allImages = page.frameLocator("iframe").locator("img");
+  await expect(allImages).toHaveCount(140);
+  expect(
+    await allImages.evaluateAll(async (nodes) => {
+      await Promise.all(
+        nodes.map((node) => {
+          const img = node as HTMLImageElement;
+          if (img.complete) return Promise.resolve();
+          return new Promise<void>((done) => {
+            const onEnd = () => {
+              img.removeEventListener("load", onEnd);
+              img.removeEventListener("error", onEnd);
+              done();
+            };
+            img.addEventListener("load", onEnd, { once: true });
+            img.addEventListener("error", onEnd, { once: true });
+            if (img.complete) onEnd();
+          });
+        })
+      );
+      return nodes.every((node) => (node as HTMLImageElement).complete);
+    })
+  ).toBe(true);
   const loads = await app.evaluate(
     () => (globalThis as typeof globalThis & { resourceLoads: number }).resourceLoads
   );
@@ -496,14 +552,15 @@ test("the widget frame has no native bridge or preload", async () => {
 test("terminates a stuck worker and keeps the transcript responsive", async () => {
   await launch();
   await mount("while(true){}");
-  await expect
-    .poll(async () =>
-      (await messages()).some(
-        (message) =>
-          message.type === "error" && message.reason === "UI script timed out"
-      )
+  const recorded = await waitForUiMessage({
+    type: "error",
+    reason: "UI script timed out",
+  });
+  expect(
+    recorded.some(
+      (message) => message.type === "error" && message.reason === "UI script timed out"
     )
-    .toBe(true);
+  ).toBe(true);
   expect(await page.evaluate(() => 1 + 1)).toBe(2);
 });
 
@@ -595,17 +652,34 @@ test("a trusted click reaches the widget in its own process once it has drawn", 
  */
 async function drawn() {
   const frame = page.frameLocator("iframe");
-  await expect
-    .poll(() =>
-      frame.locator("body").evaluate((body) => {
-        const height = Math.min(
-          12000,
-          Math.max(60, Math.ceil(body.getBoundingClientRect().height))
-        );
-        return window.innerHeight === height;
-      })
+  expect(
+    await frame.locator("body").evaluate(
+      (body) =>
+        new Promise<boolean>((done) => {
+          const matches = () => {
+            const height = Math.min(
+              12000,
+              Math.max(60, Math.ceil(body.getBoundingClientRect().height))
+            );
+            return window.innerHeight === height;
+          };
+          if (matches()) {
+            done(true);
+            return;
+          }
+          const finish = () => {
+            if (!matches()) return;
+            observer.disconnect();
+            window.removeEventListener("resize", finish);
+            done(true);
+          };
+          const observer = new ResizeObserver(finish);
+          observer.observe(body);
+          window.addEventListener("resize", finish);
+          finish();
+        })
     )
-    .toBe(true);
+  ).toBe(true);
   await page.frames()[1]!.evaluate(nextFrames);
   await page.evaluate(nextFrames);
 }

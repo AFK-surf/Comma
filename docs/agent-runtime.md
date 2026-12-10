@@ -19,7 +19,7 @@ Role instructions do not replace server tool authorization. See [Tools](tools-in
 ## Where a Task runs
 
 A Task names its place with `runs_on`, or leaves it to the Worker's station binding, the Group's default place (`default_task_place`: `salix`, `sandbox`, `station {device_id}`, or `cloud_vm` where it is not retired) and then automatic placement ([TaskPlacement](../systems/apps/salix_im/lib/salix_im/task_placement.ex)). Automatic placement of a runtime-model Task tries an authorized VMM Station, the requesting member's own connected Station, then a sandbox of the Task's own where the Cloud VM is retired, else the Group's Cloudflare Cloud VM. A Loop Task runs in Salix or an explicit/bound sandbox (`{kind: sandbox}`), not a Group default.
-A Team Workspace's Task runs only in Salix or a sandbox: a station or Cloud VM place, binding or default is refused (`team_workspace_cloud_only`), and automatic placement takes a sandbox ([Team Workspaces run only in the cloud](architecture/DOMAIN_CONCEPTS.md#team-workspaces-run-only-in-the-cloud)).
+A Team Workspace's Task runs in Salix, a sandbox, or a connected Station; its legacy Cloud VM stays retired (`cloud_vm_retired`, [Team Workspace runtime boundaries](architecture/DOMAIN_CONCEPTS.md#team-workspace-runtime-boundaries)).
 Where a Group's Cloud VM is retired (`SalixAgent.Sandboxes.cloud_vm_retired?/1`: `cloud_vm_retired` on the Group or `SALIX_CLOUD_VM_RETIRED`), `runs_on {kind: cloud_vm}`, a Worker binding and a Group default of it are refused (`cloud_vm_retired`, which tells the Router what to give instead). A Group VM on its Agent VMM Host is named as its station (`{kind: station, device_id}`, the VM's device id); for a Cloudflare VM that form is refused too. A retired Cloudflare VM is not woken or made again; machine work goes to a sandbox Task ([Cloud VM stations](architecture/DOMAIN_CONCEPTS.md#cloud-vm-stations)). Elsewhere the Cloud VM serves as before ([compute and devices](compute-devices.md#execution-environments)).
 
 ### Cloud VM cutover
@@ -81,7 +81,7 @@ An entry closes by a confirmed send (egress fact) quoting one of its inputs or r
 `end_turn done` with an entry open is refused.
 Each call is first bound (`:acting`) to the person its envelope names, whose entry its send answers, or the only one; else `:unnamed` (person-bound tools refuse) or nobody; nested calls keep it. Disclosure is the people's union. Only one Comma conversation gets a draft stream.
 
-Two unsettled rounds in a row (not `guidance`) stop the activation (runaway). Guards stop at five identical results or `input_round_cap` (120); guard wakes keep counters. Waits use no rounds.
+Two unsettled rounds in a row (not `guidance`) stop the activation (runaway). Guards stop at five same-result rounds or `input_round_cap` (120); guard wakes keep counters. Waits use no rounds.
 A stopped activation (model failure, guard, runaway, exhausted repair, `blocked`) sends each waiting person one notice, or marks them `unreachable`. Queued input and accepted async work survive.
 
 ## Runtime control and observability
@@ -131,7 +131,7 @@ Bounded settlement exhaustion returns `commit_indeterminate` without authority f
 The storage revision identifies the submission. It is not a content hash or a second owner.
 
 Existing domain owners handle later work. Durable aliases and frontiers identify accepted inputs. Workspace effects retain their operation identity.
-The async terminal owner retains results within its existing retry budget. Recovery reads tool receipts or marks calls interrupted; it never reruns the tool.
+The async terminal owner retains results within its existing retry budget. Recovery reads tool receipts or marks calls interrupted; it never reruns a tool. Repairing an `active` Session counts `salix.sessions.round_cut.total`.
 A synchronous result without an independent receipt can become interrupted after storage errors; it is not retained indefinitely.
 Control errors reload before later work.
 

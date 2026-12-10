@@ -35,8 +35,11 @@ pub fn icon_stroke_default() -> Double {
 // `vector-effect: non-scaling-stroke` where dash lengths are in screen pixels rather than viewBox units)
 fn scale_dasharray_attr(svg : String, factor : Double) -> String {
   let attr = "stroke-dasharray=\""
+  if factor == 1.0 || svg.index_of(attr) < 0 {
+    return svg
+  }
   let parts = svg.split(attr)
-  if parts.length() <= 1 || factor == 1.0 {
+  if parts.length() <= 1 {
     return svg
   }
   let out = StringBuilder::new()
@@ -71,7 +74,9 @@ fn scale_dasharray_attr(svg : String, factor : Double) -> String {
   out.to_string()
 }
 
-let icon_svg_cache : Map[String, Map[Int64, String]] = Map::new()
+// Keyed by quantized (view, side, stroke) first (only ~5 distinct sizes in the app) -> icon.svg -> resolved SVG,
+// eliminating 30+ per-icon inner Map allocations while keeping 0-alloc lookups on cache hit.
+let icon_svg_cache : Map[Int64, Map[String, String]] = Map::new()
 let icon_svg_cache_count : Array[Int] = [0]
 let icon_svg_cache_max : Int = 2048
 
@@ -101,9 +106,9 @@ pub fn icon_svg(icon : comma_icons::Icon, side : Double, stroke~ : Double = comm
   let cache_key = icon_svg_cache_key(icon.view, side, stroke)
   match cache_key {
     Some(k) =>
-      match icon_svg_cache.get(icon.svg) {
+      match icon_svg_cache.get(k) {
         Some(inner) =>
-          match inner.get(k) {
+          match inner.get(icon.svg) {
             Some(hit) => return hit
             None => ()
           }
@@ -112,10 +117,10 @@ pub fn icon_svg(icon : comma_icons::Icon, side : Double, stroke~ : Double = comm
     None => ()
   }
   let attr = "stroke-width=\""
-  let parts = icon.svg.split(attr)
-  let with_width = if parts.length() <= 1 {
+  let with_width = if icon.svg.index_of(attr) < 0 {
     icon.svg
   } else {
+    let parts = icon.svg.split(attr)
     let out = StringBuilder::new()
     out.write_string(parts[0])
     for i in 1..<parts.length() {
@@ -140,15 +145,15 @@ pub fn icon_svg(icon : comma_icons::Icon, side : Double, stroke~ : Double = comm
   match cache_key {
     Some(k) =>
       if icon_svg_cache_count[0] < icon_svg_cache_max {
-        match icon_svg_cache.get(icon.svg) {
+        match icon_svg_cache.get(k) {
           Some(inner) => {
-            inner.set(k, res)
+            inner.set(icon.svg, res)
             icon_svg_cache_count[0] = icon_svg_cache_count[0] + 1
           }
           None => {
-            let inner : Map[Int64, String] = Map::new()
-            inner.set(k, res)
-            icon_svg_cache.set(icon.svg, inner)
+            let inner : Map[String, String] = Map::new()
+            inner.set(icon.svg, res)
+            icon_svg_cache.set(k, inner)
             icon_svg_cache_count[0] = icon_svg_cache_count[0] + 1
           }
         }

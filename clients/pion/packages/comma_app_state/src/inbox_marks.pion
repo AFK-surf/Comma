@@ -1,0 +1,112 @@
+// Local revision deletion marks and grant timestamps for Inbox rows.
+
+///|
+/// Device preference key persisting locally hidden `(id, revision)` Inbox deletion marks
+/// (decided sent requests and `people_joined` rows, matching `revisionMarks.ts:94`).
+pub let inbox_deleted_marks_pref : String = "comma.inbox.deleted-marks.v1"
+
+fn parse_nonneg_int64(s : String) -> Int64 {
+  let mut acc = 0L
+  for i = 0; i < s.length(); i = i + 1 {
+    let c = s[i]
+    if c >= 48 && c <= 57 {
+      acc = acc * 10L + (c - 48).to_int64()
+    }
+  }
+  acc
+}
+
+fn encode_revision_marks(items : Array[(String, Int64)]) -> String {
+  let parts : Array[String] = []
+  for it in items {
+    parts.push(it.0 + "=" + it.1.to_string())
+  }
+  let mut out = ""
+  for i = 0; i < parts.length(); i = i + 1 {
+    if i > 0 {
+      out = out + "\n"
+    }
+    out = out + parts[i]
+  }
+  out
+}
+
+fn decode_revision_marks(raw : String) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
+  if raw == "" {
+    return out
+  }
+  for line_v in raw.split("\n") {
+    let line = line_v.to_string()
+    if line == "" {
+      continue
+    }
+    let cols : Array[String] = []
+    for p in line.split("=") {
+      cols.push(p.to_string())
+    }
+    if cols.length() >= 2 && cols[0] != "" {
+      out.push((cols[0], parse_nonneg_int64(cols[1])))
+    }
+  }
+  out
+}
+
+fn merge_revision_marks(
+  base : Array[(String, Int64)],
+  incoming : Array[(String, Int64)],
+) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
+  for b in base {
+    let mut rev = b.1
+    for inc in incoming {
+      if inc.0 == b.0 && inc.1 > rev {
+        rev = inc.1
+      }
+    }
+    out.push((b.0, rev))
+  }
+  for inc in incoming {
+    let mut seen = false
+    for o in out {
+      if o.0 == inc.0 {
+        seen = true
+        break
+      }
+    }
+    if !seen {
+      out.push(inc)
+    }
+  }
+  out
+}
+
+///|
+/// Whether an Inbox revision mark `(id, rev)` has been locally deleted (in-memory or persisted pref).
+pub fn AppModel::inbox_revision_hidden(self : AppModel, id : String, rev : Int64) -> Bool {
+  for h in self.inbox_hidden_sent.get() {
+    if h.0 == id && rev <= h.1 {
+      return true
+    }
+  }
+  let raw = self.pref(inbox_deleted_marks_pref, "")
+  if raw != "" {
+    for h in decode_revision_marks(raw) {
+      if h.0 == id && rev <= h.1 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Real `accepted_at` timestamp (ms) for a `people_joined` grant (0L if absent; never current clock).
+pub fn AppModel::joined_grant_at(self : AppModel, gid : String) -> Int64 {
+  for gt in self.joined_grant_times.get() {
+    if gt.0 == gid {
+      return gt.1
+    }
+  }
+  0L
+}

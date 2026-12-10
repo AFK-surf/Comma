@@ -91,16 +91,19 @@ private def httpError (provider status body : Term) : KernelM Term := do
 def http (provider status body : Term) : KernelM Term := do
   return .tuple [a "error", ← httpError provider status body]
 
-/-- The HTTP status of a failure that an OpenAI protocol can also report inside an HTTP 200 answer. -/
+/-- The HTTP status of a failure that an OpenAI protocol can also report inside an HTTP 200 answer.
+The first listed word that the `code` or `type` has decides: an overload also has the type
+`service_unavailable_error`, and keeps 529. -/
 private def answerStatus (details : Term) : Option Int :=
   let error := if (get details "error").isMap then get details "error" else details
-  [("server_is_overloaded", 529), ("rate_limit_exceeded", 429), ("server_error", 500)].findSome? fun (code, status) =>
+  [("server_is_overloaded", 529), ("rate_limit_exceeded", 429), ("server_error", 500),
+    ("service_unavailable_error", 503)].findSome? fun (code, status) =>
     if get error "code" == b code || get error "type" == b code then some status else none
 
 def state (provider status details : Term) : KernelM Term := do
   if !member status ["incomplete", "failed", "cancelled", "expired"] then return nil
   let over := overflow details
-  -- Overload, a rate limit and a server fault are the same failure with a status or inside an answer.
+  -- Overload, a rate limit, a server fault and an unavailable service are the same failure with a status or inside an answer.
   if let (false, true, some code) := (over, status == b "failed", answerStatus details) then
     let body := match ← Json.encode details with | some raw => Term.binary raw | none => details
     let err ← httpError provider (i code) body

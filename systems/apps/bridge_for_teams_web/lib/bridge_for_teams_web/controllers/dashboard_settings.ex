@@ -385,7 +385,7 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
     names = MapSet.new(catalog, & &1["choice"]["model"])
 
     listed =
-      for {id, model} <- served, not MapSet.member?(names, id) do
+      for {id, model} <- served, is_nil(model["vendor"]), not MapSet.member?(names, id) do
         choice = Models.normalize(%{"kind" => "catalog", "model" => id})
 
         %{"key" => Models.key(choice), "choice" => choice, "label" => model["label"]}

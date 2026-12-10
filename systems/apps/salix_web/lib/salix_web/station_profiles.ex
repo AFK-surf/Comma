@@ -37,7 +37,7 @@ defmodule SalixWeb.StationProfiles do
   def profiles(%{tenant_id: tenant} = connection) do
     case authorized(connection) do
       {:ok, owner} ->
-        with {:ok, accounts} <- accounts(tenant, owner),
+        with {:ok, accounts} <- accounts(connection, owner),
              do: {:ok, Enum.map(accounts, &share(tenant, &1)) ++ platform(connection)}
 
       {:error, _} ->
@@ -92,10 +92,44 @@ defmodule SalixWeb.StationProfiles do
 
   # The authorization snapshot owns the account restriction. Never re-read a
   # stable Device here: a later generation may have a different account.
-  defp accounts(tenant, %{"owner" => "coding_task", "account_id" => id}),
+  # Any Workload running on a member-owned Agent VMM Host (`provider: "agent_vmm"`)
+  # or a `group_station` without an explicit platform provider MUST have explicit
+  # product approval (`vmm_host_accounts_allowed?/2`, fail-closed) before
+  # receiving tenant LLM accounts. Platform-hosted L4ES coding sandboxes
+  # (`owner: "coding_task", provider: "l4es"`) retain their assigned account scope.
+  defp accounts(%{tenant_id: tenant, group_id: group} = connection, owner)
+       when is_binary(tenant) and is_binary(group) do
+    cond do
+      is_binary(Map.get(connection, :owner_user_id)) ->
+        do_accounts(tenant, owner)
+
+      platform_managed_workload?(owner) ->
+        do_accounts(tenant, owner)
+
+      SalixStore.StationMembers.vmm_host_accounts_allowed?(tenant, group) ->
+        do_accounts(tenant, owner)
+
+      true ->
+        {:ok, []}
+    end
+  end
+
+  defp accounts(%{tenant_id: tenant}, owner), do: do_accounts(tenant, owner)
+
+  # Platform-managed compute workloads (L4ES coding sandboxes and Cloudflare
+  # default Cloud VMs) run on platform infrastructure and retain workspace/assigned
+  # account scope. Member-owned Agent VMM Hosts (`provider: "agent_vmm"`) and
+  # unmanaged non-device connections require explicit product authorization.
+  defp platform_managed_workload?(%{"provider" => provider})
+       when provider in ["l4es", "cloudflare"],
+       do: true
+
+  defp platform_managed_workload?(_owner), do: false
+
+  defp do_accounts(tenant, %{"owner" => "coding_task", "account_id" => id}),
     do: SubscriptionStore.station_accounts(tenant, id)
 
-  defp accounts(tenant, _owner), do: SubscriptionStore.station_accounts(tenant)
+  defp do_accounts(tenant, _owner), do: SubscriptionStore.station_accounts(tenant)
 
   @doc "Sends the station of `connection` the profiles it uses."
   def push(%{connector_run_id: run} = connection) do
@@ -123,7 +157,7 @@ defmodule SalixWeb.StationProfiles do
   end
 
   defp authorized(%{owner_user_id: owner, tenant_id: tenant, group_id: group} = connection) do
-    if SalixStore.StationMembers.enroller?(tenant, group, owner),
+    if SalixStore.StationMembers.device_accounts_allowed?(tenant, group, owner),
       do: SalixEnv.StationConnection.authorize(connection),
       else: {:error, "this station is not lent the workspace's accounts"}
   end
@@ -145,7 +179,7 @@ defmodule SalixWeb.StationProfiles do
   defp handle_account(connection, owner, method, id, params) do
     tenant = connection.tenant_id
 
-    with {:ok, accounts} <- accounts(tenant, owner),
+    with {:ok, accounts} <- accounts(connection, owner),
          %{} = account <-
            Enum.find(accounts, &(share_id(tenant, &1["id"]) == id)) ||
              {:error, "this station does not share that"} do

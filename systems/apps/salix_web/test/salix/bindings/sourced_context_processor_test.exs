@@ -62,8 +62,8 @@ defmodule Salix.Bindings.SourcedContextProcessorTest do
 
     assert artifact["stable_key"] == "person:peng"
 
-    assert_receive {:provider_request, "agt-project-router", %{"model" => "gpt-test"},
-                    provider_request, opts}
+    assert_received {:provider_request, "agt-project-router", %{"model" => "gpt-test"},
+                     provider_request, opts}
 
     assert opts[:entrypoint] == "bft_sourced_context_onboarding"
     assert opts[:actor_type] == "system"

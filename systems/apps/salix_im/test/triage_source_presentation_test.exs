@@ -18,9 +18,9 @@ defmodule SalixIM.Triage.SourcePresentationTest do
 
     assert result["one"] == %{speaker_label: "Peng", mentions: %{"U456" => "codex-3720"}}
     assert result["two"] == %{speaker_label: "codex-3720", mentions: %{}}
-    assert_receive {:profile, "U123"}
-    assert_receive {:profile, "U456"}
-    refute_receive {:profile, _}
+    assert_received {:profile, "U123"}
+    assert_received {:profile, "U456"}
+    refute_received {:profile, _}
     refute inspect(result) =~ "review"
   end
 

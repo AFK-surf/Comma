@@ -194,3 +194,76 @@ test "Forward e2e: a message sent into a new Task together starts the Task with 
   }
   debug_assert(body.contains("\"people\":[\"u_mia\"]") && body.contains("\"content\":\"Please review the launch plan\""), "the people picked and the message's words as the first message: " + body)
 }
+
+test "Forward e2e: a reply in Home's Router chat goes into a Task together from Home's own conversation" {
+  // Old: the send took the open Task's conversation as its source; from Home none is open, so it was refused as
+  // `invalid` before any request. New: the source is the conversation the message is in, Home's Router chat here.
+  let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", "Here is the plan.", ""))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward("g_team", "t_team", "a-1", "fwd-home-1"))))
+  r.app.settle()
+  let mut body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.ends_with("/forwards") {
+      body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(body.contains("\"source_group_id\":\"g_demo\"") && body.contains("\"source_conversation_id\":\"r-demo\"") && body.contains("\"source_message_id\":\"a-1\""), "sent from Home's conversation: " + body)
+}
+
+test "Forward e2e: sent after another Task is opened, a message goes from where Send to collaboration opened for it, never from the Task open now" {
+  // Old: the source was the conversation open when it was sent (`open_conv`): opened on t-trip, sent after t-other was
+  // opened, it named t-other with t-trip's message. New: the source is fixed as the dialog opens (MessageForwarding.tsx
+  // `open`); one no shown conversation holds is refused, nothing sent.
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  debug_assert(r.app.host.stream_push("/v1/comma/groups/g_demo/conversations/t-trip/events", "data: {\"type\":\"snapshot\",\"messages\":[" + demo_msg("picked", 7, "agent", "Original text", "") + "]}\n\n"), "the Task is live")
+  r.app.settle()
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardTargets("picked"))))
+  r.b.act(comma_app_state::AppAction::SelectTask(Some("t-other")))
+  r.app.settle()
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward("g_team", "t_team", "picked", "fwd-switch"))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward("g_team", "t_team", "never-shown", "fwd-lost"))))
+  r.app.settle()
+  let bodies : Array[String] = []
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.ends_with("/forwards") {
+      bodies.push(s.req.body.unwrap_or(""))
+    }
+  }
+  debug_assert(bodies.length() == 1, "one send, the lost one refused: " + bodies.join(" || "))
+  debug_assert(bodies[0].contains("\"source_conversation_id\":\"t-trip\"") && bodies[0].contains("\"source_message_id\":\"picked\""), "from where it was opened: " + bodies[0])
+  debug_assert(r.b.model.change_of("fwd-lost") == "failed:invalid", "the lost one said failed: " + r.b.model.change_of("fwd-lost"))
+}
+
+test "R4 E2E: location card Always preserves native sample_ts_ms in the next outgoing message POST read_at" {
+  let location = "{\"id\":\"rq-loc-ts\",\"type\":\"location\",\"status\":\"pending\",\"source_message_id\":\"u-1\",\"location\":{\"reason\":\"Find nearby coffee\"}}"
+  let r = rp_home(demo_msg("u-1", 1, "user", "Coffee?", ""))
+  r.b.on_locate(fn(_id : String, _always : Bool) { () })
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + location + "]}\n\n"), "streamed")
+  r.app.settle()
+  let a = match rp_ask(r.b.model.chat.get(), "rq:rq-loc-ts") {
+    Some((a, _)) => a
+    None => {
+      debug_assert(false, "missing location card")
+      return
+    }
+  }
+  // Click "Always" on the card and deliver an OLD native sample timestamp (2026-12-09T15:10:00Z).
+  r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskShare(a, true)))
+  r.b.located("rq:rq-loc-ts", true, comma_app_state::AskPosition::PositionAt(35.6762, 139.6503, Some(12.0)), sample_ts_ms=1796829000000L)
+  r.app.settle()
+  // Next message POST must carry the original native sample timestamp `2026-12-09T15:10:00Z` (not core.now_ms()).
+  r.b.act(comma_app_state::AppAction::SendTo("home", "What is open nearby?"))
+  let mut msg_body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with("/v1/comma/groups/g_demo/conversations/r-demo/messages") {
+      msg_body = s.req.body.unwrap_or("")
+    }
+  }
+  r.app.settle()
+  debug_assert(
+    msg_body.contains("\"client_location\"") && msg_body.contains("\"read_at\":\"2026-12-09T15:10:00Z\"") && msg_body.contains("35.6762"),
+    "next POST after Always card must preserve native CLLocation.timestamp read_at: " + msg_body,
+  )
+}

@@ -40,7 +40,6 @@ defmodule SalixAgent.StationBinding do
   @station_only_providers ~w(agy grok devin hermes kiro dsh pi cursor copilot)
   @providers ~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot)
   @cloud_vm_retired_message "the Group's Cloud VM is retired here: bind the Worker with runs_on {kind: sandbox}"
-  @team_workspace_message "a Team Workspace runs only in the cloud, never on a member's computer or the Cloud VM: bind the Worker with runs_on {kind: sandbox}"
 
   @retired_external_message "external Workers are retired; create a Worker bound to a station instead: " <>
                               "station_binding {runs_on: {kind: station, device_id} | {kind: cloud_vm}, " <>
@@ -107,10 +106,7 @@ defmodule SalixAgent.StationBinding do
   """
   @spec runs_on(term(), String.t() | nil) :: {:ok, map()} | {:error, term()}
   def runs_on(%{"kind" => kind} = runs_on, group_id) when kind in ["station", "cloud_vm"] do
-    # A Team Workspace runs only in the cloud (`SalixAgent.TeamWorkspace`).
-    if SalixAgent.TeamWorkspace.cloud_only?(group_id),
-      do: {:error, {:bad_request, @team_workspace_message}},
-      else: machine_runs_on(runs_on, group_id)
+    machine_runs_on(runs_on, group_id)
   end
 
   def runs_on(%{"kind" => "sandbox"} = runs_on, _group_id) when map_size(runs_on) == 1,
@@ -119,9 +115,11 @@ defmodule SalixAgent.StationBinding do
   def runs_on(_runs_on, _group_id), do: invalid_runs_on()
 
   defp machine_runs_on(%{"kind" => "cloud_vm"} = runs_on, group_id) when map_size(runs_on) == 1 do
-    if SalixAgent.Sandboxes.cloud_vm_retired?(group_id),
-      do: {:error, {:bad_request, @cloud_vm_retired_message}},
-      else: {:ok, %{"kind" => "cloud_vm"}}
+    case SalixAgent.Sandboxes.cloud_vm_retired_status(group_id) do
+      {:ok, true} -> {:error, {:bad_request, @cloud_vm_retired_message}}
+      {:ok, false} -> {:ok, %{"kind" => "cloud_vm"}}
+      {:error, :unavailable} -> {:error, :station_lookup_unavailable}
+    end
   end
 
   # A Group VM is a station only on its Agent VMM Host; on Cloudflare it is
@@ -136,12 +134,16 @@ defmodule SalixAgent.StationBinding do
 
       String.starts_with?(device_id, "dev-cloudvm-") and
           not SalixStore.ComputeGroupStation.vmm_group_vm?(group_id, device_id) ->
-        {:error,
-         {:bad_request,
-          if(SalixAgent.Sandboxes.cloud_vm_retired?(group_id),
-            do: @cloud_vm_retired_message,
-            else: "bind the Group's Cloud VM with runs_on {kind: cloud_vm}"
-          )}}
+        case SalixAgent.Sandboxes.cloud_vm_retired_status(group_id) do
+          {:ok, true} ->
+            {:error, {:bad_request, @cloud_vm_retired_message}}
+
+          {:ok, false} ->
+            {:error, {:bad_request, "bind the Group's Cloud VM with runs_on {kind: cloud_vm}"}}
+
+          {:error, :unavailable} ->
+            {:error, :station_lookup_unavailable}
+        end
 
       true ->
         {:ok, %{"kind" => "station", "device_id" => device_id}}

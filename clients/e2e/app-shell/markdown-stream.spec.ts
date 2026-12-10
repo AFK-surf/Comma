@@ -151,13 +151,30 @@ test("continuous upward wheel input stays monotonic through diagonal and fine mo
   await fixture.scrollIntoViewIfNeeded();
   await setConversationStage(page, "sent");
   const viewport = fixture.locator('[data-slot="scroll-area-viewport"]');
-  await expect
-    .poll(() =>
-      viewport.evaluate((element) =>
-        Math.abs(element.scrollHeight - element.clientHeight - element.scrollTop)
-      )
-    )
-    .toBeLessThanOrEqual(1);
+  const initialBottomGap = await viewport.evaluate(
+    (element) =>
+      new Promise<number>((done) => {
+        const readGap = () =>
+          Math.abs(element.scrollHeight - element.clientHeight - element.scrollTop);
+        const check = () => {
+          const gap = readGap();
+          if (gap <= 1) {
+            cleanup();
+            done(gap);
+          }
+        };
+        const observer = new ResizeObserver(check);
+        const cleanup = () => {
+          element.removeEventListener("scroll", check);
+          observer.disconnect();
+        };
+        element.addEventListener("scroll", check, { passive: true });
+        observer.observe(element);
+        if (element.firstElementChild) observer.observe(element.firstElementChild);
+        check();
+      })
+  );
+  expect(initialBottomGap).toBeLessThanOrEqual(1);
   const before = await viewport.evaluate((element) => element.scrollTop);
   expect(before).toBeGreaterThan(200);
   const bounds = (await viewport.boundingBox())!;
@@ -172,14 +189,27 @@ test("continuous upward wheel input stays monotonic through diagonal and fine mo
     frame = requestAnimationFrame(sample);
     return { samples, stop: () => cancelAnimationFrame(frame) };
   });
+  const waitForScrollTopCloseTo = (targetTop: number) =>
+    viewport.evaluate(
+      (element, expectedTop) =>
+        new Promise<number>((done) => {
+          const check = () => {
+            if (Math.abs(element.scrollTop - expectedTop) < 0.5) {
+              element.removeEventListener("scroll", check);
+              done(element.scrollTop);
+            }
+          };
+          element.addEventListener("scroll", check, { passive: true });
+          check();
+        }),
+      targetTop
+    );
 
   // Eight subpixel inputs must accumulate instead of disappearing at each write.
   for (let index = 0; index < 8; index += 1) {
     await page.mouse.wheel(0, -0.25);
   }
-  await expect
-    .poll(() => viewport.evaluate((element) => element.scrollTop))
-    .toBeCloseTo(before - 2, 0);
+  expect(await waitForScrollTopCloseTo(before - 2)).toBeCloseTo(before - 2, 0);
   const deltas = [
     [80, -40],
     [0, -36],
@@ -194,9 +224,7 @@ test("continuous upward wheel input stays monotonic through diagonal and fine mo
   for (const [deltaX, deltaY] of deltas) {
     await page.mouse.wheel(deltaX!, deltaY!);
     expected += deltaY!;
-    await expect
-      .poll(() => viewport.evaluate((element) => element.scrollTop))
-      .toBeCloseTo(expected, 0);
+    expect(await waitForScrollTopCloseTo(expected)).toBeCloseTo(expected, 0);
   }
   await page.waitForTimeout(1_100);
   const result = await probe.evaluate(({ samples, stop }) => {
@@ -234,7 +262,10 @@ test("coarse pointers keep the code expansion control visible", async ({ browser
       { length: 37 },
       (_, index) => `const touchLine${index} = ${index}`
     ).join("\n");
-    await page.waitForFunction(() => Boolean(window.markdownStreamFixture));
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-markdown-stream-fixture-ready",
+      "true"
+    );
     await page.evaluate((content) => {
       window.markdownStreamFixture?.setContent(content, true);
     }, `\`\`\`ts\n${code}\n\`\`\``);
@@ -259,7 +290,10 @@ async function setConversationStage(
   page: Page,
   stage: "history" | "sent" | "draft" | "draft-grown" | "final"
 ) {
-  await page.waitForFunction(() => Boolean(window.markdownStreamFixture));
+  await expect(page.locator("html")).toHaveAttribute(
+    "data-markdown-stream-fixture-ready",
+    "true"
+  );
   await page.evaluate((nextStage) => {
     window.markdownStreamFixture?.setConversationStage(nextStage);
   }, stage);
@@ -270,7 +304,10 @@ async function captureCollapsedOutgoingUserPresentation(
   text: string,
   withHistory = false
 ) {
-  await page.waitForFunction(() => Boolean(window.markdownStreamFixture));
+  await expect(page.locator("html")).toHaveAttribute(
+    "data-markdown-stream-fixture-ready",
+    "true"
+  );
   return page.evaluate(
     async ({ messageText, withHistory: includeHistory }) => {
       const controller = window.markdownStreamFixture;
@@ -427,16 +464,24 @@ async function captureCollapsedOutgoingUserPresentation(
         scrollSamples.push(viewport.scrollTop);
       }
 
+      const waitForCanonicalAck =
+        destinationNode.dataset.messageId === "outgoing-user-canonical"
+          ? Promise.resolve()
+          : new Promise<void>((resolveAck) => {
+              const observer = new MutationObserver(() => {
+                if (destinationNode.dataset.messageId === "outgoing-user-canonical") {
+                  observer.disconnect();
+                  resolveAck();
+                }
+              });
+              observer.observe(destinationNode, {
+                attributes: true,
+                attributeFilter: ["data-message-id"],
+              });
+            });
       controller.ackOutgoingUser();
       // The clock waits for the acknowledgement to commit.
-      for (
-        let attempt = 0;
-        attempt < 1000 &&
-        destinationNode.dataset.messageId !== "outgoing-user-canonical";
-        attempt += 1
-      ) {
-        await new Promise((resolveTask) => setTimeout(resolveTask, 0));
-      }
+      await waitForCanonicalAck;
       for (let attempt = 0; attempt < 120; attempt += 1) {
         sampleVisibleSurface();
         const currentBubble = destinationNode.querySelector<HTMLElement>(

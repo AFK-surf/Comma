@@ -30,7 +30,7 @@ test "deck: a workspace switch drops the pending dismiss, its note, the hidden r
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::DismissDeck("r1", "Reply to Dana")))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::AcceptReview("t-1")))
   let serial = match m.ui.settled.get() { Some(s) => s.serial; None => -1 }
-  debug_assert(serial > 0 && m.ui.deck_hidden.get() == ["r1"] && m.ui.pending_dismiss.length() == 1, "waiting in A")
+  debug_assert(serial > 0 && m.ui.deck_hidden.get() == ["s1\u{0}https://example.com/r1"] && m.ui.pending_dismiss.length() == 1, "waiting in A")
   let _ = m.dispatch(AppAction::WorkspaceSwitched)
   debug_assert(m.ui.settled.get() == None && m.ui.deck_hidden.get().length() == 0 && m.ui.pending_dismiss.length() == 0 && m.ui.accepting.get().length() == 0, "dropped on the switch")
   debug_assert(!df_sends_dismiss(m.dispatch(AppAction::Surface(SurfaceAct::DeckExpired(serial)))), "A's window ending sends nothing in B")

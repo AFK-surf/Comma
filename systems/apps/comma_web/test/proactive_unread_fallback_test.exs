@@ -671,6 +671,33 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
              )
   end
 
+  test "owner message posted before the reminder does not suppress unread fallback", c do
+    group = c.workspace["default_group_id"]
+    {key, gen} = present_only!(c, "pre-msg-1")
+
+    # Owner sent an unrelated message after mail.present but BEFORE notify/reminder.
+    assert {:ok, _} =
+             RouterConversationInput.append_user_message(group, %{
+               "content" => "Quick unrelated check"
+             })
+
+    assert {:ok, _} =
+             HomeMail.action(c.user, %{}, group, %{
+               "action" => "notify",
+               "key" => key,
+               "generation" => gen,
+               "request_id" => "notify-pre-msg-1",
+               "reason" => "Action needed now"
+             })
+
+    [job] = fallback_jobs()
+    reminder_text = "Your Vanta compliance task is due in 3 days."
+    _reminder = append_router_reply!(c, reminder_text)
+
+    assert :ok = ProactiveUnreadFallback.perform(job)
+    settle_receive({:telegram_sent, %{"text" => ^reminder_text}})
+  end
+
   defp present_only!(c, thread_id) do
     group = c.workspace["default_group_id"]
     router = c.workspace["router_agent_id"]

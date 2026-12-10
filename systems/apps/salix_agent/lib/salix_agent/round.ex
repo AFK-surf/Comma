@@ -1695,8 +1695,8 @@ defmodule SalixAgent.Round do
 
   defp log_guard_parked(host, "repeated_tool_result_parked", {streak, tool}) do
     Logger.error(
-      "internal session #{host.context.agent_id}/#{host.session_id} received #{streak} identical " <>
-        "results in a row from #{tool}; ending this execution with one failure-notification attempt"
+      "internal session #{host.context.agent_id}/#{host.session_id} received an identical result " <>
+        "from #{tool} in #{streak} model rounds in a row; ending this execution with one failure-notification attempt"
     )
 
     CommaLog.log("session_repeated_tool_result_parked", %{
@@ -1866,7 +1866,7 @@ defmodule SalixAgent.Round do
       llm_tool_envelope: true,
       terminal_decision_outcome: terminal_decision_outcome,
       proactive_implicit_notify:
-        if(terminal_decision_outcome == "done" and visible_phase(host) == :clean,
+        if(terminal_decision_outcome in ["done", "blocked"] and visible_phase(host) == :clean,
           do:
             case SalixAgent.ProactiveHandoffGuard.single_handoff_notify_target(
                    session,

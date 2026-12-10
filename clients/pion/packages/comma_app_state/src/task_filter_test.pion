@@ -8,7 +8,7 @@ fn tf_task(id : String, state : TaskState, updated : Int64) -> TaskItem {
 }
 
 fn tf_meta(id : String) -> TaskMeta {
-  TaskMeta::{ id, activity: "active", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
+  TaskMeta::{ requested_by_avatar: "", host: None, id, activity: "active", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
 }
 
 fn tf_ids(ts : Array[TaskItem]) -> String {
@@ -106,4 +106,50 @@ test "task details: Done and Cancelled for a Task in progress or in review; what
   debug_assert(task_run_refusal_key("device_offline", "") == ("task_run_refused_offline", ""), "offline")
   debug_assert(task_run_refusal_key("quota", "Out of credits") == ("task_run_refused", "Out of credits"), "the server's words")
   debug_assert(task_run_refusal_key("failed", "") == ("task_run_failed", ""), "no reason")
+}
+
+fn tff_entry(id : String, state : TaskState, origin~ : String = "", is_loop~ : Bool = false, loop_kind~ : String = "") -> FeedEntry {
+  FeedEntry::{ id: "e-" + id, conversation: id, group: "g", title: id, state, origin, is_loop, loop_kind, task_updated_ms: fixture_now_ms, occurred_ms: fixture_now_ms, review_version: 0L, trigger_text: "", outcome_text: "", outcome_message_id: "", milestones: [], milestone_count: 0, media: [], files: [], pull: None }
+}
+
+fn tff_ids(xs : Array[FeedEntry]) -> String {
+  let b = StringBuilder::new()
+  for x in xs {
+    if b.to_string() != "" {
+      b.write_string(",")
+    }
+    b.write_string(x.conversation)
+  }
+  b.to_string()
+}
+
+test "feed filter (TasksRoute visibleFeedEntries + TaskWorkspace filteredFeedEntries): a listed Task's entry follows its Task; another is read by what it says; Status narrows by the entry's column" {
+  let tasks = [
+    TaskItem::{ id: "a", title: "A", state: TaskState::Done, assignee: "", priority: 1, updated_ms: fixture_now_ms, report: "" },
+    TaskItem::{ id: "b", title: "B", state: TaskState::Done, assignee: "", priority: 1, updated_ms: fixture_now_ms, report: "" },
+  ]
+  let metas = [{ ..tf_meta("a"), origin: "slack" }, { ..tf_meta("b"), origin: "comma" }]
+  let entries = [
+    tff_entry("a", TaskState::Done),
+    tff_entry("b", TaskState::Done, origin="slack"),
+    tff_entry("x", TaskState::InProgress, origin="slack"),
+    tff_entry("y", TaskState::Done, origin="telegram"),
+    tff_entry("z", TaskState::Done, is_loop=true, loop_kind="cron"),
+  ]
+  let all = feed_entries_let_through(entries, tasks, metas, [], task_facets_none, fixture_now_ms)
+  debug_assert(tff_ids(all) == "a,b,x,y,z", "nothing narrows: all: \{tff_ids(all)}")
+  let slack = feed_entries_let_through(entries, tasks, metas, [], task_facets_only(task_by_platform, "slack"), fixture_now_ms)
+  debug_assert(tff_ids(slack) == "a,x", "by platform: a listed Task by its own origin (b's is comma), an unlisted entry by its own: \{tff_ids(slack)}")
+  let done = feed_entries_let_through(entries, tasks, metas, [], task_facets_only(task_by_status, "done"), fixture_now_ms)
+  debug_assert(tff_ids(done) == "a,b,y,z", "Status: by the entry's column: \{tff_ids(done)}")
+  let scheduled = feed_entries_let_through(entries, tasks, metas, [], task_facets_only(task_by_schedule, "scheduled"), fixture_now_ms)
+  debug_assert(tff_ids(scheduled) == "z", "Loops: an unlisted Loop by its kind; listed Tasks by their own: \{tff_ids(scheduled)}")
+  let rule = feed_entries_let_through(entries, [], metas, [], task_facets_only(task_by_loop_rule, "cron:0 9 * * *@UTC"), fixture_now_ms)
+  debug_assert(tff_ids(rule) == "", "a Trigger rule lets no unlisted entry through: \{tff_ids(rule)}")
+  // (the columns: Status's, those holding an entry while filtered, all allowed where none does)
+  let allowed = feed_columns_allowed(task_facets_only(task_by_status, "done"))
+  debug_assert(allowed == Some([TaskState::Done]), "Done alone allowed")
+  debug_assert(feed_effective_columns(feed_default_columns(), None, true, slack) == [TaskState::InProgress, TaskState::Done], "filtered: the columns holding an entry")
+  debug_assert(feed_effective_columns(feed_default_columns(), None, true, []) == feed_default_columns(), "filtered, none holding one: all")
+  debug_assert(feed_effective_columns(feed_default_columns(), None, false, slack) == feed_default_columns(), "not filtered: the reader's columns")
 }

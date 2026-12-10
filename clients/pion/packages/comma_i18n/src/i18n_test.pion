@@ -102,4 +102,8 @@ test "fill and plural edge cases: no double-interpolation, nested braces, negati
   debug_assert(plural(Locale::En, m_nav_inbox, 5, []) == "Inbox", "non-plural via plural")
   // Explicit count in args overrides automatic count string.
   debug_assert(fill("{count}", [("count", "1,000"), ("count", "1000")]) == "1,000", "explicit count wins")
+  // Zero-alloc fast paths: empty args returns original string; unmatched placeholders return original string.
+  debug_assert(fill("Keep {missing} intact", [("other", "1")]) == "Keep {missing} intact", "unmatched placeholder pass-through")
+  debug_assert(format(Locale::En, m_nav_inbox, []) == "Inbox", "empty-args format fast path")
+  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 1, []) == "{formattedCount} task", "plural empty args injects count without clobbering other placeholders")
 }

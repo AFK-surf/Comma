@@ -425,6 +425,41 @@ describe("AppPreferencesService", () => {
     });
   });
 
+  it("keeps proactivity off by default and merges a partial proactivity patch field by field", async () => {
+    const filePath = await temporaryPreferencesPath();
+    const service = await AppPreferencesService.open({
+      filePath,
+      platform: createPlatform(),
+    });
+    await service.initializeClientSettings(structuredClone(defaultCommaClientSettings));
+    expect(service.state().clientSettings?.proactivity).toEqual({
+      sensorEnabled: false,
+      fileLocalMatchEnabled: true,
+      fileCloudRankEnabled: false,
+      blockedAppBundleIds: [],
+      blockedWindowPatterns: [],
+    });
+    await service.update({ clientSettings: { proactivity: { sensorEnabled: true } } });
+    await service.update({
+      clientSettings: {
+        proactivity: { blockedWindowPatterns: ["https://payroll.example"] },
+      },
+    });
+    const expected = {
+      sensorEnabled: true,
+      fileLocalMatchEnabled: true,
+      fileCloudRankEnabled: false,
+      blockedAppBundleIds: [],
+      blockedWindowPatterns: ["https://payroll.example"],
+    };
+    expect(service.state().clientSettings?.proactivity).toEqual(expected);
+    const reopened = await AppPreferencesService.open({
+      filePath,
+      platform: createPlatform(),
+    });
+    expect(reopened.state().clientSettings?.proactivity).toEqual(expected);
+  });
+
   it("loads persisted shell visibility and uses the OS login-item truth", async () => {
     const filePath = await temporaryPreferencesPath();
     await writeFile(

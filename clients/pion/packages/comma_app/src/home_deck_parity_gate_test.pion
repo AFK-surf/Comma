@@ -52,7 +52,7 @@ fn task_cards_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Dou
       })
     })
   }, w~, h~, dark~, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   t
 }
 
@@ -60,9 +60,8 @@ fn hd_page(m : comma_app_state::AppModel) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
-  router_in_home(m)
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   t
 }
 
@@ -103,7 +102,7 @@ fn hd_rect(t : ui::Tester, label : String) -> (Double, Double, Double, Double) {
 fn hd_press(t : ui::Tester, label : String) -> Unit {
   let (x, y, w, h) = hd_rect(t, label)
   t.tap(x + w / 2.0, y + h / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
 }
 
 // (the grounds drawn within `r`)
@@ -136,7 +135,7 @@ fn hd_row(id : String, title : String, url : String) -> comma_app_state::Routine
 }
 
 fn hd_feed(cards : Array[comma_app_state::RoutineCard]) -> comma_app_state::RoutinesFeed {
-  comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", has_snapshot: true, cards }
+  comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", has_snapshot: true, cards, sources: [comma_app_state::RoutineSource::named("Slack")] }
 }
 
 fn hd_card(id : String, template : String, items : Array[comma_app_state::RoutineItem], fallback~ : String = "") -> comma_app_state::RoutineCard {
@@ -234,12 +233,12 @@ test "home deck: a Task card with no report reads its result (the first eight at
   debug_assert(!asked("t-8"), "the ninth waits for the reader")
   let feed = fn(rows : Array[(String, comma_app_state::TaskPreviewState)]) {
     m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews(rows))))
-    t.run_shown(50.0)
+    t.run_for(50.0)
   }
   feed([("t-0", comma_app_state::TaskPreviewState::PreviewLoading)])
   debug_assert(t.query(view::Role::Status, label=msg("home_review_task_result_loading")) is Some(_), "its skeleton while it reads")
   feed([("t-0", comma_app_state::TaskPreviewState::PreviewReady("已完成迁移")), ("t-1", comma_app_state::TaskPreviewState::PreviewReady("")), ("t-2", comma_app_state::TaskPreviewState::PreviewFailed)])
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(hd_shows(t, "已完成迁移"), "the Worker's words: " + hd_words(t).join(" | "))
   debug_assert(hd_shows(t, msg("home_review_task_result_empty")) && t.all(view::Role::Button, label=msg("home_review_task_open_conversation")).length() >= 2, "no reply: the empty note and Open conversation")
   debug_assert(hd_shows(t, msg("home_review_task_result_failed")), "a failed read said")
@@ -253,7 +252,7 @@ test "home deck: a Task card with no report reads its result (the first eight at
   }
   debug_assert(again, "Retry reads it again")
   t.scroll_all_to_end()
-  t.run_shown(200.0)
+  t.run_for(200.0)
   hd_press(t, msg("home_review_task_result_show"))
   debug_assert(asked("t-8"), "Show result asks for the ninth")
   t.dispose()
@@ -317,13 +316,13 @@ test "to decide: a media-list card, or one of a template the app does not draw, 
     hd_card("c-x", "chart@2", [], fallback="3 launches shipped this week."),
     hd_card("c-t", "text-list@1", [hd_row("r-t", "Reply to Dana", "https://mail.google.com/mail/u/0/#inbox/m1")]),
   ])))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(deck_routines(m).length() == 1 && hd_shows(t, "Reply to Dana"), "the text-list row")
   debug_assert(!hd_shows(t, "Poster one") && !hd_shows(t, "3 launches shipped this week.") && t.query(view::Role::Image, label="Poster one") is None, "nothing of the others: " + hd_words(t).join(" | "))
   debug_assert(hd_shows(t, "1"), "the count is the text-list's")
   // (only those: the deck is cleared, never an empty card)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c-m", "media-list@1", [media])])))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(deck_routines(m).length() == 0 && hd_shows(t, msg("home_deck_cleared_title")), "cleared")
   t.dispose()
 }
@@ -343,15 +342,22 @@ test "home: the dock's N running counts the Tasks Router Chat made, not the work
     comma_app_state::Message::{ id: "m-1", from: "", at_ms: comma_app_state::fixture_now_ms - 5000L, parts: [comma_app_state::Part::Said("Migrate billing please")] },
     comma_app_state::Message::{ id: "m-2", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 4000L, parts: [comma_app_state::Part::Markdown("Started."), comma_app_state::Part::TaskCard("t-made")] },
   ]))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let one = match comma_i18n::key_named("chat_dock_active_count") {
     Some(k) => comma_i18n::plural(comma_i18n::Locale::En, k, 1, [("count", "1"), ("formattedCount", "1")])
-    None => "1 running"
+    None => "1 in progress"
   }
-  debug_assert(t.query(view::Role::Button, label=one) is Some(_), "1 running: " + hd_words(t).join(" | "))
+  debug_assert(t.query(view::Role::Button, label=one) is Some(_), "1 in progress: " + hd_words(t).join(" | "))
   hd_press(t, one)
-  debug_assert(hd_shows(t, msg("chat_dock_active_title", args=[("formattedCount", "1")])), "the popover's one")
-  debug_assert(!hd_shows(t, "Index the docs") && !hd_shows(t, "Sync the CRM"), "nothing the chat did not make")
+  debug_assert(hd_shows(t, msg("chat_dock_active_title")), "the popover's one")
+  let (px, py, pw, ph) = t.get(view::Role::Region, label=msg("chat_dock_active_title")).rect
+  let mut in_popover_other = false
+  for d in t.drawn() {
+    if (d.words == "Index the docs" || d.words == "Sync the CRM") && d.x >= px && d.y >= py && d.x < px + pw && d.y < py + ph {
+      in_popover_other = true
+    }
+  }
+  debug_assert(!in_popover_other, "nothing the chat did not make inside the dock popover")
   debug_assert(t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])) is Some(_), "the focus bar: both reviews (+1)")
   t.dispose()
 }
@@ -363,13 +369,13 @@ test "home: the workspace being made and the chat not read are said with Retry; 
   let t = hd_page(m)
   m.act(comma_app_state::AppAction::HomeChatSaid("loading"))
   m.act(comma_app_state::AppAction::HomeChatSaid("provisioning"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(hd_shows(t, msg("home_workspace_preparing")), "preparing: " + hd_words(t).join(" | "))
   hd_press(t, msg("common_retry"))
   debug_assert(m.home_retries.get() == 1, "Retry asks the host again")
   m.act(comma_app_state::AppAction::HomeChatSaid("failed"))
   m.act(comma_app_state::AppAction::HomeWordsReturned("plan my week"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(hd_shows(t, msg("chat_unavailable")), "unavailable: " + hd_words(t).join(" | "))
   debug_assert(t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value == "plan my week", "the words back in the composer")
   debug_assert(m.draft_for("home") == "plan my week", "and kept as its draft")
@@ -689,4 +695,114 @@ test "R4 review: refreshing an already celebrated empty deck cannot replay the b
   debug_assert(hd_confetti(t) == 0, "second burst on refresh only: " + hd_confetti(t).to_string())
   t.dispose()
   ui::set_reduced_motion(None)
+}
+
+test "home three-col: dragging left Greet seam far right caps Greet width and keeps center Router Chat >= 393px" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  let greet_before = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  let seam = t.get(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])).rect
+  let sx = seam.0 + seam.2 / 2.0
+  let sy = seam.1 + seam.3 / 2.0
+  t.drag(sx, sy, sx + 600.0, sy, steps=8)
+  t.run_for(200.0)
+  let greet_after = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  let seam_after = t.get(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])).rect
+  let deck_seam = t.get(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])).rect
+  let chat_width = deck_seam.0 - (seam_after.0 + seam_after.2)
+  debug_assert(greet_after.2 > greet_before.2, "Greet widened by drag: \{greet_before.2} -> \{greet_after.2}")
+  debug_assert(greet_after.2 < greet_before.2 + 500.0, "Greet width was capped: \{greet_after.2}")
+  debug_assert(chat_width >= comma_app_state::home_content_min_width - 0.5, "center Router Chat preserved 393px floor: got \{chat_width}")
+  let saved = m.pref("homeGreetWidth", "").to_int()
+  debug_assert(saved is Some(v) && (v.to_double() - greet_after.2).abs() <= 1.5, "persisted homeGreetWidth matches clamped width: pref=\{m.pref("homeGreetWidth", "")} actual=\{greet_after.2}")
+  t.dispose()
+}
+
+test "home three-col: left rail footer matches 38px composer height and aligns bottom with composer" {
+  let m = comma_app_state::AppModel::new(tasks=[hd_task("t-loop", "Weekly digest", comma_app_state::TaskState::Loops)])
+  let t = hd_page(m)
+  let btn = t.get(view::Role::Button, label=msg("home_daily_sources_add")).rect
+  let composer = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+  debug_assert(btn.3 >= 37.5 && btn.3 <= 39.5, "daily footer action matches 38px composer height: got \{btn.3}")
+  debug_assert((btn.1 + btn.3 - (composer.1 + composer.3)).abs() <= 10.0, "daily footer aligns with center composer bottom: footer=\{btn.1 + btn.3} composer=\{composer.1 + composer.3}")
+  t.dispose()
+}
+
+test "to-decide card header shows task last-changed relative time beside Details with full-time tooltip and none on routine cards" {
+  // 2026-12-01T14:00:00Z
+  let fixed_now : Int64 = 1796133600000L
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  let task_item = comma_app_state::TaskItem::{
+    id: "t-poster",
+    title: "Refine the launch poster across every desktop and mobile surface before release",
+    state: comma_app_state::TaskState::NeedsReview,
+    assignee: "Lin",
+    priority: 1,
+    updated_ms: fixed_now - 3L * 3600000L,
+    report: "Ready for review.",
+  }
+  let m = comma_app_state::AppModel::new(tasks=[task_item], clock=fixed_now)
+  let t = task_cards_page(m)
+  let routine = hd_row("r-plain", "Triage the launch issues", "")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c-plain", "text-list@1", [routine])])))
+  t.run_for(200.0)
+  // Task card shows "3h ago" beside Details, aligned to the first line of the wrapped title
+  let mut time_rect : Option[(Double, Double, Double, Double)] = None
+  let mut title_rect : Option[(Double, Double, Double, Double)] = None
+  let mut routine_rect : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if d.alpha <= 0.5 {
+      continue
+    }
+    if d.words == "3h ago" && d.x > 800.0 {
+      time_rect = Some((d.x, d.y, d.w, d.h))
+    }
+    if d.words.starts_with("Refine the launch poster") && d.x > 800.0 {
+      title_rect = Some((d.x, d.y, d.w, d.h))
+    }
+    if d.words == "Triage the launch issues" && d.x < 800.0 {
+      routine_rect = Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  let tr = match time_rect {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected '3h ago' in task card header")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  let title_r = match title_rect {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected wrapped task card title to be drawn")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  let details = t.get(view::Role::Button, label=msg("home_review_task_details")).rect
+  debug_assert(tr.0 + tr.2 <= details.0 + 1.0, "time sits to the left of Details")
+  debug_assert((tr.1 - details.1).abs() <= 4.0, "time and Details share the first line")
+  debug_assert(title_r.3 > 25.0, "task card title must wrap to two lines, got h=\{title_r.3}")
+  debug_assert((tr.1 - title_r.1).abs() <= 4.0, "time aligns with first line of wrapped title: time_y=\{tr.1} title_y=\{title_r.1}")
+  // Hovering the time shows the full timestamp tooltip
+  t.move_to(tr.0 + tr.2 / 2.0, tr.1 + tr.3 / 2.0)
+  t.run_for(800.0)
+  debug_assert(hd_shows(t, "Dec 1, 2026, 11:00 AM"), "hovering task time shows full timestamp tooltip")
+  // Routine card must be rendered on the deck and its header carries no timestamp
+  let rr = match routine_rect {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected routine card 'Triage the launch issues' to be drawn on deck")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.x < 800.0 && (d.y - rr.1).abs() <= 16.0 && d.words != "" && d.words != "Triage the launch issues" {
+      let w = d.words
+      debug_assert(
+        !w.contains("ago") && w != "now" && w != "yesterday" && w != "tomorrow" && !w.starts_with("in ") && !w.contains("前") && w != "昨天" && w != "现在",
+        "routine card header must not show any relative time, found: \{w}",
+      )
+    }
+  }
+  t.dispose()
 }

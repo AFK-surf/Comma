@@ -3837,7 +3837,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     # The owner handled the approval. A reminder about it brings no new cost
     # or deadline: it does not revive the matter or spend a handoff.
-    SystemsClock.sleep(1_000)
+    SystemsClock.advance(1_000)
 
     assert {:ok, %{"state" => "handled"}} =
              CommaWeb.Proactive.act(
@@ -3857,7 +3857,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     # A later step the judgment does not call a copy is a new event of the
     # chain: it reaches the Router with the handled matter it continues, and
     # the Router weighs what the owner already decided.
-    SystemsClock.sleep(1_000)
+    SystemsClock.advance(1_000)
 
     f.collect.([
       f.approval.("655")
@@ -3874,7 +3874,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     # A new step after the owner handled it, such as a moved deadline, is not
     # a copy: it reaches the Router.
-    SystemsClock.sleep(1_000)
+    SystemsClock.advance(1_000)
 
     moved =
       f.approval.("660")
@@ -6538,28 +6538,17 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       request = Jason.decode!(body)
       SystemsRuntime.Proc.send(owner, {:jev_pregate_request, request})
 
-      answers =
-        %{
-          "gate" => %{
-            "type" => "choice",
-            "choice" => choice,
-            "confidence" => prob,
-            "probabilities" => %{
-              "quiet" => if(choice == "quiet", do: prob, else: 1.0 - prob),
-              "escalate" => if(choice == "escalate", do: prob, else: 1.0 - prob)
-            }
+      answers = %{
+        "gate" => %{
+          "type" => "choice",
+          "choice" => choice,
+          "confidence" => prob,
+          "probabilities" => %{
+            "quiet" => if(choice == "quiet", do: prob, else: 1.0 - prob),
+            "escalate" => if(choice == "escalate", do: prob, else: 1.0 - prob)
           }
         }
-        |> then(fn map ->
-          if Map.has_key?(request["questions"] || %{}, "weak_signal") do
-            Map.put(map, "weak_signal", %{
-              "type" => "noul",
-              "noul" => if(choice == "quiet", do: 0.08, else: 0.82)
-            })
-          else
-            map
-          end
-        end)
+      }
 
       response = %{
         "model" => "fixture",
@@ -6975,7 +6964,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     newsletter = Comma.Repo.get!(Comma.Data.MemberSourceItem, newsletter_item.id)
     assert newsletter.attention["outcome"] == "quiet"
     assert newsletter.attention["decision"] == "briefing"
-    assert newsletter.attention["weak_signal_bp"] == 800
+    refute Map.has_key?(newsletter.attention, "weak_signal_bp")
 
     mention = Comma.Repo.get!(Comma.Data.MemberSourceItem, mention_item.id)
     assert mention.attention["outcome"] == "routed"
@@ -8660,6 +8649,138 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       worker: CommaWeb.ProactiveCheck,
       args: %{"profile_id" => profile.id}
     )
+  end
+
+  test "HomeMail handled and Proactive.thread closure synchronize OpenThreads and MemberSourceItems due_at" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    group = workspace["default_group_id"]
+    source = hd(profile.sources)
+    source_id = source["connectionId"]
+    now = SystemsClock.utc_now()
+    due_at_ms = DateTime.to_unix(DateTime.add(now, 10 * 86_400, :second), :millisecond)
+    vanta_url = "https://mail.google.com/mail/u/0/#inbox/vanta-sync-1"
+    thread_url = "https://mail.google.com/mail/u/0/#inbox/vanta-sync-2"
+
+    {:ok, _workspace, ctx, home} = CommaWeb.HomeMail.context(user, %{}, group)
+
+    {:ok, _} =
+      Comma.MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            source_id => %{
+              "toolkit" => "gmail",
+              "app" => "Gmail",
+              "items" => [
+                %{
+                  "item_key" => "vanta-sync-1",
+                  "toolkit" => "gmail",
+                  "app" => "Gmail",
+                  "url" => vanta_url,
+                  "title" => "Vanta SOC 2 Task 1",
+                  "excerpt" => "Complete by Dec 24",
+                  "relationship" => "awaiting_your_reply",
+                  "facts" => %{}
+                },
+                %{
+                  "item_key" => "vanta-sync-2",
+                  "toolkit" => "gmail",
+                  "app" => "Gmail",
+                  "url" => thread_url,
+                  "title" => "Vanta SOC 2 Task 2",
+                  "excerpt" => "Complete by Dec 24",
+                  "relationship" => "awaiting_your_reply",
+                  "facts" => %{}
+                }
+              ]
+            }
+          }
+        },
+        [source_id],
+        now
+      )
+
+    rows =
+      Comma.MemberSourceItems.current(profile.id)
+      |> Enum.flat_map(& &1.items)
+      |> Map.new(&{&1.item_key, &1})
+
+    for key <- ["vanta-sync-1", "vanta-sync-2"] do
+      :ok =
+        Comma.MemberSourceItems.settle([rows[key]], %{
+          "outcome" => "quiet",
+          "role" => "act",
+          "due_at" => due_at_ms,
+          "at" => DateTime.to_unix(now, :millisecond),
+          "assessment" => %{"link" => "assigned", "due" => "2026-12-24T10:00:00Z"}
+        })
+    end
+
+    {:ok, :ok} =
+      Comma.OpenThreads.upsert_assigned(profile.id, %{
+        source_id: source_id,
+        toolkit: "gmail",
+        thread_key: "gmail:vanta-sync-1",
+        summary: "Complete Vanta SOC 2 Task 1",
+        url: vanta_url,
+        due_on: ~D[2026-12-24],
+        evidence_at: now
+      })
+
+    {:ok, :ok} =
+      Comma.OpenThreads.upsert_assigned(profile.id, %{
+        source_id: source_id,
+        toolkit: "gmail",
+        thread_key: "gmail:vanta-sync-2",
+        summary: "Complete Vanta SOC 2 Task 2",
+        url: thread_url,
+        due_on: ~D[2026-12-24],
+        evidence_at: now
+      })
+
+    # 1) Closing in Home via HomeMail.action(handled) resolves the OpenThread and clears due_at.
+    matter_key = SalixIM.MailInteraction.key(source_id, "vanta-sync-1")
+
+    {:ok, presented} =
+      SalixIM.ConversationServer.mail_interaction(group, home, user["id"], ctx.agent_id, %{
+        "action" => "present",
+        "automatic" => true,
+        "key" => matter_key,
+        "request_id" => "present-vanta-1",
+        "text" => "Vanta SOC 2 Task 1",
+        "subject" => "Vanta SOC 2 Task 1",
+        "account_id" => source_id,
+        "thread_id" => "vanta-sync-1",
+        "message_id" => "m1",
+        "source_url" => vanta_url
+      })
+
+    assert {:ok, _} =
+             CommaWeb.HomeMail.action(user, %{}, group, %{
+               "action" => "handled",
+               "key" => matter_key,
+               "generation" => presented["generation"],
+               "request_id" => "handled-vanta-1"
+             })
+
+    threads_after_home = Comma.OpenThreads.list(profile.id) |> Map.new(&{&1.url, &1})
+    assert threads_after_home[vanta_url].status == "resolved"
+
+    assert Comma.Repo.get!(Comma.Data.MemberSourceItem, rows["vanta-sync-1"].id).attention[
+             "due_at"
+           ] == nil
+
+    # 2) Closing via proactive.thread(resolved) clears due_at on the matching MemberSourceItem.
+    thread2 = threads_after_home[thread_url]
+
+    assert {:ok, %{"status" => "resolved"}} =
+             CommaWeb.Proactive.thread(%{"id" => thread2.id, "status" => "resolved"}, ctx)
+
+    assert Comma.Repo.get!(Comma.Data.MemberSourceItem, rows["vanta-sync-2"].id).attention[
+             "due_at"
+           ] == nil
+
+    assert Comma.MemberSourceItems.active_obligations(profile.id, 12) == []
   end
 
   defp authorized_preview(workspace, sources, href, source_id) do

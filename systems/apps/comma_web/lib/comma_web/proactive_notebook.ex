@@ -11,7 +11,7 @@ defmodule CommaWeb.ProactiveNotebook do
   render it lazily on read while the owner is the Workspace's only member.
   """
 
-  alias CommaWeb.{HomeMail, Proactive, ProactiveWatch, ProactiveWeakSignals}
+  alias CommaWeb.{HomeMail, Proactive, ProactiveWatch}
   alias SalixIM.{Conversations, MailInteraction}
 
   @path "/Comma/Notebook.md"
@@ -68,9 +68,6 @@ defmodule CommaWeb.ProactiveNotebook do
             CommaWeb.MemberPortrait.statements(workspace)
           end)
 
-        recent_pool =
-          if profile, do: Comma.MemberSourceItems.current_recent(profile.id, 120), else: []
-
         facts = %{
           now: now,
           locale: Comma.Accounts.locale(owner),
@@ -86,7 +83,11 @@ defmodule CommaWeb.ProactiveNotebook do
           sources: if(profile, do: Comma.MemberSourceItems.states(profile.id), else: []),
           judged:
             if(profile, do: Comma.MemberSourceItems.judged(profile.id, @judged_limit), else: []),
-          weak_signals: ProactiveWeakSignals.detect(recent_pool, portrait, now, decide_ctx: ctx),
+          obligations:
+            if(profile,
+              do: Comma.MemberSourceItems.active_obligations(profile.id, @section_limit),
+              else: []
+            ),
           briefing: briefing(workspace, owner, conversation),
           portrait: portrait,
           open_threads: if(profile, do: Comma.OpenThreads.list(profile.id), else: [])
@@ -190,48 +191,77 @@ defmodule CommaWeb.ProactiveNotebook do
   in their own messages, every open one, with the ID `proactive.thread`
   takes (`open_thread_rows/1`).
   """
-  def pool_lists(workspace, owner, opts \\ []) do
+  def pool_lists(workspace, owner, _opts \\ []) do
     # Like the notebook, private source titles only while the owner is the
     # Workspace's only member.
-    {judged, threads, emerging_patterns} =
+    {judged, obligations, threads, states} =
       case private?(workspace, owner) && profile(workspace, owner) do
         %{id: id} ->
-          recent = Comma.MemberSourceItems.current_recent(id, 120)
-          portrait = CommaWeb.MemberPortrait.statements(workspace)
-          now = SystemsClock.system_time(:millisecond)
-          ws_opts = Keyword.take(opts, [:decide_ctx])
-
           {
             Comma.MemberSourceItems.judged(id, @judged_limit),
+            Comma.MemberSourceItems.active_obligations(id, @section_limit),
             Comma.OpenThreads.list(id),
-            ProactiveWeakSignals.detect(recent, portrait, now, ws_opts)
+            Comma.MemberSourceItems.states(id)
           }
 
         _ ->
-          {[], [], []}
+          {[], [], [], []}
       end
 
     row = fn item ->
-      Map.merge(
-        %{
-          "title" => Comma.ProviderDisplay.humanize_text(item.title, item.facts),
-          "url" => item.url
-        },
-        Map.take(item.attention, ~w(urgency outcome reason next_at role))
+      due = get_in(item.attention || %{}, ["assessment", "due"])
+
+      %{
+        "title" => Comma.ProviderDisplay.humanize_text(item.title, item.facts),
+        "url" => item.url
+      }
+      |> Map.merge(
+        Map.take(item.attention || %{}, ~w(urgency outcome reason next_at due_at role))
       )
+      |> then(&if(is_binary(due) and due != "", do: Map.put(&1, "due", due), else: &1))
     end
 
     %{
-      "next_actions" =>
-        judged |> Enum.filter(&next_action?/1) |> Enum.take(@section_limit) |> Enum.map(row),
+      "next_actions" => Enum.map(obligations, row),
       "waiting" =>
         judged
         |> Enum.filter(&(&1.attention["outcome"] == "waiting"))
         |> Enum.take(@section_limit)
         |> Enum.map(row),
       "open_threads" => open_thread_rows(threads),
-      "emerging_patterns" => emerging_patterns
+      "source_health" => source_health(states)
     }
+  end
+
+  @doc """
+  Per-source collection health summary for `proactive.state`, distinguishing
+  healthy reads from partial warnings, read failures, and broken OAuth/scope
+  grants that need member reconnection.
+  """
+  def source_health(states) when is_list(states) do
+    Enum.map(states, fn state ->
+      name = if state.app in [nil, ""], do: state.toolkit, else: state.app
+      class = if is_map(state.failure), do: state.failure["class"]
+
+      status =
+        cond do
+          failed_latest?(state) and class == "reconnect" -> "reconnect"
+          failed_latest?(state) -> "failed"
+          is_nil(state.collected_at) -> "waiting"
+          is_map(state.failure) -> "partial"
+          true -> "ok"
+        end
+
+      %{
+        "source_id" => state.source_id,
+        "toolkit" => state.toolkit,
+        "name" => name,
+        "status" => status,
+        "failure_class" => class,
+        "collected_at" => state.collected_at && DateTime.to_iso8601(state.collected_at),
+        "attempted_at" => state.attempted_at && DateTime.to_iso8601(state.attempted_at)
+      }
+    end)
   end
 
   @doc """
@@ -319,7 +349,6 @@ defmodule CommaWeb.ProactiveNotebook do
       status_line(facts, t),
       section(t.today, rows(matters, "today", facts, t), t.empty_today),
       section(briefing_heading(facts, t), briefing_rows(facts, t), nil),
-      section(t.emerging_patterns, emerging_pattern_rows(facts, t), nil),
       section(t.later, rows(matters, "later", facts, t) ++ next_actions(facts, t), nil),
       section(t.waiting, rows(matters, "waiting", facts, t) ++ others_move(facts, t), nil),
       section(t.open_threads, open_threads(facts, t), nil),
@@ -332,39 +361,6 @@ defmodule CommaWeb.ProactiveNotebook do
     |> Enum.join("\n")
     |> Kernel.<>("\n")
   end
-
-  defp emerging_pattern_rows(facts, t) do
-    for pattern <- Map.get(facts, :weak_signals) || [],
-        is_binary(pattern["anchor"]) and pattern["anchor"] != "" do
-      sources =
-        (pattern["sources"] || [])
-        |> Enum.map(&source_label/1)
-        |> Enum.join(" + ")
-
-      links =
-        (pattern["items"] || [])
-        |> Enum.map(&link(&1["title"], &1["url"]))
-        |> Enum.join(t.separator)
-
-      "- " <>
-        clean(pattern["anchor"]) <>
-        " (" <>
-        sources <>
-        ")" <>
-        if(links == "", do: "", else: t.colon <> links)
-    end
-  end
-
-  defp source_label("gmail"), do: "Gmail"
-  defp source_label("outlook"), do: "Outlook"
-  defp source_label("slack"), do: "Slack"
-  defp source_label("github"), do: "GitHub"
-  defp source_label("googlecalendar"), do: "Calendar"
-  defp source_label("linear"), do: "Linear"
-  defp source_label("notion"), do: "Notion"
-  defp source_label("feishu"), do: "Feishu"
-  defp source_label("lark"), do: "Lark"
-  defp source_label(other), do: String.capitalize(to_string(other))
 
   # What Comma knows about the owner: the portrait statements of the
   # Condensed Workspace, where the owner edits them.
@@ -396,11 +392,24 @@ defmodule CommaWeb.ProactiveNotebook do
 
     rows =
       Enum.map(shown, fn thread ->
+        due_part =
+          case thread.due_on do
+            %Date{} = d ->
+              formatted = Calendar.strftime(d, "%m-%d")
+
+              if Date.compare(d, today) == :lt,
+                do: t.thread_overdue.(formatted),
+                else: t.thread_due.(formatted)
+
+            _ ->
+              nil
+          end
+
         parts =
           [
             t.thread_kind.(thread.kind),
             clean(thread.counterpart) && t.thread_counterpart.(clean(thread.counterpart)),
-            thread.due_on && t.thread_due.(Calendar.strftime(thread.due_on, "%m-%d")),
+            due_part,
             match?(%DateTime{}, thread.evidence_at) &&
               t.thread_date.(date(thread.evidence_at, facts))
           ]
@@ -415,15 +424,18 @@ defmodule CommaWeb.ProactiveNotebook do
     end
   end
 
+  @overdue_visible_days 14
+
   defp fresh_open_thread?(thread, now_ms, today) do
     evidence_fresh? =
       match?(%DateTime{}, thread.evidence_at) and
         now_ms - DateTime.to_unix(thread.evidence_at, :millisecond) <= @open_thread_fresh_ms
 
-    upcoming_due? =
-      match?(%Date{}, thread.due_on) and Date.compare(thread.due_on, today) != :lt
+    active_or_recent_overdue_due? =
+      match?(%Date{}, thread.due_on) and
+        Date.compare(thread.due_on, Date.add(today, -@overdue_visible_days)) != :lt
 
-    evidence_fresh? or upcoming_due?
+    evidence_fresh? or active_or_recent_overdue_due?
   end
 
   defp section(_heading, [], nil), do: []
@@ -539,8 +551,10 @@ defmodule CommaWeb.ProactiveNotebook do
 
         status =
           cond do
+            failed_latest?(state) and reconnect_failure?(state) -> t.source_reconnect
             failed_latest?(state) -> t.source_failed
             is_nil(state.collected_at) -> t.source_waiting
+            is_map(state.failure) -> t.source_partial.(hour(state.collected_at, facts))
             true -> t.source_read.(hour(state.collected_at, facts))
           end
 
@@ -550,6 +564,9 @@ defmodule CommaWeb.ProactiveNotebook do
     watches ++ sources
   end
 
+  defp reconnect_failure?(%{failure: %{"class" => "reconnect"}}), do: true
+  defp reconnect_failure?(_state), do: false
+
   # A partial read keeps its warning with a successful collection time. Only
   # an attempt newer than the last success failed as a whole.
   defp failed_latest?(%{failure: nil}), do: false
@@ -557,7 +574,8 @@ defmodule CommaWeb.ProactiveNotebook do
   defp failed_latest?(state),
     do:
       is_nil(state.collected_at) or
-        DateTime.compare(state.attempted_at, state.collected_at) == :gt
+        (match?(%DateTime{}, state.attempted_at) and
+           DateTime.compare(state.attempted_at, state.collected_at) == :gt)
 
   defp briefing_heading(%{briefing: %{generated_at: at}} = facts, t) when is_integer(at),
     do: t.briefing <> " (" <> time(at, facts) <> ")"
@@ -596,17 +614,36 @@ defmodule CommaWeb.ProactiveNotebook do
   defp briefing_urls(_facts), do: MapSet.new()
 
   # Pool items that are the owner's move but did not interrupt them: what
-  # comes up next, and why a deferred one waits and until when.
+  # comes up next, ordered soonest deadline first, with due dates and deferred
+  # recheck reasons.
   defp next_actions(facts, t) do
-    facts.judged
-    |> Enum.filter(&next_action?/1)
+    items =
+      case Map.fetch(facts, :obligations) do
+        {:ok, list} when is_list(list) -> list
+        _ -> facts.judged |> Enum.filter(&next_action?/1) |> Enum.take(@section_limit)
+      end
+
+    items
     |> Enum.take(@section_limit)
     |> Enum.map(fn item ->
-      attention = item.attention
+      attention = item.attention || %{}
+
+      due_label =
+        case get_in(attention, ["assessment", "due"]) do
+          iso when is_binary(iso) and iso != "" ->
+            case DateTime.from_iso8601(iso) do
+              {:ok, dt, _offset} -> t.due.(date(dt, facts))
+              _ -> nil
+            end
+
+          _ ->
+            nil
+        end
 
       parts =
         [
           attention["urgency"] in ~w(critical high) && t.urgency.(attention["urgency"]),
+          due_label,
           attention["outcome"] == "deferred" && is_integer(attention["next_at"]) &&
             t.deferred.(
               t.deferred_reason.(attention["reason"]),
@@ -717,10 +754,18 @@ defmodule CommaWeb.ProactiveNotebook do
       waiting: "等待与跟进中",
       watching: "我在盯着",
       portrait: "我对你的了解（存在精简工作区里，说错了请告诉我）",
-      open_threads: "你可能还没结的事（从你在 Slack 的发言里找的；已经结了或不归你，告诉我一声）",
-      thread_kind: &%{"promised" => "你答应的", "asked" => "你问了还没人回", "blocked" => "你提过的问题"}[&1],
+      open_threads: "你可能还没结的事（包括待办任务与你答应/发起的事；已经结了或不归你，告诉我一声）",
+      thread_kind:
+        &%{
+          "promised" => "你答应的",
+          "asked" => "你问了还没人回",
+          "blocked" => "你提过的问题",
+          "assigned" => "待办任务"
+        }[&1],
       thread_counterpart: &"对方：#{&1}",
       thread_due: &"#{&1} 前",
+      thread_overdue: &"已逾期（#{&1} 截止）",
+      due: &"#{&1} 截止",
       thread_date: &"记录于 #{&1}",
       thread_more: &"还有 #{&1} 件没列出，问 Comma 可以看全部",
       empty_watching: "还没有连接的来源或盯着的事项。",
@@ -742,6 +787,8 @@ defmodule CommaWeb.ProactiveNotebook do
       untitled: "未命名",
       source: "来源",
       source_read: &"上次读取约 #{&1}",
+      source_partial: &"上次读取约 #{&1}（部分读取受限）",
+      source_reconnect: "需要重新授权连接",
       source_failed: "上次读取失败",
       source_waiting: "等待第一次读取",
       judged_off: "当时自动提醒已关闭",
@@ -751,7 +798,6 @@ defmodule CommaWeb.ProactiveNotebook do
       judged_resolved: "来源显示已经解决或你已回复",
       judged_in_briefing: "在最新简报里",
       briefing: "最新简报",
-      emerging_patterns: "值得留意的跨源苗头（仅汇总不打扰）",
       briefing_handled: "已处理",
       briefing_notified: "已提醒你",
       judged_invalid: "这次没能判断，留给每日简报",
@@ -791,15 +837,18 @@ defmodule CommaWeb.ProactiveNotebook do
       portrait:
         "What I know about you (kept in the Condensed Workspace; tell me if something is wrong)",
       open_threads:
-        "What you may have left open (from your own Slack messages; tell me when one is done or not yours)",
+        "What you may have left open (your open obligations and threads; tell me when one is done or not yours)",
       thread_kind:
         &%{
           "promised" => "you promised",
           "asked" => "you asked, no answer yet",
-          "blocked" => "a problem you raised"
+          "blocked" => "a problem you raised",
+          "assigned" => "assigned to you"
         }[&1],
       thread_counterpart: &"with #{&1}",
       thread_due: &"by #{&1}",
+      thread_overdue: &"overdue (due #{&1})",
+      due: &"due #{&1}",
       thread_date: &"from #{&1}",
       thread_more: &"#{&1} more not listed; ask Comma to see them all",
       empty_watching: "No connected sources or watches yet.",
@@ -822,6 +871,8 @@ defmodule CommaWeb.ProactiveNotebook do
       untitled: "untitled",
       source: "Source",
       source_read: &"last read around #{&1}",
+      source_partial: &"last read around #{&1} (partial read error)",
+      source_reconnect: "needs reconnection",
       source_failed: "the last read failed",
       source_waiting: "waiting for its first read",
       judged_off: "automatic messages were off",
@@ -830,7 +881,6 @@ defmodule CommaWeb.ProactiveNotebook do
       judged_resolved: "the source shows it resolved or answered",
       judged_in_briefing: "in the latest briefing",
       briefing: "Latest briefing",
-      emerging_patterns: "Emerging cross-source patterns (for review, non-interrupting)",
       briefing_handled: "handled",
       briefing_notified: "told you",
       judged_invalid: "could not be judged this time, left for the daily briefing",

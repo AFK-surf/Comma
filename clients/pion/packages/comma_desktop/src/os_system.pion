@@ -16,13 +16,14 @@
 
 import "comma_app_state"
 import "comma_bridge"
+import "comma_protocol"
 import "hostapi"
 import "signals"
 import "ui"
 import "view"
 
 ///|
-/// The system as the grants and the Dock reach it: Invar's hostapi (`os_ports`), or a test's own.
+/// The system as the grants and the Dock reach it: Invar's hostapi + native OS bridges (`os_ports`), or a test's own.
 pub struct OsPorts {
   status : (hostapi::SystemPermission) -> hostapi::PermissionStatus
   request : (hostapi::SystemPermission) -> Bool
@@ -31,12 +32,16 @@ pub struct OsPorts {
   notices : () -> String
   notices_ask : () -> Bool
   notices_settings : () -> Bool
+  location_status : () -> hostapi::PermissionStatus
+  location_request : () -> Bool
+  calendar_status : () -> hostapi::PermissionStatus
+  calendar_request : () -> Bool
   dock : (Bool) -> Unit
   open_url : (String) -> Bool
 }
 
 ///|
-/// The system's own, through Invar's hostapi.
+/// The system's own, through Invar's hostapi and native OS bridges.
 pub fn os_ports() -> OsPorts {
   OsPorts::{
     status: fn(k : hostapi::SystemPermission) { hostapi::permission_status(k) },
@@ -45,6 +50,10 @@ pub fn os_ports() -> OsPorts {
     notices: fn() { hostapi::notice_permission() },
     notices_ask: fn() { hostapi::notice_ask() },
     notices_settings: fn() { hostapi::notice_settings() },
+    location_status: fn() { os_location_status() },
+    location_request: fn() { os_location_request() },
+    calendar_status: fn() { os_calendar_status() },
+    calendar_request: fn() { os_calendar_request() },
     dock: fn(on : Bool) { hostapi::set_dock_visible(on) },
     open_url: fn(u : String) { hostapi::open_url(u) },
   }
@@ -52,10 +61,11 @@ pub fn os_ports() -> OsPorts {
 
 ///|
 /// Settings › Permissions' rows this host reads from the system, each a `permission.<id>` preference.
-pub let PERMISSION_ROWS : Array[String] = ["notifications", "microphone", "computerUse", "location"]
+pub let PERMISSION_ROWS : Array[String] = ["notifications", "location", "microphone", "camera", "calendar", "computerUse"]
 
-// (the pane of macOS's Privacy & Security where location is granted: no query or prompt for it in this host)
 let location_pane : String = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"
+let calendar_pane : String = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
+let win_location_pane : String = "ms-settings:privacy-location"
 
 ///|
 /// A grant as the model says it: granted, refused (or held back by policy: only System Settings changes it), or
@@ -64,7 +74,8 @@ pub fn perm_of(s : hostapi::PermissionStatus) -> comma_app_state::PermStatus {
   match s {
     hostapi::PermissionStatus::Granted => comma_app_state::PermStatus::PermGranted
     hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted => comma_app_state::PermStatus::PermDenied
-    _ => comma_app_state::PermStatus::PermUnknown
+    hostapi::PermissionStatus::Unsupported => comma_app_state::PermStatus::PermUnreadable
+    hostapi::PermissionStatus::NotDetermined => comma_app_state::PermStatus::PermUnknown
   }
 }
 
@@ -85,8 +96,11 @@ pub fn notice_perm_of(word : String) -> comma_app_state::PermStatus {
 pub struct OsSystem {
   bridge : comma_bridge::Bridge
   ports : OsPorts
-  // (macOS: the grants are its; elsewhere Settings › Permissions offers none of them)
+  // (macOS: the grants are its; elsewhere Settings › Permissions offers only platform-supported rows)
   mac : Bool
+  os : DesktopOs
+  mut loc_worker : Option[ui::Worker[LocCmd, LocEv]]
+  pub mut loc_epoch : Int
   mut dock_shown : Option[Bool]
   mut front : Bool
   // (the microphone's grant: Settings › Permissions' row; the onboarding asks none)
@@ -97,32 +111,49 @@ pub struct OsSystem {
 }
 
 ///|
-/// The OS presence for `bridge` (`mac` where the grants are the system's to give); read once now.
-pub fn install_os_system(bridge : comma_bridge::Bridge, ports~ : OsPorts = os_ports(), mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> OsSystem {
-  let o = OsSystem::{ bridge, ports, mac, dock_shown: None, front: true, microphone: comma_app_state::PermStatus::PermUnknown, reads: 0, asked: [] }
-  o.refresh()
+/// The OS presence for `bridge` (`mac` where the grants are the system's to give); read once now unless `defer_location`
+/// defers the CoreLocation status read to `attach_location`'s background worker (never blocking the render thread).
+pub fn install_os_system(
+  bridge : comma_bridge::Bridge,
+  ports~ : OsPorts = os_ports(),
+  mac~ : Bool = desktop_os() == DesktopOs::MacOS,
+  os~ : DesktopOs = desktop_os(),
+  defer_location~ : Bool = false,
+) -> OsSystem {
+  let effective_os = if mac { DesktopOs::MacOS } else if os == DesktopOs::MacOS { DesktopOs::Linux } else { os }
+  let o = OsSystem::{ bridge, ports, mac, os: effective_os, loc_worker: None, loc_epoch: 0, dock_shown: None, front: true, microphone: comma_app_state::PermStatus::PermUnknown, reads: 0, asked: [] }
+  if !defer_location {
+    o.refresh()
+  } else {
+    o.refresh_non_location()
+  }
   o
 }
 
-///|
-/// The grants read again from the system: the model's `host_permissions` and Settings › Permissions' rows, each set only
-/// where it changed.
-pub fn OsSystem::refresh(self : OsSystem) -> Unit {
+fn OsSystem::refresh_non_location(self : OsSystem) -> Unit {
   let m = self.bridge.model
   self.reads = self.reads + 1
   let now = signals::untracked(fn() { m.host_permissions.get() })
   let next = if self.mac {
+    let mic = perm_of((self.ports.status)(hostapi::SystemPermission::Microphone))
+    self.microphone = mic
     comma_app_state::HostPermissions::{
       available: true,
       accessibility: perm_of((self.ports.status)(hostapi::SystemPermission::Accessibility)),
       screen_recording: perm_of((self.ports.status)(hostapi::SystemPermission::ScreenRecording)),
       notifications: notice_perm_of((self.ports.notices)()),
+      microphone: mic,
+      camera: perm_of((self.ports.status)(hostapi::SystemPermission::Camera)),
+      calendar: perm_of((self.ports.calendar_status)()),
+      location: now.location,
     }
   } else {
-    comma_app_state::HostPermissions::{ ..now, available: false, notifications: notice_perm_of((self.ports.notices)()) }
-  }
-  if self.mac {
-    self.microphone = perm_of((self.ports.status)(hostapi::SystemPermission::Microphone))
+    comma_app_state::HostPermissions::{
+      ..now,
+      available: false,
+      notifications: notice_perm_of((self.ports.notices)()),
+      location: now.location,
+    }
   }
   if next != now {
     let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next))
@@ -134,12 +165,62 @@ pub fn OsSystem::refresh(self : OsSystem) -> Unit {
   }
 }
 
+///|
+/// The grants read again from the system: the model's `host_permissions` and Settings › Permissions' rows, each set only
+/// where it changed. When `loc_worker` is attached, CoreLocation status is queried off the render thread via
+/// `LocCmd::RefreshStatus` so focus-return never blocks the render thread.
+pub fn OsSystem::refresh(self : OsSystem) -> Unit {
+  match self.loc_worker {
+    Some(w) => {
+      self.refresh_non_location()
+      let _ = w.send(LocCmd::RefreshStatus)
+    }
+    None => {
+      let m = self.bridge.model
+      self.reads = self.reads + 1
+      let now = signals::untracked(fn() { m.host_permissions.get() })
+      let next = if self.mac {
+        let mic = perm_of((self.ports.status)(hostapi::SystemPermission::Microphone))
+        self.microphone = mic
+        comma_app_state::HostPermissions::{
+          available: true,
+          accessibility: perm_of((self.ports.status)(hostapi::SystemPermission::Accessibility)),
+          screen_recording: perm_of((self.ports.status)(hostapi::SystemPermission::ScreenRecording)),
+          notifications: notice_perm_of((self.ports.notices)()),
+          microphone: mic,
+          camera: perm_of((self.ports.status)(hostapi::SystemPermission::Camera)),
+          calendar: perm_of((self.ports.calendar_status)()),
+          location: perm_of((self.ports.location_status)()),
+        }
+      } else {
+        comma_app_state::HostPermissions::{
+          ..now,
+          available: false,
+          notifications: notice_perm_of((self.ports.notices)()),
+          location: perm_of((self.ports.location_status)()),
+        }
+      }
+      if next != now {
+        let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next))
+      }
+      if self.mac {
+        for id in PERMISSION_ROWS {
+          self.say_row(id, self.granted(next, id))
+        }
+      }
+    }
+  }
+}
+
 // (whether the system grants Settings › Permissions' row `id`)
 fn OsSystem::granted(self : OsSystem, hp : comma_app_state::HostPermissions, id : String) -> Bool {
   let g = comma_app_state::PermStatus::PermGranted
   match id {
     "notifications" => hp.notifications == g
-    "microphone" => self.microphone == g
+    "microphone" => self.microphone == g || hp.microphone == g
+    "camera" => hp.camera == g
+    "calendar" => hp.calendar == g
+    "location" => hp.location == g
     "computerUse" => hp.accessibility == g && hp.screen_recording == g
     _ => false
   }
@@ -164,19 +245,73 @@ fn OsSystem::ask_one(self : OsSystem, kind : hostapi::SystemPermission) -> Bool 
   }
 }
 
+fn OsSystem::set_pending_perm(self : OsSystem, id : String) -> Unit {
+  let m = self.bridge.model
+  if signals::untracked(fn() { m.pref("permissionPending", "") }) != id {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("permissionPending", id))))
+  }
+}
+
 ///|
-/// Grant `id` asked for (`accessibility`, `screenRecording`, `microphone`, `notifications`, `computerUse`,
-/// `location`): whether the system opened a prompt or a pane. The answer is read as Comma comes back to the front; the
-/// grants are read again now too (a prompt the system answers at once).
+/// Applies a fresh OS location permission status from the background worker. When OS permission is revoked/denied/
+/// unavailable, immediately bumps `loc_epoch` and clears Core's cached coordinates (fail-closed) so no stale location
+/// can be sent on the next message or re-injected by an older in-flight `CachedResult`.
+pub fn OsSystem::apply_location_status(self : OsSystem, st : hostapi::PermissionStatus) -> Unit {
+  let b = self.bridge
+  let m = b.model
+  let now = signals::untracked(fn() { m.host_permissions.get() })
+  let loc_perm = perm_of(st)
+  if now.location != loc_perm {
+    let next = comma_app_state::HostPermissions::{ ..now, location: loc_perm }
+    let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next))
+    if self.mac {
+      self.say_row("location", loc_perm == comma_app_state::PermStatus::PermGranted)
+    }
+  }
+  match st {
+    hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted | hostapi::PermissionStatus::Unsupported => {
+      self.loc_epoch = self.loc_epoch + 1
+      let (acct, ws) = b.location_context()
+      b.report_client_location(None, account_key=acct, workspace_id=ws)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Grant `id` asked for (`accessibility`, `screenRecording`, `microphone`, `camera`, `calendar`, `notifications`,
+/// `computerUse`, `location`): whether the system opened a prompt or a pane. When `loc_worker` is attached, `location`
+/// runs strictly off the render thread and keeps `permissionPending="location"` until `LocEv::PermissionRequested`.
 pub fn OsSystem::request(self : OsSystem, id : String) -> Bool {
-  if !self.mac {
+  if !self.mac && id != "location" {
     return false
   }
   self.asked.push(id)
+  if id == "location" {
+    match self.loc_worker {
+      Some(w) => {
+        if self.os == DesktopOs::Linux {
+          return false
+        }
+        self.set_pending_perm("location")
+        let _ = w.send(LocCmd::RequestPermission(self.os))
+        return true
+      }
+      None => ()
+    }
+  }
+  self.set_pending_perm(id)
   let opened = match id {
     "accessibility" => self.ask_one(hostapi::SystemPermission::Accessibility)
     "screenRecording" => self.ask_one(hostapi::SystemPermission::ScreenRecording)
     "microphone" => self.ask_one(hostapi::SystemPermission::Microphone)
+    "camera" => self.ask_one(hostapi::SystemPermission::Camera)
+    "calendar" =>
+      match (self.ports.calendar_status)() {
+        hostapi::PermissionStatus::Granted => true
+        hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted => (self.ports.open_url)(calendar_pane)
+        _ => (self.ports.calendar_request)() || (self.ports.open_url)(calendar_pane)
+      }
     "computerUse" => {
       // (one grant flow for both, Accessibility first: the Computer Use helper's window asks them together)
       let a = self.ask_one(hostapi::SystemPermission::Accessibility)
@@ -193,18 +328,37 @@ pub fn OsSystem::request(self : OsSystem, id : String) -> Bool {
         (self.ports.notices_ask)() || (self.ports.notices_settings)()
       }
     }
-    "location" => (self.ports.open_url)(location_pane)
+    "location" =>
+      match self.os {
+        DesktopOs::MacOS =>
+          match (self.ports.location_status)() {
+            hostapi::PermissionStatus::Granted => true
+            hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted => (self.ports.open_url)(location_pane)
+            _ => (self.ports.location_request)() || (self.ports.open_url)(location_pane)
+          }
+        DesktopOs::Windows =>
+          match (self.ports.location_status)() {
+            hostapi::PermissionStatus::Granted => true
+            hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted => (self.ports.open_url)(win_location_pane)
+            _ => (self.ports.location_request)() || (self.ports.open_url)(win_location_pane)
+          }
+        // Linux has no unified OS location settings URI: never open Windows' `ms-settings:privacy-location`.
+        DesktopOs::Linux => false
+      }
     _ => false
   }
   self.refresh()
+  if !opened || self.granted(signals::untracked(fn() { self.bridge.model.host_permissions.get() }), id) {
+    self.set_pending_perm("")
+  }
   opened
 }
 
 ///|
-/// A shell effect this module carries out (the onboarding's grant step asking): whether it was its.
+/// A shell effect this module carries out (onboarding & Settings › Permissions / Privacy): whether it was its.
 pub fn OsSystem::effect(self : OsSystem, e : comma_app_state::Effect) -> Bool {
   match e {
-    comma_app_state::Effect::RequestHostPermission(id) if self.mac => {
+    comma_app_state::Effect::RequestHostPermission(id) if self.mac || id == "location" => {
       let _ = self.request(id)
       true
     }
@@ -231,12 +385,14 @@ pub fn OsSystem::follow(self : OsSystem, root : view::View) -> Unit {
   root.reacts(fn() { m.pref_on("showInDock", true) }, fn(on : Bool) { self.dock(on) })
   root.reacts(fn() { ui::app_focused() }, fn(front : Bool) {
     if front && !self.front {
+      self.set_pending_perm("")
       self.refresh()
     }
     self.front = front
   }, at_start=false)
   // (async macOS permission callbacks post `{"permission_changed":...}` without necessarily toggling app_focused)
   root.reacts(fn() { ui::permission_revision() }, fn(_rev : Int) {
+    self.set_pending_perm("")
     self.refresh()
   }, at_start=false)
   if !self.mac {
@@ -260,4 +416,193 @@ pub fn OsSystem::follow(self : OsSystem, root : view::View) -> Unit {
       }
     }
   }, at_start=false)
+}
+
+// --- Background OS Location worker (P1-267 & P2-167; never blocks the render thread) -----------------------------
+
+///|
+pub enum LocCmd {
+  // Location request card (`P2-167`): (card_id, always, account_key, workspace_id)
+  LocateCard(String, Bool, String, String)
+  // Settings › Privacy › Share location turned on (`P1-267`): (account_key, workspace_id)
+  ShareToggle(String, String)
+  // Background refresh while Share location is already enabled: (account_key, workspace_id, req_epoch)
+  RefreshCached(String, String, Int)
+  // Background OS location permission status check (keeps CoreLocation off the render thread)
+  RefreshStatus
+  // Background OS location permission request / pane open from Settings › Permissions (off the render thread)
+  RequestPermission(DesktopOs)
+}
+
+///|
+pub enum LocEv {
+  // (card_id, always, position, sample_ts_ms, account_key, workspace_id)
+  CardResult(String, Bool, comma_app_state::AskPosition, Int64, String, String)
+  // (enabled, denied, coordinates, account_key, workspace_id)
+  ShareResult(Bool, Bool, Option[comma_protocol::ClientLocation], String, String)
+  // (coordinates or None on revocation/denial, account_key, workspace_id, req_epoch)
+  CachedResult(Option[comma_protocol::ClientLocation], String, String, Int)
+  StatusResult(hostapi::PermissionStatus)
+  PermissionRequested(Bool, hostapi::PermissionStatus)
+  OpenPane(String)
+}
+
+///|
+/// Runs one OS location request on a background thread using `read_fn` (returning real OS sample `ts_ms`),
+/// stamping `read_at` from `sample_ts_ms` (falling back to `now_ms()` only when `sample_ts_ms <= 0`).
+pub fn loc_step_with(
+  cmd : LocCmd,
+  emit : (LocEv) -> Unit,
+  read_fn : () -> Result[(Double, Double, Option[Double], Int64), String],
+  now_ms~ : () -> Int64 = fn() { 0L },
+  status_fn~ : () -> hostapi::PermissionStatus = fn() { os_location_status() },
+  request_fn~ : () -> Bool = fn() { os_location_request() },
+  open_url_fn~ : (String) -> Bool = fn(_u : String) { false },
+) -> Unit {
+  match cmd {
+    LocCmd::LocateCard(id, always, acct, ws) => {
+      let (pos, ts) = match read_fn() {
+        Ok((lat, lon, acc, sample_ts)) => {
+          let eff_ts = if sample_ts > 0L { sample_ts } else { now_ms() }
+          (comma_app_state::AskPosition::PositionAt(lat, lon, acc), eff_ts)
+        }
+        Err(why) =>
+          if why == "denied" {
+            (comma_app_state::AskPosition::PositionDenied, 0L)
+          } else {
+            (comma_app_state::AskPosition::PositionUnavailable, 0L)
+          }
+      }
+      emit(LocEv::CardResult(id, always, pos, ts, acct, ws))
+    }
+    LocCmd::ShareToggle(acct, ws) =>
+      match read_fn() {
+        Ok((lat, lon, acc, sample_ts)) => {
+          let ts = if sample_ts > 0L { sample_ts } else { now_ms() }
+          emit(LocEv::ShareResult(
+            true,
+            false,
+            Some(comma_protocol::ClientLocation::{
+              latitude: lat,
+              longitude: lon,
+              accuracy_m: acc,
+              read_at: comma_protocol::iso8601_utc(ts),
+            }),
+            acct,
+            ws,
+          ))
+        }
+        Err(_) =>
+          emit(LocEv::ShareResult(false, true, None, acct, ws))
+      }
+    LocCmd::RefreshCached(acct, ws, req_epoch) =>
+      match read_fn() {
+        Ok((lat, lon, acc, sample_ts)) => {
+          let ts = if sample_ts > 0L { sample_ts } else { now_ms() }
+          emit(LocEv::CachedResult(
+            Some(comma_protocol::ClientLocation::{
+              latitude: lat,
+              longitude: lon,
+              accuracy_m: acc,
+              read_at: comma_protocol::iso8601_utc(ts),
+            }),
+            acct,
+            ws,
+            req_epoch,
+          ))
+        }
+        // Fail-closed on OS permission revocation/denial/unavailability: explicitly clear Core's cached coordinates.
+        Err(_) => emit(LocEv::CachedResult(None, acct, ws, req_epoch))
+      }
+    LocCmd::RefreshStatus => emit(LocEv::StatusResult(status_fn()))
+    LocCmd::RequestPermission(target_os) => {
+      let opened = match target_os {
+        DesktopOs::MacOS =>
+          match status_fn() {
+            hostapi::PermissionStatus::Granted => true
+            hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted => open_url_fn(location_pane)
+            _ => request_fn() || open_url_fn(location_pane)
+          }
+        DesktopOs::Windows =>
+          match status_fn() {
+            hostapi::PermissionStatus::Granted => true
+            hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted => open_url_fn(win_location_pane)
+            _ => request_fn() || open_url_fn(win_location_pane)
+          }
+        DesktopOs::Linux => false
+      }
+      emit(LocEv::PermissionRequested(opened, status_fn()))
+    }
+  }
+}
+
+///|
+pub fn loc_step(w : World, cmd : LocCmd, emit : (LocEv) -> Unit) -> Unit {
+  loc_step_with(
+    cmd,
+    emit,
+    fn() { os_location_read(timeout_ms=6000) },
+    now_ms=fn() { clock_now_ms(w) },
+    open_url_fn=fn(u : String) {
+      emit(LocEv::OpenPane(u))
+      true
+    },
+  )
+}
+
+///|
+/// Connects `bridge.on_locate` (P2-167), `bridge.on_location_share` (P1-267), and off-render-thread location status &
+/// permission requests to the background `loc_worker`, binding every async request to `(account_key, workspace_id)` and
+/// guarding cached updates with `loc_epoch` so revoked permissions immediately wipe cached coordinates and drop late reads.
+pub fn OsSystem::attach_location(self : OsSystem, worker : ui::Worker[LocCmd, LocEv]) -> Unit {
+  self.loc_worker = Some(worker)
+  let b = self.bridge
+  worker.bind(fn(ev : LocEv) {
+    match ev {
+      LocEv::CardResult(id, always, pos, sample_ts, acct, ws) => {
+        b.located(id, always, pos, sample_ts_ms=sample_ts, account_key=acct, workspace_id=ws)
+        self.refresh()
+      }
+      LocEv::ShareResult(enabled, denied, loc, acct, ws) => {
+        b.location_share_resolved(enabled, denied, loc, account_key=acct, workspace_id=ws)
+        self.refresh()
+      }
+      LocEv::CachedResult(loc, acct, ws, req_epoch) => {
+        if req_epoch < self.loc_epoch {
+          return
+        }
+        b.report_client_location(loc, account_key=acct, workspace_id=ws)
+      }
+      LocEv::StatusResult(st) => {
+        self.apply_location_status(st)
+      }
+      LocEv::PermissionRequested(_opened, st) => {
+        self.set_pending_perm("")
+        self.apply_location_status(st)
+      }
+      LocEv::OpenPane(u) => { let _ = hostapi::open_url(u) }
+    }
+  })
+  b.on_locate(fn(id : String, always : Bool) {
+    let (acct, ws) = b.location_context()
+    let _ = worker.send(LocCmd::LocateCard(id, always, acct, ws))
+  })
+  b.on_location_share(fn(_on : Bool) {
+    let (acct, ws) = b.location_context()
+    let _ = worker.send(LocCmd::ShareToggle(acct, ws))
+  })
+  let _ = worker.send(LocCmd::RefreshStatus)
+}
+
+///|
+/// Refreshes cached coordinates off the render thread when Share location is enabled and Comma regains focus.
+pub fn OsSystem::follow_location(self : OsSystem, root : view::View, worker : ui::Worker[LocCmd, LocEv]) -> Unit {
+  let b = self.bridge
+  let m = b.model
+  root.reacts(fn() { (ui::app_focused(), m.location_sharing.get()) }, fn(x : (Bool, Bool)) {
+    if x.0 && x.1 {
+      let (acct, ws) = b.location_context()
+      let _ = worker.send(LocCmd::RefreshCached(acct, ws, self.loc_epoch))
+    }
+  })
 }

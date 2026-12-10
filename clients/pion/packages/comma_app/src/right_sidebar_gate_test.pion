@@ -70,42 +70,49 @@ test "right sidebar P1-028: a narrow window draws it as wide as leaves the route
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("req-1"), w=960.0, h=800.0)
   rs_open(m)
   let t = page(m, w=960.0, h=800.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let side = rs_side(t).rect
-  debug_assert(side.2 > 0.0 && side.2 <= 960.0 - 4.0 - 68.0 - 560.0, "drawn \{side.2} wide")
-  debug_assert(side.0 - 68.0 - comma_app_state::inbox_conversation_rail_width >= 240.0, "the conversation keeps 240: \{side.0}")
+  // (the window less the rail, the window's gutter, the route's minimum and the gap between the cards: 320)
+  debug_assert(side.2 == 960.0 - 4.0 - 68.0 - 560.0 - comma_app_state::split_panel_gap, "drawn \{side.2} wide")
+  // (the route's card keeps its 560 (the conversation its 240 beside the 320 rail), the gap 8 before the sidebar's)
+  let cards = split_cards(t)
+  debug_assert(cards.length() == 2, "two cards: \{rs4(cards)}")
+  let (rx, _, rw, _) = cards[0]
+  debug_assert(rx == 68.0 && rw == 560.0 && rx + rw + comma_app_state::split_panel_gap == side.0, "the route's card 68 + 560, then the gap: \{rs4(cards)}")
+  debug_assert(rw - comma_app_state::inbox_conversation_rail_width >= 240.0, "the conversation keeps 240: \{rw}")
+  debug_assert(m.route_width() == rw, "the model's route width is the card's: \{m.route_width()}")
   // (a press on its divider moves nothing)
   t.tap(side.0, 400.0)
-  t.run_shown(50.0)
+  t.run_for(50.0)
   debug_assert(m.sidebar_width.get() == 440.0, "the width chosen kept: \{m.sidebar_width.get()}")
   m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
   t.resize(1440.0, 900.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert((rs_side(t).rect.2 - 440.0).abs() < 0.5, "back to 440: \{rs_side(t).rect.2}")
   t.dispose()
   // (Drive's preview in it, as wide)
   let md = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), w=960.0, h=800.0)
   md.act(comma_app_state::AppAction::PreviewFile(Some("f-brief")))
   let td = page(md, w=960.0, h=800.0)
-  td.run_shown(400.0)
+  td.run_for(400.0)
   let pv = td.get(view::Role::Group, label=msg("drive_preview_sidebar")).rect
   debug_assert(pv.2 > 0.0 && pv.2 <= 328.0 && pv.0 + pv.2 <= 960.0, "the preview all in sight: \{pv.0} + \{pv.2}")
   td.dispose()
 }
 
 test "right sidebar P1-029: two web pages have one tab each and one New tab button" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   rs_page(m, "https://example.com/docs")
   rs_page(m, "https://example.org/")
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(rs_named(t, "example.com").length() == 1 && rs_named(t, "example.org").length() == 1, "one tab a page: \{rs_named(t, "example.com").length()}, \{rs_named(t, "example.org").length()}")
   debug_assert(rs_named(t, msg("chat_browser_new_tab")).length() == 1, "one New tab: \{rs_named(t, msg("chat_browser_new_tab")).length()}")
   t.dispose()
 }
 
 test "right sidebar P1-030: six tabs never meet, the strip scrolls across, and the one shown is brought into sight" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = page(m)
   let names : Array[String] = []
   for i in 1..=6 {
@@ -173,68 +180,74 @@ fn rs_ink(t : ui::Tester, w : String) -> Int64 {
 }
 
 test "right sidebar P1-079: a tab lights under the pointer and its Close closes it, in the sidebar and in Drive's preview" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   rs_file(m, "a.pdf")
   rs_file(m, "b.pdf")
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   // (the one not shown)
   let a = rs_tab(t, "a.pdf")
   let (x, y) = rs_mid(a)
   let quaternary = comma_ui::colors().bg_quaternary
   debug_assert(!rs_ground(t, a.rect, quaternary) && rs_ink(t, "a.pdf") == comma_ui::colors().text_quaternary, "bare at rest, its name quaternary")
   t.move_to(x, y)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(rs_ground(t, a.rect, quaternary) && rs_ink(t, "a.pdf") == comma_ui::colors().text_primary, "the tab on bg-quaternary, its name primary")
   let close = t.get(view::Role::Button, label="Close a.pdf")
   debug_assert(rs_ground(t, close.rect, quaternary) && close.rect.0 + close.rect.2 <= a.rect.0 + a.rect.2, "Close whole, in the tab")
   t.move_to(a.rect.0 + a.rect.2 - 14.0, y)
   t.tap(a.rect.0 + a.rect.2 - 14.0, y)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.more.preview_tabs.get().tabs == ["b.pdf"], "closed")
   let b = rs_tab(t, "b.pdf")
   t.move_to(b.rect.0 + b.rect.2 * 0.5, y)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.tap(b.rect.0 + b.rect.2 - 14.0, y)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.more.preview_tabs.get().tabs.length() == 0, "the one shown too")
   t.dispose()
   // (Drive's preview, whose tab is the same)
   let md = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let td = page(md)
   md.act(comma_app_state::AppAction::PreviewFile(Some("f-brief")))
-  td.run_shown(500.0)
+  td.run_for(500.0)
   let name = match comma_app_state::find_file(md.files.get(), "f-brief") { Some(f) => f.name; None => "" }
   let close_name = "Close " + name
-  let strip = td.get(view::Role::TabList, label=msg("drive_preview_sidebar")).rect
+  let strip = td.get(view::Role::TabList, label=msg("settings_toggle_right_sidebar")).rect
   td.move_to(strip.0 + 60.0, strip.1 + strip.3 * 0.5)
-  td.run_shown(300.0)
+  td.run_for(300.0)
   debug_assert(td.query(view::Role::Button, label=close_name) is Some(_), "its Close")
   let c = td.get(view::Role::Button, label=close_name)
   let (cx, cy) = rs_mid(c)
   td.move_to(cx, cy)
   td.tap(cx, cy)
-  td.run_shown(400.0)
+  td.run_for(400.0)
   debug_assert(md.drive.get().preview == None, "the preview closed")
   td.dispose()
 }
 
-test "right sidebar P1-175: opened from the window bar on Home it has nothing open, never another task's context" {
+test "right sidebar P1-175: opened from the window bar on Home it opens a New tab with its address bar, never another task's context" {
   let m = comma_app_state::AppModel::new()
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("settings_toggle_right_sidebar"))
-  t.run_shown(500.0)
+  t.run_for(500.0)
   let words = rs_words(t)
-  debug_assert(words.contains(msg("chat_sidebar_empty_title")), "nothing open: \{joined(words)}")
-  debug_assert(t.query(view::Role::Button, label=msg("chat_sidebar_new_browser_tab")) is Some(_), "New browser tab")
+  // (ChatSidebarContext.tsx `toggleActive`: a blank browser page; ChatSidebar.tsx BrowserNewTabPanel under it)
+  debug_assert(!words.contains(msg("chat_sidebar_empty_title")) && t.query(view::Role::Button, label=msg("chat_sidebar_new_browser_tab")) is None, "not nothing open: \{joined(words)}")
+  debug_assert(t.all(view::Role::Tab, label=msg("chat_browser_new_tab")).length() == 1, "one New tab")
+  debug_assert(words.contains("Search or enter a URL to open a page."), "the blank page's words: \{joined(words)}")
+  debug_assert(t.query(view::Role::TextField, label=msg("chat_browser_open")) is Some(_), "the address bar, ready to type in")
+  // (BrowserNewTabPanel's toolbar has no page menu, and no sign-in import over it)
+  debug_assert(t.query(view::Role::Button, label=msg("browser_more_actions")) is None, "no More actions on a new tab")
+  debug_assert(t.query(view::Role::Group, label=msg("browser_import_offer")) is None, "no import banner on a new tab")
   for k in m.tasks.get() {
     debug_assert(!words.contains(k.title), "no task: \{k.title}")
   }
   // (beside a Task, that Task's)
   m.act(rs_task("t-q4"))
   rs_open(m)
-  t.run_shown(500.0)
+  t.run_for(500.0)
   let title = match comma_app_state::find_task(m.tasks.get(), "t-q4") { Some(k) => k.title; None => "" }
   debug_assert(rs_words(t).contains(title), "its own context: \{joined(rs_words(t))}")
   t.dispose()
@@ -245,29 +258,29 @@ test "right sidebar P1-291: each conversation has its own tabs, and the one show
   let t = page(m)
   rs_page(m, "https://example.com/")
   rs_file(m, "a.pdf")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, "a.pdf") && shows(t, "example.com"), "open beside A")
   m.act(rs_task("t-q4"))
-  t.run_shown(500.0)
+  t.run_for(500.0)
   debug_assert(!shows(t, "a.pdf") && !shows(t, "example.com") && m.more.preview_tabs.get().tabs.length() == 0 && m.ui.browser_tabs.get().length() == 0, "none of A's beside B")
   rs_file(m, "b.pdf")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, "b.pdf"), "B's own")
   m.act(rs_task("t-smoke"))
-  t.run_shown(500.0)
+  t.run_for(500.0)
   debug_assert(shows(t, "a.pdf") && shows(t, "example.com") && !shows(t, "b.pdf") && m.more.preview_tabs.get().active == Some("a.pdf"), "A's back, a.pdf shown")
   // (Back and the Inbox follow the conversation too)
   m.act(comma_app_state::AppAction::Back)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, "b.pdf") && !shows(t, "a.pdf"), "B's by Back")
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t-smoke")))
-  t.run_shown(500.0)
+  t.run_for(500.0)
   debug_assert(shows(t, "a.pdf"), "A's from the Inbox")
   t.dispose()
 }
 
 test "right sidebar P2-145: Ctrl+Tab goes to the next tab, Ctrl+Shift+Tab back, Cmd+W closes the one shown" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   for k in ["a.pdf", "b.pdf", "c.pdf"] {
     rs_file(m, k)
   }
@@ -293,12 +306,13 @@ fn rs_edge(t : ui::Tester) -> (Double, Double) {
   (r.0 - 2.0, r.1 + r.3 * 0.5)
 }
 
-// (how far seen the 1px line on the sidebar's edge is)
+// (how far seen the divider's 1px line is: in the middle of the gap between the route's card and the sidebar's)
 fn rs_line(t : ui::Tester) -> Double {
   let r = rs_side(t).rect
+  let mid = r.0 - comma_ui::split_panel_gap * 0.5
   let mut seen = 0.0
   for d in t.drawn() {
-    if (d.w - 1.0).abs() < 0.01 && (d.x + 0.5 - r.0).abs() < 1.0 && d.h > r.3 * 0.3 && d.alpha > seen {
+    if (d.w - 1.0).abs() < 0.01 && (d.x + 0.5 - mid).abs() < 1.0 && d.h > r.3 * 0.3 && d.alpha > seen {
       seen = d.alpha
     }
   }
@@ -310,21 +324,21 @@ test "right sidebar P2-146: the divider lights and says it drags, a double press
   rs_open(m)
   m.act(comma_app_state::AppAction::ResizeSidebar(500.0))
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let (x, y) = rs_edge(t)
   debug_assert(rs_line(t) == 0.0, "no line at rest")
   t.move_to(x, y)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let tip = msg("shell_sidebar_drag_to_resize")
   debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "not at once")
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(t.query(view::Role::Tooltip, label=tip) is Some(_), "its words at 350 ms")
   debug_assert(rs_line(t) == 1.0, "the line whole: \{rs_line(t)}")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, tip), "read by the pointer")
   t.tap(x, y)
   t.tap(x, y)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(m.sidebar_width.get() == 440.0, "back to 440: \{m.sidebar_width.get()}")
   debug_assert(t.query(view::Role::Tooltip, label=tip) is None || !shows(t, tip), "gone at a press")
   // (Tab to it)
@@ -352,7 +366,7 @@ test "right sidebar P2-147: dragged past its least, the way back answers at once
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   rs_open(m)
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let (x, y) = rs_edge(t)
   t.hold_drag(x, y, x + 300.0, y)
   debug_assert(m.sidebar_width.get() == 320.0, "at its least")
@@ -366,7 +380,7 @@ test "right sidebar P2-147: dragged past its least, the way back answers at once
 fn rs_menu(t : ui::Tester, label : String) -> Unit {
   let (x, y) = rs_mid(rs_tab(t, label))
   t.right_click(x, y)
-  t.run_shown(400.0)
+  t.run_for(400.0)
 }
 
 fn rs_rows(t : ui::Tester) -> Array[String] {
@@ -378,29 +392,29 @@ fn rs_rows(t : ui::Tester) -> Array[String] {
 }
 
 test "right sidebar P2-148: a tab's menu pins, duplicates a page, closes it, the others or those to its right" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   rs_file(m, "a.pdf")
   rs_file(m, "b.pdf")
   rs_page(m, "https://example.com/")
   let t = page(m)
-  t.run_shown(500.0)
+  t.run_for(500.0)
   let (pin, copy, close, others, right) = (msg("shell_sidebar_tab_pin"), msg("shell_sidebar_tab_duplicate"), msg("shell_sidebar_tab_close"), msg("shell_sidebar_tab_close_others"), msg("shell_sidebar_tab_close_right"))
   rs_menu(t, "a.pdf")
   debug_assert(rs_rows(t) == [pin, close, others, right], "a file's: \{joined(rs_rows(t))}")
   t.key(ui::key_escape)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   rs_menu(t, "example.com")
   debug_assert(rs_rows(t) == [pin, copy, close, others, right], "a page's: \{joined(rs_rows(t))}")
   t.click(view::Role::MenuItem, label=copy)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let pages = m.ui.browser_tabs.get()
   debug_assert(pages.length() == 2 && pages[1].url == "https://example.com/" && m.ui.browser_at.get() == pages[1].id, "the page again beside it, shown")
   // (pinned: first, its icon alone)
   rs_menu(t, "b.pdf")
   t.click(view::Role::MenuItem, label=pin)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.move_to(2.0, 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let b = rs_tab(t, "b.pdf").rect
   let a = rs_tab(t, "a.pdf").rect
   debug_assert(b.0 + b.2 <= a.0 && (b.2 - 28.0).abs() < 0.5, "pinned first, 28 wide: \{b.0} \{b.2} before \{a.0}")
@@ -408,30 +422,30 @@ test "right sidebar P2-148: a tab's menu pins, duplicates a page, closes it, the
   // (those to the right, then the others: a pinned one stays)
   rs_menu(t, "a.pdf")
   t.click(view::Role::MenuItem, label=right)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.ui.browser_tabs.get().length() == 0 && m.more.preview_tabs.get().active == Some("a.pdf"), "the pages closed, a.pdf shown")
   rs_file(m, "c.pdf")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   rs_menu(t, "b.pdf")
   t.click(view::Role::MenuItem, label=msg("shell_sidebar_tab_unpin"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   rs_menu(t, "b.pdf")
   t.click(view::Role::MenuItem, label=others)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.more.preview_tabs.get() == comma_app_state::PreviewTabs::{ tabs: ["b.pdf"], active: Some("b.pdf") }, "only b.pdf, shown")
   t.dispose()
 }
 
 test "right sidebar P2-149: the arrows, Home and End go along the tabs, the middle button closes one" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   for k in ["a.pdf", "b.pdf", "c.pdf"] {
     rs_file(m, k)
   }
   let t = page(m)
-  t.run_shown(500.0)
+  t.run_for(500.0)
   let (x, y) = rs_mid(rs_tab(t, "a.pdf"))
   t.tap(x, y)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let at = fn(label : String) -> Bool {
     m.more.preview_tabs.get().active == Some(label) && (match t.focused() { Some(n) => n.label == label; None => false })
   }
@@ -446,21 +460,21 @@ test "right sidebar P2-149: the arrows, Home and End go along the tabs, the midd
   }
   debug_assert(on, "the keys on the first tab")
   t.key(ui::key_code_right)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(at("b.pdf"), "→ the second, with the keys")
   t.key(ui::key_code_end)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(at("c.pdf"), "End the last")
   t.key(ui::key_code_home)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(at("a.pdf"), "Home the first")
   t.key(ui::key_code_left)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(at("c.pdf"), "← round to the last")
   let (bx, by) = rs_mid(rs_tab(t, "b.pdf"))
   t.button_down(bx, by, 3)
   t.button_up(bx, by, 3)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.more.preview_tabs.get().tabs == ["a.pdf", "c.pdf"], "closed by the middle button")
   t.dispose()
 }
@@ -469,13 +483,13 @@ test "right sidebar P2-273: a participant's session history opens from the chat 
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
   let fx = effects_of(m)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
-  more_fed(m, comma_app_state::MoreFeed::TaskParticipants([comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-1", name: "Kai", state: "active" }]))
+  more_fed(m, comma_app_state::MoreFeed::TaskParticipants([comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "active" }]))
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let open = msg("session_history_open", args=[("name", "Kai")])
   debug_assert(t.query(view::Role::Button, label=open) is Some(_), "Kai over the thread")
   t.click(view::Role::Button, label=open)
-  t.run_shown(500.0)
+  t.run_for(500.0)
   debug_assert(m.right_sidebar_open.get() && asked_more(fx, comma_app_state::MoreCmd::LoadSessionHistory("t-q4", "w-1", None)), "the sidebar open, its records asked for")
   more_fed(m, comma_app_state::MoreFeed::SessionHistory(Some(comma_app_state::SessionHistoryFeed::{
     conversation: "t-q4",
@@ -486,23 +500,73 @@ test "right sidebar P2-273: a participant's session history opens from the chat 
     next_before: "",
     error: "",
   })))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let tab = msg("session_history_title") + " · Kai"
   debug_assert(rs_named(t, tab).length() == 1 && rs_words(t).contains("grep_files"), "its tab and its records: \{joined(rs_words(t))}")
   rs_file(m, "a.pdf")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(!rs_words(t).contains("grep_files"), "another tab shown")
   let (x, y) = rs_mid(rs_tab(t, tab))
   t.tap(x, y)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(rs_words(t).contains("grep_files"), "back by its tab")
   t.click(view::Role::Button, label="Context")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let title = match comma_app_state::find_task(m.tasks.get(), "t-q4") { Some(k) => k.title; None => "" }
   debug_assert(rs_words(t).contains(title), "the Task's context again: \{joined(rs_words(t))}")
   // (and from it the workers running)
   t.click(view::Role::Button, label="Workers")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(rs_words(t).contains(msg("tasks_in_progress") + " · 2"), "the workers: \{joined(rs_words(t))}")
+  t.dispose()
+}
+
+test "right sidebar #33: the New tab's bar opens localhost; what is no http(s) address says so until a good one, going nowhere" {
+  let m = comma_app_state::AppModel::new()
+  let t = page(m)
+  t.run_for(300.0)
+  rs_open(m)
+  t.run_for(500.0)
+  let id = m.ui.browser_at.get()
+  let bar = fn() { t.click(view::Role::TextField, label=msg("chat_browser_open")); t.run_for(50.0) }
+  // (ChatSidebar.tsx `normalizeBrowserAddress`: `localhost:3000` reads as the scheme `localhost:`, so none; `localhost`
+  // gives https://localhost/: electron-parity rows, Cue 01b21cfed9 · ChatSidebar.tsx · normalizeBrowserAddress · script
+  // browser-address.mjs)
+  bar()
+  t.type_text("localhost:3000")
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  debug_assert(shows(t, "Enter a valid http or https address."), "said: \{joined(drawn_words(t))}")
+  debug_assert(m.ui.browser_tabs.get()[0].url == "", "went nowhere: \{m.ui.browser_tabs.get()[0].url}")
+  // (`useBrowserErrorToast`: `duration: Infinity`, past a toast's 5 s; old behavior: gone after 5 s)
+  t.run_for(comma_ui::toast_stays + 3000.0)
+  debug_assert(shows(t, "Enter a valid http or https address."), "still said after \{comma_ui::toast_stays + 3000.0} ms")
+  // (said again: the one toast, in place, `id: toastId.current`)
+  bar()
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  let mut said = 0
+  for w in drawn_words(t) {
+    if w == "Enter a valid http or https address." {
+      said = said + 1
+    }
+  }
+  debug_assert(said == 1, "one toast, not two: \{said}")
+  // (old behavior: a DuckDuckGo search for it)
+  for x in t.drawn() {
+    debug_assert(!x.words.contains("duckduckgo"), "never a search")
+  }
+  bar()
+  for _ in 0..<14 {
+    t.backspace()
+  }
+  t.type_text("localhost")
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  let now = m.ui.browser_tabs.get()
+  debug_assert(now.length() == 1 && now[0].id == id && now[0].url == "https://localhost/", "localhost opened: \{now[0].url}")
+  // (a good address clears `addressError`: the toast let go)
+  t.run_for(600.0)
+  debug_assert(!shows(t, "Enter a valid http or https address."), "let go once a good address is entered: \{joined(drawn_words(t))}")
   t.dispose()
 }

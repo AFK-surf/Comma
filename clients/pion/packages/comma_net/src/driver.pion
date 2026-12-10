@@ -72,6 +72,12 @@ pub enum HostCall {
   VoiceCallOpen(Int, Int, String, String, String)
   VoiceCallSend(Int, String)
   VoiceCallClose(Int, Bool)
+  // id, key (hex), relays, route policy (`Effect::MeshOpen`)
+  MeshOpen(Int, String, ImmArray[String], String)
+  // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout (`Effect::MeshAsk`)
+  MeshAsk(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int)
+  MeshCancel(Int)
+  MeshReset
 }
 
 pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
@@ -98,6 +104,11 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::VoiceCallOpen(id, gen, url, key, first) => HostCall::VoiceCallOpen(id, gen, url, key, first)
     comma_core::Effect::VoiceCallSend(id, text) => HostCall::VoiceCallSend(id, text)
     comma_core::Effect::VoiceCallClose(id, graceful) => HostCall::VoiceCallClose(id, graceful)
+    comma_core::Effect::MeshOpen(id, key, relays, policy) => HostCall::MeshOpen(id, key, relays.to_imm(), policy)
+    comma_core::Effect::MeshAsk(id, r, timeout) =>
+    HostCall::MeshAsk(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout)
+    comma_core::Effect::MeshCancel(id) => HostCall::MeshCancel(id)
+    comma_core::Effect::MeshReset => HostCall::MeshReset
   }
 }
 
@@ -195,6 +206,10 @@ pub enum NetEvent {
   VoiceCallOpened(Int)
   VoiceCallMessage(Int, String)
   VoiceCallClosed(Int, Int, String)
+  // The mesh's endpoint: id, bound, its id, its key (hex), why not.
+  MeshOpened(Int, Bool, String, String, String)
+  // A request to a station: id, how it ended (0 answered, 1 refused, 2 failed), status, headers, body, code, words.
+  MeshDone(Int, Int, Int, ImmArray[(String, String)], String, String, String)
   Quit
 }
 
@@ -226,6 +241,15 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::VoiceCallOpened(id) => Some(comma_core::Input::VoiceCallOpened(id))
     NetEvent::VoiceCallMessage(id, text) => Some(comma_core::Input::VoiceCallMessage(id, text))
     NetEvent::VoiceCallClosed(id, code, reason) => Some(comma_core::Input::VoiceCallClosed(id, code, reason))
+    NetEvent::MeshOpened(id, ok, endpoint, key, why) => Some(comma_core::Input::MeshOpened(id, if ok { Ok((endpoint, key)) } else { Err(why) }))
+    NetEvent::MeshDone(id, kind, status, hs, body, code, words) =>
+    Some(comma_core::Input::MeshDone(id, if kind == 0 {
+      comma_core::MeshResult::MeshAnswered(status, hs.to_array(), body.to_bytes())
+    } else if kind == 1 {
+      comma_core::MeshResult::MeshRefused(code, words)
+    } else {
+      comma_core::MeshResult::MeshFailed(code, words)
+    }))
     _ => None
   }
 }
@@ -253,6 +277,11 @@ pub struct NetHost {
   mut downloads : String
   // Desktop voice call WebSocket (`comma.voice.v1`, voice_ws.pion).
   voice_ws : VoiceSocketManager
+  // The clients' iroh (mesh_link.pion): where it is ("" none here), and its thread's inbox once it runs.
+  mut mesh_lib : String
+  mut mesh : Option[Channel[MeshJob]]
+  // Where stations are known to be when the host knows (an end-to-end run's loopback station): id → `ip:port`s.
+  mut mesh_peers : ImmArray[(String, ImmArray[String])]
 }
 
 // `events` is the host's one inbox: the calls sent to it and the results its threads post.
@@ -271,6 +300,41 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     quit: AtomicInt::new(0),
     downloads: "",
     voice_ws: VoiceSocketManager::new(),
+    mesh_lib: "",
+    mesh: None,
+    mesh_peers: [].to_imm(),
+  }
+}
+
+///|
+/// Where these stations are (an end-to-end run's loopback stations, as Electron's `stationPeers`): each dialed there.
+pub fn NetHost::set_mesh_peers(self : NetHost, peers : Array[(String, Array[String])]) -> Unit {
+  let out : Array[(String, ImmArray[String])] = []
+  for p in peers {
+    out.push((p.0, p.1.to_imm()))
+  }
+  self.mesh_peers = out.to_imm()
+}
+
+///|
+/// Where the clients' iroh is (the desktop's package); "" none: every request to a station fails `unavailable`.
+pub fn NetHost::set_mesh_lib(self : NetHost, path : String) -> Unit {
+  self.mesh_lib = path
+}
+
+/// The mesh's thread's inbox, the thread started on first use.
+fn NetHost::mesh_jobs(self : NetHost, s : Scope) -> Channel[MeshJob] {
+  match self.mesh {
+    Some(j) => j
+    None => {
+      let jobs : Channel[MeshJob] = Channel::new(256)
+      let events = self.events
+      let lib = self.mesh_lib
+      let peers = self.mesh_peers
+      spawn(s, fn() -> Unit { run_mesh(lib, jobs, events, peers~) })
+      self.mesh = Some(jobs)
+      jobs
+    }
   }
 }
 
@@ -354,6 +418,10 @@ fn NetHost::shut(self : NetHost, w : World) -> Unit {
   }
   self.held.clear()
   self.voice_ws.close_call(false)
+  match self.mesh {
+    Some(j) => j.send(MeshJob::Stop)
+    None => ()
+  }
 }
 
 // What arrives, as the host's thread sees it first: a bearer in an auth answer goes into the vault (the core gets a
@@ -439,10 +507,23 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
       None => ()
     }
     HostCall::StorePut(_, _) | HostCall::StoreDelete(_) | HostCall::StoreDeletePrefix(_) | HostCall::StoreBatch(_) =>
-      self.apply_store_call(c)
+    self.apply_store_call(c)
     HostCall::VoiceCallOpen(id, gen, url, key, first) => self.voice_ws.open(w, s, events, id, gen, url, key, first)
     HostCall::VoiceCallSend(id, text) => self.voice_ws.send_text(id, text)
     HostCall::VoiceCallClose(_, graceful) => self.voice_ws.close_call(graceful)
+    HostCall::MeshOpen(id, key, relays, policy) => self.mesh_jobs(s).send(MeshJob::Open(id, key, relays, policy))
+    HostCall::MeshAsk(id, link, station, relays, ips, cred, method, path, hs, body, timeout) =>
+    self.mesh_jobs(s).send(MeshJob::Ask(id, link, station, relays, ips, cred, method, path, hs, body, timeout))
+    HostCall::MeshCancel(id) =>
+    match self.mesh {
+      Some(j) => j.send(MeshJob::Cancel(id))
+      None => ()
+    }
+    HostCall::MeshReset =>
+    match self.mesh {
+      Some(j) => j.send(MeshJob::Reset)
+      None => ()
+    }
   }
 }
 
@@ -520,16 +601,24 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
       return
     }
   }
+  let keep_alive = !stream
   let encoded = match slice {
-    Some(_) => ""
-    None =>
-      match encode_request(origin, req.method, req.path, req.headers, auth, req.body) {
-        Ok(b) => b.to_string()
-        Err(why) => {
-          fail(why)
-          return
-        }
+    Some((_, _, length, _)) =>
+    match encode_request_head(origin, req.method, req.path, req.headers, auth, Some(length), keep_alive~) {
+      Ok(b) => b.to_string()
+      Err(why) => {
+        fail(why)
+        return
       }
+    }
+    None =>
+    match encode_request(origin, req.method, req.path, req.headers, auth, req.body, keep_alive~) {
+      Ok(b) => b.to_string()
+      Err(why) => {
+        fail(why)
+        return
+      }
+    }
   }
   // An auth answer may carry a bearer: it is taken out on the host's thread before the core sees it.
   if req.lease.is_none() {
@@ -552,21 +641,15 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
           events.send(NetEvent::HttpFailed(id, "local_read: short"))
           return
         }
-        match encode_request(origin, wr.method, wr.path, wr.headers.to_array(), auth, Some(part.to_string())) {
-          Ok(b) => b.to_string()
-          Err(why) => {
-            events.send(NetEvent::HttpFailed(id, why))
-            return
-          }
-        }
+        encoded + part.to_string()
       }
     }
     let mut status = 0
-    let hs_box : Array[(String, String)] = []
+    let hs_box : Array[(String, String)] = Array::with_capacity(12)
     let body = StringBuilder::new()
     let mut body_len = 0
     let mut overflow = false
-    let r = exchange(w, origin, encoded, intr, fn(ev : ResponseEvent) -> Bool {
+    let on_ev = fn(ev : ResponseEvent) -> Bool {
       match ev {
         ResponseEvent::Head(st, hs) => {
           status = st
@@ -590,7 +673,12 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
         ResponseEvent::End => ()
       }
       !intr.fired()
-    })
+    }
+    let r = if keep_alive {
+      exchange_pooled(w, origin, encoded, intr, on_ev)
+    } else {
+      exchange(w, origin, encoded, intr, on_ev)
+    }
     // Given up by the core: it expects nothing more of this request.
     if intr.fired() {
       return
@@ -641,7 +729,7 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
     events.send(NetEvent::HttpFailed(id, "refused"))
     return
   }
-  let encoded = match encode_request(origin, "GET", path, [("accept", "image/*")], None, None) {
+  let encoded = match encode_request(origin, "GET", path, [("accept", "image/*")], None, None, keep_alive=true) {
     Ok(b) => b.to_string()
     Err(why) => {
       events.send(NetEvent::HttpFailed(id, why))
@@ -652,11 +740,11 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
   self.cancels.set(id, intr)
   spawn(s, fn() -> Unit {
     let mut status = 0
-    let hs_box : Array[(String, String)] = []
+    let hs_box : Array[(String, String)] = Array::with_capacity(12)
     let body = StringBuilder::new()
     let mut body_len = 0
     let mut over = false
-    let r = exchange(w, origin, encoded, intr, fn(ev : ResponseEvent) -> Bool {
+    let r = exchange_pooled(w, origin, encoded, intr, fn(ev : ResponseEvent) -> Bool {
       match ev {
         ResponseEvent::Head(st, hs) => {
           status = st
@@ -665,13 +753,13 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
           }
         }
         ResponseEvent::Body(b) =>
-          if body_len + b.length() > max {
-            over = true
-            return false
-          } else {
-            body_len = body_len + b.length()
-            body.write_string(b.to_string())
-          }
+        if body_len + b.length() > max {
+          over = true
+          return false
+        } else {
+          body_len = body_len + b.length()
+          body.write_string(b.to_string())
+        }
         ResponseEvent::End => ()
       }
       !intr.fired()
@@ -852,16 +940,16 @@ fn NetHost::start_download(self : NetHost, w : World, s : Scope, id : Int, wr : 
       match ev {
         ResponseEvent::Head(st, _) => status = st
         ResponseEvent::Body(b) =>
-          if status >= 200 && status < 300 {
-            held.write_bytes(b)
-            held_len = held_len + b.length()
-            if held_len >= DOWNLOAD_FLUSH_BYTES {
-              flush()
-            }
-          } else if refusal_len < DOWNLOAD_ERROR_BODY_MAX {
-            refusal_len = refusal_len + b.length()
-            refusal.write_string(b.to_string())
+        if status >= 200 && status < 300 {
+          held.write_bytes(b)
+          held_len = held_len + b.length()
+          if held_len >= DOWNLOAD_FLUSH_BYTES {
+            flush()
           }
+        } else if refusal_len < DOWNLOAD_ERROR_BODY_MAX {
+          refusal_len = refusal_len + b.length()
+          refusal.write_string(b.to_string())
+        }
         ResponseEvent::End => ()
       }
       !intr.fired() && wrote_err == ""
@@ -884,25 +972,25 @@ fn NetHost::start_download(self : NetHost, w : World, s : Scope, id : Int, wr : 
     match r {
       Err(why) => fail(comma_protocol::api_network_error(why).code)
       Ok(_) =>
-        if status < 200 || status >= 300 {
-          fail(comma_protocol::download_refusal(status, refusal.to_string().to_bytes()))
-        } else {
-          if written == 0L {
-            // (an empty file is still written: the part was never made)
-            let _ = fs_append(w, part, "")
-          }
-          let mut target = dir + sep + file
-          let mut n = 1
-          while fs_exists(w, target) && n < 1000 {
-            target = dir + sep + download_other_name(file, n)
-            n = n + 1
-          }
-          if fs_exists(w, target) || !fs_rename(w, part, target) {
-            fail("write_failed")
-          } else {
-            events.send(NetEvent::Downloaded(id, target, written))
-          }
+      if status < 200 || status >= 300 {
+        fail(comma_protocol::download_refusal(status, refusal.to_string().to_bytes()))
+      } else {
+        if written == 0L {
+          // (an empty file is still written: the part was never made)
+          let _ = fs_append(w, part, "")
         }
+        let mut target = dir + sep + file
+        let mut n = 1
+        while fs_exists(w, target) && n < 1000 {
+          target = dir + sep + download_other_name(file, n)
+          n = n + 1
+        }
+        if fs_exists(w, target) || !fs_rename(w, part, target) {
+          fail("write_failed")
+        } else {
+          events.send(NetEvent::Downloaded(id, target, written))
+        }
+      }
     }
   })
 }
@@ -963,6 +1051,13 @@ pub fn NetDriver::sender(self : NetDriver) -> Channel[NetEvent] {
 
 pub fn NetDriver::core(self : NetDriver) -> comma_core::Core {
   self.core
+}
+
+// Where its host finds the clients' iroh and, for an end-to-end run, its loopback stations (`NetHost::set_mesh_lib`,
+// `NetHost::set_mesh_peers`).
+pub fn NetDriver::set_mesh(self : NetDriver, lib : String, peers : Array[(String, Array[String])]) -> Unit {
+  self.host.set_mesh_lib(lib)
+  self.host.set_mesh_peers(peers)
 }
 
 // Where its host writes downloads (`NetHost::set_downloads`).

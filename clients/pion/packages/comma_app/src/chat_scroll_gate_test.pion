@@ -39,7 +39,6 @@ fn csg_tester(m : comma_app_state::AppModel) -> (ui::Tester, Array[view::Scroll]
   ui::set_pointing(None)
   let made : Array[view::Scroll] = []
   thread_scroll_probe[0] = Some(fn(sc : view::Scroll) { made.push(sc) })
-  router_in_home(m)
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   (t, made)
 }
@@ -123,7 +122,7 @@ fn csg_gate(label : String, m : comma_app_state::AppModel, load : (Array[comma_a
 }
 
 test "Chat Scroll: Home opens a long chat at its foot and follows a streaming reply, rows kept" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   csg_gate("Home", m, fn(msgs : Array[comma_app_state::Message]) { m.act(comma_app_state::AppAction::ChatLoaded("home", msgs)) })
 }
 

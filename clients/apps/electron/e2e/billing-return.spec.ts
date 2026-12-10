@@ -111,9 +111,7 @@ test.describe("billing return", () => {
           )
         ).toBe(true);
         // Read once, the parameter leaves the hash for the next return.
-        await expect
-          .poll(() => mainWindow.evaluate(() => window.location.hash))
-          .toBe("#/settings?category=usage-billing");
+        await expect(mainWindow).toHaveURL(/#\/settings\?category=usage-billing$/);
       } catch (error) {
         await attachMainLog(userDataDir);
         throw error;

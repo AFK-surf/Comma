@@ -17,6 +17,14 @@ defmodule CommaWeb.WindowTasks do
       group_id}` as soon as the Task is made, so the window opens it at once:
       nothing is posted to Home. Made once per `client_request_id`.
 
+  A cloud Task (no `runs_on`) may name `work_device: {device_id}`: one of the
+  caller's own connected computers in this Workspace. The Task still runs in
+  Comma's cloud on the Workspace's model and credits; its Worker does the
+  local work on that computer through its device tools
+  (`source_refs.work_device`, `SalixIM.WorkDevice`). This is how a Team
+  Workspace, which has no personal CLI accounts, runs a Task on a member's
+  computer. It names the default computer; it is not a permission boundary.
+
   A read-only member (`viewer`) starts none. A Task the Workspace cannot run
   (its model, a file that could not be passed on, an unknown or offline Monoid
   workspace) is refused (409) with why; a failure the same request may get past
@@ -39,6 +47,8 @@ defmodule CommaWeb.WindowTasks do
            {:ok, runs_on} <- runs_on(body["runs_on"]),
            {:ok, model} <- model(body["model"], runs_on, workspace.kind),
            group = workspace.salix_group_id,
+           {:ok, work_device} <-
+             work_device(body["work_device"], runs_on, workspace.salix_tenant_id, group, user),
            :ok <- check_stillfail_station(workspace.salix_tenant_id, group, runs_on),
            {:ok, router} <- router(group),
            {:ok, created} <-
@@ -50,6 +60,7 @@ defmodule CommaWeb.WindowTasks do
                model
                |> Map.put(:text, text)
                |> put_present(:runs_on, runs_on)
+               |> put_present(:work_device, work_device)
              ) do
         Logger.info(
           "window task started group=#{group} ms=#{SystemsClock.monotonic_time(:millisecond) - started}"
@@ -222,6 +233,34 @@ defmodule CommaWeb.WindowTasks do
     end
   end
 
+  defp work_device(nil, _runs_on, _tenant, _group, _user), do: {:ok, nil}
+
+  defp work_device(%{"device_id" => device_id} = asked, nil, tenant, group, user)
+       when map_size(asked) == 1 and is_binary(device_id) and byte_size(device_id) in 1..256 do
+    case SalixEnv.Control.get_owned_environment(device_id, group, tenant, user["id"]) do
+      {:ok, %{"device_kind" => "stillfail"}} ->
+        {:error, :work_device_not_found}
+
+      {:ok, %{"status" => "connected"} = device} ->
+        {:ok, %{"device_id" => device["device_id"], "name" => device["name"]}}
+
+      {:ok, _offline} ->
+        {:error, :work_device_offline}
+
+      {:error, reason} when reason in [:forbidden, :not_found] ->
+        {:error, :work_device_not_found}
+
+      {:error, reason} ->
+        {:error, {:device, reason}}
+    end
+  end
+
+  defp work_device(_asked, nil, _tenant, _group, _user),
+    do: {:error, {:bad_request, "work_device must name a device_id"}}
+
+  defp work_device(_asked, _runs_on, _tenant, _group, _user),
+    do: {:error, {:bad_request, "work_device is only for a Task in Comma's cloud"}}
+
   defp put_present(map, _key, nil), do: map
   defp put_present(map, key, value), do: Map.put(map, key, value)
 
@@ -236,6 +275,24 @@ defmodule CommaWeb.WindowTasks do
     json(conn, 409, %{
       error: "machine_offline",
       message: "That Monoid workspace is offline. Try again when it is back, or choose another."
+    })
+  end
+
+  defp error(conn, {:error, :work_device_offline}) do
+    Logger.info("window task refused reason=:work_device_offline")
+
+    json(conn, 409, %{
+      error: "machine_offline",
+      message: "That computer is offline. Try again when it is back, or choose another."
+    })
+  end
+
+  defp error(conn, {:error, :work_device_not_found}) do
+    Logger.info("window task refused reason=:work_device_not_found")
+
+    json(conn, 409, %{
+      error: "refused",
+      message: "That computer is not one of your connected computers in this workspace."
     })
   end
 

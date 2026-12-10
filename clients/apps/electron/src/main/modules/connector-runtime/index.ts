@@ -20,7 +20,6 @@ const CONNECTOR_TOKEN_TTL_SECONDS = 2 * 60 * 60;
 const RENEW_AT_LIFE_FRACTION = 0.75;
 const CONNECTOR_REVOKE_TIMEOUT_MS = 5_000;
 const MINT_RETRY_MS = [500, 2_000, 8_000, 30_000] as const;
-const TEAM_WORKSPACE_REFUSAL = "A Team Workspace does not connect to this computer.";
 const CREDENTIAL_WATCH_MS = 2_000;
 /** Chromium's proxy answer is waited for this long: a proxy script that does not load must not hold the connection. */
 export const SYSTEM_PROXY_TIMEOUT_MS = 3_000;
@@ -75,6 +74,7 @@ const connectorScopePreferenceSchema = z.strictObject({
 export interface WorkspaceConnectorRuntimeLike {
   close(): Promise<void>;
   prewarm(workspaceId: string): void;
+  pruneWorkspaces?(activeWorkspaceIds: ReadonlySet<string>): Promise<void>;
   recycle(workspaceId: string): void;
   scopeSnapshot(): WorkspaceConnectorScopeSnapshot;
   scope(workspaceId: string): Promise<WorkspaceConnectorScopeState>;
@@ -133,12 +133,6 @@ export interface WorkspaceConnectorRuntimeOptions {
   synchDataDir?: string | undefined;
   /** Main's own channel to the client core, which makes the Connector's credential requests. */
   core: () => CoreClient | undefined;
-  /**
-   * Whether a workspace is a Team Workspace. A Team Workspace runs only in its cloud runtime and never connects to
-   * this computer: the server refuses its connector credential, so the runtime keeps no connection for it and asks
-   * for none (no mint, no retry).
-   */
-  teamWorkspace?: ((workspaceId: string) => boolean) | undefined;
   /** Must be the exact index root the local-file snapshot store writes. */
   localFileIndexRoot: string;
   log?: {
@@ -158,6 +152,11 @@ export interface WorkspaceConnectorRuntimeOptions {
   staticStatusFilePath?: string | undefined;
   statusPollIntervalMs?: number;
   tokenTtlSeconds?: number;
+  /**
+   * Whether `workspaceId` may access the local Synchronicity Drive (`localDrive` capability).
+   * When provided and returning `false`, `SYNCH_DATA_DIR` and `bin/synch` are omitted for that workspace's connector.
+   */
+  localDrive?: (workspaceId: string) => boolean;
   /**
    * Main's clock: the runtime's deadlines, when it used and wrote a connection, and its timers (a mint retry, the
    * credential watch, a status poll).
@@ -252,6 +251,10 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
   /** Writes and removals of each connection file, one at a time: a replaced entry and its successor share it. */
   readonly #instanceChains = new Map<string, Promise<void>>();
   #leftovers: Promise<void> | undefined;
+  #confirmedActiveWorkspaces: {
+    userId: string | undefined;
+    ids: ReadonlySet<string>;
+  } | null = null;
 
   constructor(options: WorkspaceConnectorRuntimeOptions) {
     this.#options = options;
@@ -270,6 +273,7 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
    * removed and their credentials revoked under the new Session.
    */
   resumeContainment(): void {
+    this.#confirmedActiveWorkspaces = null;
     if (this.#closed || this.#options.staticStatusFilePath || !this.#options.station)
       return;
     this.#leftovers = (this.#leftovers ?? Promise.resolve())
@@ -295,12 +299,44 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
   }
 
   prewarm(workspaceId: string): void {
-    if (this.#closed || this.#options.staticStatusFilePath || !this.#available())
+    const normalized = workspaceId.trim();
+    if (
+      !normalized ||
+      this.#closed ||
+      this.#options.staticStatusFilePath ||
+      !this.#available() ||
+      !this.#isWorkspaceConfirmedActive(normalized)
+    )
       return;
     try {
-      this.#ensureEntry(workspaceId);
+      this.#ensureEntry(normalized);
     } catch {
       // Prewarm is advisory; demand-time resolution reports real failures.
+    }
+  }
+
+  /** Stops and revokes connector entries for workspaces no longer active (e.g. suspended Team Workspaces). */
+  async pruneWorkspaces(activeWorkspaceIds: ReadonlySet<string>): Promise<void> {
+    if (this.#closed) return;
+    this.#confirmedActiveWorkspaces = {
+      userId: this.#currentUserId(),
+      ids: new Set(activeWorkspaceIds),
+    };
+    const removed: WorkspaceConnectorEntry[] = [];
+    let scopeChanged = false;
+    for (const [workspaceId, entry] of this.#entries) {
+      if (!activeWorkspaceIds.has(workspaceId)) {
+        this.#entries.delete(workspaceId);
+        if (this.#scopeStates.delete(workspaceId)) scopeChanged = true;
+        removed.push(entry);
+      }
+    }
+    if (scopeChanged) {
+      this.#scopeRevision += 1;
+      this.#options.onScopeStateChanged?.(this.scopeSnapshot());
+    }
+    if (removed.length > 0) {
+      await Promise.all(removed.map((entry) => this.#stop(entry)));
     }
   }
 
@@ -328,7 +364,8 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
       this.#publishScopeState(state);
       return state;
     }
-    if (!this.#available()) return unavailable;
+    if (!this.#available() || !this.#isWorkspaceConfirmedActive(normalized))
+      return unavailable;
     let entry: WorkspaceConnectorEntry;
     try {
       entry = this.#ensureEntry(normalized);
@@ -349,6 +386,7 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
       (scope !== "" && scope !== LOCAL_FILE_READ_SCOPE) ||
       this.#closed ||
       !this.#available() ||
+      !this.#isWorkspaceConfirmedActive(normalized) ||
       this.#options.staticStatusFilePath
     ) {
       return unavailable;
@@ -420,6 +458,7 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#confirmedActiveWorkspaces = null;
     const entries = [...this.#entries.values()];
     this.#entries.clear();
     if (this.#scopeStates.size > 0) {
@@ -522,8 +561,9 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
     if (!normalized || normalized.length > 160) {
       throw new Error("A concrete workspace is required.");
     }
-    if (this.#options.teamWorkspace?.(normalized))
-      throw new Error(TEAM_WORKSPACE_REFUSAL);
+    if (!this.#isWorkspaceConfirmedActive(normalized)) {
+      throw new Error("Workspace is no longer active.");
+    }
     const existing = this.#entries.get(normalized);
     if (existing && !existing.stopped && !existing.credential.signal.aborted) {
       existing.lastUsedAtMs = this.#clock.now();
@@ -607,15 +647,12 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
   }
 
   async #connectNow(entry: WorkspaceConnectorEntry, attempt: number): Promise<void> {
-    if (entry.stopped || this.#closed) return;
-    // Known as a Team Workspace only after its entry was made: it gets no credential, and no retry asks again.
-    if (this.#options.teamWorkspace?.(entry.workspaceId)) {
-      entry.renewal?.();
-      entry.renewal = undefined;
-      entry.lastError = TEAM_WORKSPACE_REFUSAL;
-      notifyEntry(entry);
+    if (
+      entry.stopped ||
+      this.#closed ||
+      !this.#isWorkspaceConfirmedActive(entry.workspaceId)
+    )
       return;
-    }
     entry.renewal?.();
     entry.renewal = undefined;
     try {
@@ -859,6 +896,25 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
     }
   }
 
+  #currentUserId(): string | undefined {
+    const snapshot = this.#options.session.authority.getSnapshot();
+    return snapshot.phase === "signed_in" ? snapshot.principal.userId : undefined;
+  }
+
+  #isWorkspaceConfirmedActive(workspaceId: string): boolean {
+    if (this.#confirmedActiveWorkspaces === null) return true;
+    if (this.#confirmedActiveWorkspaces.userId !== this.#currentUserId()) {
+      this.#confirmedActiveWorkspaces = null;
+      return true;
+    }
+    return this.#confirmedActiveWorkspaces.ids.has(workspaceId);
+  }
+
+  #allowsLocalDrive(workspaceId: string): boolean {
+    if (!this.#options.localDrive) return true;
+    return this.#options.localDrive(workspaceId) === true;
+  }
+
   /** Acquires a Main-held product credential for the current signed-in generation. */
   #acquireCredential(): MainProductCredentialLease | null {
     const snapshot = this.#options.session.authority.getSnapshot();
@@ -1039,7 +1095,7 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
                 COMMA_CLIENT_CONTROL_URL: clientControl.endpoint,
               }
             : {}),
-          ...(this.#options.synchDataDir
+          ...(this.#allowsLocalDrive(entry.workspaceId) && this.#options.synchDataDir
             ? { SYNCH_DATA_DIR: this.#options.synchDataDir }
             : {}),
         },
@@ -1104,17 +1160,20 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
         { mode: 0o700 }
       );
     }
-    if (this.#options.synchBinaryPath) {
+    const synchWrapperPath = join(binDir, "synch");
+    if (this.#allowsLocalDrive(entry.workspaceId) && this.#options.synchBinaryPath) {
       if (!existsSync(this.#options.synchBinaryPath)) {
         throw new Error(
           `synch binary was not found at ${this.#options.synchBinaryPath}; env.exec cannot be started safely.`
         );
       }
       await writeFile(
-        join(binDir, "synch"),
+        synchWrapperPath,
         `#!/bin/sh\nexec ${shellQuote(this.#options.synchBinaryPath)} "$@"\n`,
         { mode: 0o700 }
       );
+    } else {
+      await rm(synchWrapperPath, { force: true });
     }
     return binDir;
   }

@@ -1,9 +1,10 @@
 // The desk's follow-ups as the app's state, with no platform in them (the desktop, the browser and the phone read the
 // same signals and send the same actions; comma_bridge keeps them in step with comma_core):
 //
-// - a settled turn's follow-up suggestions (`suggestions`, chat-suggestions.ts / useChatSuggestions.ts): a chip chosen
-//   sends its prompt (`ChooseSuggestion`), Tab or Right-Arrow in an empty composer puts the first one there
-//   (`AcceptSuggestion`, Composer.tsx); either hides that turn's suggestions until another turn settles;
+// - each shown thread's settled turn's follow-up suggestions (`suggestions`, chat-suggestions.ts /
+//   useChatSuggestions.ts, Home's Router chat and the open Task's each their own): a chip chosen sends its prompt
+//   (`ChooseSuggestion`), Tab or Right-Arrow in an empty composer puts the first one there (`AcceptSuggestion`,
+//   Composer.tsx); either hides that thread's turn's suggestions until another turn settles;
 // - the message a reply quotes (`reply_target`): the next send of that thread goes as its reply;
 // - Home's Routines (`recommendations`, recommendations.ts): refreshed, a row handled or dismissed (#6497);
 // - Tasks' facets (labels, origin, client platform), its next page, and the open thread's loading (a task switched
@@ -14,12 +15,78 @@
 //   by (`<scheme>://<channel>/return`, `<scheme>://billing/return?status=`, `<scheme>://authorization/return`).
 
 ///|
+/// One direct calendar meeting from `GET /v1/comma/groups/:group_id/upcoming-meetings` (#6856 / #6908).
+#derive(Eq, Debug)
+pub struct UpcomingMeetingItem {
+  pub id : String
+  pub occurrence_key : String
+  pub title : String
+  pub start_ms : Int64
+  pub end_ms : Int64
+  pub meeting_url : String
+  pub meeting_platform : String
+  pub html_link : String
+  pub source_toolkit : String
+  pub bot_eligible : Bool
+  /// How many are invited (UpcomingMeetingItem.attendeeCount): the card says it after the countdown.
+  pub attendee_count : Int
+}
+
+///|
+/// Home's direct calendar meetings projection (`UpcomingMeetingsValue`, #6856 / #6908).
+#derive(Eq, Debug)
+pub struct UpcomingMeetingsFeed {
+  pub calendar_connected : Bool
+  pub meetings : Array[UpcomingMeetingItem]
+  pub loading : Bool
+  pub error : Bool
+}
+
+///|
+/// Active personal meeting bot session projected from Core.
+#derive(Eq, Debug)
+pub struct PersonalMeetingBot {
+  pub meeting_id : String
+  pub status : String
+  pub meet_url : String
+  pub meet_code : String
+  pub conversation_id : String
+}
+
+pub let upcoming_meetings_none : UpcomingMeetingsFeed = UpcomingMeetingsFeed::{
+  calendar_connected: false,
+  meetings: [],
+  loading: false,
+  error: false,
+}
+
+///|
 /// A follow-up for the turn shown (`ChatSuggestion`, contract.ts).
 #derive(Eq, Debug)
 pub struct ChatSuggestion {
   id : String
   label : String
   prompt : String
+}
+
+///|
+/// A thread's settled turn ("" none) and the follow-ups shown under it.
+#derive(Eq, Debug)
+pub struct ThreadSuggestions {
+  thread : String
+  turn : String
+  items : Array[ChatSuggestion]
+}
+
+///|
+/// The follow-ups shown under `thread` (none while its turn is not settled, or its were chosen or accepted).
+pub fn AppModel::suggestions_of(self : AppModel, thread : String) -> Array[ChatSuggestion] {
+  for x in self.suggestions.get() {
+    if x.thread == thread {
+      return x.items
+    }
+  }
+  []
 }
 
 ///|
@@ -135,8 +202,10 @@ pub struct RoutineCard {
 ///|
 /// Home's Routines as the core reads them: the workspace, the briefing's state (`empty`, `fresh`, `refreshing`,
 /// `stale`, `error`, "" not read yet) and last error, whether the envelope carries a snapshot (`has_snapshot`), its
-/// summary and cards, why it cannot be shown (`unavailable`, `rate_limited`, "" none), and whether the sources are
-/// still being found or a refresh is under way.
+/// summary and cards, why it cannot be shown (`unavailable`, `rate_limited`, "" none), whether the sources are
+/// still being found or a refresh is under way, and the sources the briefing reads (the envelope's
+/// `settings.sources` turned on, by their app's name, in the settings' order: HomeDailyReminders.tsx
+/// `connectedSources`).
 #derive(Eq, Debug)
 pub struct RoutinesFeed {
   workspace : String
@@ -148,6 +217,22 @@ pub struct RoutinesFeed {
   failure : String
   discovering : Bool
   refreshing : Bool
+  sources : Array[RoutineSource]
+}
+
+///|
+/// A source the briefing reads, turned on (`RecommendationSource`: its connection, its app's id and name).
+#derive(Eq, Debug)
+pub struct RoutineSource {
+  connection_id : String
+  app_id : String
+  app_name : String
+}
+
+///|
+/// A source known by its app's name alone.
+pub fn RoutineSource::named(name : String) -> RoutineSource {
+  RoutineSource::{ connection_id: name, app_id: "", app_name: name }
 }
 
 ///|
@@ -162,6 +247,7 @@ pub let routines_none : RoutinesFeed = RoutinesFeed::{
   failure: "",
   discovering: false,
   refreshing: false,
+  sources: [],
 }
 
 ///|
@@ -222,8 +308,8 @@ pub struct TaskPaging {
 ///|
 /// Where a new Task runs: Comma's cloud; a still.fail device's station (device, station: "" the device's own); a
 /// repository checked out in a coding sandbox (owner, name, base ref: "" the default branch); or one of the account's
-/// own Comma Stations by its id (an enrolled station or a computer's, under Your devices: reached only over the
-/// device mesh, which this app has not, so a Task cannot be made there from it).
+/// own Comma Stations by its id (an enrolled station or a computer's, under Your devices), reached over the device mesh
+/// where the app has it (`stations.newTask`), on one of the station's profiles (`NewTaskComputerRuns`).
 #derive(Eq, Debug)
 pub enum NewTaskTarget {
   TargetCloud
@@ -242,6 +328,31 @@ pub struct NewTaskDevice {
   stations : Array[(String, String)]
   task_models : Array[(String, Array[String])]
 }
+
+///|
+/// What can run a new Task on one of the account's own computers (`runsOf`, NewStationTaskDialog.tsx): each of its
+/// station's profiles with each model it offers (its own default when it lists none), keyed `<profile>\t<model>`.
+#derive(Eq, Debug)
+pub struct NewTaskComputerRun {
+  key : String
+  profile : String
+  profile_name : String
+  runtime : String
+  model : String
+}
+
+///|
+/// A computer's runs as its station said them (`stations.profiles`): the station, whether they are being read, the
+/// failure's code ("" none: `machine_offline`, `unavailable`, …), and the runs.
+#derive(Eq, Debug)
+pub struct NewTaskComputerRuns {
+  station : String
+  loading : Bool
+  failed : String
+  runs : Array[NewTaskComputerRun]
+}
+
+pub let new_task_computer_none : NewTaskComputerRuns = NewTaskComputerRuns::{ station: "", loading: false, failed: "", runs: [] }
 
 ///|
 /// How many devices' station choices are kept (newTaskChoice.ts `MAX_WORKSPACES`).
@@ -344,6 +455,24 @@ fn AppModel::without_hidden(self : AppModel, f : RoutinesFeed) -> RoutinesFeed {
   RoutinesFeed::{ ..f, cards }
 }
 
+// A row taken off Home at once (the core's answer confirms it), matched by stable dismiss key (#6938).
+fn AppModel::drop_routine_by_key(self : AppModel, key : String) -> Unit {
+  let f = signals::untracked(fn() { self.recommendations.get() })
+  let cards : Array[RoutineCard] = []
+  for c in f.cards {
+    let items : Array[RoutineItem] = []
+    for it in c.items {
+      if dismiss_key_of(it) != key {
+        items.push(it)
+      }
+    }
+    if items.length() > 0 || c.items.length() == 0 {
+      cards.push(RoutineCard::{ ..c, items })
+    }
+  }
+  self.recommendations.set(RoutinesFeed::{ ..f, cards })
+}
+
 // A row taken off Home at once (the core's answer confirms it).
 fn AppModel::drop_routine(self : AppModel, id : String) -> Unit {
   let f = signals::untracked(fn() { self.recommendations.get() })
@@ -362,8 +491,12 @@ fn AppModel::drop_routine(self : AppModel, id : String) -> Unit {
   self.recommendations.set(RoutinesFeed::{ ..f, cards })
 }
 
-fn AppModel::suggestion(self : AppModel, id : String) -> Option[ChatSuggestion] {
-  for s in signals::untracked(fn() { self.suggestions.get() }) {
+fn AppModel::suggestion(self : AppModel, thread : String, id : String) -> Option[ChatSuggestion] {
+  let items = signals::untracked(fn() { self.suggestions_of(thread) })
+  if id == "" {
+    return if items.length() > 0 { Some(items[0]) } else { None }
+  }
+  for s in items {
     if s.id == id {
       return Some(s)
     }
@@ -371,10 +504,39 @@ fn AppModel::suggestion(self : AppModel, id : String) -> Option[ChatSuggestion] 
   None
 }
 
-// The turn's suggestions hidden until another turn's come.
-fn AppModel::clear_suggestions(self : AppModel) -> Unit {
-  self.suggestions_hidden = self.suggestions_turn
-  self.suggestions.set([])
+// `thread`'s suggestions set to `items` under `turn` (a thread with none and no turn leaves the list).
+fn AppModel::set_suggestions(self : AppModel, thread : String, turn : String, items : Array[ChatSuggestion]) -> Unit {
+  let now = signals::untracked(fn() { self.suggestions.get() })
+  let next : Array[ThreadSuggestions] = []
+  let mut found = false
+  for x in now {
+    if x.thread == thread {
+      found = true
+      if turn != "" || items.length() > 0 {
+        next.push(ThreadSuggestions::{ thread, turn, items })
+      }
+    } else {
+      next.push(x)
+    }
+  }
+  if !found && (turn != "" || items.length() > 0) {
+    next.push(ThreadSuggestions::{ thread, turn, items })
+  }
+  if next != now {
+    self.suggestions.set(next)
+  }
+}
+
+// The thread's turn's suggestions hidden until another turn's come.
+fn AppModel::clear_suggestions(self : AppModel, thread : String) -> Unit {
+  let mut turn = ""
+  for x in signals::untracked(fn() { self.suggestions.get() }) {
+    if x.thread == thread {
+      turn = x.turn
+    }
+  }
+  self.suggestions_hidden.set(thread, turn)
+  self.set_suggestions(thread, turn, [])
 }
 
 // The follow-ups' part of `apply`.
@@ -382,36 +544,29 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
   let none : Array[Effect] = []
   match a {
     AppAction::SuggestionsLoaded(thread, turn, items) => {
-      self.suggestions_for.set(thread)
-      self.suggestions_turn = turn
-      let shown = if turn == "" || turn == self.suggestions_hidden { [] } else { items }
-      if signals::untracked(fn() { self.suggestions.get() }) != shown {
-        self.suggestions.set(shown)
-      }
+      let hidden = self.suggestions_hidden.get(thread).unwrap_or("")
+      let shown = if turn == "" || turn == hidden { [] } else { items }
+      self.set_suggestions(thread, turn, shown)
       none
     }
-    AppAction::AcceptSuggestion(id) => {
-      // (Tab or Right-Arrow in an empty composer: the first suggestion's words, "" its id, put in the composer)
-      let items = signals::untracked(fn() { self.suggestions.get() })
-      let pick = if id == "" { if items.length() > 0 { Some(items[0]) } else { None } } else { self.suggestion(id) }
-      match pick {
+    AppAction::AcceptSuggestion(thread, id) => {
+      // (Tab or Right-Arrow in the thread's empty composer: the suggestion's words, "" the first's, put there)
+      match self.suggestion(thread, id) {
         Some(s) => {
-          let thread = signals::untracked(fn() { self.suggestions_for.get() })
           self.composer_fill.set((self.next_fill(), thread, s.prompt))
           if thread == "home" {
             self.ui.draft.set((self.ui.next(), s.prompt))
           }
-          self.clear_suggestions()
+          self.clear_suggestions(thread)
         }
         None => ()
       }
       none
     }
-    AppAction::ChooseSuggestion(id) =>
-      match self.suggestion(id) {
+    AppAction::ChooseSuggestion(thread, id) =>
+      match self.suggestion(thread, id) {
         Some(s) => {
-          let thread = signals::untracked(fn() { self.suggestions_for.get() })
-          self.clear_suggestions()
+          self.clear_suggestions(thread)
           [Effect::SendMessage(thread, s.prompt)]
         }
         None => none
@@ -433,6 +588,24 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       none
     }
+    AppAction::UpcomingMeetingsLoaded(u) => {
+      if signals::untracked(fn() { self.upcoming_meetings.get() }) != u {
+        self.upcoming_meetings.set(u)
+      }
+      none
+    }
+    AppAction::PersonalMeetingBotsLoaded(bots) => {
+      if signals::untracked(fn() { self.personal_meeting_bots.get() }) != bots {
+        self.personal_meeting_bots.set(bots)
+      }
+      none
+    }
+    AppAction::PersonalMeetingJoiningLoaded(urls) => {
+      if signals::untracked(fn() { self.personal_meeting_joining_urls.get() }) != urls {
+        self.personal_meeting_joining_urls.set(urls)
+      }
+      none
+    }
     AppAction::StartRecommendations => [Effect::StartRecommendations]
     AppAction::RefreshRecommendations => {
       let f = signals::untracked(fn() { self.recommendations.get() })
@@ -440,7 +613,21 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
         return none
       }
       self.recommendations.set(RoutinesFeed::{ ..f, refreshing: true, failure: "" })
+      if self.ui.dismisses_in_flight > 0 {
+        self.ui.refresh_after_dismiss = true
+        return none
+      }
       [Effect::RefreshRecommendations]
+    }
+    AppAction::RecommendationDismissSettled => {
+      if self.ui.dismisses_in_flight > 0 {
+        self.ui.dismisses_in_flight = self.ui.dismisses_in_flight - 1
+      }
+      if self.ui.dismisses_in_flight == 0 && self.ui.refresh_after_dismiss {
+        self.ui.refresh_after_dismiss = false
+        return [Effect::RefreshRecommendations]
+      }
+      none
     }
     AppAction::HandleRecommendation(id) => {
       if self.find_routine(id).is_some() {
@@ -513,19 +700,20 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
           } else {
             none
           }
-        None =>
-          if signals::untracked(fn() { self.split.inline_stage.get() }) != NewTaskStage::NewTaskStarting {
-            match t {
-              NewTaskTarget::TargetStation(device, station) => self.remember_station(device, station)
-              _ => ()
-            }
-            self.split.inline_target.set(t)
-            self.split.inline_stage.set(NewTaskStage::NewTaskEditing)
-            [Effect::KeepNewTaskChoice(new_task_place_code(t), new_task_model_code_with_effort(signals::untracked(fn() { self.split.inline_model.get() }), signals::untracked(fn() { self.new_task_cloud_effort.get() })))]
-          } else {
-            none
-          }
+        None => none
       }
+    AppAction::NewTaskComputerRunsLoaded(r) => {
+      self.new_task_computer.set(r)
+      none
+    }
+    AppAction::NewTaskComputerRun(key) => {
+      self.new_task_computer_pick.set(key)
+      none
+    }
+    AppAction::NewTaskComputerDevices(ds) => {
+      self.new_task_computer_devices.set(ds)
+      none
+    }
     AppAction::NewTaskDevicesLoaded(ds) => {
       self.new_task_devices.set(ds)
       // (a station chosen that its device no longer lists falls back to the device's own)
@@ -570,25 +758,28 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
   }
 }
 
+// A row handled or dismissed from an immutable source snapshot captured at click time (#6938).
+fn AppModel::mark_routine_source(self : AppModel, id : String, key : String, source_id : String, source_url : String, handled : Bool) -> Array[Effect] {
+  self.drop_routine_by_key(key)
+  if source_id != "" && source_url != "" {
+    if handled {
+      [Effect::HandleRecommendation(source_id, source_url)]
+    } else {
+      self.ui.dismisses_in_flight = self.ui.dismisses_in_flight + 1
+      [Effect::DismissRecommendation(source_id, source_url)]
+    }
+  } else {
+    if !self.routines_hidden.contains(id) {
+      self.routines_hidden.push(id)
+    }
+    []
+  }
+}
+
 // A row handled (acted on) or dismissed: off Home at once; marked on the server by its source, else hidden here.
 fn AppModel::mark_routine(self : AppModel, id : String, handled : Bool) -> Array[Effect] {
   match self.find_routine(id) {
-    Some(it) => {
-      self.drop_routine(id)
-      if it.source_id != "" && it.source_url != "" {
-        if handled {
-          [Effect::HandleRecommendation(it.source_id, it.source_url)]
-        } else {
-          [Effect::DismissRecommendation(it.source_id, it.source_url)]
-        }
-      } else {
-        // (nothing on the server to mark: hidden on this device while signed in to this workspace)
-        if !self.routines_hidden.contains(id) {
-          self.routines_hidden.push(id)
-        }
-        []
-      }
-    }
+    Some(it) => self.mark_routine_source(id, dismiss_key_of(it), it.source_id, it.source_url, handled)
     None => []
   }
 }
@@ -601,11 +792,10 @@ fn AppModel::next_fill(self : AppModel) -> Int {
 // What the follow-ups drop when the account or the workspace changes.
 fn AppModel::forget_followups(self : AppModel) -> Unit {
   self.suggestions.set([])
-  self.suggestions_for.set("")
-  self.suggestions_turn = ""
-  self.suggestions_hidden = ""
+  self.suggestions_hidden.clear()
   self.reply_target.set(None)
   self.recommendations.set(routines_none)
+  self.upcoming_meetings.set(upcoming_meetings_none)
   self.routines_hidden.clear()
   self.task_facets.set(task_facets_none)
   self.task_facet_hits.set(None)
@@ -614,6 +804,9 @@ fn AppModel::forget_followups(self : AppModel) -> Unit {
   self.task_paging.set(TaskPaging::{ has_more: false, loading_more: false })
   self.chat_loading.set(false)
   self.new_task_devices.set([])
+  self.new_task_computer.set(new_task_computer_none)
+  self.new_task_computer_pick.set("")
+  self.new_task_computer_devices.set([])
 }
 
 // A held OAuth handle resumed once signed in (single use).

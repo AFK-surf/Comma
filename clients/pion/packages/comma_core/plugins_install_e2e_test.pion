@@ -38,7 +38,7 @@ fn pi_kind(h : FakeHost) -> String {
 fn pi_view(h : FakeHost) -> PluginInstallView {
   match h.core.plugin_install() {
     Some(i) => i
-    None => PluginInstallView::{ plugin: "", name: "", installed: false, kind: "", setup: None, pending: false, refused: "", url: "", step: "" }
+    None => PluginInstallView::{ plugin: "", name: "", installed: false, kind: "", reconnect: false, setup: None, pending: false, refused: "", url: "", step: "" }
   }
 }
 
@@ -122,6 +122,34 @@ test "plugins install: Colab's code is pasted back with its attempt; a refusal n
   let again = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
   debug_assert(again.contains("\"attempt_id\":\"a2\""), again)
   debug_assert(h.respond("POST", pi_path("google-colab"), 200, pi_answer("google-colab", true, "")) && h.core.plugin_install().is_none(), "connected")
+}
+
+test "plugins install: Colab's reconnect asks for a new code as a reconnect, sends it back to reauthorize with its binding" {
+  // (PluginCredentialsDialog.tsx:83 `operation === "reauthorize"`; pluginInstall.tsx:369; plugins.ts:1040)
+  let h = pi_host(["google-colab"])
+  let at = "/v1/comma/workspaces/ws_1/plugins/google-colab/reauthorize"
+  let setup = fn(attempt : String) -> String {
+    ",\"configuration\":{\"key\":\"GOOGLE_COLAB_AUTH_CODE\",\"label\":\"Authorization code\",\"helpUrl\":\"https://accounts.google.example/o/oauth2/auth?" + attempt + "\",\"format\":\"oauth_code\",\"attemptId\":\"" + attempt + "\"}"
+  }
+  h.cmd(CoreCmd::ReauthorizePluginSource("google-colab", "google-colab-oauth", Some("bind_1")))
+  debug_assert(lv_body(h, "POST", at) == "{\"connection_id\":\"google-colab-oauth\",\"binding_id\":\"bind_1\"}", "asked")
+  debug_assert(h.respond("POST", at, 200, pi_answer("google-colab", true, setup("r1"))), "a new sign-in")
+  let i = pi_view(h)
+  debug_assert(i.kind == "oauth_code" && i.reconnect && pi_set(h, "attempt") == "r1", "the code asked for, as a reconnect: \{i.kind} \{i.reconnect}")
+  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "4/xyz"))
+  let body = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
+  debug_assert(body == "{\"connection_id\":\"google-colab-oauth\",\"binding_id\":\"bind_1\",\"attempt_id\":\"r1\",\"config_values\":{\"GOOGLE_COLAB_AUTH_CODE\":\"4/xyz\"}}", body)
+  debug_assert(pi_view(h).pending && lv_count(h, "POST", pi_path("google-colab")) == 0, "sent to reauthorize, never to install")
+  debug_assert(h.respond("POST", at, 422, "{\"error\":\"wrong_google_account\"}"), "refused")
+  let r = pi_view(h)
+  debug_assert(r.kind == "oauth_code" && r.reconnect && !r.pending && r.refused == "credential_rejected", "said in the form: \{r.refused}")
+  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "4/abc"))
+  let reads = lv_count(h, "GET", "/v1/comma/workspaces/ws_1/plugins/google-colab/personal-sources")
+  debug_assert(h.respond("POST", at, 200, "{\"plugin\":" + pi_plugin("google-colab", true) + ",\"authorization\":null,\"reauthorized\":true}"), "reconnected")
+  debug_assert(h.core.plugin_install().is_none(), "the form gone")
+  debug_assert(lv_count(h, "GET", "/v1/comma/workspaces/ws_1/plugins/google-colab/personal-sources") == reads + 1, "its accounts read again")
+  let told = h.core.take_plugin_notices()
+  debug_assert(told.length() == 1 && told[0].kind == "reauthorized" && told[0].message == "google-colab-oauth", "told it reconnected")
 }
 
 fn pi_waiting(url : String, token : String, rest~ : String = "") -> String {
@@ -215,7 +243,7 @@ test "plugins install: a scan ends after 3 failed checks in a row, at its end, r
   debug_assert(b.core.plugin_install().is_none() && pi_notices(b) == "scan_member_failed:lark::member_not_in_directory", "never in silence")
 }
 
-test "plugins catalog: no Mac apps on any list; a Team Workspace's lists neither still.fail nor Blender" {
+test "plugins catalog: no Mac apps on any list; a Team Workspace lists still.fail, Blender and GitHub" {
   let h = pi_host(["mac-apps", "stillfail", "blender", "github"])
   let ids = fn(h : FakeHost) -> String {
     let out : Array[String] = []
@@ -229,7 +257,7 @@ test "plugins catalog: no Mac apps on any list; a Team Workspace's lists neither
   t.cmd(CoreCmd::SelectWorkspace("ws_t"))
   t.cmd(CoreCmd::OpenPlugins)
   debug_assert(t.respond("GET", "/v1/comma/workspaces/ws_t/plugins", 200, "{\"data\":[" + pi_plugin("mac-apps", false) + "," + pi_plugin("stillfail", false) + "," + pi_plugin("blender", false) + "," + pi_plugin("github", false) + "]}"), "the team's catalog")
-  debug_assert(ids(t) == "github", ids(t))
+  debug_assert(ids(t) == "stillfail,blender,github", ids(t))
   // (kept off every list, the row is still the Mac's own page's, in a Team Workspace too: PluginsRoute.tsx:127)
   let mac_id = fn(x : FakeHost) -> String {
     match x.core.mac_apps_row() {
@@ -272,4 +300,18 @@ test "plugins MCPs: being read, failed with nothing read, and read are told apar
   // (read once, a later failure keeps what was read)
   h.cmd(CoreCmd::OpenPlugins)
   debug_assert(h.fail("GET", "/v1/comma/workspaces/ws_1/mcp-servers", "offline") && h.core.plugins().mcp_load == "ready", "kept")
+}
+
+test "plugins install: a reconnect begun while another's code is out keeps its form when that code is refused" {
+  let h = pi_host(["google-colab"])
+  let at = "/v1/comma/workspaces/ws_1/plugins/google-colab/reauthorize"
+  let setup = fn(attempt : String) -> String { ",\"configuration\":{\"key\":\"GOOGLE_COLAB_AUTH_CODE\",\"label\":\"Authorization code\",\"helpUrl\":\"https://accounts.example.test/start\",\"format\":\"oauth_code\",\"attemptId\":\"" + attempt + "\"}" }
+  h.cmd(CoreCmd::ReauthorizePluginSource("google-colab", "source-a", Some("a")))
+  debug_assert(h.respond("POST", at, 200, pi_answer("google-colab", true, setup("first"))), "start A")
+  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "demo"))
+  debug_assert(pi_view(h).pending, "A submitted")
+  h.cmd(CoreCmd::ReauthorizePluginSource("google-colab", "source-b", Some("b")))
+  debug_assert(h.respond("POST", at, 422, "{\"error\":\"wrong_google_account\"}"), "A refused")
+  debug_assert(h.respond("POST", at, 200, pi_answer("google-colab", true, setup("second"))), "B returns")
+  debug_assert(pi_set(h, "attempt") == "second", "new reconnect should own the form")
 }

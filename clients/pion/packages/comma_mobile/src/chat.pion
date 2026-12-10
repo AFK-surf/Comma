@@ -239,7 +239,7 @@ pub fn transcript(parent : view::View, messages : () -> Array[comma_app_state::M
             None => ()
           }
         })
-      }, follows=fn() { true }, end_room=foot, place~, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+      }, follows=fn() { true }, end_room=foot, place~, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), bar_by_hand=true)
     })
     // TranscriptTail: show beyond one viewport and keep the control until close to the end.
     let show_latest = signals::signal(false)

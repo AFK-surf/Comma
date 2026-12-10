@@ -534,6 +534,36 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
 
 // --- B. Team › Permissions (P1-170, P1-281, P1-282, P2-368) ----------------------------------------------------------
 
+// (TeamSettingsPermissionsTab.tsx ModelPicker's item mark, `size-4`: the Comma product mark for the built-in choice,
+// else the catalog model's maker's mark (ModelVendorIcon, Sparkles where its maker has none); `model` the catalog
+// model's id, None the built-in)
+fn team_model_mark(parent : view::View, m : comma_app_state::AppModel, choice : Option[String], side~ : Double = comma_ui::tw(4.0)) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    match choice {
+      None => { let _ = comma_ui::product_mark_node(b, side~) }
+      // (its maker as the catalog says, made again once the catalog is read: a policy read before the catalog
+      // shows Sparkles until then)
+      Some(model) =>
+        b.switch_by(fn() {
+          let mut vendor = ""
+          match m.settings_feed.get().catalog {
+            Some(rows) => {
+              for pm in rows {
+                if pm.id == model {
+                  vendor = pm.vendor
+                  break
+                }
+              }
+            }
+            None => ()
+          }
+          vendor
+        }, fn(v : view::View, vendor : String) -> Unit { let _ = comma_ui::model_vendor_icon_node(v, vendor, side~) })
+    }
+  })
+}
+
 fn team_model_label(o : Option[comma_app_state::TeamModelOption]) -> String {
   match o {
     None => msg("settings_providers_builtin")
@@ -652,13 +682,15 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
           section(page, msg("team_settings_model_policy"), fn(card : view::View) {
             let scope_text = if stored_allowed.length() == 0 { msg("team_settings_models_scope_all") } else { msg("team_settings_models_scope_list") }
             row(card, msg("team_settings_allowed_models"), "", fn(x : view::View) { row_value(x, fn() { scope_text }) })
+            // (each allowed model as a dense row with the generic mark (the catalog is not read here) and Pay-per-use
+            // as status words, TeamSettingsPermissionsTab.tsx's read-only `policySection`)
             for opt in stored_allowed {
               let o = opt
               row(card, team_model_label(Some(o)), "", fn(x : view::View) {
                 if o.paid {
-                  let _ = comma_ui::badge_node(x, fn() { msg("team_settings_model_paid") }, tone=comma_ui::Tone::Gray)
+                  let _ = comma_ui::badge_node(x, fn() { msg("team_settings_model_paid") }, tone=comma_ui::Tone::Gray, kind=comma_ui::BadgeKind::Status)
                 }
-              })
+              }, dense=true, leading=fn(g : view::View) { let _ = comma_ui::model_vendor_icon_node(g, "other", side=comma_tokens::space_2xl) })
             }
             row(card, msg("team_settings_default_router_model"), "", fn(x : view::View) { row_value(x, fn() { team_model_label(stored_router) }) })
             row(card, msg("team_settings_default_task_model"), "", fn(x : view::View) { row_value(x, fn() { team_model_label(stored_task) }) }, last=true)
@@ -680,12 +712,16 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
             }
           }, at_start=false)
 
+          // (the platform catalog's models still offered, `listed !== false`: what can be added and, all allowed, the
+          // defaults' choices; a model of a person's own endpoint is none of them)
           let catalog_models = fn() -> Array[comma_app_state::TeamModelOption] {
             let out : Array[comma_app_state::TeamModelOption] = []
-            match m.settings_feed.get().models {
-              Some(mv) => {
-                for cm in mv.models {
-                  out.push(comma_app_state::team_catalog_choice(cm.id, cm.name))
+            match m.settings_feed.get().catalog {
+              Some(rows) => {
+                for cm in rows {
+                  if cm.listed {
+                    out.push(comma_app_state::team_catalog_choice(cm.id, cm.name))
+                  }
                 }
               }
               None => ()
@@ -708,8 +744,86 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
             e || r || t
           }
 
-          // Allowed models section (P1-281)
-          section(page, msg("team_settings_model_policy"), fn(card : view::View) {
+          // (the catalog read: `models.catalog`; until then no allowed model is said to be missing from it and none can
+          // be added, TeamSettingsPermissionsTab.tsx `catalog`)
+          let catalog_read = fn() { m.settings_feed.get().catalog is Some(_) }
+          // (`catalogLoading`: neither the catalog nor its failure come yet)
+          let catalog_loading = fn() { let fd = m.settings_feed.get(); fd.catalog is None && fd.models_failed == "" }
+          // (the catalog's models not allowed yet: `addable`)
+          let addable = fn() -> Array[comma_app_state::TeamModelOption] {
+            let items : Array[comma_app_state::TeamModelOption] = []
+            if !catalog_read() {
+              return items
+            }
+            let cur = draft.get().allowed
+            for cm in catalog_models() {
+              let mut exists = false
+              for a in cur {
+                if a.id() == cm.id() || (a.model != "" && a.model == cm.model) {
+                  exists = true
+                }
+              }
+              if !exists {
+                items.push(cm)
+              }
+            }
+            items
+          }
+
+          // Allowed models section (P1-281): TeamSettingsPermissionsTab.tsx `scopeSection`, its Add model at its
+          // title's end while only chosen models are allowed (`titleAction`), its description following the scope
+          section_with(page, msg("team_settings_model_policy"), fn(a : view::View) {
+            a.show(fn() { !draft.get().all }, fn(slot : view::View) -> Unit {
+              // (ModelPicker as Add model's trigger: the addable catalog models, each with its family and maker, no
+              // built-in, no account, nothing chosen; a model picked joins the allowed ones; held without a catalog or
+              // with nothing left to add)
+              slot.switch_by(fn() { addable() }, fn(ps : view::View, add : Array[comma_app_state::TeamModelOption]) -> Unit {
+                let catalog = match signals::untracked(fn() { m.settings_feed.get().catalog }) { Some(rows) => rows; None => [] }
+                let models : Array[comma_ui::PickerModel] = []
+                for c in add {
+                  let mut family = ""
+                  let mut vendor = "other"
+                  for pm in catalog {
+                    if pm.id == c.model {
+                      family = pm.family
+                      if pm.vendor != "" {
+                        vendor = pm.vendor
+                      }
+                    }
+                  }
+                  models.push(comma_ui::picker_model(c.model, team_model_label(Some(c)), family~, vendor~))
+                }
+                let picker = comma_ui::ModelPicker::new(models, choose_account=false, on_change=fn(ch : comma_ui::ModelChoice) {
+                  for c in add {
+                    if Some(c.model) == ch.model {
+                      save_error.set("")
+                      let cur_d = signals::untracked(fn() { draft.get() })
+                      let next_allowed : Array[comma_app_state::TeamModelOption] = []
+                      for x in cur_d.allowed {
+                        next_allowed.push(x)
+                      }
+                      next_allowed.push(c)
+                      comma_ui::cause(fn() { draft.set(comma_app_state::TeamPolicyDraft::{ ..cur_d, allowed: next_allowed }) })
+                    }
+                  }
+                })
+                let labels = comma_ui::PickerLabels::{
+                  builtin: msg("settings_providers_builtin"),
+                  models: msg("settings_providers_picker_models"),
+                  effort: msg("settings_providers_picker_effort"),
+                  default_effort: msg("settings_providers_picker_default_effort"),
+                  account: msg("settings_providers_picker_account"),
+                  auto: msg("settings_providers_picker_auto"),
+                  auto_note: msg("settings_providers_picker_auto_note"),
+                  allow_paid: msg("settings_providers_allow_paid"),
+                  allow_paid_auto: msg("settings_providers_allow_paid_auto"),
+                  search: msg("settings_providers_picker_search"),
+                  no_match: msg("settings_providers_picker_no_match"),
+                }
+                let _ = comma_ui::model_picker_node(ps, f.layer, picker, fn() { comma_ui::model_choice(None) }, label=msg("team_settings_models_add"), labels~, disabled=fn() { add.length() == 0 }, button=(msg("team_settings_models_add"), ic("PlusSmallIcon")), builtin=false, loading=catalog_loading, loading_label=msg("common_loading"))
+              })
+            })
+          }, fn(card : view::View) {
             row(card, msg("team_settings_allowed_models"), "", fn(x : view::View) {
               let _ = x.box(fn(seg : view::View) -> Unit {
                 let _ = seg.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xxs)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("team_settings_allowed_models")))))
@@ -729,65 +843,58 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
               })
             }, last=false)
 
-            // When "Selected models only": list each allowed model with paid toggle & Remove + Add model dropdown.
-            card.switch_by(fn() { (draft.get().all, draft.get().allowed, m.settings_feed.get().models) }, fn(list_slot : view::View, st : (Bool, Array[comma_app_state::TeamModelOption], Option[comma_app_state::ModelsView])) -> Unit {
+            // (only chosen models: each allowed one's row; none chosen, the row that says so with the error the save
+            // waits on, `problems.emptyList`)
+            card.switch_by(fn() { (draft.get().all, draft.get().allowed, m.settings_feed.get().catalog) }, fn(list_slot : view::View, st : (Bool, Array[comma_app_state::TeamModelOption], Option[Array[comma_app_state::CatalogRow]])) -> Unit {
               if st.0 {
                 return
               }
               let allowed_list = st.1
               if allowed_list.length() == 0 {
-                note_row(list_slot, msg("team_settings_models_none_chosen"))
-              } else {
-                for opt in allowed_list {
-                  let o = opt
-                  row(list_slot, team_model_label(Some(o)), "", fn(x : view::View) {
-                    let _ = comma_ui::button_node(x, fn() { if o.paid { msg("team_settings_model_paid") } else { msg("team_settings_model_subscription_only") } }, fn() {
-                      save_error.set("")
-                      comma_ui::cause(fn() { draft.set(comma_app_state::team_toggle_paid(signals::untracked(fn() { draft.get() }), o, !o.paid)) })
-                    }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
-                    let _ = comma_ui::button_node(x, fn() { msg("common_remove") }, fn() {
+                // (SettingsPanel's `errorMessage`: `w-full text-left text-xs text-error-primary` under the row's title,
+                // the row `flex-wrap gap-y-sm`; dense)
+                let _ = list_slot.box(fn(r : view::View) -> Unit {
+                  let _ = r.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md)))
+                  let _ = words_node(r, fn() { msg("team_settings_models_none_chosen") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+                  let _ = words_node(r, fn() { msg("team_settings_models_empty") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, max_lines=1)
+                })
+                return
+              }
+              // (TeamSettingsPermissionsTab.tsx `allowedRow`: a dense row with its maker's mark, "Not in the platform
+              // catalog" where the catalog was read and has no such model, Pay-per-use as status words, and its ⋯ menu:
+              // the paid switch (a catalog choice's only) and Remove, destructive)
+              // (`catalog && !model`: the whole catalog read, a model not in it is said to be outside it)
+              let listed = st.2
+              for i, opt in allowed_list {
+                let o = opt
+                let known = match listed { Some(rows) => { let mut k = false; for pm in rows { if pm.id == o.model { k = true } }; k }; None => true }
+                let label = team_model_label(Some(o))
+                let menu_open = signals::signal(false)
+                row(list_slot, label, if known { "" } else { msg("team_settings_model_outside_catalog") }, fn(x : view::View) {
+                  if o.paid {
+                    let _ = comma_ui::badge_node(x, fn() { msg("team_settings_model_paid") }, tone=comma_ui::Tone::Gray, kind=comma_ui::BadgeKind::Status)
+                  }
+                  let trig = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("team_settings_model_actions", args=[("model", label)]) }, fn() {
+                    comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) })
+                  }, size=comma_ui::Size::Sm)
+                  comma_ui::menu_node(f.layer, trig, menu_open, fn() {
+                    let rows : Array[comma_ui::MenuRow] = []
+                    if o.model != "" {
+                      rows.push(comma_ui::menu_item(msg(if o.paid { "team_settings_model_subscription_only" } else { "team_settings_model_allow_paid" }), fn() {
+                        save_error.set("")
+                        comma_ui::cause(fn() { draft.set(comma_app_state::team_toggle_paid(signals::untracked(fn() { draft.get() }), o, !o.paid)) })
+                      }))
+                    }
+                    rows.push(comma_ui::menu_item(msg("common_remove"), fn() {
                       save_error.set("")
                       comma_ui::cause(fn() { draft.set(comma_app_state::team_remove_allowed(signals::untracked(fn() { draft.get() }), o)) })
-                    }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
-                  })
-                }
+                    }, danger=true, divided=rows.length() > 0))
+                    rows
+                  }, label=msg("team_settings_model_actions", args=[("model", label)]), width=comma_ui::tw(56.0), ground_first=true)
+                }, dense=true, last=i == allowed_list.length() - 1, leading=fn(g : view::View) { team_model_mark(g, m, Some(if o.model != "" { o.model } else { "other" }), side=comma_tokens::space_2xl) })
               }
-              // Add model picker from catalog (excluding already-listed models).
-              let addable_items = fn() -> Array[(String, String)] {
-                let items : Array[(String, String)] = []
-                let cur = draft.get().allowed
-                for cm in catalog_models() {
-                  let mut exists = false
-                  for a in cur {
-                    if a.id() == cm.id() || (a.model != "" && a.model == cm.model) {
-                      exists = true
-                    }
-                  }
-                  if !exists {
-                    items.push((cm.model, team_model_label(Some(cm))))
-                  }
-                }
-                items
-              }
-              row(list_slot, msg("team_settings_models_add"), "", fn(x : view::View) {
-                let _ = choice(x, f.layer, msg("team_settings_models_add"), addable_items, fn() { "" }, fn(model_id : String) {
-                  for cm in signals::untracked(catalog_models) {
-                    if cm.model == model_id {
-                      save_error.set("")
-                      let cur_d = signals::untracked(fn() { draft.get() })
-                      let next_allowed : Array[comma_app_state::TeamModelOption] = []
-                      for a in cur_d.allowed {
-                        next_allowed.push(a)
-                      }
-                      next_allowed.push(cm)
-                      comma_ui::cause(fn() { draft.set(comma_app_state::TeamPolicyDraft::{ ..cur_d, allowed: next_allowed }) })
-                      return
-                    }
-                  }
-                }, placeholder=msg("team_settings_models_add"), width=comma_ui::tw(55.0))
-              }, last=true)
             })
-          }, note=msg("team_settings_models_scope_all_hint"))
+          }, note_of=fn() { if draft.get().all { msg("team_settings_models_scope_all_hint") } else { msg("team_settings_models_scope_list_hint") } })
 
           // Default Router & Task models (P1-282)
           let default_choices = fn(current : Option[comma_app_state::TeamModelOption]) -> Array[comma_app_state::TeamModelOption] {
@@ -832,6 +939,12 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
             None
           }
 
+          // (each choice's mark: Comma's own for the built-in, else its catalog model's maker's)
+          let default_mark = fn(v : view::View, id : String) {
+            let d = signals::untracked(fn() { draft.get() })
+            let found = match find_choice(id, d.router) { Some(o) => Some(o); None => find_choice(id, d.task) }
+            team_model_mark(v, m, match found { Some(o) => Some(o.model); None => None })
+          }
           section(page, msg("team_settings_default_models"), fn(card : view::View) {
             row_by(card, msg("team_settings_default_router_model"), fn() {
               if problems_now().1 { msg("team_settings_default_not_allowed", args=[("model", team_model_label(draft.get().router))]) } else { msg("team_settings_default_router_hint") }
@@ -848,6 +961,7 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
                   comma_ui::cause(fn() { draft.set(comma_app_state::TeamPolicyDraft::{ ..cur, router: find_choice(id, cur.router) }) })
                 },
                 width=comma_ui::tw(55.0),
+                lead=default_mark,
               )
             })
             row_by(card, msg("team_settings_default_task_model"), fn() {
@@ -865,6 +979,7 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
                   comma_ui::cause(fn() { draft.set(comma_app_state::TeamPolicyDraft::{ ..cur, task: find_choice(id, cur.task) }) })
                 },
                 width=comma_ui::tw(55.0),
+                lead=default_mark,
               )
             }, last=true)
           })
@@ -1036,7 +1151,28 @@ fn org_plugins_category(c : view::View, f : Frame) -> Unit {
       let installed : Array[comma_app_state::Plugin] = []
       let available : Array[comma_app_state::Plugin] = []
       for p in plugins {
-        if p.status == comma_app_state::PluginStatus::Available { available.push(p) } else { installed.push(p) }
+        // (TeamSettingsPluginsTab.tsx: the catalog's `installed` ids, as Plugins' own page splits them (plugins.pion): one
+        // waiting on a sign-in it never finished is not added, so it stays in the Catalog)
+        if p.installed { installed.push(p) } else { available.push(p) }
+      }
+      // (the catalog as plugins.ts `listsOf` lists it: by category in the order each first appears, one the server names
+      // none of with Integrations, then flattened)
+      let order : Array[String] = []
+      for p in available {
+        let c = p.category.trim(" ").to_string()
+        let key = if c == "" { "Integrations" } else { c }
+        if !order.contains(key) {
+          order.push(key)
+        }
+      }
+      let by_category : Array[comma_app_state::Plugin] = []
+      for key in order {
+        for p in available {
+          let c = p.category.trim(" ").to_string()
+          if (if c == "" { "Integrations" } else { c }) == key {
+            by_category.push(p)
+          }
+        }
       }
       // Manage opens an inline Settings subpage on the unified stack instead of closing Settings (P2-136, P2-244).
       let open_detail = fn(id : String) {
@@ -1061,7 +1197,8 @@ fn org_plugins_category(c : view::View, f : Frame) -> Unit {
               let _ = r.box(fn(w : view::View) -> Unit {
                 let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
                 let _ = words_node(w, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-                let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+                // (a dense row's description: `line-clamp-2 text-pretty`)
+                let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
               })
               if install {
                 let _ = comma_ui::button_node(r, fn() { msg("team_settings_plugins_install") }, fn() { m.act(comma_app_state::AppAction::SetPlugin(id, true)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
@@ -1078,7 +1215,7 @@ fn org_plugins_category(c : view::View, f : Frame) -> Unit {
         })
       }
       list(msg("team_settings_plugins_workspace"), installed, msg("team_settings_plugins_none"), false)
-      list(msg("team_settings_plugins_catalog"), available, if installed.length() > 0 { msg("team_settings_plugins_catalog_empty") } else { msg("team_settings_plugins_catalog_none") }, true)
+      list(msg("team_settings_plugins_catalog"), by_category, if installed.length() > 0 { msg("team_settings_plugins_catalog_empty") } else { msg("team_settings_plugins_catalog_none") }, true)
     })
   })
 }
@@ -1215,6 +1352,10 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
         return
       }
 
+      // (TeamSettingsMcpTab.tsx `cubeIcon`: CubeIcon `text-fg-tertiary` in a dense row's `size-2xl` icon slot)
+      let mcp_cube = fn(g : view::View) {
+        let _ = comma_ui::icon_node(g, ic("CubeIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_tertiary })
+      }
       // Organization MCP definitions section
       let org_note = if can_manage { "" } else { msg("team_settings_mcp_organization_read_only") }
       section_with(s, msg("team_settings_mcp_organization"), fn(act : view::View) {
@@ -1234,7 +1375,7 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
           let remote = d.url != "" && (d.transport == "" || d.transport == "streamable-http" || d.transport == "sse")
           let row_menu_open = signals::signal(false)
           row(card, d.name, team_url_host(d.url), fn(x : view::View) {
-            let _ = comma_ui::badge_node(x, fn() { msg(if d.bound { "team_settings_mcp_enabled" } else { "team_settings_mcp_not_enabled" }) }, tone=if d.bound { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+            let _ = comma_ui::badge_node(x, fn() { msg(if d.bound { "team_settings_mcp_enabled" } else { "team_settings_mcp_not_enabled" }) }, tone=if d.bound { comma_ui::Tone::Success } else { comma_ui::Tone::Gray }, kind=comma_ui::BadgeKind::Status)
             if remote && !d.bound {
               row_button(x, fn() { msg("team_settings_mcp_enable") }, fn() { more(comma_app_state::MoreCmd::BindMcp(d.id)) })
             }
@@ -1263,7 +1404,7 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
                 }
               })
             }
-          }, last=i == defs.length() - 1)
+          }, last=i == defs.length() - 1, dense=true, leading=mcp_cube)
         }
       })
       if org_note != "" {
@@ -1286,14 +1427,21 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
             "needs_authorization" => (msg("team_settings_mcp_needs_authorization"), comma_ui::Tone::Warning)
             _ => (msg("team_settings_mcp_failed"), comma_ui::Tone::Error)
           }
+          let conn_menu_open = signals::signal(false)
           row(card, sv.name, desc, fn(x : view::View) {
-            let _ = comma_ui::badge_node(x, fn() { st_label }, tone=st_tone)
+            let _ = comma_ui::badge_node(x, fn() { st_label }, tone=st_tone, kind=comma_ui::BadgeKind::Status)
             if sv.status != "connected" {
               let btn_lbl = if sv.status == "needs_authorization" { msg("plugins_mcp_sign_in") } else { msg("plugins_mcp_reconnect") }
               row_button(x, fn() { btn_lbl }, fn() { more(comma_app_state::MoreCmd::ConnectMcp(sv.id)) })
             }
-            let _ = comma_ui::button_node(x, fn() { msg("team_settings_mcp_disconnect") }, fn() { more(comma_app_state::MoreCmd::RemoveMcp(sv.id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
-          }, last=i == servers.length() - 1 && (mcp_read == "" || mcp_read == "ready" || mcp_read == "loading"))
+            // (TeamSettingsMcpTab.tsx: Disconnect in the row's ⋯ menu)
+            let trig = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("team_settings_mcp_connection_actions", args=[("name", sv.name)]) }, fn() {
+              comma_ui::cause(fn() { conn_menu_open.set(!signals::untracked(fn() { conn_menu_open.get() })) })
+            }, size=comma_ui::Size::Sm)
+            menu_of(f.layer, trig, conn_menu_open, msg("team_settings_mcp_connection_actions", args=[("name", sv.name)]), fn() { [("disconnect", msg("team_settings_mcp_disconnect"))] }, fn() { "" }, fn(_id : String) {
+              more(comma_app_state::MoreCmd::RemoveMcp(sv.id))
+            })
+          }, last=i == servers.length() - 1 && (mcp_read == "" || mcp_read == "ready" || mcp_read == "loading"), dense=true, leading=mcp_cube)
         }
         if mcp_read != "" && mcp_read != "ready" && mcp_read != "loading" {
           row(card, msg("plugins_mcp_load_failed"), "", fn(x : view::View) {

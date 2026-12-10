@@ -21,18 +21,32 @@ defmodule Salix.Telemetry do
   #   worker: model_failed (the model service failed past its retries),
   #     billing (the Workspace cannot pay for or reach the model),
   #     guard_parked (the runtime ended an execution that made no progress);
+  #     from SalixIM.TaskWorkerWatch, once per delegation, when the Worker
+  #     stopped and the Task held neither its result nor a failure notice:
+  #     no_result (the Worker was reminded), runtime_blocked (its runtime
+  #     cannot run it, so the Router was told at once);
   #   a sandbox, from Salix: sandbox_failed (it could not start or take the
   #     Task), sandbox_lost (it stopped by itself), sandbox_remade (its disk
   #     was given up), billing, billing_unavailable (billing did not answer);
   #   a station, about its turn: cannot_start, turn_failed, turn_exited,
   #     turn_oom, turn_auth, turn_rate_limit, no_result (the turn ended and
   #     the Worker said nothing of its state).
-  #   A stop that writes no Message is not counted: a Worker cut by a restart,
-  #   a station older than this counter.
+  #   A stop that writes no Message is not counted: a station older than this
+  #   counter. A round cut by a restart is salix.sessions.round_cut.total.
+  # salix.sessions.round_cut.total: a Session's round was cut because its
+  #   owner process stopped (a deploy restart, a lost node, a crash): the
+  #   Session was stored `active`, and the next owner's crash repair set it
+  #   back to idle (SalixAgent.InternalSessionActor). Counted once, when that
+  #   repair commits; nothing scans for them. A Router's chat round counts
+  #   too, so the unit is a Session's round, not a Task. kind is the Agent's
+  #   role (router, worker, other); phase is what the round had in flight:
+  #   llm_call, tool_call, or other (the round resumes its stable input).
   @task_interruption_kinds ~w(worker cloud_vm sandbox device other)
-  @task_interruption_worker_reasons ~w(model_failed billing guard_parked)
+  @task_interruption_worker_reasons ~w(model_failed billing guard_parked no_result runtime_blocked)
   @task_interruption_sandbox_reasons ~w(sandbox_failed sandbox_lost sandbox_remade billing billing_unavailable)
   @task_interruption_station_reasons ~w(cannot_start turn_failed turn_exited turn_oom turn_auth turn_rate_limit no_result)
+  @round_cut_roles ~w(router worker other)
+  @round_cut_phases ~w(llm_call tool_call other)
   @task_interruption_reasons Enum.uniq(
                                @task_interruption_worker_reasons ++
                                  @task_interruption_sandbox_reasons ++
@@ -230,7 +244,7 @@ defmodule Salix.Telemetry do
   @im_identity_providers ~w(slack feishu other)
   @im_identity_resolutions ~w(fast_hit fallback_hit fallback_miss rejected error other)
   @dependency_job_kinds ~w(llm compaction tool loop_control handoff other)
-  @dependency_job_outcomes ~w(ok error timeout saturated cancelled crashed other)
+  @dependency_job_outcomes ~w(ok error timeout saturated yielded cancelled crashed other)
   @connector_transports ~w(websocket sprites cloudflare other)
   @connector_pending_rpc_outcomes ~w(
     accepted completed cancelled caller_down timeout saturated conflict socket_closed late_reply other
@@ -467,6 +481,15 @@ defmodule Salix.Telemetry do
         tags: [:kind, :reason],
         tag_values: &task_interruption_tags/1,
         reporter_options: [zero_series: task_interruption_zero_series()]
+      ),
+      # How often does a restart cut a Session's round, and what was in flight?
+      counter("salix.sessions.round_cut.total",
+        event_name: [:salix, :session, :round_cut],
+        tags: [:kind, :phase],
+        tag_values: &round_cut_tags/1,
+        reporter_options: [
+          zero_series: zero_series(kind: @round_cut_roles, phase: @round_cut_phases)
+        ]
       ),
       # Sandboxes (SalixWeb.CodingSandboxes): how long a sandbox takes to come
       # up, how its runs end, and how many stand in each state.
@@ -1668,6 +1691,13 @@ defmodule Salix.Telemetry do
     %{
       kind: finite(metadata[:kind], @task_interruption_kinds),
       reason: finite(metadata[:reason], @task_interruption_reasons)
+    }
+  end
+
+  defp round_cut_tags(metadata) do
+    %{
+      kind: finite(metadata[:kind], @round_cut_roles),
+      phase: finite(metadata[:phase], @round_cut_phases)
     }
   end
 

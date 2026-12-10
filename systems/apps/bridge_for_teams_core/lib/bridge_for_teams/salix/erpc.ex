@@ -1480,7 +1480,7 @@ defmodule BridgeForTeams.Salix.Erpc do
 
   @impl true
   def model_catalog do
-    case call(@models, :list, []) do
+    case call(@models, :with_listed, []) do
       models when is_list(models) -> {:ok, models}
       {:error, _reason} = error -> error
     end

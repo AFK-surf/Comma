@@ -34,7 +34,10 @@ def recoveryWait (state : Term) : KernelM Term := do
     if wait.get (b "deadline_ms") == deadline then return wait
     return .map [(b "deadline_ms", deadline)]
 
-/-- `State.activity_issue/1`. -/
+/-- `State.activity_issue/1`. A model request that failed for good names the
+model: one failure that no retry can change, the failures of an activation at
+their cap, or a settled model-stop notice. A tripped model guard or a billing
+reason is named first, although `activity` checks the failure cap first. -/
 def activityIssue (state : Term) : KernelM Term := do
   if (← activity state) != a "failed" then return nil
   if ← repairExhausted state then return b "visible_reply_repair_exhausted"
@@ -43,7 +46,8 @@ def activityIssue (state : Term) : KernelM Term := do
   if ← roundBudgetExhausted state then return b "input_round_budget_parked"
   let billing ← billingFailureReason state
   if billing.isBinary then return billing
-  if ← terminalFailure state then return b "model_connection_failed"
+  if (← terminalFailure state) || (← failuresExhausted state) || (← modelNotificationParked state) then
+    return b "model_connection_failed"
   return nil
 
 /-- `State.monitored_activity_signature/1`. -/
@@ -114,7 +118,8 @@ def workReasons (state : Term) : KernelM Term := do
   let obligation := flag "provider_reply_obligation" ((← obligationPending state) && !parked)
   let continuation := flag "transcript_continuation" (← needsContinuation state)
   let retry := flag "llm_retry" (← retryAt state).isInteger
-  let repair := flag "visible_reply_repair" (← repairRequired state)
+  -- A repair is a model round, so a parked input defers it like stable input.
+  let repair := flag "visible_reply_repair" ((← repairRequired state) && !parked)
   let attempt ← field state "runtime_failure_reply"
   let failure := flag "runtime_failure_reply" ((attempt.isMap && !(attempt.get (b "notification_outcome")).isBinary) ||
     ((← RoundQuery.failureReason state) != nil &&

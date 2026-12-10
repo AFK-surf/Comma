@@ -783,13 +783,7 @@ struct ActiveVoiceSession {
   mic_sw : ui::EventQueue[String]
 }
 
-///|
-/// Owns desktop voice call audio capture/playback and device enumeration, bridged cleanly to `comma_net` and `Bridge`.
-pub struct VoiceCallHost {
-  bridge : comma_bridge::Bridge
-  active_gen : AtomicInt
-  events : ui::EventQueue[VoiceHostEv]
-  mu : Mutex[Unit]
+struct VoiceAudioState {
   mut active : Option[ActiveVoiceSession]
   // Monotonic highest logical `call_gen` started or stopped, rejecting late callbacks from older calls.
   mut latest_call_gen : Int
@@ -797,35 +791,63 @@ pub struct VoiceCallHost {
   mut pending_muted : Option[(Int, Bool)]
   mut selected_mic : String
   mut selected_speaker : String
+}
+
+///|
+/// `Send` audio worker state shared between the voice audio command loop and the desktop `VoiceCallHost`.
+pub struct VoiceAudioCore {
+  active_gen : AtomicInt
+  events : ui::EventQueue[VoiceHostEv]
+  state : Mutex[VoiceAudioState]
+}
+
+///|
+/// Owns desktop voice call audio capture/playback and device enumeration, bridged cleanly to `comma_net` and `Bridge`.
+pub struct VoiceCallHost {
+  bridge : comma_bridge::Bridge
+  pub core : VoiceAudioCore
+  pub audio_ch : Channel[comma_net::VoiceAudioCmd]
   mut last_user_level : Double
   mut last_agent_level : Double
 }
 
 pub fn VoiceCallHost::new(bridge : comma_bridge::Bridge) -> VoiceCallHost {
-  let h = VoiceCallHost::{
-    bridge,
+  let core = VoiceAudioCore::{
     active_gen: AtomicInt::new(0),
     events: ui::EventQueue::new(),
-    mu: Mutex::new(()),
-    active: None,
-    latest_call_gen: 0,
-    pending_muted: None,
-    selected_mic: "",
-    selected_speaker: "",
+    state: Mutex::new(VoiceAudioState::{
+      active: None,
+      latest_call_gen: 0,
+      pending_muted: None,
+      selected_mic: "",
+      selected_speaker: "",
+    }),
+  }
+  let audio_ch : Channel[comma_net::VoiceAudioCmd] = Channel::new(256)
+  comma_net::register_voice_audio(Some(audio_ch))
+  VoiceCallHost::{
+    bridge,
+    core,
+    audio_ch,
     last_user_level: 0.0,
     last_agent_level: 0.0,
   }
-  comma_net::register_voice_audio(Some(comma_net::VoiceAudioCallbacks::{
-    start: fn(w : World, s : Scope, media : comma_net::VoiceMediaBridge) { h.start_session(w, s, media) },
-    stop: fn(call_gen : Int) { h.stop_session_for(call_gen) },
-    on_pcm: fn(call_gen : Int, pcm : Bytes) { h.on_audio(call_gen, pcm) },
-    on_mark: fn(call_gen : Int, name : String) { h.on_mark(call_gen, name) },
-    on_clear: fn(call_gen : Int) { h.on_clear(call_gen) },
-  }))
-  h
 }
 
-fn VoiceCallHost::start_session(self : VoiceCallHost, w : World, s : Scope, media : comma_net::VoiceMediaBridge) -> Unit {
+pub fn VoiceAudioCore::run_loop(self : VoiceAudioCore, w : World, s : Scope, ch : Channel[comma_net::VoiceAudioCmd]) -> Unit {
+  while true {
+    match ch.recv() {
+      Some(comma_net::VoiceAudioCmd::Start(media)) => self.start_session(w, s, media)
+      Some(comma_net::VoiceAudioCmd::Stop(call_gen)) => self.stop_session_for(call_gen)
+      Some(comma_net::VoiceAudioCmd::Pcm(call_gen, pcm)) => self.on_audio(call_gen, pcm)
+      Some(comma_net::VoiceAudioCmd::Mark(call_gen, name)) => self.on_mark(call_gen, name)
+      Some(comma_net::VoiceAudioCmd::Clear(call_gen)) => self.on_clear(call_gen)
+      None => break
+    }
+  }
+}
+
+fn VoiceAudioCore::start_session(self : VoiceAudioCore, w : World, s : Scope, media : comma_net::VoiceMediaBridge) -> Unit {
   let call_gen = media.call_gen()
   if media.is_revoked() {
     return
@@ -839,13 +861,13 @@ fn VoiceCallHost::start_session(self : VoiceCallHost, w : World, s : Scope, medi
   let mut mic_dev = ""
   let mut spk_dev = ""
   let mut session_muted = AtomicInt::new(0)
-  self.mu.with_lock(fn(_u : Unit) -> Unit {
-    if media.is_revoked() || call_gen < self.latest_call_gen {
+  self.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+    if media.is_revoked() || call_gen < st.latest_call_gen {
       // Stale/late `start` from an older call: NEVER stop or replace a newer call!
       skip = true
       return
     }
-    match self.active {
+    match st.active {
       Some(cur) if cur.call_gen == call_gen => {
         // Same logical call reconnecting (`session.resume`): keep live audio devices uninterrupted.
         skip = true
@@ -853,21 +875,21 @@ fn VoiceCallHost::start_session(self : VoiceCallHost, w : World, s : Scope, medi
       }
       Some(older) => {
         prev = Some(older)
-        self.active = None
+        st.active = None
       }
       None => ()
     }
-    self.latest_call_gen = call_gen
+    st.latest_call_gen = call_gen
     gen = self.active_gen.fetch_add(1) + 1
-    let start_muted = match self.pending_muted {
+    let start_muted = match st.pending_muted {
       Some((pg, pm)) if pg == call_gen => pm
       _ => false
     }
-    self.pending_muted = None
+    st.pending_muted = None
     session_muted = AtomicInt::new(if start_muted { 1 } else { 0 })
-    self.active = Some(ActiveVoiceSession::{ gen, call_gen, stop_flag, muted: session_muted, out_q, mic_sw })
-    mic_dev = self.selected_mic
-    spk_dev = self.selected_speaker
+    st.active = Some(ActiveVoiceSession::{ gen, call_gen, stop_flag, muted: session_muted, out_q, mic_sw })
+    mic_dev = st.selected_mic
+    spk_dev = st.selected_speaker
   })
   match prev {
     Some(old) => {
@@ -893,24 +915,24 @@ fn VoiceCallHost::start_session(self : VoiceCallHost, w : World, s : Scope, medi
   })
 }
 
-fn VoiceCallHost::on_audio(self : VoiceCallHost, call_gen : Int, pcm : Bytes) -> Unit {
+fn VoiceAudioCore::on_audio(self : VoiceAudioCore, call_gen : Int, pcm : ImmBytes) -> Unit {
   let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
-  self.mu.with_lock(fn(_u : Unit) -> Unit {
-    match self.active {
+  self.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+    match st.active {
       Some(s) if s.call_gen == call_gen => q = Some(s.out_q)
       _ => ()
     }
   })
   match q {
-    Some(eq) => eq.emit(VoiceOutMsg::Pcm(pcm.to_imm()))
+    Some(eq) => eq.emit(VoiceOutMsg::Pcm(pcm))
     None => ()
   }
 }
 
-fn VoiceCallHost::on_mark(self : VoiceCallHost, call_gen : Int, name : String) -> Unit {
+fn VoiceAudioCore::on_mark(self : VoiceAudioCore, call_gen : Int, name : String) -> Unit {
   let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
-  self.mu.with_lock(fn(_u : Unit) -> Unit {
-    match self.active {
+  self.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+    match st.active {
       Some(s) if s.call_gen == call_gen => q = Some(s.out_q)
       _ => ()
     }
@@ -921,10 +943,10 @@ fn VoiceCallHost::on_mark(self : VoiceCallHost, call_gen : Int, name : String) -
   }
 }
 
-fn VoiceCallHost::on_clear(self : VoiceCallHost, call_gen : Int) -> Unit {
+fn VoiceAudioCore::on_clear(self : VoiceAudioCore, call_gen : Int) -> Unit {
   let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
-  self.mu.with_lock(fn(_u : Unit) -> Unit {
-    match self.active {
+  self.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+    match st.active {
       Some(s) if s.call_gen == call_gen => q = Some(s.out_q)
       _ => ()
     }
@@ -935,21 +957,21 @@ fn VoiceCallHost::on_clear(self : VoiceCallHost, call_gen : Int) -> Unit {
   }
 }
 
-fn VoiceCallHost::stop_session_for(self : VoiceCallHost, call_gen : Int) -> Unit {
+fn VoiceAudioCore::stop_session_for(self : VoiceAudioCore, call_gen : Int) -> Unit {
   let mut prev : Option[ActiveVoiceSession] = None
   let mut next_gen = 0
-  self.mu.with_lock(fn(_u : Unit) -> Unit {
-    if call_gen > self.latest_call_gen {
-      self.latest_call_gen = call_gen
+  self.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+    if call_gen > st.latest_call_gen {
+      st.latest_call_gen = call_gen
     }
-    match self.pending_muted {
-      Some((pg, _)) if call_gen == 0 || pg <= call_gen => self.pending_muted = None
+    match st.pending_muted {
+      Some((pg, _)) if call_gen == 0 || pg <= call_gen => st.pending_muted = None
       _ => ()
     }
-    match self.active {
+    match st.active {
       Some(s) if call_gen == 0 || s.call_gen == call_gen => {
         prev = Some(s)
-        self.active = None
+        st.active = None
         next_gen = self.active_gen.fetch_add(1) + 1
       }
       _ => ()
@@ -967,8 +989,24 @@ fn VoiceCallHost::stop_session_for(self : VoiceCallHost, call_gen : Int) -> Unit
   }
 }
 
+fn VoiceCallHost::on_audio(self : VoiceCallHost, call_gen : Int, pcm : Bytes) -> Unit {
+  self.core.on_audio(call_gen, pcm.to_imm())
+}
+
+fn VoiceCallHost::on_mark(self : VoiceCallHost, call_gen : Int, name : String) -> Unit {
+  self.core.on_mark(call_gen, name)
+}
+
+fn VoiceCallHost::on_clear(self : VoiceCallHost, call_gen : Int) -> Unit {
+  self.core.on_clear(call_gen)
+}
+
+fn VoiceCallHost::stop_session_for(self : VoiceCallHost, call_gen : Int) -> Unit {
+  self.core.stop_session_for(call_gen)
+}
+
 pub fn VoiceCallHost::stop_session(self : VoiceCallHost) -> Unit {
-  self.stop_session_for(0)
+  self.core.stop_session_for(0)
 }
 
 ///|
@@ -978,22 +1016,22 @@ pub fn VoiceCallHost::effect(self : VoiceCallHost, cmd : comma_app_state::Deskto
     comma_app_state::DesktopCallCmd::SetCallMuted(m) => {
       let vc = self.bridge.ports.core.voice_call()
       let core_gen = vc.call_gen
-      self.mu.with_lock(fn(_u : Unit) -> Unit {
-        match self.active {
+      self.core.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+        match st.active {
           Some(s) if core_gen == 0 || s.call_gen == core_gen => s.muted.store(if m { 1 } else { 0 })
           _ =>
             if core_gen > 0 {
-              self.pending_muted = Some((core_gen, m))
+              st.pending_muted = Some((core_gen, m))
             } else {
-              self.pending_muted = None
+              st.pending_muted = None
             }
         }
       })
     }
     comma_app_state::DesktopCallCmd::RefreshCallDevices => {
       let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
-      self.mu.with_lock(fn(_u : Unit) -> Unit {
-        match self.active {
+      self.core.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+        match st.active {
           Some(s) => q = Some(s.out_q)
           None => ()
         }
@@ -1005,9 +1043,9 @@ pub fn VoiceCallHost::effect(self : VoiceCallHost, cmd : comma_app_state::Deskto
     }
     comma_app_state::DesktopCallCmd::SelectCallMic(dev) => {
       let mut sw : Option[ui::EventQueue[String]] = None
-      self.mu.with_lock(fn(_u : Unit) -> Unit {
-        self.selected_mic = dev
-        match self.active {
+      self.core.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+        st.selected_mic = dev
+        match st.active {
           Some(s) => sw = Some(s.mic_sw)
           None => ()
         }
@@ -1019,9 +1057,9 @@ pub fn VoiceCallHost::effect(self : VoiceCallHost, cmd : comma_app_state::Deskto
     }
     comma_app_state::DesktopCallCmd::SelectCallSpeaker(dev) => {
       let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
-      self.mu.with_lock(fn(_u : Unit) -> Unit {
-        self.selected_speaker = dev
-        match self.active {
+      self.core.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+        st.selected_speaker = dev
+        match st.active {
           Some(s) => q = Some(s.out_q)
           None => ()
         }
@@ -1038,8 +1076,8 @@ pub fn VoiceCallHost::effect(self : VoiceCallHost, cmd : comma_app_state::Deskto
 ///|
 /// Drains events from audio worker threads on the render thread (`on_before_frame`), discarding stale generations.
 pub fn VoiceCallHost::poll(self : VoiceCallHost) -> Unit {
-  let cur_gen = self.active_gen.load()
-  let _ = self.events.drain(fn(ev : VoiceHostEv) {
+  let cur_gen = self.core.active_gen.load()
+  let _ = self.core.events.drain(fn(ev : VoiceHostEv) {
     match ev {
       VoiceHostEv::Levels(gen, u, a) => {
         if gen != cur_gen {
@@ -1079,9 +1117,9 @@ pub fn VoiceCallHost::poll(self : VoiceCallHost) -> Unit {
         }
         let mut sm = ""
         let mut ss = ""
-        self.mu.with_lock(fn(_u : Unit) -> Unit {
-          sm = self.selected_mic
-          ss = self.selected_speaker
+        self.core.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+          sm = st.selected_mic
+          ss = st.selected_speaker
         })
         let _ = self.bridge.model.dispatch(
           comma_app_state::AppAction::More(
@@ -1138,7 +1176,7 @@ fn run_voice_capture(
 ) -> Unit {
   let _ = w
   let ops = VoiceMicOps::{
-    audio_none: fn() -> Bool { ui::env("COMMA_AUDIO_NONE") != "" },
+    audio_none: fn() -> Bool { env_get(w, "COMMA_AUDIO_NONE").unwrap_or("") != "" },
     open: fn(dev : String) -> Int {
       let h = comma_audio_open_voice(dev.as_cstr(), 48000, 1)
       let _ = dev.length()
@@ -1150,7 +1188,7 @@ fn run_voice_capture(
     close: fn(h : Int) -> Unit { comma_audio_close(h) },
     is_revoked: fn() -> Bool { media.is_revoked() },
     send_pcm: fn(frame : Bytes) -> Bool { media.send_pcm(frame) },
-    notify: fn() -> Unit { hostapi::request_frame() },
+    notify: fn() -> Unit { ui::wake_now() },
   }
   run_voice_capture_with_ops(gen, initial_dev, stop_flag, muted_flag, mic_sw, events, ops)
 }
@@ -1209,7 +1247,7 @@ fn run_voice_capture_with_ops(
 
   while stop_flag.load() == 0 && !(ops.is_revoked)() {
     let mut next_dev : Option[String] = None
-    let _ = mic_sw.drain(fn(d : String) { next_dev = Some(d) })
+    let _ = mic_sw.drain_raw(fn(d : String) { next_dev = Some(d) })
     match next_dev {
       Some(nd) if nd != cur_dev => {
         (ops.close)(h)
@@ -1319,7 +1357,7 @@ fn run_voice_playout(
   events : ui::EventQueue[VoiceHostEv],
 ) -> Unit {
   let mut cur_dev = initial_dev
-  let mut h = if ui::env("COMMA_AUDIO_NONE") != "" {
+  let mut h = if env_get(w, "COMMA_AUDIO_NONE").unwrap_or("") != "" {
     -1
   } else {
     let opened = comma_audio_out_open(cur_dev.as_cstr(), VOICE_OUT_RATE, 1)
@@ -1327,21 +1365,21 @@ fn run_voice_playout(
     opened
   }
   let mut speaker_err_reported = false
-  if h < 0 && ui::env("COMMA_AUDIO_NONE") == "" {
+  if h < 0 && env_get(w, "COMMA_AUDIO_NONE").unwrap_or("") == "" {
     speaker_err_reported = true
     events.emit(VoiceHostEv::SpeakerError(gen))
-    hostapi::request_frame()
+    ui::wake_now()
   }
   let queue = VoicePlayoutQueue::new()
   events.emit(VoiceHostEv::Devices(gen, input_devices().to_imm(), output_devices().to_imm()))
-  hostapi::request_frame()
+  ui::wake_now()
   let mut last_level_us = clock_monotonic_us()
   let mut last_stats_us = last_level_us
   let mut next_frame_us = last_level_us
 
   while stop_flag.load() == 0 && !media.is_revoked() {
     let mut stopped = false
-    let _ = out_q.drain(fn(msg : VoiceOutMsg) {
+    let _ = out_q.drain_raw(fn(msg : VoiceOutMsg) {
       match msg {
         VoiceOutMsg::Pcm(imm_pcm) =>
           queue.enqueue(imm_pcm.to_bytes(), clock_monotonic_us() / 1000L)
@@ -1356,13 +1394,13 @@ fn run_voice_playout(
               if !speaker_err_reported {
                 speaker_err_reported = true
                 events.emit(VoiceHostEv::SpeakerError(gen))
-                hostapi::request_frame()
+                ui::wake_now()
               }
             }
           }
         }
         VoiceOutMsg::SwitchSpeaker(nd) =>
-          if ui::env("COMMA_AUDIO_NONE") == "" && (nd != cur_dev || h < 0) {
+          if env_get(w, "COMMA_AUDIO_NONE").unwrap_or("") == "" && (nd != cur_dev || h < 0) {
             if h >= 0 {
               comma_audio_out_close(h)
               h = -1
@@ -1376,12 +1414,12 @@ fn run_voice_playout(
             } else if !speaker_err_reported {
               speaker_err_reported = true
               events.emit(VoiceHostEv::SpeakerError(gen))
-              hostapi::request_frame()
+              ui::wake_now()
             }
           }
         VoiceOutMsg::EnumDevices => {
           events.emit(VoiceHostEv::Devices(gen, input_devices().to_imm(), output_devices().to_imm()))
-          hostapi::request_frame()
+          ui::wake_now()
         }
         VoiceOutMsg::Stop => stopped = true
       }
@@ -1412,7 +1450,7 @@ fn run_voice_playout(
           if !speaker_err_reported {
             speaker_err_reported = true
             events.emit(VoiceHostEv::SpeakerError(gen))
-            hostapi::request_frame()
+            ui::wake_now()
           }
         }
       }
@@ -1421,12 +1459,12 @@ fn run_voice_playout(
     if now_us - last_level_us >= 50000L && stop_flag.load() == 0 {
       last_level_us = now_us
       events.emit(VoiceHostEv::Levels(gen, -1.0, level))
-      hostapi::request_frame()
+      ui::wake_now()
     }
     if now_us - last_stats_us >= 5000000L && stop_flag.load() == 0 {
       last_stats_us = now_us
       events.emit(VoiceHostEv::Stats(gen, queue.stats()))
-      hostapi::request_frame()
+      ui::wake_now()
     }
   }
 
@@ -1793,9 +1831,9 @@ test "voice host call_gen isolation for downstream callbacks, stop_session_for, 
   let out_q2 : ui::EventQueue[VoiceOutMsg] = ui::EventQueue::new()
   let stop2 = AtomicInt::new(0)
   let muted2 = AtomicInt::new(0)
-  vh.mu.with_lock(fn(_u : Unit) -> Unit {
-    vh.latest_call_gen = 2
-    vh.active = Some(ActiveVoiceSession::{
+  vh.core.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+    st.latest_call_gen = 2
+    st.active = Some(ActiveVoiceSession::{
       gen: 2,
       call_gen: 2,
       stop_flag: stop2,
@@ -1820,17 +1858,17 @@ test "voice host call_gen isolation for downstream callbacks, stop_session_for, 
   debug_assert(stop2.load() == 1, "matching call_gen=2 stop terminates active session")
 
   // P2-7 regression: Calling-phase mute on call_gen=10 cancelled before connect MUST NOT leak to call_gen=11!
-  vh.mu.with_lock(fn(_u : Unit) -> Unit { vh.pending_muted = Some((10, true)) })
+  vh.core.state.with_lock(fn(st : VoiceAudioState) -> Unit { st.pending_muted = Some((10, true)) })
   vh.stop_session_for(10)
   let mut pm_after_cancel : Option[(Int, Bool)] = None
-  vh.mu.with_lock(fn(_u : Unit) -> Unit { pm_after_cancel = vh.pending_muted })
+  vh.core.state.with_lock(fn(st : VoiceAudioState) -> Unit { pm_after_cancel = st.pending_muted })
   debug_assert(pm_after_cancel.is_none(), "cancelled Calling call_gen=10 clears pending_muted")
 
   // Even without stop_session_for(10), call_gen=11 never consumes call_gen=10's pending_muted.
-  vh.mu.with_lock(fn(_u : Unit) -> Unit { vh.pending_muted = Some((10, true)) })
+  vh.core.state.with_lock(fn(st : VoiceAudioState) -> Unit { st.pending_muted = Some((10, true)) })
   let mut leaked = false
-  vh.mu.with_lock(fn(_u : Unit) -> Unit {
-    leaked = match vh.pending_muted {
+  vh.core.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+    leaked = match st.pending_muted {
       Some((pg, pm)) if pg == 11 => pm
       _ => false
     }
@@ -1990,8 +2028,8 @@ test "voice call 2x light and dark offscreen screenshots when COMMA_VOICE_SHOTS_
   let make_model = fn(expanded : Bool) -> comma_app_state::AppModel {
     let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=820.0)
     let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "personal", org_name: "", icon_hash: "" },
-      comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "" },
+      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+      comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
     ], "ws-personal")))
     let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
       comma_app_state::DesktopCallAct::FedCallReady(true),

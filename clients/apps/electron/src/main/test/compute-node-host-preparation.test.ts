@@ -479,8 +479,30 @@ describe("Host preparation", () => {
       enter();
       await held;
     });
+    let lockWaitNow = 0;
+    const lockWaitTimers: Array<{ cancelled: boolean; run: () => void }> = [];
+    let lockWaitArmed = false;
+    let notifyLockWait!: () => void;
+    const lockWaitStarted = new Promise<void>((resolve) => {
+      notifyLockWait = resolve;
+    });
+    const ordinaryClock = {
+      now: () => lockWaitNow,
+      setTimer: (ms: number, callback: () => void) => {
+        const entry = { cancelled: false, run: callback };
+        if (!lockWaitArmed) {
+          lockWaitArmed = true;
+          lockWaitNow += ms;
+          lockWaitTimers.push(entry);
+          notifyLockWait();
+        }
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    };
     const maintenance = new AgentVMMHostPreparation(config, run, fetcher);
-    const ordinary = new AgentVMMHostPreparation(config, run, fetcher);
+    const ordinary = new AgentVMMHostPreparation(config, run, fetcher, ordinaryClock);
     const pending = maintenance.stageMaintenance(
       "22222222-2222-4222-8222-222222222222",
       () => {},
@@ -496,7 +518,7 @@ describe("Host preparation", () => {
         .finally(() => {
           settled = true;
         });
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await lockWaitStarted;
       expect(settled).toBe(false);
       expect(fetcher).toHaveBeenCalledTimes(1);
       await expect(readFile(config.lifecyclePath)).rejects.toMatchObject({
@@ -506,6 +528,9 @@ describe("Host preparation", () => {
       release();
     }
     const staged = await pending;
+    for (const timer of lockWaitTimers) {
+      if (!timer.cancelled) timer.run();
+    }
     // After the lock is free, the ordinary ensure proceeds to its own download. Its default pin
     // differs from this test's artifact, so it then stops at the pin check.
     await expect(waiting).rejects.toThrow("does not match");
@@ -797,8 +822,13 @@ describe("Host preparation", () => {
       // Each wait moves the test clock a minute, so the bound arrives after a few polls.
       setTimer: (_ms: number, run: () => void) => {
         now += 60_000;
-        const timer = setTimeout(run, 0);
-        return () => clearTimeout(timer);
+        let cancelled = false;
+        queueMicrotask(() => {
+          if (!cancelled) run();
+        });
+        return () => {
+          cancelled = true;
+        };
       },
     };
     const fetcher = vi.fn();

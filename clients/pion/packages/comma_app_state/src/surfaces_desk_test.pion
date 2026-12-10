@@ -143,11 +143,13 @@ test "attachments & send: thread isolation, blocks Attaching, refuses empty send
 }
 
 test "browser tabs, Home review snooze/done, TryPluginInChat draft handoff, and 200-task palette cap" {
-  // browser_address URL vs search encoding & javascript: safety.
+  // browser_address as normalizeBrowserAddress (old behavior: words a DuckDuckGo search, javascript: prefixed with
+  // https://): words are no address, javascript: none. Values: electron-parity rows, Cue 01b21cfed9 · ChatSidebar.tsx ·
+  // normalizeBrowserAddress · script browser-address.mjs (browser_address_test.pion).
   debug_assert(browser_address("https://example.com/a") == "https://example.com/a", "keeps https")
   debug_assert(browser_address("example.com/docs") == "https://example.com/docs", "prepends https")
-  debug_assert(browser_address("hello world") == "https://duckduckgo.com/?q=hello+world", "encodes search")
-  debug_assert(browser_address("javascript:alert(1)").starts_with("https://"), "never emits raw javascript: scheme")
+  debug_assert(browser_address("hello world") == "", "words: no address, no search")
+  debug_assert(browser_address("javascript:alert(1)") == "", "javascript: none")
 
   // Browser tab lifecycle: open, select, close fallback.
   let m = AppModel::new()
@@ -169,11 +171,11 @@ test "browser tabs, Home review snooze/done, TryPluginInChat draft handoff, and 
   let _ = m.dispatch(AppAction::Clock(fixture_now_ms + 60000L))
   debug_assert(m.review_tasks().length() == 1, "reappears at exact snooze expiry")
 
-  // TryPluginInChat from Plugins sets draft, closes detail, navigates Home and opens Floating Router; TakeDraft consumes once.
+  // TryPluginInChat from Plugins sets draft, closes detail, navigates Home (embedded Router Chat, no floating window); TakeDraft consumes once.
   let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
   let _ = m.dispatch(AppAction::OpenPlugin(Some("linear")))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::TryPluginInChat("List open Linear issues")))
-  debug_assert(m.route.get() == Route::Home && m.router_open() && m.plugin_open.get().is_none() && m.ui.draft.get().1 == "List open Linear issues", "draft handed off")
+  debug_assert(m.route.get() == Route::Home && !m.router_open() && m.router_chat_shown() && m.plugin_open.get().is_none() && m.ui.draft.get().1 == "List open Linear issues", "draft handed off to Home embedded Router")
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::TakeDraft))
   debug_assert(m.ui.draft.get().1 == "", "draft consumed")
 
@@ -185,4 +187,29 @@ test "browser tabs, Home review snooze/done, TryPluginInChat draft handoff, and 
   let groups = palette_groups("", many, [], fn(s : Shortcut) { s.title_key() })
   debug_assert(groups.length() == 2 && groups[0].entries.length() == 20, "capped at 20 tasks")
   debug_assert(groups[0].entries[0] == PaletteEntry::PaletteTask("t-199"), "newest task first")
+}
+
+test "Quick Chat draft epoch bump is scoped by ws_id so stale workspace read callbacks do not clobber active workspace" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([
+    WorkspaceRef::{ id: "ws_a", name: "Alpha", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    WorkspaceRef::{ id: "ws_b", name: "Beta", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+  ], "ws_b")))
+  let _ = m.dispatch(AppAction::QuickChat(QuickChatAct::Open))
+  let _ = m.dispatch(AppAction::QuickChat(QuickChatAct::SetText("Active ws_b draft")))
+  let epoch_before = m.quick_chat.draft_epoch
+  // Simulate a late background disk-read callback arriving for previous workspace ws_a.
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::PickedFor(
+    quick_chat_thread_for("ws_a"),
+    PickFor::PickAttach,
+    [PickedFile::{ name: "stale.txt", size: 12L }],
+  )))
+  debug_assert(m.quick_chat.draft_epoch == epoch_before, "stale ws_a callback must not bump ws_b draft epoch")
+  // A callback for the active workspace ws_b still bumps draft_epoch normally.
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::PickedFor(
+    quick_chat_thread_for("ws_b"),
+    PickFor::PickAttach,
+    [PickedFile::{ name: "fresh.txt", size: 16L }],
+  )))
+  debug_assert(m.quick_chat.draft_epoch == epoch_before + 1, "active ws_b callback must bump draft epoch")
 }

@@ -1,0 +1,60 @@
+// Numbers held to Node's `Intl.NumberFormat("en-US", { maximumFractionDigits })` (Node 24, ICU): each expected string
+// below is what Node printed for that number and digit count. Edges: halves on the decimal written (1.005, 2.675, 8.345)
+// and just under them (1234.5649999), carries across the whole part (999.995, 999999.5), numbers under the last digit
+// kept, negatives and negative zero, 17-digit doubles (0.1 + 0.2), and exponents both ways.
+
+test "numbers: written as Intl.NumberFormat writes them" {
+  let cases : Array[(Double, Int, String)] = [
+    (1.005, 2, "1.01"),
+    (1234.5649999, 2, "1,234.56"),
+    (1234.565, 2, "1,234.57"),
+    (0.125, 2, "0.13"),
+    (2.675, 2, "2.68"),
+    (0.005, 2, "0.01"),
+    (0.0049999, 2, "0"),
+    (999.995, 2, "1,000"),
+    (99.995, 2, "100"),
+    (9.995, 2, "10"),
+    (0.995, 2, "1"),
+    (-1.005, 2, "-1.01"),
+    (-0.001, 2, "-0"),
+    (0.0, 2, "0"),
+    (1234567.891, 2, "1,234,567.89"),
+    (0.30000000000000004, 2, "0.3"),
+    (1.0e21, 2, "1,000,000,000,000,000,000,000"),
+    (1.5e-7, 2, "0"),
+    (5.0e-324, 2, "0"),
+    (1.2345678901234568e20, 2, "123,456,789,012,345,680,000"),
+    (0.05, 2, "0.05"),
+    (2.1, 2, "2.1"),
+    (1000.0, 2, "1,000"),
+    (0.5, 0, "1"),
+    (1.5, 0, "2"),
+    (2.5, 0, "3"),
+    (-2.5, 0, "-3"),
+    (999999.5, 0, "1,000,000"),
+    (0.0005, 3, "0.001"),
+    (1.0005, 3, "1.001"),
+    (1234.5, 1, "1,234.5"),
+    (0.95, 1, "1"),
+    (12.3456, 3, "12.346"),
+    (1.0e-7, 3, "0"),
+    (4.35, 1, "4.4"),
+    (1.45, 1, "1.5"),
+    (8.345, 2, "8.35"),
+    (1.255, 2, "1.26"),
+    (1000000000000000.2, 2, "1,000,000,000,000,000.2"),
+    (9007199254740992.0, 2, "9,007,199,254,740,992"),
+  ]
+  let wrong : Array[String] = []
+  for c in cases {
+    let (x, digits, want) = c
+    let got = intl_number_words(x, max_fraction=digits).unwrap_or("none")
+    if got != want {
+      wrong.push("\{x} at \{digits}: \{got}, Intl \{want}")
+    }
+  }
+  debug_assert(wrong.length() == 0, wrong.join("; "))
+  debug_assert(intl_number_words(0.0 / 0.0) is None && intl_number_words(1.0 / 0.0) is None && intl_number_words(-1.0 / 0.0) is None, "no finite number: none")
+  debug_assert(intl_number_words(-0.0, max_fraction=2) == Some("-0"), "negative zero")
+}

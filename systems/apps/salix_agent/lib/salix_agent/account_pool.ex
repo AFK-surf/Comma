@@ -1673,18 +1673,21 @@ defmodule SalixAgent.AccountPool do
 
       plans = Enum.filter(plans, &(&1["source"] in @pool_sources))
 
+      catalog_source =
+        if Keyword.get(opts, :recent_only, false),
+          do: SalixAgent.Models.listed(),
+          else: SalixAgent.Models.list()
+
       catalog =
-        for model <- SalixAgent.Models.list(),
+        for model <- catalog_source,
             {_, _, _} = served <- [served_by(model["id"], plans, keys)],
             do: servable_entry(model, served)
-
-      catalog_ids = MapSet.new(catalog, & &1["id"])
 
       custom =
         for %{"source" => "custom"} = key <- keys,
             id <- List.wrap(key["models"]),
             is_binary(id),
-            not MapSet.member?(catalog_ids, id),
+            SalixAgent.Models.get(id) == :error,
             not excluded?(key, id),
             do: custom_entry(id, get_in(key, ["model_info", id]) || %{})
 

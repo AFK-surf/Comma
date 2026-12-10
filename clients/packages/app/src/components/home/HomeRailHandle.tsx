@@ -67,7 +67,7 @@ export function HomeRailCollapseHandle({
   // moving when the seam is grabbed, and the chat column's box at that frame
   // would bound the whole drag.
   const maxWidthOf = (rail: HTMLElement) => {
-    const route = rail.closest<HTMLElement>(".comma-chat-route");
+    const route = rail.closest<HTMLElement>(".comma-fp-desk, .comma-chat-route");
     const layout = rail.closest<HTMLElement>(".comma-home-layout");
     const width = rail.getBoundingClientRect().width;
     if (name === "greet" && route && layout) {

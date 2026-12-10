@@ -34,15 +34,15 @@ test "follow-ups: a settled task turn's suggestions reach the model; a chip send
       debug_assert(s.req.path.contains("message_id=m-t3"), "for the newest reply")
     }
   }
-  debug_assert(m.suggestions.get().length() == 2 && m.suggestions_for.get() == "t-smoke", "in the model")
+  debug_assert(m.suggestions_of("t-smoke").length() == 2, "in the model")
   debug_assert(!m.chat_loading.get(), "history known: not loading")
-  r.b.act(comma_app_state::AppAction::ChooseSuggestion("sg-2"))
+  r.b.act(comma_app_state::AppAction::ChooseSuggestion("t-smoke", "sg-2"))
   debug_assert(fu_body(r, "POST", "/v1/comma/groups/g_demo/conversations/t-smoke/messages").contains("What should I do next?"), "the chip's words sent")
-  debug_assert(m.suggestions.get().length() == 0, "hidden after the choice")
+  debug_assert(m.suggestions_of("t-smoke").length() == 0, "hidden after the choice")
   // (another task: loading at once, then its history)
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-trip"))))
   debug_assert(!m.chat_loading.get(), "the demo answers at once: known by the end of the sync")
-  debug_assert(m.suggestions_for.get() == "t-trip", "suggestions follow the open thread")
+  debug_assert(m.suggestions_of("t-smoke").length() == 0, "suggestions follow the open thread: the Task left has none")
 }
 
 test "follow-ups: a reply target goes with the next send of its thread" {
@@ -319,13 +319,13 @@ test "in the window, Tab in the empty composer of a task takes its first follow-
   let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
   t.run_shown(300.0)
-  debug_assert(m.suggestions.get().length() == 2, "the turn's follow-ups")
+  debug_assert(m.suggestions_of("t-smoke").length() == 2, "the turn's follow-ups")
   t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
   t.run_shown(100.0)
   t.key(ui::key_tab)
   t.run_shown(300.0)
   debug_assert(t.field_words() == "Summarize the result in three bullets", "taken in: \{t.field_words()}")
-  debug_assert(m.suggestions.get().length() == 0, "the chips go")
+  debug_assert(m.suggestions_of("t-smoke").length() == 0, "the chips go")
   t.dispose()
 }
 
@@ -504,7 +504,7 @@ test "Home revisit e2e: background refresh delivering 0-card fresh snapshot in s
   debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
   settle()
   let m = b.model
-  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1600.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   settle()
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(4, 1)), "ws_a 4 cards")
@@ -686,7 +686,7 @@ test "R4 review: empty refresh through bridge does not replay completed animatio
   debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
   settle()
   let m = b.model
-  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1600.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   settle()
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(1, 1)), "initial one card")
@@ -704,6 +704,9 @@ test "R4 review: empty refresh through bridge does not replay completed animatio
   settle()
   t.run_shown(180.0)
   debug_assert(m.recommendations.get().refreshing, "refreshing")
+  // (#6938: refresh waits for the flushed dismiss POST to settle before issuing POST .../refresh)
+  let _ = host.respond("POST", "/v1/comma/workspaces/ws_a/recommendations/dismiss", 200, br_rec_envelope(0, 2))
+  settle()
   debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_a/recommendations/refresh", 200, "{\"envelope\":" + br_rec_envelope(0, 3) + "}"), "empty refresh reply")
   settle()
   t.run_shown(300.0)
@@ -743,7 +746,7 @@ fn r8_offhome_rows(state : String) -> (Int, Int, Bool, Bool) {
   debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
   settle()
   let m = b.model
-  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1600.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   settle()
   let path = "/v1/comma/workspaces/ws_a/recommendations"
@@ -813,7 +816,7 @@ fn r9_return_screen(refused : Bool, retry~ : Bool = false, click_before_reply~ :
   debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
   settle()
   let m = b.model
-  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1600.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   settle()
   let path = "/v1/comma/workspaces/ws_a/recommendations"

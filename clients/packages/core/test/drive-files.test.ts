@@ -1,4 +1,4 @@
-import { COALESCE_MS, type HostError } from "@comma/core-kernel";
+import { COALESCE_MS, HostError } from "@comma/core-kernel";
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
@@ -727,5 +727,29 @@ describe("Drive's Task Files across workspaces", () => {
     await t.settle(DRIVE_REFRESH_MS);
     expect(t.value().spaces.map((s) => s.id)).not.toContain(TASK_FILES_SPACE);
     expect(t.paths(TASK_FILES_SPACE)).toEqual([]);
+  });
+
+  it("reloads to ready or error even when the host restart read rejects transiently", async () => {
+    const t = setup();
+    t.drive.put("drive", [file("a.txt", 1)]);
+    const origRun = t.drive.run.bind(t.drive);
+    let failRestartOnce = true;
+    t.drive.run = ((
+      op: Parameters<typeof origRun>[0],
+      input: Parameters<typeof origRun>[1]
+    ) => {
+      if (op === "restart" && failRestartOnce) {
+        failRestartOnce = false;
+        return Effect.fail(new HostError("transient pinLs failure"));
+      }
+      return origRun(op, input);
+    }) as typeof t.drive.run;
+
+    t.watch();
+    await t.settle();
+    await t.client.call("drive.restart", {});
+    await t.settle();
+    expect(t.value().node).toEqual({ status: "ready" });
+    expect(t.value().files.map((f) => f.name)).toContain("a.txt");
   });
 });

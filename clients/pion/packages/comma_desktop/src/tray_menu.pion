@@ -390,6 +390,7 @@ pub struct TrayMenuHost {
   pub extras_sig : signals::Signal[comma_app::TrayMenuExtras]
   pub max_height_sig : signals::Signal[Double]
   pub open_rev_sig : signals::Signal[Int]
+  pub open_sig : signals::Signal[Bool]
 }
 
 pub fn TrayMenuHost::new(ports~ : TrayPanelPorts = tray_panel_ports()) -> TrayMenuHost {
@@ -399,6 +400,8 @@ pub fn TrayMenuHost::new(ports~ : TrayPanelPorts = tray_panel_ports()) -> TrayMe
   max_height_sig.set_broadcast(true)
   let open_rev_sig = signals::signal(0)
   open_rev_sig.set_broadcast(true)
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
   TrayMenuHost::{
     ports,
     wid: 0,
@@ -410,6 +413,7 @@ pub fn TrayMenuHost::new(ports~ : TrayPanelPorts = tray_panel_ports()) -> TrayMe
     extras_sig,
     max_height_sig,
     open_rev_sig,
+    open_sig,
   }
 }
 
@@ -422,6 +426,9 @@ pub fn TrayMenuHost::hide(self : TrayMenuHost, now_ms : Int64) -> Unit {
     }
     self.open = false
     self.closed_at_ms = now_ms
+    if signals::untracked(fn() { self.open_sig.get() }) {
+      self.open_sig.set(false)
+    }
   }
 }
 
@@ -461,10 +468,6 @@ pub fn TrayMenuHost::on_activate(
     usage_refresh_failed: self.usage.failed,
     now_ms: display_now_ms,
   }
-  self.extras_sig.set(extras)
-  // Bump open_rev on each open so deferred structural row changes (added/removed tasks, arrived subscriptions)
-  // apply cleanly when reopening, while staying strictly frozen while open (`StatusMenuController.swift:101-113`).
-  self.open_rev_sig.set(signals::untracked(fn() { self.open_rev_sig.get() }) + 1)
   let snap = signals::untracked(fn() { comma_app::tray_menu_snapshot(m, extras) })
   let est_h = comma_app::tray_menu_estimated_height(snap)
   let max_card_h = if ev.work_h > 0.0 {
@@ -473,16 +476,39 @@ pub fn TrayMenuHost::on_activate(
   } else {
     0.0
   }
-  self.max_height_sig.set(max_card_h)
+  // Batch all tray open signal updates into a single reactive flush so `tray_menu_tree` computes once per open.
+  signals::batch(fn() {
+    if signals::untracked(fn() { self.extras_sig.get() }) != extras {
+      self.extras_sig.set(extras)
+    }
+    if signals::untracked(fn() { self.max_height_sig.get() }) != max_card_h {
+      self.max_height_sig.set(max_card_h)
+    }
+    if !signals::untracked(fn() { self.open_sig.get() }) {
+      self.open_sig.set(true)
+    }
+    // Bump open_rev on each open so deferred structural row changes (added/removed tasks, arrived subscriptions)
+    // apply cleanly when reopening, while staying strictly frozen while open (`StatusMenuController.swift:101-113`).
+    self.open_rev_sig.set(signals::untracked(fn() { self.open_rev_sig.get() }) + 1)
+  })
   let frame = tray_popup_frame(ev, comma_app::TRAY_MENU_WIDTH, est_h)
   let (x, y, w, h) = frame
+  let mut just_opened = false
   if self.wid <= 0 || !(self.ports.is_open)(self.wid) {
     self.wid = (self.ports.open)(tray_menu_spec(x, y, w, h))
+    just_opened = true
   }
   if self.wid <= 0 {
+    if signals::untracked(fn() { self.open_sig.get() }) {
+      self.open_sig.set(false)
+    }
     return false
   }
-  (self.ports.set_frame)(self.wid, x, y, w, h)
+  // Skip redundant native `set_frame` when the panel was just created with `(x, y, w, h)` or when reopening at the
+  // identical frame, avoiding synchronous AppKit `setFrame:display:YES` + Metal drawable churn on warm clicks.
+  if !just_opened && frame != self.last_frame {
+    (self.ports.set_frame)(self.wid, x, y, w, h)
+  }
   (self.ports.set_visible)(self.wid, true)
   (self.ports.focus_no_activate)(self.wid)
   self.open = true

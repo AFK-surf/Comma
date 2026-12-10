@@ -130,11 +130,26 @@ test "labels, archive, task shares, briefing, voice, task-requests and models co
     RequestTarget::{ grant_id: "t2", workspace_name: Some("W2"), owner: Some(RequestPerson::{ id: "u1", name: Some("Later"), email: None, avatar_id: None }), daily_limit: 5, pending_limit: 5, sent_today: 0, pending: 0 },
   ]
   let blocked = [RequestPerson::{ id: "u1", name: None, email: None, avatar_id: None }, RequestPerson::{ id: "u2", name: Some("Bob"), email: None, avatar_id: None }]
-  let cs = contacts_of(grants, targets, blocked)
+  let cs = contacts_of("ws_1", grants, targets, blocked)
   debug_assert(cs.length() == 2, "two unique contacts")
   debug_assert(cs[0].id == "u1" && cs[0].name == "Later" && cs[0].email == "alice@example.com", "fills missing name/email")
   debug_assert(cs[0].receives == Some("t1") && cs[0].sends == Some(("g_active", true)) && cs[0].blocked, "merged receives/sends/blocked")
   debug_assert(cs[1].id == "u2" && cs[1].blocked && cs[1].sends.is_none() && cs[1].receives.is_none(), "blocked-only contact")
+  // Their faces (contactsOf `avatar`): a target's owner through the target's grant first, else a grantee through the
+  // workspace's grant; none without a revision.
+  let faced = contacts_of(
+    "ws_1",
+    [RequestGrant::{ id: "g_a", active: true, auto: false, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u_a", name: Some("Ann"), email: None, avatar_id: Some("rev_ga") }) },
+     RequestGrant::{ id: "g_b", active: true, auto: false, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u_b", name: Some("Bo"), email: None, avatar_id: Some("rev_gb") }) }],
+    [RequestTarget::{ grant_id: "t_a", workspace_name: None, owner: Some(RequestPerson::{ id: "u_a", name: Some("Ann"), email: None, avatar_id: Some("rev_ta") }), daily_limit: 5, pending_limit: 5, sent_today: 0, pending: 0 }],
+    [RequestPerson::{ id: "u_c", name: Some("Cy"), email: None, avatar_id: None }],
+  )
+  debug_assert(faced[0].avatar == Some(FileSource::TargetAvatar("t_a", "rev_ta", "ws_1")), "a target's owner: through the target")
+  debug_assert(faced[1].avatar == Some(FileSource::GrantAvatar("ws_1", "g_b", "rev_gb")), "a grantee only: through the grant")
+  debug_assert(faced[2].avatar.is_none(), "no revision: no face")
+  debug_assert(contacts_of("", faced_grants_only(), [], [])[0].avatar.is_none(), "no workspace: no grant's face")
+  debug_assert(file_source_path(FileSource::TargetAvatar("t_a", "rev_ta", "ws_1"), false) == Some("/v1/comma/task-request-targets/t_a/avatar/rev_ta?workspace_id=ws_1"), "target avatar route")
+  debug_assert(file_source_path(FileSource::GrantAvatar("ws_1", "g_b", "rev_gb"), false) == Some("/v1/comma/workspaces/ws_1/task-request-grants/g_b/avatar/rev_gb"), "grant avatar route")
 
   // Agent models with omitted task_place fallback and catalog/runtime selections.
   let am_json = wj("{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"reply_style\":\"concise\",\"selection\":{\"kind\":\"runtime\",\"model\":\"rt-1\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"m-1\",\"profile_id\":\"p-1\"}}}")
@@ -274,4 +289,8 @@ test "billing plan_usage and model profile quota observed_at decode (tray usage 
     Ok(p) => debug_assert(p.plan == "max" && p.observed_at == "2024-07-03T09:38:00Z" && p.windows.length() == 1, "model profile observed_at decoded")
     Err(e) => debug_assert(false, e.to_string())
   }
+}
+
+fn faced_grants_only() -> Array[RequestGrant] {
+  [RequestGrant::{ id: "g_b", active: true, auto: false, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u_b", name: Some("Bo"), email: None, avatar_id: Some("rev_gb") }) }]
 }

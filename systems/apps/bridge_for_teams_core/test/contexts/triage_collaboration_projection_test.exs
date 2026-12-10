@@ -58,7 +58,7 @@ defmodule BridgeForTeams.TriageCollaborationProjectionTest do
     run = run!(source_messages, case_data, authority)
     assert run["status"] == "failed"
     assert run["decision"]["reason"] == "identity_projection_privacy_rejected"
-    refute_receive {:projection_reached_provider, _}
+    refute_received {:projection_reached_provider, _}
   end
 
   @tag :dashboard_file_catalogue
@@ -104,7 +104,7 @@ defmodule BridgeForTeams.TriageCollaborationProjectionTest do
     run = run!(source_messages, case_data, authority)
     assert run["status"] == "evaluated", inspect(Map.take(run, ~w(status decision evaluator)))
     Harness.assert_worker_assignment!(run)
-    refute_receive {:projection_reached_provider, _}
+    refute_received {:projection_reached_provider, _}
     Jason.decode!(run["input_snapshot"]["canonical_snapshot_bytes"])
   end
 

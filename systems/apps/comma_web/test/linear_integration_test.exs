@@ -1,5 +1,6 @@
 defmodule CommaWeb.LinearIntegrationTest do
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.CommaWeb", "Elixir.Comma"]
 
   import Comma.WorkspaceTestSupport
   import Ecto.Query, only: [from: 2]
@@ -309,6 +310,7 @@ defmodule CommaWeb.LinearIntegrationTest do
     }
 
     on_exit(fn ->
+      settle()
       restore_env(:salix_store, :s3_backend, previous.s3)
       restore_env(:salix_store, :oauth_endpoint_overrides, previous.overrides)
       restore_env(:comma_web, :linear_agent, previous.linear)
@@ -400,9 +402,9 @@ defmodule CommaWeb.LinearIntegrationTest do
       conn = callback(query["state"], "user-code-yue")
       assert conn.status == 302, conn.resp_body
       [location] = get_resp_header(conn, "location")
-      assert_receive {:linear_token_exchange, %{"code" => "user-code-yue"}}
+      assert_received {:linear_token_exchange, %{"code" => "user-code-yue"}}
       # The person's own token is not kept: it is revoked once their identity is read.
-      assert_receive {:linear_revoke, %{"token" => "linear-user-token:yue"}}, 2_000
+      settle_receive({:linear_revoke, %{"token" => "linear-user-token:yue"}})
 
       install = URI.parse(location)
       install_query = URI.decode_query(install.query)
@@ -416,7 +418,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       assert conn.status == 200, conn.resp_body
       assert conn.resp_body =~ "Linear connected"
       assert conn.resp_body =~ "comma-dev://linear/return?workspace_id="
-      assert_receive {:linear_token_exchange, %{"code" => "app-code", "code_verifier" => _}}
+      assert_received {:linear_token_exchange, %{"code" => "app-code", "code_verifier" => _}}
 
       state = api_request(c.session, :get, linear_path(c.workspace)) |> expect_json(200)
       assert state["configured"] == true
@@ -442,7 +444,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       assert conn.status == 200, conn.resp_body
       assert conn.resp_body =~ "Linear connected"
       # Only the person's own authorization happened: no app installation.
-      refute_receive {:linear_token_exchange, _}
+      refute_received {:linear_token_exchange, _}
 
       state = api_request(other.session, :get, linear_path(other.workspace)) |> expect_json(200)
       assert state["installation"]["organization_id"] == @organization_id
@@ -487,7 +489,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       # token is only forgotten, since revoking it could uninstall the app
       # just authorized again.
       install!(c)
-      refute_receive {:linear_revoke, %{"token" => "linear-app-token"}}
+      settle_refute_receive({:linear_revoke, %{"token" => "linear-app-token"}})
 
       again = api_request(c.session, :get, linear_path(c.workspace)) |> expect_json(200)
       assert again["installation"]["id"] == first["installation"]["id"]
@@ -500,7 +502,7 @@ defmodule CommaWeb.LinearIntegrationTest do
                api_request(c.session, :delete, linear_path(c.workspace) <> "?scope=organization")
                |> expect_json(200)
 
-      assert_receive {:linear_revoke, %{"token" => "linear-app-token"}}, 2_000
+      settle_receive({:linear_revoke, %{"token" => "linear-app-token"}})
       state = api_request(c.session, :get, linear_path(c.workspace)) |> expect_json(200)
       assert state["installation"] == nil
       assert state["member"] == nil
@@ -519,7 +521,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       conn = callback(state_of(location), "app-code")
       assert conn.status == 400
       # Nobody holds that organization: the stray installation is removed again.
-      assert_receive {:linear_revoke, %{"token" => "linear-app-token"}}, 2_000
+      settle_receive({:linear_revoke, %{"token" => "linear-app-token"}})
 
       state = api_request(c.session, :get, linear_path(c.workspace)) |> expect_json(200)
       assert state["installation"] == nil
@@ -539,7 +541,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       [location] = get_resp_header(conn, "location")
       SystemsRuntime.put_env(:comma_web, :linear_app_organization_id, "org-other-9")
       assert callback(state_of(location), "app-code").status == 400
-      refute_receive {:linear_revoke, %{"token" => "linear-app-token"}}
+      settle_refute_receive({:linear_revoke, %{"token" => "linear-app-token"}})
 
       kept = api_request(other.session, :get, linear_path(other.workspace)) |> expect_json(200)
       assert kept["installation"]["organization_id"] == "org-other-9"
@@ -553,7 +555,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       # The organization has Comma: only the person's authorization runs, and
       # the unchanged link still shows the connect landed.
       install!(c)
-      refute_receive {:linear_token_exchange, %{"code" => "app-code"}}
+      refute_received {:linear_token_exchange, %{"code" => "app-code"}}
 
       again = api_request(c.session, :get, linear_path(c.workspace)) |> expect_json(200)
       assert again["member"]["id"] == first["member"]["id"]
@@ -583,7 +585,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       # The installation landed meanwhile: the second person joins it, and
       # the holder stays.
       assert callback(state_of(second_install), "app-code").status == 200
-      refute_receive {:linear_revoke, %{"token" => "linear-app-token"}}
+      settle_refute_receive({:linear_revoke, %{"token" => "linear-app-token"}})
 
       holder = api_request(c.session, :get, linear_path(c.workspace)) |> expect_json(200)
       assert holder["installation"]["installer"] == true
@@ -698,7 +700,7 @@ defmodule CommaWeb.LinearIntegrationTest do
         )
 
       assert webhook_request(stale).status == 401
-      refute_receive {:linear_activity, "sess-bad", _, _}, 100
+      refute_received {:linear_activity, "sess-bad", _, _}
       assert {:error, :not_found} = Comma.LinearInstallations.get_agent_session("sess-bad")
       _ = c
     end
@@ -707,11 +709,10 @@ defmodule CommaWeb.LinearIntegrationTest do
       payload = created_payload("sess-stranger", "linear-user-stranger")
       assert webhook_request(payload) |> expect_json(200) == %{"ok" => true}
 
-      assert_receive {:linear_activity, "sess-stranger", %{"type" => "error", "body" => body}, _},
-                     5_000
+      settle_receive({:linear_activity, "sess-stranger", %{"type" => "error", "body" => body}, _})
 
       assert body =~ "connect your Linear account"
-      refute_receive {:linear_activity, "sess-stranger", %{"type" => "thought"}, _}
+      settle_refute_receive({:linear_activity, "sess-stranger", %{"type" => "thought"}, _})
       assert {:error, :not_found} = Comma.LinearInstallations.get_agent_session("sess-stranger")
       _ = c
     end
@@ -720,16 +721,15 @@ defmodule CommaWeb.LinearIntegrationTest do
       payload = created_payload("sess-1")
       assert webhook_request(payload) |> expect_json(200) == %{"ok" => true}
 
-      assert_receive {:linear_activity, "sess-1", %{"type" => "thought", "body" => body}, _},
-                     5_000
+      settle_receive({:linear_activity, "sess-1", %{"type" => "thought", "body" => body}, _})
 
       assert body =~ "looking at it"
 
-      assert_receive {:linear_session_update, "sess-1", %{"addedExternalUrls" => [link]}}, 5_000
+      settle_receive({:linear_session_update, "sess-1", %{"addedExternalUrls" => [link]}})
       assert link["label"] == "Open in Comma"
       assert link["url"] =~ "/#/inbox/"
       # Nothing moves the issue until the Router creates a Task for it.
-      refute_receive {:linear_issue_update, "issue-sess-1", _}
+      settle_refute_receive({:linear_issue_update, "issue-sess-1", _})
 
       {:ok, agent_session} = Comma.LinearInstallations.get_agent_session("sess-1")
       group_id = c.workspace["default_group_id"]
@@ -764,7 +764,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       # Linear retries a webhook it did not see answered: the same session
       # finds its chat and asks nothing twice.
       assert webhook_request(payload) |> expect_json(200) == %{"ok" => true}
-      assert_receive {:linear_activity, "sess-1", %{"type" => "thought"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-1", %{"type" => "thought"}, _})
       {:ok, again} = Comma.LinearInstallations.get_agent_session("sess-1")
       assert again.conversation_id == agent_session.conversation_id
       assert length(provider_messages(c, agent_session.conversation_id)) == 1
@@ -800,21 +800,22 @@ defmodule CommaWeb.LinearIntegrationTest do
       # The Router's answer to what the owner wrote in Comma stays in Comma:
       # Linear would see an answer without its question.
       router_send(c, agent_session.conversation_id, "Sure, it is yours.")
-      refute_receive {:linear_activity, "sess-open", %{"type" => "response"}, _}
+      settle_refute_receive({:linear_activity, "sess-open", %{"type" => "response"}, _})
 
       # An answer to a Linear prompt goes to Linear as before.
       prompt = prompted_payload("sess-open", "act-open", "Which files would change?")
       assert webhook_request(prompt) |> expect_json(200) == %{"ok" => true}
 
-      assert eventually(fn ->
+      assert settle_until(fn ->
                length(provider_messages(c, agent_session.conversation_id)) == 2
              end)
 
       router_send(c, agent_session.conversation_id, "auth.ts and session.ts.")
 
-      assert_receive {:linear_activity, "sess-open",
-                      %{"type" => "response", "body" => "auth.ts and session.ts."}, _},
-                     5_000
+      settle_receive(
+        {:linear_activity, "sess-open",
+         %{"type" => "response", "body" => "auth.ts and session.ts."}, _}
+      )
 
       # A late delivery is judged by what came before the Router message:
       # the owner writing more than a page in Comma afterwards does not hold
@@ -855,9 +856,10 @@ defmodule CommaWeb.LinearIntegrationTest do
                  }
                })
 
-      assert_receive {:linear_activity, "sess-open",
-                      %{"type" => "response", "body" => "auth.ts and session.ts."}, _},
-                     5_000
+      settle_receive(
+        {:linear_activity, "sess-open",
+         %{"type" => "response", "body" => "auth.ts and session.ts."}, _}
+      )
 
       # Someone outside the Workspace sees nothing.
       other = other_person!("peek")
@@ -890,12 +892,13 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       router_send(c, chat, "This is a one-line config change; no Task needed.")
 
-      assert_receive {:linear_activity, "sess-2",
-                      %{
-                        "type" => "response",
-                        "body" => "This is a one-line config change; no Task needed."
-                      }, _},
-                     5_000
+      settle_receive(
+        {:linear_activity, "sess-2",
+         %{
+           "type" => "response",
+           "body" => "This is a one-line config change; no Task needed."
+         }, _}
+      )
 
       prompt = prompted_payload("sess-2", "act-1", "Also check the logout path")
       assert webhook_request(prompt) |> expect_json(200) == %{"ok" => true}
@@ -908,15 +911,14 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       assert follow_up["provider"] == "linear"
       assert get_in(follow_up, ["mentions", "participant_ids"]) != nil
-      refute_receive {:linear_issue_update, "issue-sess-2", _}
+      settle_refute_receive({:linear_issue_update, "issue-sess-2", _})
 
       # A prompt for a session Comma never bridged tells the user in Linear.
       assert webhook_request(prompted_payload("sess-unknown", "act-9", "hello"))
              |> expect_json(200) ==
                %{"ok" => true}
 
-      assert_receive {:linear_activity, "sess-unknown", %{"type" => "error", "body" => body}, _},
-                     5_000
+      settle_receive({:linear_activity, "sess-unknown", %{"type" => "error", "body" => body}, _})
 
       assert body =~ "no conversation for this session"
     end
@@ -926,17 +928,18 @@ defmodule CommaWeb.LinearIntegrationTest do
       start_session!("sess-3")
       task_id = start_task!(c.workspace, "sess-3")
 
-      assert_receive {:linear_session_update, "sess-3",
-                      %{
-                        "addedExternalUrls" => [
-                          %{"label" => "Task in Comma · ENG-1: Fix login redirect", "url" => url}
-                        ]
-                      }},
-                     5_000
+      settle_receive(
+        {:linear_session_update, "sess-3",
+         %{
+           "addedExternalUrls" => [
+             %{"label" => "Task in Comma · ENG-1: Fix login redirect", "url" => url}
+           ]
+         }}
+      )
 
       assert url =~ "/task-panel.html?"
       assert url =~ "source=linear"
-      assert_receive {:linear_issue_update, "issue-sess-3", %{"stateId" => "st_progress"}}, 5_000
+      settle_receive({:linear_issue_update, "issue-sess-3", %{"stateId" => "st_progress"}})
 
       {:ok, agent_session} = Comma.LinearInstallations.get_agent_session("sess-3")
       group_id = c.workspace["default_group_id"]
@@ -958,23 +961,25 @@ defmodule CommaWeb.LinearIntegrationTest do
       # The Worker publishes progress; it reaches Linear as a thought.
       worker_send(c, task_id, "Found the redirect bug in auth.ts")
 
-      assert_receive {:linear_activity, "sess-3",
-                      %{"type" => "thought", "body" => "Found the redirect bug in auth.ts"}, _},
-                     5_000
+      settle_receive(
+        {:linear_activity, "sess-3",
+         %{"type" => "thought", "body" => "Found the redirect bug in auth.ts"}, _}
+      )
 
       # Review completes the answer as one response, restated status does not repeat it.
       set_task(c, task_id, %{"status" => "ready_for_review"})
 
-      assert_receive {:linear_activity, "sess-3",
-                      %{"type" => "response", "body" => "Found the redirect bug in auth.ts"}, _},
-                     5_000
+      settle_receive(
+        {:linear_activity, "sess-3",
+         %{"type" => "response", "body" => "Found the redirect bug in auth.ts"}, _}
+      )
 
       set_task(c, task_id, %{"status" => "ready_for_review", "title" => "ENG-2: revised"})
-      refute_receive {:linear_activity, "sess-3", %{"type" => "response"}, _}
+      settle_refute_receive({:linear_activity, "sess-3", %{"type" => "response"}, _})
 
       # Completion after review restates the same answer; it is posted once.
       set_task(c, task_id, %{"status" => "completed"})
-      refute_receive {:linear_activity, "sess-3", %{"type" => "response"}, _}
+      settle_refute_receive({:linear_activity, "sess-3", %{"type" => "response"}, _})
     end
 
     test "a second Task from the chat takes the binding over once the first reached review", c do
@@ -982,18 +987,19 @@ defmodule CommaWeb.LinearIntegrationTest do
       first = start_task!(c.workspace, "sess-two")
       group_id = c.workspace["default_group_id"]
 
-      assert_receive {:linear_session_update, "sess-two",
-                      %{
-                        "addedExternalUrls" => [
-                          %{"label" => "Task in Comma · ENG-1: Fix login redirect"}
-                        ]
-                      }},
-                     5_000
+      settle_receive(
+        {:linear_session_update, "sess-two",
+         %{
+           "addedExternalUrls" => [
+             %{"label" => "Task in Comma · ENG-1: Fix login redirect"}
+           ]
+         }}
+      )
 
       # The first Task still runs: a second one gets no Linear Participant
       # and the binding stays.
       second = create_task!(c.workspace, "sess-two", "second")
-      refute_receive {:linear_session_update, "sess-two", _}
+      settle_refute_receive({:linear_session_update, "sess-two", _})
 
       {:ok, %{"participants" => participants}} =
         SalixIM.Conversations.list_group_conversation_participants(group_id, second)
@@ -1005,43 +1011,45 @@ defmodule CommaWeb.LinearIntegrationTest do
       # The first Task delivers its answer and waits for review; the person
       # follows up in Linear and the next Task takes the binding over.
       worker_send(c, first, "First answer")
-      assert_receive {:linear_activity, "sess-two", %{"type" => "thought"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-two", %{"type" => "thought"}, _})
       set_task(c, first, %{"status" => "ready_for_review"})
 
-      assert_receive {:linear_activity, "sess-two",
-                      %{"type" => "response", "body" => "First answer"}, _},
-                     5_000
+      settle_receive(
+        {:linear_activity, "sess-two", %{"type" => "response", "body" => "First answer"}, _}
+      )
 
       third = create_task!(c.workspace, "sess-two", "third")
 
-      assert eventually(fn ->
+      assert settle_until(fn ->
                match?(
                  {:ok, %{task_conversation_id: ^third}},
                  Comma.LinearInstallations.get_agent_session("sess-two")
                )
              end)
 
-      assert_receive {:linear_session_update, "sess-two",
-                      %{
-                        "addedExternalUrls" => [
-                          %{"label" => "Task in Comma · ENG-1: Fix login redirect", "url" => url}
-                        ]
-                      }},
-                     5_000
+      settle_receive(
+        {:linear_session_update, "sess-two",
+         %{
+           "addedExternalUrls" => [
+             %{"label" => "Task in Comma · ENG-1: Fix login redirect", "url" => url}
+           ]
+         }}
+      )
 
       assert url =~ third
 
       # The owner completes the first Task later in Comma: it posts nothing more.
       worker_send(c, first, "A late note on the first Task")
       set_task(c, first, %{"status" => "completed"})
-      refute_receive {:linear_activity, "sess-two", _, _}
+      settle_refute_receive({:linear_activity, "sess-two", _, _})
 
       # The third Task speaks for the session now; a stop from Linear ends it.
       worker_send(c, third, "Working on the follow-up")
 
-      assert_receive {:linear_activity, "sess-two",
-                      %{"type" => "thought", "body" => "Working on the follow-up"}, _},
-                     5_000
+      settle_receive(
+        {:linear_activity, "sess-two",
+         %{"type" => "thought", "body" => "Working on the follow-up"}, _}
+      )
 
       stop =
         prompted_payload("sess-two", "act-stop-two", "Stop")
@@ -1049,8 +1057,7 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       assert webhook_request(stop) |> expect_json(200) == %{"ok" => true}
 
-      assert_receive {:linear_activity, "sess-two", %{"type" => "response", "body" => body}, _},
-                     5_000
+      settle_receive({:linear_activity, "sess-two", %{"type" => "response", "body" => body}, _})
 
       assert body =~ "stopped working"
       {:ok, task} = SalixIM.Conversations.get_group_conversation(group_id, third)
@@ -1060,18 +1067,17 @@ defmodule CommaWeb.LinearIntegrationTest do
       # marker belongs to the Task it stopped.
       fourth = create_task!(c.workspace, "sess-two", "fourth")
 
-      assert eventually(fn ->
+      assert settle_until(fn ->
                match?(
                  {:ok, %{task_conversation_id: ^fourth}},
                  Comma.LinearInstallations.get_agent_session("sess-two")
                )
              end)
 
-      assert_receive {:linear_session_update, "sess-two", _}, 5_000
+      settle_receive({:linear_session_update, "sess-two", _})
       set_task(c, fourth, %{"status" => "cancelled"})
 
-      assert_receive {:linear_activity, "sess-two", %{"type" => "error", "body" => body}, _},
-                     5_000
+      settle_receive({:linear_activity, "sess-two", %{"type" => "error", "body" => body}, _})
 
       assert body =~ "ended as cancelled"
     end
@@ -1107,15 +1113,15 @@ defmodule CommaWeb.LinearIntegrationTest do
                  "parent_conversation_id" => agent_session.conversation_id
                })
 
-      assert eventually(fn ->
+      assert settle_until(fn ->
                match?(
                  {:ok, %{task_conversation_id: nil}},
                  Comma.LinearInstallations.get_agent_session("sess-ghost")
                )
              end)
 
-      refute_receive {:linear_session_update, "sess-ghost", _}
-      refute_receive {:linear_issue_update, "issue-sess-ghost", _}, 100
+      settle_refute_receive({:linear_session_update, "sess-ghost", _})
+      settle_refute_receive({:linear_issue_update, "issue-sess-ghost", _}, 100)
 
       # A Task that does exist binds as usual afterwards, with the usual wait
       # for its creation to commit.
@@ -1123,8 +1129,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       SystemsRuntime.delete_env(:comma_web, :linear_task_bind_attempts)
       task_id = start_task!(c.workspace, "sess-ghost")
 
-      assert_receive {:linear_issue_update, "issue-sess-ghost", %{"stateId" => "st_progress"}},
-                     5_000
+      settle_receive({:linear_issue_update, "issue-sess-ghost", %{"stateId" => "st_progress"}})
 
       {:ok, bound} = Comma.LinearInstallations.get_agent_session("sess-ghost")
       assert bound.task_conversation_id == task_id
@@ -1149,7 +1154,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       prompt = prompted_payload("sess-legacy", "act-legacy", "Also check the logout path")
       assert webhook_request(prompt) |> expect_json(200) == %{"ok" => true}
 
-      assert eventually(fn -> provider_messages(c, task_id) != [] end)
+      assert settle_until(fn -> provider_messages(c, task_id) != [] end)
       [follow_up] = provider_messages(c, task_id)
 
       {:ok, %{"participants" => participants}} =
@@ -1162,8 +1167,8 @@ defmodule CommaWeb.LinearIntegrationTest do
       # Worker output still posts once, as a thought.
       worker_send(c, task_id, "Checked the logout path")
 
-      assert_receive {:linear_activity, "sess-legacy", %{"type" => "thought"}, _}, 5_000
-      refute_receive {:linear_activity, "sess-legacy", _, _}
+      settle_receive({:linear_activity, "sess-legacy", %{"type" => "thought"}, _})
+      settle_refute_receive({:linear_activity, "sess-legacy", _, _})
     end
 
     test "each member's sessions open chats and Tasks in their own Workspace", c do
@@ -1199,7 +1204,7 @@ defmodule CommaWeb.LinearIntegrationTest do
         |> put_in(["agentActivity", "signal"], "stop")
 
       assert webhook_request(stop) |> expect_json(200) == %{"ok" => true}
-      assert_receive {:linear_activity, "sess-xp", %{"type" => "response"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-xp", %{"type" => "response"}, _})
 
       {:ok, stopped} = SalixIM.Conversations.get_group_conversation(xp_session.group_id, task_id)
       assert stopped["status"] == "cancelled"
@@ -1212,18 +1217,18 @@ defmodule CommaWeb.LinearIntegrationTest do
       {:ok, agent_session} = Comma.LinearInstallations.get_agent_session("sess-verify")
 
       worker_send(c, task_id, "First answer")
-      assert_receive {:linear_activity, "sess-verify", %{"type" => "thought"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-verify", %{"type" => "thought"}, _})
 
       set_task(c, task_id, %{"status" => "ready_for_review"})
 
-      assert_receive {:linear_activity, "sess-verify",
-                      %{"type" => "response", "body" => "First answer"}, _},
-                     5_000
+      settle_receive(
+        {:linear_activity, "sess-verify", %{"type" => "response", "body" => "First answer"}, _}
+      )
 
       # A later Worker message changes the latest text; the earlier attempt
       # must still verify as present instead of being sent again.
       worker_send(c, task_id, "Second note")
-      assert_receive {:linear_activity, "sess-verify", %{"type" => "thought"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-verify", %{"type" => "thought"}, _})
 
       rec = %{
         "delivery_kind" => "conversation_status",
@@ -1245,19 +1250,19 @@ defmodule CommaWeb.LinearIntegrationTest do
       task_id = start_task!(c.workspace, "sess-lost")
 
       worker_send(c, task_id, "Lost answer")
-      assert_receive {:linear_activity, "sess-lost", %{"type" => "thought"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-lost", %{"type" => "thought"}, _})
 
       SystemsRuntime.put_env(:comma_web, :linear_activity_response, :drop_once)
       set_task(c, task_id, %{"status" => "ready_for_review"})
-      assert_receive {:linear_activity_dropped, "sess-lost"}, 5_000
+      settle_receive({:linear_activity_dropped, "sess-lost"})
 
       # The ambiguous send is verified against the session's activities, found
       # missing, and resent once.
-      assert_receive {:linear_activity, "sess-lost",
-                      %{"type" => "response", "body" => "Lost answer"}, _},
-                     10_000
+      settle_receive(
+        {:linear_activity, "sess-lost", %{"type" => "response", "body" => "Lost answer"}, _}
+      )
 
-      refute_receive {:linear_activity, "sess-lost", %{"type" => "response"}, _}
+      settle_refute_receive({:linear_activity, "sess-lost", %{"type" => "response"}, _})
     end
 
     test "a prompt that arrives before its chat is bridged waits for it", c do
@@ -1269,7 +1274,7 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       {:ok, agent_session} = Comma.LinearInstallations.get_agent_session("sess-early")
 
-      assert eventually(fn ->
+      assert settle_until(fn ->
                Enum.any?(
                  provider_messages(c, agent_session.conversation_id),
                  &(SalixIM.ConversationMessage.text_content(&1["content"]) ==
@@ -1277,7 +1282,7 @@ defmodule CommaWeb.LinearIntegrationTest do
                )
              end)
 
-      refute_receive {:linear_activity, "sess-early", %{"type" => "error"}, _}
+      settle_refute_receive({:linear_activity, "sess-early", %{"type" => "error"}, _})
     end
 
     test "an issue already in progress stays where it is when a Task starts", c do
@@ -1285,7 +1290,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       on_exit(fn -> SystemsRuntime.delete_env(:comma_web, :linear_issue_state_type) end)
       start_session!("sess-stay")
       _task_id = start_task!(c.workspace, "sess-stay")
-      refute_receive {:linear_issue_update, "issue-sess-stay", _}
+      settle_refute_receive({:linear_issue_update, "issue-sess-stay", _})
     end
 
     test "a stop signal ends the Task and answers once without an error", c do
@@ -1298,8 +1303,7 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       assert webhook_request(early) |> expect_json(200) == %{"ok" => true}
 
-      assert_receive {:linear_activity, "sess-stop", %{"type" => "response", "body" => body}, _},
-                     5_000
+      settle_receive({:linear_activity, "sess-stop", %{"type" => "response", "body" => body}, _})
 
       assert body =~ "no Task running"
 
@@ -1312,15 +1316,14 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       assert webhook_request(stop) |> expect_json(200) == %{"ok" => true}
 
-      assert_receive {:linear_activity, "sess-stop", %{"type" => "response", "body" => body}, _},
-                     5_000
+      settle_receive({:linear_activity, "sess-stop", %{"type" => "response", "body" => body}, _})
 
       assert body =~ "stopped working"
 
       {:ok, task} = SalixIM.Conversations.get_group_conversation(group_id, task_id)
       assert task["status"] == "cancelled"
       assert get_in(task, ["manual_status_change", "user_id"]) == c.user["id"]
-      refute_receive {:linear_activity, "sess-stop", %{"type" => "error"}, _}
+      settle_refute_receive({:linear_activity, "sess-stop", %{"type" => "error"}, _})
     end
 
     test "an issue marked done in Linear ends the running Task and answers once", c do
@@ -1338,8 +1341,7 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       assert webhook_request(done) |> expect_json(200) == %{"ok" => true}
 
-      assert_receive {:linear_activity, "sess-done", %{"type" => "response", "body" => body}, _},
-                     5_000
+      settle_receive({:linear_activity, "sess-done", %{"type" => "response", "body" => body}, _})
 
       assert body =~ "marked done"
 
@@ -1351,11 +1353,11 @@ defmodule CommaWeb.LinearIntegrationTest do
       assert SalixIM.ConversationMessage.text_content(notice["content"]) =~
                "marked done in Linear"
 
-      refute_receive {:linear_activity, "sess-done", %{"type" => "error"}, _}
+      settle_refute_receive({:linear_activity, "sess-done", %{"type" => "error"}, _})
 
       # Linear redelivers: the Task is already cancelled, nothing is said twice.
       assert webhook_request(done) |> expect_json(200) == %{"ok" => true}
-      refute_receive {:linear_activity, "sess-done", _, _}
+      settle_refute_receive({:linear_activity, "sess-done", _, _})
       assert [_notice] = provider_messages(c, task_id)
     end
 
@@ -1367,7 +1369,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       assert webhook_request(issue_payload("sess-deleted", "remove", %{})) |> expect_json(200) ==
                %{"ok" => true}
 
-      assert eventually(fn ->
+      assert settle_until(fn ->
                match?(
                  {:ok, %{"status" => "cancelled"}},
                  SalixIM.Conversations.get_group_conversation(group_id, deleted_task)
@@ -1377,7 +1379,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       assert [notice] = provider_messages(c, deleted_task)
       assert SalixIM.ConversationMessage.text_content(notice["content"]) =~ "deleted"
       # The session went with the issue: nothing is posted there.
-      refute_receive {:linear_activity, "sess-deleted", _, _}
+      settle_refute_receive({:linear_activity, "sess-deleted", _, _})
 
       start_session!("sess-unassigned")
       unassigned_task = start_task!(c.workspace, "sess-unassigned")
@@ -1392,9 +1394,9 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       assert webhook_request(taken) |> expect_json(200) == %{"ok" => true}
 
-      assert_receive {:linear_activity, "sess-unassigned",
-                      %{"type" => "response", "body" => body}, _},
-                     5_000
+      settle_receive(
+        {:linear_activity, "sess-unassigned", %{"type" => "response", "body" => body}, _}
+      )
 
       assert body =~ "assigned away"
       {:ok, task} = SalixIM.Conversations.get_group_conversation(group_id, unassigned_task)
@@ -1407,9 +1409,9 @@ defmodule CommaWeb.LinearIntegrationTest do
       task_id = start_task!(c.workspace, "sess-review")
       group_id = c.workspace["default_group_id"]
       worker_send(c, task_id, "Done: the redirect keeps the return path.")
-      assert_receive {:linear_activity, "sess-review", %{"type" => "thought"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-review", %{"type" => "thought"}, _})
       set_task(c, task_id, %{"status" => "ready_for_review"})
-      assert_receive {:linear_activity, "sess-review", %{"type" => "response"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-review", %{"type" => "response"}, _})
 
       done =
         issue_payload(
@@ -1420,7 +1422,7 @@ defmodule CommaWeb.LinearIntegrationTest do
         )
 
       assert webhook_request(done) |> expect_json(200) == %{"ok" => true}
-      refute_receive {:linear_activity, "sess-review", _, _}
+      settle_refute_receive({:linear_activity, "sess-review", _, _})
       {:ok, task} = SalixIM.Conversations.get_group_conversation(group_id, task_id)
       assert task["status"] == "ready_for_review"
       assert provider_messages(c, task_id) == []
@@ -1438,7 +1440,7 @@ defmodule CommaWeb.LinearIntegrationTest do
         )
 
       assert webhook_request(edited) |> expect_json(200) == %{"ok" => true}
-      refute_receive {:linear_activity, "sess-edit", _, _}
+      settle_refute_receive({:linear_activity, "sess-edit", _, _})
       {:ok, task} = SalixIM.Conversations.get_group_conversation(group_id, working)
       assert task["status"] == "active"
     end
@@ -1447,7 +1449,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       start_session!("sess-late")
       task_id = start_task!(c.workspace, "sess-late")
       set_task(c, task_id, %{"status" => "failed"})
-      assert_receive {:linear_activity, "sess-late", %{"type" => "error"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-late", %{"type" => "error"}, _})
 
       stop =
         prompted_payload("sess-late", "act-late", "Stop")
@@ -1455,14 +1457,13 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       assert webhook_request(stop) |> expect_json(200) == %{"ok" => true}
 
-      assert_receive {:linear_activity, "sess-late", %{"type" => "response", "body" => body}, _},
-                     5_000
+      settle_receive({:linear_activity, "sess-late", %{"type" => "response", "body" => body}, _})
 
       assert body =~ "already ended as failed"
 
       # A redelivery of that stop answers nothing more.
       assert webhook_request(stop) |> expect_json(200) == %{"ok" => true}
-      refute_receive {:linear_activity, "sess-late", _, _}
+      settle_refute_receive({:linear_activity, "sess-late", _, _})
 
       {:ok, task} =
         SalixIM.Conversations.get_group_conversation(c.workspace["default_group_id"], task_id)
@@ -1480,15 +1481,13 @@ defmodule CommaWeb.LinearIntegrationTest do
       start_session!("sess-review")
       review_task = start_task!(c.workspace, "sess-review")
 
-      assert_receive {:linear_issue_update, "issue-sess-review", %{"stateId" => "st_progress"}},
-                     5_000
+      settle_receive({:linear_issue_update, "issue-sess-review", %{"stateId" => "st_progress"}})
 
       worker_send(c, review_task, "Ready for review.")
       set_task(c, review_task, %{"status" => "ready_for_review"})
-      assert_receive {:linear_activity, "sess-review", %{"type" => "response"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-review", %{"type" => "response"}, _})
 
-      assert_receive {:linear_issue_update, "issue-sess-review", %{"stateId" => "st_review"}},
-                     5_000
+      settle_receive({:linear_issue_update, "issue-sess-review", %{"stateId" => "st_review"}})
 
       # Someone already closed the issue in Linear: the policy leaves it.
       SystemsRuntime.put_env(:comma_web, :linear_issue_state_type, "completed")
@@ -1497,16 +1496,15 @@ defmodule CommaWeb.LinearIntegrationTest do
       closed_task = start_task!(c.workspace, "sess-closed")
       worker_send(c, closed_task, "Done already.")
       set_task(c, closed_task, %{"status" => "ready_for_review"})
-      assert_receive {:linear_activity, "sess-closed", %{"type" => "response"}, _}, 5_000
-      refute_receive {:linear_issue_update, "issue-sess-closed", _}
+      settle_receive({:linear_activity, "sess-closed", %{"type" => "response"}, _})
+      settle_refute_receive({:linear_issue_update, "issue-sess-closed", _})
     end
 
     test "completion moves the issue by the member's policy and links pull requests", c do
       start_session!("sess-done")
       task_id = start_task!(c.workspace, "sess-done")
 
-      assert_receive {:linear_issue_update, "issue-sess-done", %{"stateId" => "st_progress"}},
-                     5_000
+      settle_receive({:linear_issue_update, "issue-sess-done", %{"stateId" => "st_progress"}})
 
       assert %{"completion_state_policy" => "done"} =
                api_request(c.session, :patch, linear_path(c.workspace), %{
@@ -1516,17 +1514,18 @@ defmodule CommaWeb.LinearIntegrationTest do
 
       worker_send(c, task_id, "Opened https://github.com/acme/app/pull/42 for review.")
 
-      assert_receive {:linear_activity, "sess-done", %{"type" => "thought"}, _}, 5_000
+      settle_receive({:linear_activity, "sess-done", %{"type" => "thought"}, _})
 
-      assert_receive {:linear_session_update, "sess-done",
-                      %{
-                        "addedExternalUrls" => [%{"url" => "https://github.com/acme/app/pull/42"}]
-                      }},
-                     5_000
+      settle_receive(
+        {:linear_session_update, "sess-done",
+         %{
+           "addedExternalUrls" => [%{"url" => "https://github.com/acme/app/pull/42"}]
+         }}
+      )
 
       set_task(c, task_id, %{"status" => "ready_for_review"})
-      assert_receive {:linear_activity, "sess-done", %{"type" => "response"}, _}, 5_000
-      assert_receive {:linear_issue_update, "issue-sess-done", %{"stateId" => "st_done"}}, 5_000
+      settle_receive({:linear_activity, "sess-done", %{"type" => "response"}, _})
+      settle_receive({:linear_issue_update, "issue-sess-done", %{"stateId" => "st_done"}})
     end
 
     test "a revoked installation stops accepting sessions", c do
@@ -1550,7 +1549,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       SystemsRuntime.put_env(:comma_web, :linear_revoked_check_retry_ms, 10)
       SystemsRuntime.put_env(:comma_web, :linear_app_token_dead, :unreachable)
       assert webhook_request(revoked) |> expect_json(200) == %{"ok" => true}
-      SystemsRuntime.Proc.sleep(200)
+      settle_after(200)
       SystemsRuntime.delete_env(:comma_web, :linear_app_token_dead)
       start_session!("sess-still-installed-2")
       state = api_request(c.session, :get, linear_path(c.workspace)) |> expect_json(200)
@@ -1559,7 +1558,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       SystemsRuntime.put_env(:comma_web, :linear_app_token_dead, true)
       assert webhook_request(revoked) |> expect_json(200) == %{"ok" => true}
 
-      assert eventually(fn ->
+      assert settle_until(fn ->
                api_request(c.session, :get, linear_path(c.workspace))
                |> expect_json(200)
                |> get_in(["installation", "revoked"])
@@ -1568,7 +1567,7 @@ defmodule CommaWeb.LinearIntegrationTest do
       assert webhook_request(created_payload("sess-after-revoke")) |> expect_json(200) ==
                %{"ok" => true, "ignored" => true}
 
-      refute_receive {:linear_activity, "sess-after-revoke", _, _}
+      refute_received {:linear_activity, "sess-after-revoke", _, _}
     end
   end
 
@@ -1589,13 +1588,13 @@ defmodule CommaWeb.LinearIntegrationTest do
       |> expect_json(201)
 
     conn = callback(state_of(attempt["authorization_url"]), code)
-    assert_receive {:linear_token_exchange, %{"code" => ^code}}
+    assert_received {:linear_token_exchange, %{"code" => ^code}}
 
     case conn.status do
       302 ->
         [location] = get_resp_header(conn, "location")
         conn = callback(state_of(location), "app-code")
-        assert_receive {:linear_token_exchange, %{"code" => "app-code"}}
+        assert_received {:linear_token_exchange, %{"code" => "app-code"}}
         conn
 
       _ ->
@@ -1647,8 +1646,8 @@ defmodule CommaWeb.LinearIntegrationTest do
     assert webhook_request(created_payload(session_id, creator)) |> expect_json(200) ==
              %{"ok" => true}
 
-    assert_receive {:linear_activity, ^session_id, %{"type" => "thought"}, _}, 5_000
-    assert_receive {:linear_session_update, ^session_id, _}, 5_000
+    settle_receive({:linear_activity, ^session_id, %{"type" => "thought"}, _})
+    settle_receive({:linear_session_update, ^session_id, _})
     :ok
   end
 
@@ -1723,7 +1722,7 @@ defmodule CommaWeb.LinearIntegrationTest do
   defp start_task!(workspace, session_id) do
     task_id = create_task!(workspace, session_id, "task")
 
-    assert eventually(fn ->
+    assert settle_until(fn ->
              match?(
                {:ok, %{task_conversation_id: ^task_id}},
                Comma.LinearInstallations.get_agent_session(session_id)
@@ -1851,14 +1850,6 @@ defmodule CommaWeb.LinearIntegrationTest do
   defp expect_json(conn, status) do
     assert conn.status == status, conn.resp_body
     Jason.decode!(conn.resp_body)
-  end
-
-  defp eventually(fun, attempts \\ 50) do
-    cond do
-      fun.() -> true
-      attempts <= 1 -> false
-      true -> SystemsRuntime.Proc.sleep(100) && eventually(fun, attempts - 1)
-    end
   end
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)

@@ -113,7 +113,7 @@ test("posts show in the history where the agent made them, whole", () => {
 });
 
 test("references name sessions in every link form", () => {
-  assert.deepEqual(linkedSession("http://127.0.0.1:4760/admin/chats/c-e74a0bfa0b"), ["c-e74a0bfa0b", null]);
+  assert.deepEqual(linkedSession("https://station.example.test/admin/chats/c-e74a0bfa0b"), ["c-e74a0bfa0b", null]);
   assert.deepEqual(linkedSession("[修 bug](https://ember.3720.org/w/ws1/s/st1/chats/cl%3AC1%3A1.2?x=1)"), ["cl:C1:1.2", null]);
   assert.deepEqual(linkedSession("<https://ember.3720.org/o/ws1/st1/c-abc|在 ember 里查看>"), ["c-abc", null]);
   assert.deepEqual(linkedSession("https://ember.3720.org/w/ws/s/st/chats/c-1?history=c-2&entry=41"), ["c-2", 41]);

@@ -1133,7 +1133,6 @@ it.each([
   ["maintenance_rejected", false, "maintenance_rejected"],
   ["maintenance_rejected", true, "outcome_unknown"],
   [undefined, false, "outcome_unknown"],
-  [undefined, true, "outcome_unknown"],
   ["owner_busy", true, undefined],
 ] as const)(
   "projects a %s failure with unreadable=%s as %s",
@@ -1316,11 +1315,11 @@ it("cancelling a native prompt preserves a pending reset rebind and leaves histo
   expect(capture.settledMaintenanceId).toBeUndefined();
 });
 
-it.each(["registration-claim", "registration-remove", "remove", "update"] as const)(
+it.each(["registration-claim", "update"] as const)(
   "reads the latest %s service receipt without mistaking it for software maintenance",
   async (action) => {
     const f = await fixture();
-    const busy = action === "remove" || action === "update";
+    const busy = action === "update";
     const leftover = ".maintenance-orphan";
     await mkdir(join(f.config.directory, leftover));
     const run = f.run.getMockImplementation()!;

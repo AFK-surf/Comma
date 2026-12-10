@@ -180,15 +180,33 @@ defmodule CommaWeb.ProactiveEvidence do
 
   @doc "The links of a matter to read, newest item first, at most #{@limit}."
   def targets(matter, opts \\ []) do
-    [matter]
-    |> ProactiveMatters.items()
-    |> Enum.sort_by(&(get_in(&1, ["facts", "ts"]) || ""), :desc)
+    items =
+      [matter]
+      |> ProactiveMatters.items()
+      |> Enum.sort_by(&(get_in(&1, ["facts", "ts"]) || ""), :desc)
+
+    opts =
+      if Enum.any?(items, &junk_item?/1),
+        do: Keyword.put(opts, :web, false),
+        else: opts
+
+    items
     |> Enum.flat_map(&targets_of(&1, opts))
     |> Enum.uniq()
     |> Enum.take(@limit)
   end
 
+  defp junk_item?(item), do: CommaWeb.ProactiveTrust.untrusted?(item)
+
   defp targets_of(item, opts) do
+    if junk_item?(item) do
+      []
+    else
+      targets_of_trusted(item, opts)
+    end
+  end
+
+  defp targets_of_trusted(item, opts) do
     include_web? = Keyword.get(opts, :web, true)
     text = Enum.map_join([item["url"], item["excerpt"]], "\n", &(&1 || ""))
 
@@ -216,7 +234,7 @@ defmodule CommaWeb.ProactiveEvidence do
 
     threads =
       case Regex.run(
-             ~r<archives/([CG][A-Z0-9]+)/p(\d+)(\?thread_ts=([\d.]+))?>,
+             ~r<archives/([CDG][A-Z0-9]+)/p(\d+)(\?thread_ts=([\d.]+))?>,
              item["url"] || ""
            ) do
         [_, channel, digits, _query, thread] ->
@@ -298,7 +316,7 @@ defmodule CommaWeb.ProactiveEvidence do
     url = item["url"] || ""
 
     cond do
-      rel == "in_your_junk_folder" -> false
+      CommaWeb.ProactiveTrust.untrusted?(item) -> false
       rel == "mentions_your_work" -> true
       toolkit == "slack" -> true
       toolkit in ~w(gmail outlook) -> false

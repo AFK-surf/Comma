@@ -812,7 +812,7 @@ pub fn floating_agent_browser_overlay(f : Frame) -> Unit {
     fn(holder : view::View) -> Unit {
       let outlet_inset = fn() -> (Double, Double, Double, Double) {
         let left = if m.rail_shown() { comma_app_state::left_rail_width } else { comma_tokens::space_xs }
-        let right = if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_tokens::space_xs } else { comma_tokens::space_xs }
+        let right = if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_app_state::split_panel_gap + comma_tokens::space_xs } else { comma_tokens::space_xs }
         (left, comma_app_state::window_bar_height, right, comma_tokens::space_xs)
       }
       let _ = holder

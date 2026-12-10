@@ -119,7 +119,8 @@ defmodule BridgeForTeams.Projects do
         enqueue_create(project, org, router, initial_search_group_ids, opts)
 
         # After the Group's create row, so it runs once the Group exists.
-        with :ok <- enqueue_cxo_global_read(project),
+        with :ok <- record_non_team_group_marker(org.salix_tenant_id, project),
+             :ok <- enqueue_cxo_global_read(project),
              {:ok, _audit} <- maybe_record_project_audit("project.created", project, opts) do
           project
         else
@@ -1290,5 +1291,210 @@ defmodule BridgeForTeams.Projects do
     |> String.downcase()
     |> String.replace(~r/[^a-z0-9]+/u, "-")
     |> String.trim("-")
+  end
+
+  @backfill_default_page_size 100
+
+  @doc """
+  Backfills durable `"non_team"` group ownership markers into `SalixStore.TenantConfigs`
+  for all existing BFT projects (skipping any `salix_group_id` in `team_group_ids`, and
+  never overwriting an existing `"team"` marker).
+  Returns `{:error, reason}` when required repositories are unavailable instead of
+  silently reporting zero.
+  """
+  @spec backfill_non_team_group_markers(MapSet.t(String.t())) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def backfill_non_team_group_markers(team_group_ids \\ MapSet.new()) do
+    drain_non_team_group_marker_pages(nil, team_group_ids, 0)
+  end
+
+  defp drain_non_team_group_marker_pages(after_id, team_group_ids, total) do
+    case backfill_non_team_group_markers_page(after_id, team_group_ids: team_group_ids) do
+      {:ok, %{processed: n, next: nil}} ->
+        {:ok, total + n}
+
+      {:ok, %{processed: n, next: next_id}} ->
+        drain_non_team_group_marker_pages(next_id, team_group_ids, total + n)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  One keyset-paginated slice of BFT project `"non_team"` group ownership marker
+  backfill ordered by `project.id`. Existing `"team"` markers are preserved without
+  needing an unbounded cross-node `team_group_ids` set.
+  """
+  @spec backfill_non_team_group_markers_page(String.t() | nil, keyword()) ::
+          {:ok, %{processed: non_neg_integer(), next: String.t() | nil}} | {:error, term()}
+  def backfill_non_team_group_markers_page(after_id \\ nil, opts \\ []) do
+    salix_ready? =
+      (Code.ensure_loaded?(SalixStore.TenantConfigs) and
+         not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo))) or
+        not is_nil(find_salix_store_peer())
+
+    limit =
+      opts
+      |> Keyword.get(
+        :limit,
+        SystemsRuntime.get_env(
+          :comma,
+          :group_ownership_markers_page_size,
+          @backfill_default_page_size
+        )
+      )
+      |> max(1)
+
+    team_group_ids = Keyword.get(opts, :team_group_ids, MapSet.new())
+
+    cond do
+      is_nil(SystemsRuntime.Proc.whereis(Repo)) ->
+        {:error, :bft_repo_unavailable}
+
+      not salix_ready? ->
+        {:error, :salix_store_unavailable}
+
+      true ->
+        base =
+          from(p in Project,
+            join: o in Organization,
+            on: o.id == p.org_id,
+            where:
+              not is_nil(o.salix_tenant_id) and o.salix_tenant_id != "" and
+                not is_nil(p.salix_group_id) and p.salix_group_id != "",
+            order_by: [asc: p.id],
+            limit: ^limit,
+            select: {o.salix_tenant_id, %Project{id: p.id, salix_group_id: p.salix_group_id}}
+          )
+
+        query =
+          case after_id do
+            id when is_binary(id) and id != "" ->
+              case Ecto.UUID.cast(id) do
+                {:ok, uuid} -> from([p, o] in base, where: p.id > ^uuid)
+                :error -> base
+              end
+
+            _ ->
+              base
+          end
+
+        rows = Repo.all(query)
+
+        with {:ok, count} <-
+               Enum.reduce_while(rows, {:ok, 0}, fn {tenant_id, project}, {:ok, acc} ->
+                 if MapSet.member?(team_group_ids, project.salix_group_id) do
+                   {:cont, {:ok, acc}}
+                 else
+                   case record_non_team_group_marker_preserving_team(tenant_id, project) do
+                     :ok -> {:cont, {:ok, acc + 1}}
+                     :skipped_team -> {:cont, {:ok, acc}}
+                     {:error, reason} -> {:halt, {:error, reason}}
+                   end
+                 end
+               end) do
+          next =
+            if length(rows) == limit do
+              {_tid, last_project} = List.last(rows)
+              last_project.id
+            else
+              nil
+            end
+
+          {:ok, %{processed: count, next: next}}
+        end
+    end
+  rescue
+    DBConnection.OwnershipError -> {:ok, %{processed: 0, next: nil}}
+    err -> {:error, err}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  defp record_non_team_group_marker_preserving_team(
+         tenant_id,
+         %Project{salix_group_id: group_id} = project
+       ) do
+    case get_salix_tenant_config(tenant_id, "team_workspace_group:" <> group_id) do
+      {:ok, %{"value" => %{"kind" => "team"}}} ->
+        :skipped_team
+
+      {:ok, _existing} ->
+        record_non_team_group_marker(tenant_id, project)
+
+      {:error, :not_found} ->
+        record_non_team_group_marker(tenant_id, project)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp get_salix_tenant_config(tenant_id, name) do
+    cond do
+      Code.ensure_loaded?(SalixStore.TenantConfigs) and
+          not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo)) ->
+        SalixStore.TenantConfigs.get(tenant_id, name)
+
+      peer = find_salix_store_peer() ->
+        :erpc.call(peer, SalixStore.TenantConfigs, :get, [tenant_id, name], 5_000)
+
+      true ->
+        {:error, :salix_store_unavailable}
+    end
+  rescue
+    DBConnection.OwnershipError -> {:error, :not_found}
+    err -> {:error, err}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  defp record_non_team_group_marker(tenant_id, %Project{id: project_id, salix_group_id: group_id})
+       when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    payload = %{
+      "tenant_id" => tenant_id,
+      "name" => "team_workspace_group:" <> group_id,
+      "value" => %{
+        "kind" => "non_team",
+        "project_id" => project_id
+      }
+    }
+
+    cond do
+      Code.ensure_loaded?(SalixStore.TenantConfigs) and
+          not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo)) ->
+        {:ok, _} = SalixStore.TenantConfigs.put(payload)
+        :ok
+
+      peer = find_salix_store_peer() ->
+        case :erpc.call(peer, SalixStore.TenantConfigs, :put, [payload], 5_000) do
+          {:ok, _} -> :ok
+          {:error, reason} -> {:error, reason}
+          other -> {:error, other}
+        end
+
+      true ->
+        {:error, :salix_store_unavailable}
+    end
+  rescue
+    DBConnection.OwnershipError -> :ok
+    err -> {:error, err}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  defp record_non_team_group_marker(_tenant_id, _project), do: :ok
+
+  defp find_salix_store_peer do
+    Enum.find(Node.list(:visible), fn node ->
+      try do
+        :erpc.call(node, Process, :whereis, [SalixStore.Repo], 1_500) != nil
+      rescue
+        _ -> false
+      catch
+        _, _ -> false
+      end
+    end)
   end
 end

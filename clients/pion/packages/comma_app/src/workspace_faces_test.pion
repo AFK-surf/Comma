@@ -11,10 +11,10 @@ import "view"
 
 fn wf_workspaces(m : comma_app_state::AppModel, now : String) -> Unit {
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws_acme", name: "Acme", kind: "team", org_name: "Acme AI, Inc.", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws_design", name: "design-team", kind: "team", org_name: "", icon_hash: "ic1" },
-    comma_app_state::WorkspaceRef::{ id: "ws_guest", name: "Partner test", kind: "guest", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_acme", name: "Acme", kind: "team", org_name: "Acme AI, Inc.", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_design", name: "design-team", kind: "team", org_name: "", icon_hash: "ic1", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_guest", name: "Partner test", kind: "guest", org_name: "", icon_hash: "", status: "", org_status: None },
   ], now)))
 }
 
@@ -61,28 +61,30 @@ fn wf_initials(t : ui::Tester, r : (Double, Double, Double, Double), words : Str
 }
 
 test "workspace faces: the rail and each account menu row show the person's picture, a team's icon or tinted initials, a guest's initials" {
-  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
   wf_workspaces(m, "ws_own")
   let feed = m.settings_feed.get()
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, avatar_id: "av1" })))
   wf_here(m, "team-avatar::av1")
   wf_here(m, org_icon_key("ws_design", "ic1"))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let c = comma_ui::colors()
   let rail = t.get(view::Role::Button, label="Default workspace")
   debug_assert(wf_picture(t, rail.rect, "team-avatar::av1", 32.0), "the rail shows the person's own picture, 32 across, for their personal workspace")
   t.click(view::Role::Button, label="Default workspace")
-  t.run_shown(400.0)
-  // (the row worked in is a checked one)
+  t.run_for(400.0)
+  // (the workspaces are Switch workspace's, beside the account menu)
+  t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t.run_for(500.0)
   let row = fn(label : String) {
     match t.query(view::Role::MenuItem, label~) {
       Some(n) => n.rect
       None => t.get(view::Role::MenuItemCheckbox, label~).rect
     }
   }
-  debug_assert(wf_picture(t, row("Default workspace"), "team-avatar::av1", 20.0), "the personal row's face is the person's picture, 20 across")
-  let acme = row("Acme")
+  debug_assert(wf_picture(t, row(msg("workspace_personal_label")), "team-avatar::av1", 20.0), "the personal row (Personal) shows the person's picture, 20 across")
+  let acme = row("Acme AI, Inc.")
   debug_assert(wf_tile(t, acme, comma_ui::workspace_tint("Acme AI, Inc."), 20.0) && wf_initials(t, acme, "AA", comma_tokens::palette_base_white), "a team without an icon: its organization's initials in white on the colour its name takes")
   debug_assert(wf_picture(t, row("design-team"), "org-icon:ws_design:ic1", 20.0), "a team with an icon shows its org icon")
   let guest = row("Partner test")
@@ -91,15 +93,15 @@ test "workspace faces: the rail and each account menu row show the person's pict
 }
 
 test "workspace faces: the rail follows the workspace worked in, the person's initials without a picture" {
-  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
   wf_workspaces(m, "ws_own")
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let c = comma_ui::colors()
   let own = t.get(view::Role::Button, label="Default workspace").rect
   debug_assert(wf_tile(t, own, c.avatar_bg, 32.0) && wf_initials(t, own, comma_ui::initials(m.account.get().name), c.text_tertiary), "no picture: the person's initials")
   wf_workspaces(m, "ws_acme")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let team = t.get(view::Role::Button, label="Acme").rect
   debug_assert(wf_tile(t, team, comma_ui::workspace_tint("Acme AI, Inc."), 32.0) && wf_initials(t, team, "AA", comma_tokens::palette_base_white), "switched to a team: its tinted face on the rail")
   t.dispose()

@@ -169,10 +169,8 @@ defmodule Comma.Compute do
     end
   end
 
-  # An Agent VMM Host is a member's own machine: a Team Workspace, which runs
-  # only in the cloud, never installs, claims, recovers, retries, enables or
-  # initializes one (`Comma.Workspaces.team_group?/1`). Reads, cancel, disable
-  # and revoke stay open so an existing one can be removed.
+  # Agent VMM Host write operations require `:local_computers`. Reads, cancel,
+  # disable and revoke stay open so an existing host can always be removed.
   def request_agent_vmm_install(user, session, workspace_id, attrs) do
     with :ok <- local_computers_allowed(user, session, workspace_id),
          do: request_agent_vmm_delivery(user, session, workspace_id, attrs, "comma_main_device")
@@ -212,45 +210,64 @@ defmodule Comma.Compute do
          {:ok, request_id} <- id(attrs["request_id"]),
          {:ok, target_id} <- session_delivery_target(session),
          {:ok, pool} <-
-           Compute.ensure_managed_default_pool(workspace["salix_tenant_id"], "agent_vmm"),
-         {:ok, descriptor} <-
-           owner_action.(
-             %{
-               tenant_id: workspace["salix_tenant_id"],
-               group_id: workspace["default_group_id"],
-               surface: "comma",
-               owner_id: workspace_id,
-               client_request_id: request_id,
-               provider: "agent-vmm",
-               delivery_target_type: delivery,
-               delivery_target_id: target_id,
-               authorizing_subject_id: user["id"],
-               authorizing_audience: recovery_audience()
-             },
-             authorize: current_install_authority(user, session, workspace_id),
-             create_environment: fn ->
-               Compute.ensure_environment(%{
-                 id: new_id("env"),
-                 tenant_id: workspace["salix_tenant_id"],
-                 owner_type: "project",
-                 owner_id: workspace_id,
-                 pool_id: pool.id,
-                 retention: %{"mode" => "retain"}
-               })
-             end
-           ) do
-      {:ok, descriptor}
+           Compute.ensure_managed_default_pool(workspace["salix_tenant_id"], "agent_vmm") do
+      run_action = fn binding_version ->
+        payload =
+          %{
+            tenant_id: workspace["salix_tenant_id"],
+            group_id: workspace["default_group_id"],
+            surface: "comma",
+            owner_id: workspace_id,
+            client_request_id: request_id,
+            provider: "agent-vmm",
+            delivery_target_type: delivery,
+            delivery_target_id: target_id,
+            authorizing_subject_id: user["id"],
+            authorizing_audience: recovery_audience(),
+            workspace_binding_version: binding_version
+          }
+
+        owner_action.(
+          payload,
+          authorize: current_install_authority(user, session, workspace_id),
+          create_environment: fn ->
+            Compute.ensure_environment(%{
+              id: new_id("env"),
+              tenant_id: workspace["salix_tenant_id"],
+              owner_type: "project",
+              owner_id: workspace_id,
+              pool_id: pool.id,
+              retention: %{"mode" => "retain"}
+            })
+          end
+        )
+      end
+
+      if workspace["kind"] == "team" and owner_action == (&AgentVMMRegistrations.request/2) do
+        Comma.TeamWorkspaces.with_active_team_connector_lock(
+          workspace["default_group_id"],
+          workspace_id,
+          user["id"],
+          fn locked_ws -> run_action.(locked_ws.binding_version) end,
+          session: session
+        )
+      else
+        run_action.(nil)
+      end
     end
   end
 
   def agent_vmm_recovery_challenge(user, session, workspace_id, registration_id, candidate_hash) do
-    with :ok <- local_computers_allowed(user, session, workspace_id),
+    with {:ok, workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :local_computers),
          {:ok, authority, options} <- recovery_authority(user, session, workspace_id) do
-      AgentVMMRegistrations.recovery_challenge(
-        registration_id,
-        authority,
-        Keyword.put(options, :candidate_credential_hash, candidate_hash)
-      )
+      with_team_vmm_lock(workspace, user, session, fn ->
+        AgentVMMRegistrations.recovery_challenge(
+          registration_id,
+          authority,
+          Keyword.put(options, :candidate_credential_hash, candidate_hash)
+        )
+      end)
     end
   end
 
@@ -261,15 +278,18 @@ defmodule Comma.Compute do
   end
 
   def replace_agent_vmm_credential(user, session, workspace_id, registration_id, proof, candidate) do
-    with :ok <- local_computers_allowed(user, session, workspace_id),
+    with {:ok, workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :local_computers),
          {:ok, authority, options} <- recovery_authority(user, session, workspace_id) do
-      AgentVMMRegistrations.replace_credential(
-        registration_id,
-        authority,
-        proof,
-        candidate,
-        options
-      )
+      with_team_vmm_lock(workspace, user, session, fn ->
+        AgentVMMRegistrations.replace_credential(
+          registration_id,
+          authority,
+          proof,
+          candidate,
+          options
+        )
+      end)
     end
   end
 
@@ -356,6 +376,35 @@ defmodule Comma.Compute do
 
   defp original_install_subject(_, _), do: {:error, :original_subject_unknown}
 
+  @doc """
+  Authoritative Team Workspace gate for live Agent VMM Host authentication,
+  hello/heartbeat authorization renewal, and command claims.
+  """
+  def registration_live_authority(
+        %SalixStore.AgentVMM.Registration{surface: "comma"} = registration
+      ) do
+    case Comma.Repo.get_by(Comma.Data.Workspace, salix_group_id: registration.group_id) do
+      %Comma.Data.Workspace{kind: "team"} = ws ->
+        if ws.status == "active" and
+             ws.salix_tenant_id == registration.tenant_id and
+             active_authorizing_user?(registration.authorizing_subject_id) and
+             is_integer(registration.workspace_binding_version) and
+             registration.workspace_binding_version == ws.binding_version do
+          :ok
+        else
+          {:error, :unauthorized}
+        end
+
+      %Comma.Data.Workspace{} ->
+        if is_nil(registration.workspace_binding_version), do: :ok, else: {:error, :unauthorized}
+
+      nil ->
+        if is_nil(registration.workspace_binding_version), do: :ok, else: {:error, :unauthorized}
+    end
+  end
+
+  def registration_live_authority(_registration), do: :ok
+
   def registration_claim_authority(registration) do
     environment = SalixStore.Repo.get(Compute.Environment, registration.environment_id)
 
@@ -367,7 +416,9 @@ defmodule Comma.Compute do
            ) do
       {:ok, workspace} ->
         if workspace["salix_tenant_id"] == registration.tenant_id and
-             Workspaces.Capabilities.allowed?(workspace["kind"], :local_computers),
+             Workspaces.Capabilities.allowed?(workspace["kind"], :local_computers) and
+             active_authorizing_user?(registration.authorizing_subject_id) and
+             team_registration_binding_current?(workspace, registration),
            do: :ok,
            else: {:error, :not_found}
 
@@ -375,6 +426,41 @@ defmodule Comma.Compute do
         {:error, :not_found}
     end
   end
+
+  defp with_team_vmm_lock(%{"kind" => "team"} = workspace, user, session, fun) do
+    Comma.TeamWorkspaces.with_active_team_connector_lock(
+      workspace["default_group_id"],
+      workspace["id"],
+      user["id"],
+      fn _locked_ws -> fun.() end,
+      session: session
+    )
+  end
+
+  defp with_team_vmm_lock(_workspace, _user, _session, fun), do: fun.()
+
+  defp active_authorizing_user?(user_id) when is_binary(user_id) and user_id != "" do
+    Comma.Repo.exists?(
+      from(u in Comma.Accounts.User,
+        where: u.id == ^user_id and u.status == "active" and is_nil(u.deletion_scheduled_at)
+      )
+    )
+  end
+
+  defp active_authorizing_user?(_), do: false
+
+  defp team_registration_binding_current?(%{"kind" => "team", "id" => workspace_id}, registration) do
+    case Comma.Repo.get(Comma.Data.Workspace, workspace_id) do
+      %Comma.Data.Workspace{kind: "team", status: "active", binding_version: current_version} ->
+        is_integer(registration.workspace_binding_version) and
+          registration.workspace_binding_version == current_version
+
+      _ ->
+        false
+    end
+  end
+
+  defp team_registration_binding_current?(_workspace, _registration), do: true
 
   def get_agent_vmm_install(user, session, workspace_id, registration_id) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
@@ -421,15 +507,16 @@ defmodule Comma.Compute do
   end
 
   def retry_agent_vmm_install(user, session, workspace_id, registration_id) do
-    with :ok <- local_computers_allowed(user, session, workspace_id),
+    with {:ok, workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :local_computers),
          {:ok, operation} <-
-           get_agent_vmm_install(user, session, workspace_id, registration_id),
-         {:ok, descriptor} <-
-           AgentVMMRegistrations.retry(registration_id,
-             expected_authorization: operation,
-             authorize: current_install_authority(user, session, workspace_id)
-           ) do
-      {:ok, descriptor}
+           get_agent_vmm_install(user, session, workspace_id, registration_id) do
+      with_team_vmm_lock(workspace, user, session, fn ->
+        AgentVMMRegistrations.retry(registration_id,
+          expected_authorization: operation,
+          authorize: current_install_authority(user, session, workspace_id)
+        )
+      end)
     end
   end
 
@@ -453,15 +540,21 @@ defmodule Comma.Compute do
         enabled
       )
       when is_boolean(enabled) do
-    with :ok <- if(enabled, do: local_computers_allowed(user, session, workspace_id), else: :ok),
+    with {:ok, workspace} <-
+           if(enabled,
+             do: Workspaces.authorize_capability(user, session, workspace_id, :local_computers),
+             else: Workspaces.authorize(user, session, workspace_id)
+           ),
          {:ok, expected} <-
-           get_agent_vmm_install(user, session, workspace_id, registration_id),
-         {:ok, operation} <-
-           AgentVMMRegistrations.configure_registration(registration_id, enabled,
-             expected_authorization: expected,
-             authorize: current_install_authority(user, session, workspace_id)
-           ) do
-      {:ok, operation}
+           get_agent_vmm_install(user, session, workspace_id, registration_id) do
+      run = fn ->
+        AgentVMMRegistrations.configure_registration(registration_id, enabled,
+          expected_authorization: expected,
+          authorize: current_install_authority(user, session, workspace_id)
+        )
+      end
+
+      if enabled, do: with_team_vmm_lock(workspace, user, session, run), else: run.()
     end
   end
 

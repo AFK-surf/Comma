@@ -184,7 +184,7 @@ defmodule SalixAgent.CmftProfiles do
       email = parse_optional_string(get_key(attrs, "email", :email), 240)
       enabled = Map.get(attrs, "enabled", Map.get(attrs, :enabled, true)) == true
       metadata = get_key(attrs, "metadata", :metadata) || %{}
-      sandbox_id = get_key(attrs, "sandbox_id", :sandbox_id)
+      sandbox_id = canonical_sandbox_id(get_key(attrs, "sandbox_id", :sandbox_id))
 
       cond do
         label == nil ->
@@ -236,14 +236,16 @@ defmodule SalixAgent.CmftProfiles do
               |> Enum.reject(fn {k, v} -> k in ["email", "quota"] and is_nil(v) end)
               |> Map.new()
 
-            case SubscriptionStore.create(tenant_id(), value) do
-              {:ok, saved} ->
-                affected = if is_binary(sandbox_id), do: [sandbox_id], else: []
-                {:ok, serialize_account(saved, %{}), affected}
+            with_sandbox_assignment_guard(sandbox_id, fn ->
+              case SubscriptionStore.create(tenant_id(), value) do
+                {:ok, saved} ->
+                  affected = if is_binary(sandbox_id), do: [sandbox_id], else: []
+                  {:ok, serialize_account(saved, %{}), affected}
 
-              {:error, reason} ->
-                {:error, reason}
-            end
+                {:error, reason} ->
+                  {:error, reason}
+              end
+            end)
           end
       end
     end
@@ -306,7 +308,7 @@ defmodule SalixAgent.CmftProfiles do
 
             case SubscriptionStore.update(tenant_id(), updated, current["version"]) do
               {:ok, saved} ->
-                sbx_id = saved["cmft_sandbox_id"]
+                sbx_id = canonical_sandbox_id(saved["cmft_sandbox_id"])
                 affected = if is_binary(sbx_id), do: [sbx_id], else: []
                 {:ok, {serialize_account(saved, %{}), affected}}
 
@@ -354,7 +356,7 @@ defmodule SalixAgent.CmftProfiles do
 
   def delete_account(account_id) when is_binary(account_id) do
     SubscriptionStore.locked_account(tenant_id(), account_id, fn current ->
-      sandbox_id = current["cmft_sandbox_id"]
+      sandbox_id = canonical_sandbox_id(current["cmft_sandbox_id"])
 
       case SubscriptionStore.delete(tenant_id(), account_id, current["version"]) do
         :ok -> {:ok, if(is_binary(sandbox_id), do: [sandbox_id], else: [])}
@@ -371,101 +373,216 @@ defmodule SalixAgent.CmftProfiles do
   Returns `{:ok, serialized_account, affected_sandbox_ids}`.
   """
   def assign_account(account_id, target_sandbox_id) when is_binary(account_id) do
-    SubscriptionStore.locked_account(tenant_id(), account_id, fn current ->
-      old_sandbox_id = current["cmft_sandbox_id"]
-      handed_off_sandbox = current["cmft_handed_off_sandbox_id"]
-      is_oauth = current["credential"] == "subscription"
+    target_sandbox_id = canonical_sandbox_id(target_sandbox_id)
 
-      cond do
-        is_oauth and is_binary(target_sandbox_id) and is_binary(handed_off_sandbox) and
-            handed_off_sandbox != target_sandbox_id ->
-          {:error, :oauth_handover_requires_reimport}
+    with_sandbox_assignment_guard(target_sandbox_id, fn ->
+      SubscriptionStore.locked_account(tenant_id(), account_id, fn current ->
+        old_sandbox_id = canonical_sandbox_id(current["cmft_sandbox_id"])
+        handed_off_sandbox = canonical_sandbox_id(current["cmft_handed_off_sandbox_id"])
+        is_oauth = current["credential"] == "subscription"
 
-        true ->
-          updated =
-            current
-            |> Map.drop(["version"])
-            |> Map.put("cmft_sandbox_id", target_sandbox_id)
-            |> Map.put("cmft_updated_at", iso_now())
+        cond do
+          is_oauth and is_binary(target_sandbox_id) and is_binary(handed_off_sandbox) and
+              handed_off_sandbox != target_sandbox_id ->
+            {:error, :oauth_handover_requires_reimport}
 
-          case SubscriptionStore.update(tenant_id(), updated, current["version"]) do
-            {:ok, saved} ->
-              affected =
-                [old_sandbox_id, target_sandbox_id]
-                |> Enum.reject(&is_nil/1)
-                |> Enum.uniq()
+          true ->
+            updated =
+              current
+              |> Map.drop(["version"])
+              |> then(fn m ->
+                if target_sandbox_id != old_sandbox_id do
+                  Map.drop(m, [
+                    "cmft_status_binding_seq",
+                    "cmft_status_profile_rev",
+                    "cmft_status_binding_rev",
+                    "cmft_status_station_id",
+                    "cmft_status_generation"
+                  ])
+                else
+                  m
+                end
+              end)
+              |> Map.put("cmft_sandbox_id", target_sandbox_id)
+              |> Map.put("cmft_updated_at", iso_now())
 
-              {:ok, {serialize_account(saved, %{}), affected}}
+            case SubscriptionStore.update(tenant_id(), updated, current["version"]) do
+              {:ok, saved} ->
+                affected =
+                  [old_sandbox_id, target_sandbox_id]
+                  |> Enum.reject(&is_nil/1)
+                  |> Enum.uniq()
 
-            {:error, reason} ->
-              {:error, reason}
-          end
+                {:ok, {serialize_account(saved, %{}), affected}}
+
+              {:error, reason} ->
+                {:error, reason}
+            end
+        end
+      end)
+      |> case do
+        {:ok, {serialized, affected}} -> {:ok, serialized, affected}
+        {:error, reason} -> {:error, reason}
       end
     end)
-    |> case do
-      {:ok, {serialized, affected}} -> {:ok, serialized, affected}
-      {:error, reason} -> {:error, reason}
-    end
   end
 
   def get_account_sandbox_id(account_id) when is_binary(account_id) do
     case SubscriptionStore.get(tenant_id(), account_id) do
-      {:ok, %{"managed_by" => @managed_by} = rec} -> {:ok, rec["cmft_sandbox_id"]}
-      {:ok, _} -> {:error, :not_found}
-      {:error, reason} -> {:error, reason}
+      {:ok, %{"managed_by" => @managed_by} = rec} ->
+        {:ok, canonical_sandbox_id(rec["cmft_sandbox_id"])}
+
+      {:ok, _} ->
+        {:error, :not_found}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
+  @deleted_sandbox_tombstone_prefix "cmft_sandbox_deleted:"
+
+  defp canonical_sandbox_id(nil), do: nil
+
+  defp canonical_sandbox_id(id) when is_binary(id) do
+    trimmed = String.trim(id)
+
+    if trimmed == "" do
+      nil
+    else
+      case Ecto.UUID.cast(trimmed) do
+        {:ok, uuid} -> uuid
+        :error -> String.downcase(trimmed)
+      end
+    end
+  end
+
+  defp canonical_sandbox_id(_), do: nil
+
   def unassign_sandbox_accounts(sandbox_id) when is_binary(sandbox_id) do
-    ids =
+    sandbox_id = canonical_sandbox_id(sandbox_id) || sandbox_id
+
+    SalixStore.Repo.transaction(fn ->
+      lock_sandbox_assignment!(sandbox_id)
+
+      {:ok, _} =
+        SalixStore.TenantConfigs.put(%{
+          "tenant_id" => tenant_id(),
+          "name" => @deleted_sandbox_tombstone_prefix <> sandbox_id,
+          "value" => %{"deleted" => true}
+        })
+
       case SubscriptionStore.query(
              """
              SELECT id FROM subscription_accounts
              WHERE tenant_id = $1
                AND value->>'managed_by' = $2
-               AND value->>'cmft_sandbox_id' = $3
+               AND lower(value->>'cmft_sandbox_id') = $3
              ORDER BY id
              """,
              [tenant_id(), @managed_by, sandbox_id]
            ) do
-        {:ok, %{rows: rows}} -> Enum.map(rows, fn [id] -> id end)
-        _ -> []
-      end
+        {:ok, %{rows: rows}} ->
+          rows
+          |> Enum.map(fn [id] -> id end)
+          |> Enum.reduce_while(:ok, fn id, :ok ->
+            case SubscriptionStore.locked_account(tenant_id(), id, fn current ->
+                   if canonical_sandbox_id(current["cmft_sandbox_id"]) == sandbox_id do
+                     updated =
+                       current
+                       |> Map.drop(["version"])
+                       |> Map.put("cmft_sandbox_id", nil)
+                       |> Map.put("cmft_updated_at", iso_now())
 
-    Enum.each(ids, fn id ->
-      _ =
-        SubscriptionStore.locked_account(tenant_id(), id, fn current ->
-          if current["cmft_sandbox_id"] == sandbox_id do
-            updated =
-              current
-              |> Map.drop(["version"])
-              |> Map.put("cmft_sandbox_id", nil)
-              |> Map.put("cmft_updated_at", iso_now())
-
-            SubscriptionStore.update(tenant_id(), updated, current["version"])
-          else
-            {:ok, current}
+                     SubscriptionStore.update(tenant_id(), updated, current["version"])
+                   else
+                     {:ok, current}
+                   end
+                 end) do
+              {:ok, _} -> {:cont, :ok}
+              {:error, :not_found} -> {:cont, :ok}
+              {:error, reason} -> {:halt, {:error, reason}}
+            end
+          end)
+          |> case do
+            :ok -> :ok
+            {:error, reason} -> SalixStore.Repo.rollback(reason)
           end
-        end)
+
+        {:error, reason} ->
+          SalixStore.Repo.rollback(reason)
+
+        other ->
+          SalixStore.Repo.rollback(other)
+      end
     end)
+    |> case do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp with_sandbox_assignment_guard(nil, fun) when is_function(fun, 0), do: fun.()
+
+  defp with_sandbox_assignment_guard(sandbox_id, fun)
+       when is_binary(sandbox_id) and is_function(fun, 0) do
+    sandbox_id = canonical_sandbox_id(sandbox_id) || sandbox_id
+
+    SalixStore.Repo.transaction(fn ->
+      lock_sandbox_assignment!(sandbox_id)
+
+      if sandbox_deleted_tombstone?(sandbox_id) do
+        SalixStore.Repo.rollback(:sandbox_not_found)
+      else
+        case fun.() do
+          {:error, reason} -> SalixStore.Repo.rollback(reason)
+          ok_result -> ok_result
+        end
+      end
+    end)
+    |> case do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp with_sandbox_assignment_guard(_other, fun) when is_function(fun, 0), do: fun.()
+
+  defp lock_sandbox_assignment!(sandbox_id) do
+    SalixStore.Repo.query!(
+      "SELECT pg_advisory_xact_lock(hashtext($1))",
+      ["cmft_sandbox_assign:" <> sandbox_id]
+    )
 
     :ok
+  end
+
+  defp sandbox_deleted_tombstone?(sandbox_id) do
+    case SalixStore.TenantConfigs.get(
+           tenant_id(),
+           @deleted_sandbox_tombstone_prefix <> sandbox_id
+         ) do
+      {:ok, %{"value" => %{"deleted" => true}}} -> true
+      _ -> false
+    end
   end
 
   def enabled_account_counts_by_sandbox([]), do: %{}
 
   def enabled_account_counts_by_sandbox(sandbox_ids) when is_list(sandbox_ids) do
+    canonical_ids = Enum.map(sandbox_ids, &(canonical_sandbox_id(&1) || &1))
+
     case SubscriptionStore.query(
            """
-           SELECT value->>'cmft_sandbox_id' AS sbx_id, COUNT(*)
+           SELECT lower(value->>'cmft_sandbox_id') AS sbx_id, COUNT(*)
            FROM subscription_accounts
            WHERE tenant_id = $1
              AND value->>'managed_by' = $2
              AND COALESCE((value->>'disabled')::boolean, false) = false
-             AND value->>'cmft_sandbox_id' = ANY($3)
-           GROUP BY value->>'cmft_sandbox_id'
+             AND lower(value->>'cmft_sandbox_id') = ANY($3)
+           GROUP BY lower(value->>'cmft_sandbox_id')
            """,
-           [tenant_id(), @managed_by, sandbox_ids]
+           [tenant_id(), @managed_by, canonical_ids]
          ) do
       {:ok, %{rows: rows}} -> Map.new(rows, fn [sbx_id, count] -> {sbx_id, count} end)
       _ -> %{}
@@ -482,18 +599,20 @@ defmodule SalixAgent.CmftProfiles do
 
   def usable_account_counts_by_sandbox(sandbox_ids, now_ms)
       when is_list(sandbox_ids) and is_integer(now_ms) do
+    canonical_ids = Enum.map(sandbox_ids, &(canonical_sandbox_id(&1) || &1))
+
     case SubscriptionStore.query(
            """
-           SELECT value->>'cmft_sandbox_id' AS sbx_id, COUNT(*)
+           SELECT lower(value->>'cmft_sandbox_id') AS sbx_id, COUNT(*)
            FROM subscription_accounts
            WHERE tenant_id = $1
              AND value->>'managed_by' = $2
              AND COALESCE((value->>'disabled')::boolean, false) = false
-             AND value->>'cmft_sandbox_id' = ANY($3)
+             AND lower(value->>'cmft_sandbox_id') = ANY($3)
              AND COALESCE((value->>'cmft_rate_limit_until_ms')::bigint, 0) <= $4
-           GROUP BY value->>'cmft_sandbox_id'
+           GROUP BY lower(value->>'cmft_sandbox_id')
            """,
-           [tenant_id(), @managed_by, sandbox_ids, now_ms]
+           [tenant_id(), @managed_by, canonical_ids, now_ms]
          ) do
       {:ok, %{rows: rows}} -> {:ok, Map.new(rows, fn [sbx_id, count] -> {sbx_id, count} end)}
       _ -> {:error, :profiles_unavailable}
@@ -511,18 +630,25 @@ defmodule SalixAgent.CmftProfiles do
   and reserved rows. Concurrent `assign_account/2` calls serialize on the same
   row lock so two sandboxes can never receive the same OAuth credential.
   """
-  def build_managed_profiles_frame(sandbox_id, revision) when is_binary(sandbox_id) do
-    with {:ok, profiles} <- managed_profiles_for_sandbox(sandbox_id) do
+  def build_managed_profiles_frame(sandbox_id, revision, binding_seq \\ nil)
+      when is_binary(sandbox_id) do
+    sandbox_id = canonical_sandbox_id(sandbox_id) || sandbox_id
+    rev = if is_integer(revision), do: revision, else: 1
+
+    with {:ok, profiles} <- managed_profiles_for_sandbox(sandbox_id, binding_seq, rev) do
       {:ok,
        %{
          "type" => "managed_profiles",
-         "revision" => revision || 1,
+         "revision" => rev,
          "profiles" => profiles
        }}
     end
   end
 
-  def managed_profiles_for_sandbox(sandbox_id) when is_binary(sandbox_id) do
+  def managed_profiles_for_sandbox(sandbox_id, binding_seq \\ nil, profile_rev \\ nil)
+      when is_binary(sandbox_id) do
+    sandbox_id = canonical_sandbox_id(sandbox_id) || sandbox_id
+
     result =
       Repo.transaction(fn ->
         case SubscriptionStore.query(
@@ -531,7 +657,7 @@ defmodule SalixAgent.CmftProfiles do
                FROM subscription_accounts
                WHERE tenant_id = $1
                  AND value->>'managed_by' = $2
-                 AND value->>'cmft_sandbox_id' = $3
+                 AND lower(value->>'cmft_sandbox_id') = $3
                ORDER BY id
                FOR UPDATE
                """,
@@ -540,14 +666,31 @@ defmodule SalixAgent.CmftProfiles do
           {:ok, %{rows: rows}} ->
             Enum.reduce_while(rows, [], fn [id, value, version], acc ->
               cond do
-                value["cmft_sandbox_id"] != sandbox_id ->
+                canonical_sandbox_id(value["cmft_sandbox_id"]) != sandbox_id ->
                   {:cont, acc}
 
                 value["disabled"] == true ->
-                  {:cont, acc}
+                  case maybe_persist_profile_handover_and_watermark(
+                         value,
+                         version,
+                         sandbox_id,
+                         false,
+                         binding_seq,
+                         profile_rev
+                       ) do
+                    :ok -> {:cont, acc}
+                    {:error, reason} -> {:halt, Repo.rollback(reason)}
+                  end
 
                 true ->
-                  case open_and_reserve_profile(id, value, version, sandbox_id) do
+                  case open_and_reserve_profile(
+                         id,
+                         value,
+                         version,
+                         sandbox_id,
+                         binding_seq,
+                         profile_rev
+                       ) do
                     {:ok, profile} ->
                       {:cont, [profile | acc]}
 
@@ -572,9 +715,9 @@ defmodule SalixAgent.CmftProfiles do
     end
   end
 
-  defp open_and_reserve_profile(id, value, version, sandbox_id) do
+  defp open_and_reserve_profile(id, value, version, sandbox_id, binding_seq, profile_rev) do
     is_oauth = value["credential"] == "subscription"
-    handed_off_to = value["cmft_handed_off_sandbox_id"]
+    handed_off_to = canonical_sandbox_id(value["cmft_handed_off_sandbox_id"])
 
     cond do
       # Defensive guard: never hand an OAuth profile to a different sandbox if
@@ -585,7 +728,15 @@ defmodule SalixAgent.CmftProfiles do
       true ->
         case SubscriptionStore.open(tenant_id(), id, value["credentials"]) do
           {:ok, creds} ->
-            with :ok <- maybe_mark_oauth_handed_off_locked(value, version, sandbox_id, is_oauth) do
+            with :ok <-
+                   maybe_persist_profile_handover_and_watermark(
+                     value,
+                     version,
+                     sandbox_id,
+                     is_oauth,
+                     binding_seq,
+                     profile_rev
+                   ) do
               {:ok, build_profile_entry(value, creds)}
             end
 
@@ -595,18 +746,70 @@ defmodule SalixAgent.CmftProfiles do
     end
   end
 
-  defp maybe_mark_oauth_handed_off_locked(_value, _version, _sandbox_id, false), do: :ok
+  # Advances `(cmft_status_binding_seq, cmft_status_profile_rev)` monotonically
+  # inside the existing `FOR UPDATE` profile-frame transaction (alongside one-time
+  # OAuth handover) so a newly bound station or newer profile revision fences
+  # delayed status RPCs from prior bindings or older revisions without any
+  # cross-DB RPC during BFT enrollment/rollback.
+  defp maybe_persist_profile_handover_and_watermark(
+         value,
+         version,
+         sandbox_id,
+         is_oauth,
+         binding_seq,
+         profile_rev
+       ) do
+    need_handover? =
+      is_oauth and canonical_sandbox_id(value["cmft_handed_off_sandbox_id"]) != sandbox_id
 
-  defp maybe_mark_oauth_handed_off_locked(value, version, sandbox_id, true) do
-    if value["cmft_handed_off_sandbox_id"] == sandbox_id do
+    existing_seq = value["cmft_status_binding_seq"]
+    existing_prof_rev = value["cmft_status_profile_rev"]
+
+    {need_watermark?, next_seq, next_prof_rev} =
+      cond do
+        is_integer(binding_seq) and (not is_integer(existing_seq) or binding_seq > existing_seq) ->
+          {true, binding_seq, if(is_integer(profile_rev), do: profile_rev, else: 0)}
+
+        is_integer(binding_seq) and is_integer(existing_seq) and binding_seq == existing_seq and
+          is_integer(profile_rev) and
+            (not is_integer(existing_prof_rev) or profile_rev > existing_prof_rev) ->
+          {true, existing_seq, profile_rev}
+
+        true ->
+          {false, existing_seq, existing_prof_rev}
+      end
+
+    if not need_handover? and not need_watermark? do
       :ok
     else
       now = iso_now()
 
       updated =
         value
-        |> Map.put("cmft_handed_off_sandbox_id", sandbox_id)
-        |> Map.put("cmft_handed_off_at", now)
+        |> Map.drop(["version"])
+        |> then(fn m ->
+          if need_handover? do
+            m
+            |> Map.put("cmft_handed_off_sandbox_id", sandbox_id)
+            |> Map.put("cmft_handed_off_at", now)
+          else
+            m
+          end
+        end)
+        |> then(fn m ->
+          if need_watermark? do
+            m
+            |> Map.put("cmft_status_binding_seq", next_seq)
+            |> Map.put("cmft_status_profile_rev", next_prof_rev)
+            |> Map.drop([
+              "cmft_status_binding_rev",
+              "cmft_status_station_id",
+              "cmft_status_generation"
+            ])
+          else
+            m
+          end
+        end)
         |> Map.put("cmft_updated_at", now)
 
       case SubscriptionStore.update(tenant_id(), updated, version) do
@@ -616,12 +819,25 @@ defmodule SalixAgent.CmftProfiles do
     end
   end
 
-  def record_profiles_status(sandbox_id, profiles),
-    do: record_managed_profiles_status(sandbox_id, profiles)
+  def record_profiles_status(sandbox_id, profiles, watermark \\ nil),
+    do: record_managed_profiles_status(sandbox_id, profiles, watermark)
 
-  def record_managed_profiles_status(sandbox_id, profiles)
+  def record_managed_profiles_status(sandbox_id, profiles, watermark \\ nil)
       when is_binary(sandbox_id) and is_list(profiles) do
+    sandbox_id = canonical_sandbox_id(sandbox_id) || sandbox_id
     now_iso = iso_now()
+
+    {in_seq, in_prof_rev} =
+      case watermark do
+        {seq, prof_rev} when is_integer(seq) ->
+          {seq, if(is_integer(prof_rev), do: prof_rev, else: nil)}
+
+        seq when is_integer(seq) ->
+          {seq, nil}
+
+        _ ->
+          {nil, nil}
+      end
 
     Enum.each(profiles, fn item ->
       id = item["id"]
@@ -629,7 +845,32 @@ defmodule SalixAgent.CmftProfiles do
       if is_binary(id) and id != "" do
         _ =
           SubscriptionStore.locked_account(tenant_id(), id, fn current ->
-            if current["managed_by"] == @managed_by and current["cmft_sandbox_id"] == sandbox_id do
+            existing_seq = current["cmft_status_binding_seq"]
+            existing_prof_rev = current["cmft_status_profile_rev"]
+
+            stale? =
+              cond do
+                # Untagged legacy 2-arg call from a pre-upgrade BFT pod MUST be
+                # rejected once this account has adopted versioned watermarks,
+                # while remaining compatible for pre-switch accounts (`existing_seq == nil`).
+                is_nil(in_seq) and is_integer(existing_seq) ->
+                  true
+
+                is_integer(in_seq) and is_integer(existing_seq) and in_seq < existing_seq ->
+                  true
+
+                is_integer(in_seq) and is_integer(existing_seq) and in_seq == existing_seq and
+                  is_integer(existing_prof_rev) and
+                    (not is_integer(in_prof_rev) or in_prof_rev < existing_prof_rev) ->
+                  true
+
+                true ->
+                  false
+              end
+
+            if current["managed_by"] == @managed_by and
+                 canonical_sandbox_id(current["cmft_sandbox_id"]) == sandbox_id and
+                 not stale? do
               quota = sanitize_quota(item["quota"])
 
               rl =
@@ -646,12 +887,44 @@ defmodule SalixAgent.CmftProfiles do
 
               status = if is_binary(err) and err != "", do: "error", else: "ok"
 
+              next_prof_rev =
+                cond do
+                  not is_integer(in_seq) ->
+                    existing_prof_rev
+
+                  is_integer(existing_seq) and in_seq == existing_seq ->
+                    if is_integer(in_prof_rev),
+                      do: max(existing_prof_rev || 0, in_prof_rev),
+                      else: existing_prof_rev
+
+                  true ->
+                    in_prof_rev
+                end
+
               updated =
                 current
-                |> Map.drop(["version"])
+                |> Map.drop([
+                  "version",
+                  "cmft_status_binding_rev",
+                  "cmft_status_station_id",
+                  "cmft_status_generation"
+                ])
                 |> Map.put("quota", quota)
                 |> Map.put("status", status)
                 |> then(fn m -> if is_binary(email), do: Map.put(m, "email", email), else: m end)
+                |> then(fn m ->
+                  if is_integer(in_seq) do
+                    m
+                    |> Map.put("cmft_status_binding_seq", in_seq)
+                    |> then(fn m2 ->
+                      if is_integer(next_prof_rev),
+                        do: Map.put(m2, "cmft_status_profile_rev", next_prof_rev),
+                        else: Map.delete(m2, "cmft_status_profile_rev")
+                    end)
+                  else
+                    m
+                  end
+                end)
                 |> Map.put("cmft_rate_limit_until_ms", rl)
                 |> Map.put("cmft_last_error", err)
                 |> Map.put("cmft_last_reported_at", now_iso)
@@ -819,7 +1092,7 @@ defmodule SalixAgent.CmftProfiles do
   # ── Serialization (backwards-compatible with Admin UI DTOs) ────────────
 
   def serialize_account(value, sandbox_map) when is_map(value) do
-    sandbox_id = value["cmft_sandbox_id"]
+    sandbox_id = canonical_sandbox_id(value["cmft_sandbox_id"])
     sandbox = if is_binary(sandbox_id), do: Map.get(sandbox_map, sandbox_id), else: nil
 
     %{
@@ -839,7 +1112,7 @@ defmodule SalixAgent.CmftProfiles do
       "last_error" => value["cmft_last_error"],
       "last_reported_at" => value["cmft_last_reported_at"],
       "handed_off_at" => value["cmft_handed_off_at"],
-      "handed_off_sandbox_id" => value["cmft_handed_off_sandbox_id"],
+      "handed_off_sandbox_id" => canonical_sandbox_id(value["cmft_handed_off_sandbox_id"]),
       "metadata" => value["cmft_metadata"] || %{},
       "created_at" => value["cmft_created_at"],
       "updated_at" => value["cmft_updated_at"]

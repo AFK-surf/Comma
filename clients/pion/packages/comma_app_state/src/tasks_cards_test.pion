@@ -35,8 +35,8 @@ test "Tasks P2-363: the view chosen is kept as a preference and taken back as th
   debug_assert(again.tasks_view.get() == TasksView::List && again.route.get() == Route::Tasks(TasksView::List, None, None), "taken back, the page on it following")
   let none = AppModel::new(route=Route::Home, tasks=[], threads=[], unread=[])
   let _ = none.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(tasks_view_pref, "kanban")])))
-  debug_assert(none.tasks_view.get() == TasksView::Inbox, "an unknown view kept falls back to Split when floating layout is on")
-  let off = AppModel::new(route=Route::Home, tasks=[], threads=[], unread=[])
-  let _ = off.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(floating_layout_pref, "false"), (tasks_view_pref, "kanban")])))
-  debug_assert(off.tasks_view.get() == TasksView::Board, "an unknown view kept falls back to Board when floating layout is off")
+  debug_assert(none.tasks_view.get() == TasksView::Board, "an unknown view kept falls back to Board")
+  let legacy = AppModel::new(route=Route::Home, tasks=[], threads=[], unread=[])
+  let _ = legacy.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(tasks_view_pref, "inbox")])))
+  debug_assert(legacy.tasks_view.get() == TasksView::Board, "retired inbox view kept falls back to Board")
 }

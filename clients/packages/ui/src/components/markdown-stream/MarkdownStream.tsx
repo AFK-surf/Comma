@@ -1,3 +1,4 @@
+import { SegmentedIndicator, useSegmentedIndicator } from "../Button";
 import { copyWithFeedback } from "../toast";
 import type {
   ComponentProps,
@@ -880,9 +881,23 @@ const sanitizeMermaidSvg = (svg: string) => {
 
 const isExternalHref = (href: string) => /^https?:\/\//i.test(href);
 
+const SAFE_COMMA_SYSTEM_FILE_HREF =
+  /^comma:system-file\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
+
+const isSafeCommaSystemFileHref = (value: string) =>
+  value.length <= 256 &&
+  SAFE_COMMA_SYSTEM_FILE_HREF.test(value) &&
+  !value
+    .slice("comma:system-file/".length)
+    .split("/")
+    .some((segment) => segment === "." || segment === "..");
+
 const safeHref = (href: unknown) => {
   const value = asString(href).trim();
   if (!value) return undefined;
+  if (isSafeCommaSystemFileHref(value)) {
+    return value;
+  }
   if (
     value.startsWith("#") ||
     value.startsWith("/") ||
@@ -3614,6 +3629,11 @@ const CommaMermaidBlock = memo(
     const isDark = config.isDark;
     const showHeader = config.showCodeBlockHeader || config.showCodeBlockCopy;
     const canRenderPreview = code.trim().length > 0;
+    const {
+      containerRef: modeTrackRef,
+      indicatorRef: modeIndicatorRef,
+      ready: modeIndicatorReady,
+    } = useSegmentedIndicator<HTMLFieldSetElement>(mode, { enabled: showHeader });
     const renderIdPrefix = useMemo(
       () => `comma-mermaid-${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}`,
       [reactId]
@@ -3723,8 +3743,14 @@ const CommaMermaidBlock = memo(
             <div className="markdown-stream-mermaid-toolbar flex shrink-0 items-center gap-md">
               <fieldset
                 aria-label={messages.markdown_mermaid_display_mode()}
-                className="m-0 flex items-center gap-md border-0 p-0"
+                className="comma-segmented-track m-0 flex items-center gap-md border-0 p-0"
+                data-segmented-ready={modeIndicatorReady ? "true" : undefined}
+                ref={modeTrackRef}
               >
+                <SegmentedIndicator
+                  className="rounded-xs bg-[var(--color-markdown-bg-inline-code)]"
+                  indicatorRef={modeIndicatorRef}
+                />
                 <button
                   aria-pressed={mode === "preview"}
                   className={cx(

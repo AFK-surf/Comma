@@ -723,6 +723,7 @@ pub fn resolve_recording_ref(dir : String, rel_path : String) -> Option[String] 
 pub enum AudioEv {
   Started(Int, Int)
   Level(Double)
+  MeetingLevels(Double, Double)
   // (where the file is, how long, its bytes when it is small enough to attach: at most comma_host's 10 MB)
   Saved(String, Int64, ImmArray[Byte])
   // Mid-recording stream drop after audio was already captured: partial WAV is finalized & kept, with explicit failure reason.
@@ -1003,7 +1004,7 @@ fn record(w : World, device : String, path : String, scripted : Int, ctl : Atomi
     }
     // Drain any live microphone hot-switch requests (including "off" true mute and switching to another device).
     let mut pending_dev : Option[String] = None
-    let _ = mic_queue.drain(fn(next : String) { pending_dev = Some(next) })
+    let _ = mic_queue.drain_raw(fn(next : String) { pending_dev = Some(next) })
     match pending_dev {
       Some(next) =>
         if next != cur_dev {
@@ -1315,7 +1316,7 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
     }
     // Live microphone hot-switching while keeping system audio loopback running uninterrupted.
     let mut pending_dev : Option[String] = None
-    let _ = mic_queue.drain(fn(next : String) { pending_dev = Some(next) })
+    let _ = mic_queue.drain_raw(fn(next : String) { pending_dev = Some(next) })
     match pending_dev {
       Some(next) =>
         if next != cur_dev {
@@ -1438,7 +1439,11 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
         if !no_input_reported {
           no_input_reported = true
           emit(AudioEv::TracksChanged(false, false))
-          emit(AudioEv::Level(0.0))
+          if sys_active {
+            emit(AudioEv::MeetingLevels(0.0, 0.0))
+          } else {
+            emit(AudioEv::Level(0.0))
+          }
           emit(AudioEv::NoInput)
         }
         sleep_ms(w, 20)
@@ -1521,7 +1526,12 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
       if since_level >= level_every {
         let lm = frame_level(level_mic)
         let ls = frame_level(level_sys)
-        emit(AudioEv::Level(if lm > ls { lm } else { ls }))
+        let combined = if lm > ls { lm } else { ls }
+        if sys_active {
+          emit(AudioEv::MeetingLevels(combined, ls))
+        } else {
+          emit(AudioEv::Level(combined))
+        }
         level_mic.clear()
         level_sys.clear()
         since_level = 0
@@ -1894,6 +1904,14 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
         comma_app::dictation_level(l)
       } else {
         comma_app::meeting_level_heard(l)
+      }
+    }
+    AudioEv::MeetingLevels(combined, sys_level) => {
+      self.level.set(combined)
+      if self.dictation {
+        comma_app::dictation_level(combined)
+      } else {
+        comma_app::meeting_levels_heard(combined, Some(sys_level))
       }
     }
     AudioEv::Devices(names) => {

@@ -148,13 +148,34 @@ pub struct EnteredLink {
 }
 
 ///|
-/// A chat account linked to the person (Settings › Task requests › Linked accounts): its id, the chat app, and the
-/// name shown (the account's name, its email, else the chat app's).
+/// An invite someone nearby sent, as the core read it for the connect card (NearbyInvites.tsx): its token; once read,
+/// whose it is (the owner's name, else the workspace's; their email), whether it is the person's own and the workspace
+/// accepting it gives them back to ("" none); `unreadable` when it could not be read; once accepted, whether they may
+/// send back (`reciprocal`); `accept_failed` when accepting did not go through.
+#derive(Eq, Debug)
+pub struct NearbyInviteRead {
+  pub token : String
+  pub ready : Bool
+  pub unreadable : Bool
+  pub name : String
+  pub email : String
+  pub own : Bool
+  pub back : String
+  pub accepted : Option[Bool]
+  pub accept_failed : Bool
+}
+
+///|
+/// A chat account linked to the person (Settings › Task requests › Chat accounts): its id, the chat app, the account's
+/// name, email, organization and bot (each "" unknown), which tell two links of one person on one chat app apart.
 #derive(Eq, Debug)
 pub struct LinkedAccountRow {
   pub id : String
   pub provider : String
   pub title : String
+  pub email : String
+  pub workspace : String
+  pub bot : String
 }
 
 ///|
@@ -325,6 +346,17 @@ pub struct ModelsView {
 }
 
 ///|
+/// A model of the platform's catalog: its id, name, family, maker and whether it is still offered (`listed`).
+#derive(Eq, Debug)
+pub struct CatalogRow {
+  pub id : String
+  pub name : String
+  pub family : String
+  pub vendor : String
+  pub listed : Bool
+}
+
+///|
 /// A profile with nothing of its own yet (for building one field by field).
 pub let profile_row_empty : ProfileRow = ProfileRow::{ id: "", name: "", source: "", provider: "", models: [], subscription: false, disabled: false, status: "active", key_hint: "", plan: "", observed_at: "", windows: [] }
 
@@ -343,6 +375,8 @@ pub struct PersonRow {
   sends : Option[(String, Bool)]
   receives : String
   blocked : Bool
+  // Their avatar's media key (`TaskRequestContact.avatar`, read as `MoreCmd::LoadMedia`; "" none: their initials).
+  avatar : String
 }
 
 ///|
@@ -355,6 +389,8 @@ pub struct IncomingRequestRow {
   pub task : String
   pub sender : String
   pub email : String
+  // The sender's avatar as a media key (`sender_avatar_key`, a `sender-avatar` file; "" none: their initials).
+  pub avatar : String
   pub title : String
   pub content : String
   pub status : String
@@ -398,6 +434,8 @@ pub struct SentRequestRow {
   pub to_id : String
   pub to : String
   pub email : String
+  // The recipient's avatar as a media key (`recipient_avatar_key`, a `recipient-avatar` file; "" none).
+  pub avatar : String
   pub title : String
   pub content : String
   pub status : String
@@ -516,6 +554,9 @@ pub struct SettingsFeed {
   channel : String
   models : Option[ModelsView]
   models_failed : String
+  // The platform's model catalog as read (None until it is): every model with whether it is still offered (`listed`),
+  // what an organization's model policy is read and chosen from (TeamSettingsPermissionsTab.tsx `catalog`).
+  catalog : Option[Array[CatalogRow]]
   sign_in : Option[SubscriptionSignInView]
   sign_in_error : String
   instructions : Option[String]
@@ -532,6 +573,9 @@ pub struct SettingsFeed {
   shared_failed : String
   briefing : Option[BriefingView]
   briefing_failed : String
+  // The owner's automatic proactive messages (useProactiveSetting.ts): `on`, `off`, `owner_only` (hidden), `failed`,
+  // or "" while read.
+  proactive : String
   voice : Option[VoiceView]
   voice_failed : Bool
   people : Option[Array[PersonRow]]
@@ -557,6 +601,8 @@ pub struct SettingsFeed {
   label_proposals : Array[LabelProposalRow]
   invite : Option[(String, Int64)]
   entered : Option[EnteredLink]
+  // An invite someone nearby sent, as the connect card reads it (None: none asked).
+  nearby_invite : Option[NearbyInviteRead]
   linked_accounts : Option[Array[LinkedAccountRow]]
   own_auto : Option[Bool]
   cft_links : Option[Array[(String, String)]]
@@ -592,6 +638,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   channel: "production",
   models: None,
   models_failed: "",
+  catalog: None,
   sign_in: None,
   sign_in_error: "",
   instructions: None,
@@ -608,6 +655,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   shared_failed: "",
   briefing: None,
   briefing_failed: "",
+  proactive: "",
   voice: None,
   voice_failed: false,
   people: None,
@@ -627,6 +675,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   label_proposals: [],
   invite: None,
   entered: None,
+  nearby_invite: None,
   linked_accounts: None,
   own_auto: None,
   cft_links: None,
@@ -689,6 +738,8 @@ pub enum SettingsCmd {
   StopSharing(String)
   MoreShared
   SetBriefing(String, String)
+  // The owner's automatic proactive messages on or off (`proactive.set`); `proactive` is busy meanwhile.
+  SetProactive(Bool)
   RemoveVoiceNumber(String)
   VoiceVerifyStart(String, String)
   VoiceVerifyCheck(String, String, String)
@@ -742,6 +793,11 @@ pub enum SettingsCmd {
   EnterInvite(String)
   AcceptEntered
   ClearInvite
+  // An invite someone nearby sent: read in a workspace (token, workspace), accepted (token, the workspace it gives them
+  // back, "" none), put away.
+  NearbyRead(String, String)
+  NearbyAccept(String, String)
+  NearbyForget
   Unlink(String)
   SetOwnAuto(Bool)
   UnlinkCft(String)
@@ -780,6 +836,55 @@ pub enum SettingsCmd {
   RenameDevice(String, String)
   RemoveDevice(String)
   ClearDeviceError
+  // Settings › Models › Local model servers (useLocalModelServers.ts / localStation IPC).
+  RefreshLocalModels
+  // (runtime, base_url, api_key)
+  SetLocalModelEndpoint(String, String, String)
+  DisableLocalModel(String)
+  ClearLocalModelError
+}
+
+///|
+/// A local model endpoint configured on this machine's local Station (`local-station/index.ts`).
+#derive(Eq, Debug)
+pub struct LocalModelEndpointView {
+  pub base_url : String
+  pub has_api_key : Bool
+  pub models : ImmArray[String]
+  pub status : String
+  pub error : String
+  pub checked_at : String
+}
+
+///|
+/// One local model runtime (`codex` or `claude_code`) as reported by local Station admin IPC.
+#derive(Eq, Debug)
+pub struct LocalModelRuntimeView {
+  pub runtime : String
+  // "none" | "subscription" | "local"
+  pub source : String
+  pub local : Option[LocalModelEndpointView]
+}
+
+///|
+/// Settings › Models › Local model servers feed (desktop-only when local Station IPC is available).
+#derive(Eq, Debug)
+pub struct LocalModelsFeed {
+  pub available : Bool
+  pub loading : Bool
+  pub saving : Bool
+  pub error : String
+  pub action_error : String
+  pub runtimes : ImmArray[LocalModelRuntimeView]
+}
+
+pub let local_models_feed_empty : LocalModelsFeed = LocalModelsFeed::{
+  available: false,
+  loading: false,
+  saving: false,
+  error: "",
+  action_error: "",
+  runtimes: [].to_imm(),
 }
 
 ///|
@@ -864,6 +969,9 @@ pub enum SettingsDialog {
   AddProvider
   // A profile's page: its quota, turning it on or off, its name, its key, removing it.
   ManageProfile(String)
+  // Settings › Models › Local model servers: connect/edit endpoint or view detail for a runtime ("codex"|"claude_code").
+  LocalModelConnect(String)
+  LocalModelDetail(String)
   NewLabel
   EditLabel(String)
   AddDevice
@@ -911,17 +1019,64 @@ pub enum SettingsAction {
   DevicesLoaded(DevicesFeed)
   // Result of an offline local computer Connector setScope call: (device_id, access ("read"|"full"|""), error ("" ok)).
   LocalDeviceAccessResult(String, String, String)
+  // Settings › Models › Local model servers as local Station IPC read them.
+  LocalModelsLoaded(LocalModelsFeed)
 }
 
 ///|
 /// The preference `key` now, `default` where none is kept.
 pub fn AppModel::pref(self : AppModel, key : String, default : String) -> String {
-  for p in self.prefs.get() {
-    if p.0 == key {
-      return p.1
+  let sig = match self.pref_by.get(key) {
+    Some(s) => s
+    None => {
+      let cur = pref_text(signals::untracked(fn() { self.prefs.get() }), key)
+      let s = signals::signal(cur)
+      self.pref_by.set(key, s)
+      s
     }
   }
-  default
+  match sig.get() {
+    Some(v) => v
+    None => default
+  }
+}
+
+fn AppModel::sync_pref_signals(self : AppModel, ps : Array[(String, String)]) -> Unit {
+  if self.pref_by.length() == 0 {
+    return
+  }
+  let lookup : Map[String, String] = Map::new()
+  for p in ps {
+    if lookup.get(p.0) is None {
+      lookup.set(p.0, p.1)
+    }
+  }
+  for k in self.pref_by.keys() {
+    match self.pref_by.get(k) {
+      Some(sig) => {
+        let next = lookup.get(k)
+        if signals::untracked(fn() { sig.get() }) != next {
+          sig.set(next)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+fn AppModel::set_pref_entry(self : AppModel, key : String, v : String) -> Unit {
+  let cur = signals::untracked(fn() { self.prefs.get() })
+  if pref_text(cur, key) == Some(v) {
+    return
+  }
+  self.prefs.set(with_pref(cur, key, v))
+  match self.pref_by.get(key) {
+    Some(sig) =>
+      if signals::untracked(fn() { sig.get() }) != Some(v) {
+        sig.set(Some(v))
+      }
+    None => ()
+  }
 }
 
 ///|
@@ -944,8 +1099,6 @@ pub fn AppModel::home_view(self : AppModel) -> String {
   let v = self.pref("defaultHomeView", "home")
   if v == "people" && !self.people_enabled() {
     "home"
-  } else if v == "inbox" && self.floating_layout_enabled() {
-    "home"
   } else {
     v
   }
@@ -962,6 +1115,9 @@ fn AppModel::land(self : AppModel) -> Unit {
     let want = self.landing_route()
     if signals::untracked(fn() { self.route.get() }) != want {
       self.route.set(want)
+      if want == Route::Home {
+        self.ui.router_open.set(false)
+      }
       self.refold()
       self.note_route()
     }
@@ -972,10 +1128,6 @@ fn AppModel::land(self : AppModel) -> Unit {
 /// Debug feature flags consumed across Settings, Home, and Chat Sidebar (`AppSettingsRoute.tsx` / `RouteScreens.tsx`).
 pub fn AppModel::condensed_workspace_visible(self : AppModel) -> Bool {
   self.pref_on("condensedWorkspaceSettingsVisible", false)
-}
-
-pub fn AppModel::home_desk_enabled(self : AppModel) -> Bool {
-  self.pref_on("homeDeskEnabled", true)
 }
 
 pub fn AppModel::session_history_enabled(self : AppModel) -> Bool {
@@ -1136,6 +1288,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
     }
     SettingsAction::PrefsLoaded(ps) => {
       self.prefs.set(ps)
+      self.sync_pref_signals(ps)
       self.appearance_from_prefs(ps)
       // (signed in before the preferences came)
       self.land()
@@ -1151,6 +1304,10 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
     }
     SettingsAction::LocalDeviceAccessResult(id, access, err) => {
       self.devices_local_access_result(id, access, err)
+      none
+    }
+    SettingsAction::LocalModelsLoaded(fed) => {
+      self.local_models.set(fed)
       none
     }
     SettingsAction::Dialog(d) => {
@@ -1203,7 +1360,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       let f = signals::untracked(fn() { self.settings_feed.get() })
       // (what the React pages show at once)
       match c {
-        SettingsCmd::SetPref(k, v) => self.prefs.set(with_pref(signals::untracked(fn() { self.prefs.get() }), k, v))
+        SettingsCmd::SetPref(k, v) => self.set_pref_entry(k, v)
         SettingsCmd::RevokeSession(id) =>
           match f.sessions {
             Some(rows) => self.settings_feed.set(SettingsFeed::{ ..f, sessions: Some(without_id(rows, fn(r : DeviceSession) { r.id != id })) })
@@ -1512,6 +1669,7 @@ fn AppModel::keep_appearance(self : AppModel) -> Array[Effect] {
   }
   if out.length() > 0 {
     self.prefs.set(ps)
+    self.sync_pref_signals(ps)
   }
   out
 }

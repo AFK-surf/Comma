@@ -631,7 +631,7 @@ fn skills_catalog(parent : view::View, m : comma_app_state::AppModel, tab : sign
     let _ = page.scrolls_window(scroll, keys, fn(row : view::View, key : String) -> Unit {
       catalog_centred(row, fn(c : view::View) { skill_block(c, key, open_skill) })
     // (rows come and go at once, as React's list does: a search shows what matches, no row moves in)
-    }, est=skill_row_est, gap=comma_tokens::space_xs, at_once=true, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), head=fn(h : view::View) {
+    }, est=skill_row_est, gap=comma_tokens::space_xs, at_once=true, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true, head=fn(h : view::View) {
       // (`pt-7xl`; `gap-2xl` down to the rows)
       let _ = h.padding(view::Live::By(fn() { (0.0, comma_tokens::space_7xl, 0.0, if keys().length() > 0 { comma_tokens::space_2xl } else { 0.0 }) }))
       catalog_centred(h, fn(col : view::View) {
@@ -881,8 +881,36 @@ fn source_display_name(src : comma_app_state::PluginSourceRow, plugin_name : Str
   }
 }
 
-// (`sourceSubtitle`)
-fn source_subtitle_words(src : comma_app_state::PluginSourceRow) -> String {
+///|
+/// A Colab account's compute units as `Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })` writes them
+/// (PluginPersonalSources.tsx:471); None where it is no finite number.
+pub fn colab_balance_words(x : Double) -> Option[String] {
+  comma_app_state::intl_number_words(x, max_fraction=2)
+}
+
+///|
+/// What a personal source's row says under its name (PluginPersonalSources.tsx:462 `sourceSubtitle`): a Colab account
+/// ready, its compute units and its VMs running (" · " between them) where it has either; else whether it is ready (with
+/// its accounts' labels), or what it waits on.
+pub fn source_subtitle_words(src : comma_app_state::PluginSourceRow) -> String {
+  if src.kind == "oauth_code_paste" && src.state == "ready" {
+    let parts : Array[String] = []
+    match src.ccu_balance {
+      Some(ccu) =>
+      match colab_balance_words(ccu) {
+        Some(balance) => parts.push(msg("plugins_colab_cu_balance", args=[("balance", balance)]))
+        None => ()
+      }
+      None => ()
+    }
+    let vms = src.active_vm_count
+    if vms > 0 {
+      parts.push(msg(if vms == 1 { "plugins_colab_active_vms_one" } else { "plugins_colab_active_vms_other" }, args=[("count", vms.to_string())]))
+    }
+    if parts.length() > 0 {
+      return parts.join(" · ")
+    }
+  }
   match src.state {
     "ready" => {
       if src.kind == "composio" && src.accounts.length() > 0 {
@@ -1419,7 +1447,7 @@ fn install_waits(mine : () -> Option[comma_app_state::PluginInstallFeed], also :
 fn shown_install(feed : () -> Option[comma_app_state::PluginInstallFeed]) -> comma_app_state::PluginInstallFeed {
   match feed() {
     Some(f) => f
-    None => comma_app_state::PluginInstallFeed::{ plugin_id: "", name: "", installed: false, kind: "", label: "", help_url: "", value: "", attempt: "", pending: false, refused: "", said: "" , url: "", step: "" }
+    None => comma_app_state::PluginInstallFeed::{ plugin_id: "", name: "", installed: false, kind: "", label: "", help_url: "", value: "", attempt: "", pending: false, refused: "", said: "" , url: "", step: "", reconnect: false }
   }
 }
 
@@ -1534,8 +1562,9 @@ fn connect_line_dialog(host : view::View, m : comma_app_state::AppModel, feed : 
 
 // (PluginCredentialsDialog.tsx `format: "oauth_code"`: two steps, each `flex flex-col gap-sm` with its words `text-sm
 // text-secondary`: sign in with Google (secondary-gray, `w-fit`) and what it asks `text-xs text-quaternary`; then the
-// code pasted (`maxLength 4096`); its refusal; Cancel and Connect, both waiting while it is sent. A new sign-in the server
-// started (its attempt or page) empties the field)
+// code pasted (`maxLength 4096`); its refusal; Cancel and Connect, both waiting while it is sent. A reconnect's
+// (`operation === "reauthorize"`, :83) says Reconnect {name}, its own words and Reconnect (Reconnecting… while sent). A new
+// sign-in the server started (its attempt or page) empties the field)
 fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer) -> Unit {
   let field = ui::Field::new()
   let typed = signals::signal("")
@@ -1550,7 +1579,13 @@ fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : ()
       typed.set("")
     }
   })
-  comma_ui::dialog_node(layer, open, fn() { msg("plugins_oauth_code_title", args=[("name", signals::untracked(shown).name)]) }, description=fn() { msg("plugins_oauth_code_description", args=[("name", signals::untracked(shown).name)]) }, body=fn(b : view::View) {
+  comma_ui::dialog_node(layer, open, fn() {
+    let f = signals::untracked(shown)
+    msg(if f.reconnect { "plugins_oauth_code_reconnect_title" } else { "plugins_oauth_code_title" }, args=[("name", f.name)])
+  }, description=fn() {
+    let f = signals::untracked(shown)
+    msg(if f.reconnect { "plugins_oauth_code_reconnect_description" } else { "plugins_oauth_code_description" }, args=[("name", f.name)])
+  }, body=fn(b : view::View) {
     let _ = b.box(fn(c : view::View) -> Unit {
       let _ = c.gap(view::Live::Is(comma_tokens::space_md))
       let _ = c.box(fn(one : view::View) -> Unit {
@@ -1574,7 +1609,16 @@ fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : ()
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=install_pending(mine))
-    let _ = comma_ui::dialog_action_node(a, fn() { if shown().pending { msg("plugins_credentials_connecting") } else { msg("plugins_credentials_connect") } }, fn() {
+    let _ = comma_ui::dialog_action_node(a, fn() {
+      let f = shown()
+      if f.pending {
+        if f.reconnect { msg("plugins_oauth_code_reconnecting") } else { msg("plugins_credentials_connecting") }
+      } else if f.reconnect {
+        msg("plugins_oauth_code_reconnect")
+      } else {
+        msg("plugins_credentials_connect")
+      }
+    }, fn() {
       let v = field.text().trim(" \t\n\r").to_string()
       let f = signals::untracked(shown)
       if valid(v) && !f.pending {
@@ -1788,7 +1832,10 @@ pub fn plugins_page(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   set_chat_layer(f.layer)
   let tab = signals::signal(tab_plugins)
-  // (the workspace's skills read as the Skills tab shows)
+  // (the workspace's skills read as Plugins opens, warm before the Skills tab is chosen: its first open shows them, or
+  // what this device kept of them, not PageLoading for the read (fresh five minutes: no read again while fresh); and
+  // read again as the Skills tab shows)
+  more_do(m, comma_app_state::MoreCmd::OpenSkills)
   let _ = parent.reacts(fn() { tab.get() == tab_skills }, fn(on : Bool) -> Unit {
     if on {
       more_do(m, comma_app_state::MoreCmd::OpenSkills)

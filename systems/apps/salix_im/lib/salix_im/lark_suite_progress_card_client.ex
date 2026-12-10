@@ -81,7 +81,7 @@ defmodule SalixIM.LarkSuiteProgressCardClient do
     _, _ -> {:error, :failed}
   end
 
-  @doc "Adds `OnIt` to a request (`SalixIM.LarkMessageAck.add/3`)."
+  @doc "Adds the receipt reaction to a request (`SalixIM.LarkMessageAck.add/3`)."
   def react(target, message_id) do
     with {:ok, connect, _module} <- connect(target) do
       case SalixIM.LarkMessageAck.add(provider(target), connect, message_id) do
@@ -95,7 +95,7 @@ defmodule SalixIM.LarkSuiteProgressCardClient do
     _, _ -> {:error, :failed}
   end
 
-  @doc "Removes the `OnIt` that `react/2` added (`SalixIM.LarkMessageAck.remove/4`)."
+  @doc "Removes the receipt reaction that `react/2` added (`SalixIM.LarkMessageAck.remove/4`)."
   def unreact(target, message_id, reaction_id) do
     with {:ok, connect, _module} <- connect(target) do
       case SalixIM.LarkMessageAck.remove(provider(target), connect, message_id, reaction_id) do

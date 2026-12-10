@@ -135,7 +135,8 @@ defmodule SalixAgent.AgentManagement do
            SalixAgent.AccountPool.servable_models(scope.tenant_id,
              limit: args["limit"] || 50,
              query: args["query"],
-             filter: filter
+             filter: filter,
+             recent_only: true
            ),
          {:ok, user} <- Ports.user_context(scope) do
       {:ok,

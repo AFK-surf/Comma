@@ -746,3 +746,16 @@ test "tray R9 probe 2 (P2 #3): PATCH 200 unconditionally preserves existing prof
   tray_r9_empty_windows_patch_order(true)
   tray_r9_empty_windows_patch_order(false)
 }
+
+test "tray_tasks: O(N) top-5 selection matches newest-first order and preserves tie order" {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  let base = comma_app_state::fixture_tasks()[0]
+  for i in 0..<60 {
+    let st = if i % 3 == 0 { comma_app_state::TaskState::Done } else { comma_app_state::TaskState::InProgress }
+    let ts = if i == 41 || i == 47 || i == 52 { 9_000_000L } else { 1_000_000L + i.to_int64() * 100L }
+    tasks.push(comma_app_state::TaskItem::{ ..base, id: "dt-" + i.to_string(), title: "Desk " + i.to_string(), state: st, updated_ms: ts })
+  }
+  let top = tray_tasks(tasks)
+  debug_assert(top.length() == TRAY_TASK_LIMIT, "top-5 length: \{top.length()}")
+  debug_assert(top[0].id == "dt-41" && top[1].id == "dt-47" && top[2].id == "dt-52" && top[3].id == "dt-59" && top[4].id == "dt-58", "exact tie-preserving top-5 order")
+}

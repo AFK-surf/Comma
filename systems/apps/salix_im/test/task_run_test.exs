@@ -100,6 +100,34 @@ defmodule SalixIM.TaskRunTest do
     def session_model(_scope, choice), do: {:ok, choice}
   end
 
+  defmodule RecordingLLM do
+    @moduledoc "The mock model; each request it gets goes to the test process."
+    @behaviour SalixAgent.LLM
+
+    @impl true
+    def complete(messages, tools) do
+      record(messages)
+      SalixAgent.LLM.Mock.complete(messages, tools)
+    end
+
+    @impl true
+    def complete_stream(messages, tools, on_delta),
+      do: complete_stream(messages, tools, on_delta, [])
+
+    @impl true
+    def complete_stream(messages, tools, on_delta, opts) do
+      record(messages)
+      SalixAgent.LLM.Mock.complete_stream(messages, tools, on_delta, opts)
+    end
+
+    defp record(messages) do
+      case SystemsRuntime.PersistentTerm.get({__MODULE__, :owner}, nil) do
+        pid when is_pid(pid) -> SystemsRuntime.Proc.send(pid, {:llm_request, messages})
+        _ -> :ok
+      end
+    end
+  end
+
   @switched TaskRun.message_type()
   @catalog %{"kind" => "catalog", "model" => "claude-opus-5-5", "allow_paid" => true}
 
@@ -386,6 +414,66 @@ defmodule SalixIM.TaskRunTest do
     # What the Worker is delivered makes the new Session with the model chosen.
     assert {:ok, %{payload: payload}} = ConversationSource.entry(binding, notice)
     assert %{session_id: ^session_id, model: @catalog} = payload
+  end
+
+  test "a switch inside Salix wakes the new Session once, with the Messages before it as context",
+       ctx do
+    {conversation_id, _worker} = start_task(ctx, "switch-once", nil)
+
+    for i <- 1..4 do
+      assert {:ok, _} =
+               ConversationServer.append_group_conversation_message(
+                 ctx.group_id,
+                 conversation_id,
+                 %{
+                   "actor_type" => "agent",
+                   "agent_id" => ctx.router_id,
+                   "content" => "Follow-up #{i}: add one more section.",
+                   "client_request_id" => "follow-up-#{i}"
+                 }
+               )
+    end
+
+    settle()
+
+    # From here the Worker runs for real: its Session reads the Task's source
+    # and asks the model.
+    previous_source = SystemsRuntime.get_env(:salix_agent, :conversation_source_mod)
+    SystemsRuntime.put_env(:salix_agent, :conversation_source_mod, ConversationSource)
+    SystemsRuntime.put_env(:salix_agent, :llm, RecordingLLM)
+    SystemsRuntime.PersistentTerm.put({RecordingLLM, :owner}, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      SystemsRuntime.PersistentTerm.erase({RecordingLLM, :owner})
+
+      case previous_source do
+        nil -> SystemsRuntime.delete_env(:salix_agent, :conversation_source_mod)
+        value -> SystemsRuntime.put_env(:salix_agent, :conversation_source_mod, value)
+      end
+    end)
+
+    SalixAgent.LLM.Mock.script([])
+
+    assert {:ok, _record} =
+             TaskRun.switch(
+               ctx.group_id,
+               conversation_id,
+               %{"runs_on" => %{"kind" => "salix"}, "model" => nil},
+               "usr_ann"
+             )
+
+    settle()
+
+    # One turn, not one per earlier Message: it sees the command, every
+    # follow-up, and the notice that it takes the Task over.
+    assert [request] = llm_requests()
+
+    seen =
+      request |> SalixLlm.ConvertOpenAI.to_chat() |> Enum.map_join("\n", &text(&1["content"]))
+
+    assert seen =~ "Summarize the thread and report back."
+    for i <- 1..4, do: assert(seen =~ "Follow-up #{i}: add one more section.")
+    assert seen =~ "You take the Task over from here"
   end
 
   test "a Worker inside Salix in the middle of a turn refuses the switch: two models never write at once",
@@ -767,7 +855,16 @@ defmodule SalixIM.TaskRunTest do
     Enum.filter(messages, &(get_in(&1, ["metadata", "message_type"]) == type))
   end
 
+  defp llm_requests(acc \\ []) do
+    receive do
+      {:llm_request, messages} -> llm_requests([messages | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
   defp text(content) when is_binary(content), do: content
+  defp text(nil), do: ""
 
   defp text(content) when is_list(content),
     do: content |> Enum.map(&(&1["text"] || "")) |> Enum.join("\n")

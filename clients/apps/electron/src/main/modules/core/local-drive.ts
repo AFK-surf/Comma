@@ -27,7 +27,9 @@ export type LocalDriveSource = Pick<
   | "saveDownload"
   | "importStaged"
   | "releaseStaged"
->;
+> & {
+  ensureStarted?: () => Promise<SynchronicityState>;
+};
 
 /** The node's state as the core keeps it (the node's data directory and zone stay in Main). */
 export function localDriveState(state: SynchronicityState): LocalDriveState {
@@ -107,7 +109,9 @@ export async function runLocalDrive(
     case "setSpaceSettings":
       return localDriveState(await drive.setSpaceSettings(call("setSpaceSettings")));
     case "restart":
-      return localDriveState(await drive.restart());
+      return localDriveState(
+        drive.ensureStarted ? await drive.ensureStarted() : await drive.restart()
+      );
     case "setDomain":
       return localDriveState(await drive.setDomain(call("setDomain")));
     case "pickFolder":

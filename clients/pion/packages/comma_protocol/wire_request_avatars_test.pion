@@ -1,0 +1,41 @@
+// The avatars of the people requests come from and go to, as the wire carries them: a Task's `requested_by_avatar`, a
+// received request's `sender.avatar_id`, a sent request's `workspace.owner.avatar_id`, and the routes they are read from
+// (files.ts `sender-avatar`, `recipient-avatar`).
+
+import "json"
+
+fn ra_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "request avatars: a Task names its sender's avatar file; a request and a sent request name their people's revisions" {
+  let task = ra_json("{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Fix\",\"origin\":\"task_request\",\"requested_by\":\"Ann\",\"requested_by_avatar\":{\"workspace\":\"ws_1\",\"request\":\"rq_1\",\"revision\":\"rev_a\"}}")
+  match decode_task(task, "task") {
+    Ok(t) => debug_assert(t.requested_by_avatar == Some(("ws_1", "rq_1", "rev_a")), "the sender's avatar file")
+    Err(_) => debug_assert(false, "decoded")
+  }
+  let bare = ra_json("{\"group_id\":\"g_1\",\"id\":\"t_2\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Fix\",\"requested_by_avatar\":{\"workspace\":\"ws_1\"}}")
+  match decode_task(bare, "task") {
+    Ok(t) => debug_assert(t.requested_by_avatar is None, "half a file names none")
+    Err(_) => debug_assert(false, "an incomplete avatar never fails the Task")
+  }
+  let incoming = ra_json("{\"id\":\"rq_1\",\"sender\":{\"id\":\"u_a\",\"name\":\"Ann\",\"avatar_id\":\"rev_a\"},\"title\":\"T\",\"content\":\"C\",\"status\":\"pending\"}")
+  match decode_incoming_task_request(incoming, "r") {
+    Ok(r) => debug_assert(r.sender_avatar == "rev_a", "the sender's revision")
+    Err(_) => debug_assert(false, "decoded")
+  }
+  let sent = ra_json("{\"id\":\"sr_1\",\"workspace\":{\"name\":\"W\",\"owner\":{\"id\":\"u_b\",\"name\":\"Bo\",\"avatar_id\":\"rev_b\"}},\"title\":\"T\",\"content\":\"C\",\"status\":\"accepted\"}")
+  match decode_sent_task_request(sent, "s") {
+    Ok(r) => debug_assert(r.owner_avatar == "rev_b", "the recipient's revision")
+    Err(_) => debug_assert(false, "decoded")
+  }
+  debug_assert(file_source_path(FileSource::SenderAvatar("ws_1", "rq_1", "rev_a"), false) == Some("/v1/comma/workspaces/ws_1/task-requests/rq_1/sender-avatar/rev_a"), "sender avatar route")
+  debug_assert(file_source_path(FileSource::RecipientAvatar("sr_1", "rev_b", "ws_1"), false) == Some("/v1/comma/sent-task-requests/sr_1/recipient-avatar/rev_b?workspace_id=ws_1"), "recipient avatar route, in its workspace")
+  debug_assert(file_source_path(FileSource::RecipientAvatar("sr_1", "rev_b", ""), false) == Some("/v1/comma/sent-task-requests/sr_1/recipient-avatar/rev_b"), "recipient avatar route, no workspace known")
+}

@@ -10,7 +10,7 @@ import "view"
 
 fn login_page_of(m : comma_app_state::AppModel) -> ui::Tester {
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t
 }
 
@@ -70,7 +70,7 @@ fn code_now(m : comma_app_state::AppModel) -> String {
 }
 
 test "P1-054: Continue with email asks once while it waits; the field and the button are still till the answer" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let fx = effects_of(m)
   let t = login_page_of(m)
   t.click(view::Role::TextField, label=msg("auth_email_label"))
@@ -78,54 +78,54 @@ test "P1-054: Continue with email asks once while it waits; the field and the bu
   t.click(view::Role::Button, label=msg("auth_continue_email"))
   t.click(view::Role::Button, label=msg("auth_continue_email"))
   t.enter()
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(count_fx(fx, comma_app_state::Effect::RequestCode("lin@example.com")) == 1, "one request while it waits: \{count_fx(fx, comma_app_state::Effect::RequestCode("lin@example.com"))}")
   debug_assert(t.query(view::Role::Button, label=msg("auth_continue_email"), disabled=true) is Some(_), "Continue still")
   debug_assert(t.query(view::Role::TextField, label=msg("auth_email_label"), disabled=true) is Some(_), "the address still")
   t.type_text("x")
   debug_assert(m.email.get() == "lin@example.com", "nothing typed into it meanwhile: \{m.email.get()}")
   m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::Refused("Too many attempts")))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(t.query(view::Role::Button, label=msg("auth_continue_email"), disabled=false) is Some(_), "Continue free after the refusal")
   debug_assert(t.query(view::Role::TextField, label=msg("auth_email_label"), disabled=false) is Some(_), "the address free after the refusal")
   t.click(view::Role::Button, label=msg("auth_continue_email"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(count_fx(fx, comma_app_state::Effect::RequestCode("lin@example.com")) == 2, "asked again")
   t.dispose()
 }
 
 test "P1-053: back from Google's page the button is free; a second press starts another sign-in" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let fx = effects_of(m)
   let t = login_page_of(m)
   t.app_state(true, true)
   t.click(view::Role::Button, label=msg("auth_sign_in_google"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.login.get() == comma_app_state::LoginStage::GooglePending, "pending")
   t.click(view::Role::Button, label=msg("auth_sign_in_google"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(count_fx(fx, comma_app_state::Effect::StartGoogle) == 1, "pending: one")
   // (the browser takes the front, then the person comes back)
   t.app_state(true, false)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.login.get() == comma_app_state::LoginStage::GooglePending, "still pending while away")
   t.app_state(true, true)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.login.get() == comma_app_state::LoginStage::Email, "free again once back")
   t.click(view::Role::Button, label=msg("auth_sign_in_google"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(count_fx(fx, comma_app_state::Effect::StartGoogle) == 2, "another sign-in: \{count_fx(fx, comma_app_state::Effect::StartGoogle)}")
   t.dispose()
 }
 
 test "P2-203: Google's refusal is said 6px under its button, which says Retry Google sign-in; none under the form" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let t = login_page_of(m)
   t.click(view::Role::Button, label=msg("auth_sign_in_google"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let words = msg("auth_temporarily_unavailable")
   m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::GoogleRefused(words)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let (_bx, by, _bw, bh) = rect_of_button(t, msg("auth_google_retry"))
   let said = match t.query(view::Role::Alert, label=words) {
     Some(n) => n.rect
@@ -138,7 +138,7 @@ test "P2-203: Google's refusal is said 6px under its button, which says Retry Go
   // (typing the address clears the words; the button still offers the retry)
   t.click(view::Role::TextField, label=msg("auth_email_label"))
   t.type_text("l")
-  t.run_shown(800.0)
+  t.run_for(800.0)
   let still = shows(t, words)
   let retry = t.query(view::Role::Button, label=msg("auth_google_retry")) is Some(_)
   debug_assert(!still && retry, "words gone (\{!still}: email \{m.email.get()}), retry kept (\{retry}): \{joined(drawn_words(t))}")
@@ -146,24 +146,24 @@ test "P2-203: Google's refusal is said 6px under its button, which says Retry Go
 }
 
 test "P2-118: the Google button's ground turns bg-secondary under the pointer over 150ms and back" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let t = login_page_of(m)
   let r = rect_of_button(t, msg("auth_sign_in_google"))
   let (x, y, w, h) = r
   t.move_to(1.0, 1.0)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(ground_over(t, r) == comma_ui::colors().button_secondary_bg, "at rest: \{ground_over(t, r)}")
   t.move_to(x + w / 2.0, y + h / 2.0)
-  t.run_shown(comma_tokens::css_button_state_duration + 20.0)
+  t.run_for(comma_tokens::css_button_state_duration + 20.0)
   debug_assert(ground_over(t, r) == comma_ui::colors().bg_secondary, "hovered (styles.ts hover:bg-secondary): \{ground_over(t, r)}")
   t.move_to(1.0, 1.0)
-  t.run_shown(comma_tokens::css_button_state_duration + 20.0)
+  t.run_for(comma_tokens::css_button_state_duration + 20.0)
   debug_assert(ground_over(t, r) == comma_ui::colors().button_secondary_bg, "back")
   t.dispose()
 }
 
 test "P1-232: Resend counts down from 60 and, at 0, asks for another code to the same address" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let fx = effects_of(m)
   let t = login_page_of(m)
   m.act(comma_app_state::AppAction::CodeSent("lin@example.com"))
@@ -183,7 +183,7 @@ test "P1-232: Resend counts down from 60 and, at 0, asks for another code to the
 }
 
 test "P2-119: the active cell's caret, a pressed cell selected and typed over, Left and Right step" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let t = login_page_of(m)
   m.act(comma_app_state::AppAction::CodeSent("lin@example.com"))
   t.run_shown(800.0)
@@ -227,7 +227,7 @@ test "P2-119: the active cell's caret, a pressed cell selected and typed over, L
 }
 
 test "P2-120: while the code is checked the cells and Use a different email are still; after the refusal a new code goes" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let fx = effects_of(m)
   let t = login_page_of(m)
   // (motion reduced: the refusal's shake, which starts at its amplitude as useErrorShake.ts's does, is no part of this)
@@ -259,43 +259,43 @@ test "P2-120: while the code is checked the cells and Use a different email are 
 }
 
 test "P2-206: a 429's wait counts down on Continue, which waits till 0" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let t = login_page_of(m)
   m.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   m.act(comma_app_state::AppAction::SubmitEmail)
   m.act(comma_app_state::AppAction::LoginCooldown("lin@example.com", 30))
   m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::Refused(msg("auth_rate_limited"))))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let wait = fn(n : Int) { msg("auth_retry_countdown", args=[("seconds", n.to_string())]) }
   debug_assert(t.query(view::Role::Button, label=wait(30), disabled=true) is Some(_), "Try again in 30s, still: \{joined(drawn_words(t))}")
-  t.run_shown(10000.0)
+  t.run_for(10000.0)
   debug_assert(t.query(view::Role::Button, label=wait(20), disabled=true) is Some(_), "20s left")
-  t.run_shown(20100.0)
+  t.run_for(20100.0)
   debug_assert(t.query(view::Role::Button, label=msg("auth_continue_email"), disabled=false) is Some(_), "free at 0")
   t.dispose()
 }
 
 test "P2-205 and P1-114: signing out, a sign-out finishing, and a session problem with Try again" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let fx = effects_of(m)
   let t = login_page_of(m)
   m.act(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateSigningOut, false))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, msg("auth_signing_out")) && !shows(t, msg("auth_welcome_title")), "signing out")
   m.act(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateOpen, true))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("auth_welcome_title")) && t.query(view::Role::Status, label=msg("auth_revocation_pending")) is Some(_), "signed out, revocation pending said: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateProblem("credential_store_unreadable"), false))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("auth_session_unconfirmed_title")) && t.query(view::Role::Alert, label=msg("auth_session_credential_store_unavailable")) is Some(_), "the problem and why")
   t.click(view::Role::Button, label=msg("auth_try_again"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(count_fx(fx, comma_app_state::Effect::RetrySession) == 1, "Try again asks the session again")
   t.dispose()
 }
 
 test "P2-408: the code step crosses in over the address step; with motion reduced at once" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let t = login_page_of(m)
   let alpha_of = fn(w : String) -> Double {
     let mut a = -1.0
@@ -318,7 +318,7 @@ test "P2-408: the code step crosses in over the address step; with motion reduce
   t.run_shown(comma_tokens::ms_login_stage_enter)
   debug_assert(alpha_of(old) < 0.0 && alpha_of(new) > 0.99, "the address step gone, the code step at rest: \{alpha_of(old)} \{alpha_of(new)}")
   t.dispose()
-  let r = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let r = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let tr = page(r)
   tr.set_reduce_motion(true)
   tr.run_shown(300.0)

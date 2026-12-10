@@ -21,6 +21,10 @@ fn tlf_entry(id : String, state : comma_app_state::TaskState, back_min : Int64, 
     group: "g-1",
     title: "Task " + id,
     state,
+    origin: "",
+    is_loop: false,
+    loop_kind: "",
+    task_updated_ms: comma_app_state::fixture_now_ms - back_min * 60000L,
     occurred_ms: comma_app_state::fixture_now_ms - back_min * 60000L,
     review_version: version,
     trigger_text: "",
@@ -42,9 +46,9 @@ fn tlf_feed_page(entries : Array[comma_app_state::FeedEntry], last_seen~ : Int64
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None))
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   tlf_feed(m, entries, last_seen~)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   (m, fx, t)
 }
 
@@ -200,7 +204,7 @@ test "Tasks P1-167: the Feed reads the task feed and shows Needs review, In prog
   debug_assert(shows(t, "Task r") && shows(t, "Ready for review") && shows(t, msg("task_feed_minutes_ago", args=[("count", "5")])), "title, words, time: \{tlf_said(t)}")
   debug_assert(shows(t, msg("task_feed_hours_ago", args=[("count", "1")])) && shows(t, msg("task_feed_days_ago", args=[("count", "2")])), "hours and days")
   m.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::List))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Region, label=msg("task_feed_region")) is None && !shows(t, "Ready for review"), "the List is another page: \{tlf_said(t)}")
   debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedHide), "the feed let go as it leaves")
   t.dispose()
@@ -209,24 +213,24 @@ test "Tasks P1-167: the Feed reads the task feed and shows Needs review, In prog
 test "Tasks P1-168: Approve accepts at the entry's review version and the entry moves to Done; Reply opens the field, sends into the Task, and a refusal says Could not send reply" {
   let (m, fx, t) = tlf_feed_page([tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready for review", version=7L)])
   t.click(view::Role::Button, label=msg("task_feed_approve"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedAccept("g-1", "r", 7L)), "accept with review_version 7")
   tlf_feed(m, [{ ..tlf_entry("r", comma_app_state::TaskState::Done, 5L, words="Ready for review"), review_version: 0L }], accepts=[("r", "sent")])
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let done = t.get(view::Role::Group, label=msg("task_feed_column_done")).rect
   let (x, _) = tlf_at(t, "Task r")
   debug_assert(x >= done.0 && x <= done.0 + done.2, "in Done now")
   debug_assert(t.query(view::Role::Button, label=msg("task_feed_approve")) is None, "nothing left to approve")
   t.click(view::Role::Button, label=msg("task_feed_reply"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::TextField, label=msg("task_feed_reply_placeholder"))
   t.type_text("Ship it")
-  t.run_shown(50.0)
+  t.run_for(50.0)
   t.click(view::Role::Button, label=msg("task_feed_reply_send"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedReply("g-1", "r", "Ship it")), "sent into the Task")
   tlf_feed(m, [tlf_entry("r", comma_app_state::TaskState::Done, 5L)], replies=[("r", "forbidden")])
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("task_feed_reply_failed")), "refused: said: \{tlf_said(t)}")
   t.dispose()
 }
@@ -239,13 +243,13 @@ test "Tasks P2-252: an entry with five steps shows the newest with its time; Sho
   let (_m, fx, t) = tlf_feed_page([tlf_entry("p", comma_app_state::TaskState::Done, 1L, steps~)])
   debug_assert(shows(t, "Step 4") && !shows(t, "Step 3") && shows(t, msg("task_feed_minutes_ago", args=[("count", "10")])), "the newest step and when: \{tlf_said(t)}")
   t.click(view::Role::Button, label=count_words("task_feed_show_earlier_steps", 4))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   for i in 0..<5 {
     debug_assert(shows(t, "Step \{i}"), "all five: \{tlf_said(t)}")
   }
   debug_assert(tlf_at(t, "Step 4").1 < tlf_at(t, "Step 0").1, "newest first")
   t.click(view::Role::Button, label="Step 2")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is Some(_) && tlf_more(fx, comma_app_state::MoreCmd::LoadTaskPreview("p")), "opened in its column, its messages read")
   t.dispose()
 }
@@ -259,19 +263,19 @@ test "Tasks P2-253: four pictures make a sideways strip a drag of 200 moves with
   let before = tlf_at(t, "shot-0.png")
   debug_assert(before.0 > 0.0 && shows(t, "shot-1.png"), "the strip's cells: \{tlf_said(t)}")
   t.drag(before.0 + 20.0, before.1, before.0 - 180.0, before.1, steps=8)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let after = tlf_at(t, "shot-1.png")
   debug_assert(after.0 < before.0 + 192.0 + 8.0 - 150.0, "dragged left, the cells moved: \{after.0}")
   debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is None, "nothing opened")
   let chip = t.get(view::Role::Button, label="report.pdf").rect
   t.move_to(chip.0 + chip.2 * 0.5, chip.1 + chip.3 * 0.5)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(shows(t, "application/pdf"), "the file's card: \{tlf_said(t)}")
   t.move_to(5.0, 5.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let pr = t.get(view::Role::Button, label="#12").rect
   t.move_to(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(shows(t, "https://github.com/example/repo/pull/12") && shows(t, msg("task_feed_pr_merged")), "the pull request's card: \{tlf_said(t)}")
   t.dispose()
 }
@@ -282,14 +286,14 @@ test "Tasks P2-254: an entry pressed opens its Task in its column (← column an
     tlf_entry("p", comma_app_state::TaskState::InProgress, 9L, words="Going"),
   ])
   t.click(view::Role::Button, label="Task r")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is Some(_) && t.all(view::Role::Button, label=msg("task_feed_open_full_task")).length() == 2, "← column and Expand (the other column's entry keeps its own)")
   debug_assert(shows(t, "Going") && shows(t, msg("task_feed_column_in_progress")), "the other column as it was: \{tlf_said(t)}")
   t.key(ui::key_escape)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is None && shows(t, "Ready"), "back to the list")
   t.click(view::Role::Button, label="Task r")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // (the column's Expand: the topmost Open full task, over the other column's entries' own)
   let mut top = (0.0, 1.0e9, 0.0, 0.0)
   for n in t.all(view::Role::Button, label=msg("task_feed_open_full_task")) {
@@ -298,7 +302,7 @@ test "Tasks P2-254: an entry pressed opens its Task in its column (← column an
     }
   }
   t.tap(top.0 + top.2 * 0.5, top.1 + top.3 * 0.5)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, Some("r")), "the whole Task")
   t.dispose()
 }
@@ -311,19 +315,19 @@ test "Tasks P2-255: only an entry after the watermark wears the unread dot; Mark
   ], last_seen=seen)
   debug_assert(t.all(view::Role::Status, label="unread").length() == 1, "one unread dot")
   t.click(view::Role::Button, label=msg("task_feed_column_needs_review") + " " + msg("task_feed_column_options"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("task_feed_mark_caught_up"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedMarkSeen(comma_app_state::fixture_now_ms - 5L * 60000L)), "caught up to the newest")
   t.click(view::Role::Button, label=msg("task_feed_column_done") + " " + msg("task_feed_column_options"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("task_feed_column_hide"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Group, label=msg("task_feed_column_done")) is None && t.query(view::Role::Group, label=msg("task_feed_column_in_progress")) is Some(_), "two columns")
   t.click(view::Role::Button, label=msg("task_feed_column_add"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, has=msg("task_feed_column_done"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Group, label=msg("task_feed_column_done")) is Some(_), "Done back")
   t.dispose()
 }
@@ -336,22 +340,22 @@ test "Tasks P2-255b: new entries while a column is scrolled away say 1 new updat
     many.push(tlf_entry("n\{i}", comma_app_state::TaskState::NeedsReview, (10 + i).to_int64(), words="Entry \{i}"))
   }
   tlf_feed(m, many)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let col = t.get(view::Role::Group, label=msg("task_feed_column_needs_review")).rect
   // (one turn of the wheel, well short of the column's end)
   t.wheel(col.0 + col.2 * 0.5, col.1 + col.3 * 0.5, 240.0)
   t.run_past_glides()
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let more = [tlf_entry("fresh", comma_app_state::TaskState::NeedsReview, 1L, words="Fresh")]
   for x in many {
     more.push(x)
   }
   tlf_feed(m, more)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.run_past_glides()
   debug_assert(shows(t, count_words("task_feed_new_updates", 1)), "1 new update: \{tlf_said(t)}")
   t.click(view::Role::Button, label=count_words("task_feed_new_updates", 1))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.run_past_glides()
   debug_assert(!shows(t, count_words("task_feed_new_updates", 1)) && tlf_at(t, "Fresh").1 > 0.0, "back at the top")
   t.dispose()
@@ -377,5 +381,123 @@ test "Tasks P2-132: a Task's page says 2 / 3 and steps with its arrows and K / M
   m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK"), 0.0, false))
   t.run_shown(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("a")) && t.get(view::Role::Button, label=msg("task_sequence_previous")).disabled, "K twice: a, the first: Previous off")
+  t.dispose()
+}
+
+// (whether `words` show with nothing with a ground drawn after them over their middle)
+fn tlf_uncovered(t : ui::Tester, words : String) -> Bool {
+  let ds = t.drawn()
+  let mut at = -1
+  for i, d in ds {
+    if d.words == words && d.alpha > 0.5 {
+      at = i
+    }
+  }
+  if at < 0 {
+    return false
+  }
+  let w = ds[at]
+  let (cx, cy) = (w.x + w.w * 0.5, w.y + w.h * 0.5)
+  for i, d in ds {
+    if i > at && d.alpha > 0.05 && (d.ground & 0xFFL) > 0L && cx >= d.x && cx <= d.x + d.w && cy >= d.y && cy <= d.y + d.h {
+      return false
+    }
+  }
+  true
+}
+
+test "Tasks #2: a List group's header keeps its chevron, glyph, name and count over its band under the pointer and once pressed (TaskListGroup has no hover look)" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), tasks=[
+    tlf_task("d", "Delta", comma_app_state::TaskState::Done),
+    tlf_task("e", "Echo", comma_app_state::TaskState::Done),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  let done = status_of(comma_app_state::TaskState::Done).label(comma_i18n::Locale::En)
+  debug_assert(tlf_uncovered(t, done), "at rest: the name over the band")
+  let head = t.get(view::Role::Button, label=done).rect
+  t.move_to(head.0 + head.2 * 0.5, head.1 + head.3 * 0.5)
+  t.run_shown(400.0)
+  debug_assert(tlf_uncovered(t, done) && shows(t, "2"), "under the pointer: name and count still over the band")
+  t.click(view::Role::Button, label=done)
+  t.run_shown(500.0)
+  debug_assert(tlf_uncovered(t, done) && shows(t, "2"), "pressed (folded, focused, pointer still on it): name and count still over the band")
+  t.dispose()
+}
+
+test "Tasks #1: the Feed while the filter narrows to Done shows only the Done column, centred, no Manage columns; never the loading cards once read; a filter none passes says so" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None), tasks=[
+    tlf_task("d1", "Task d1", comma_app_state::TaskState::Done),
+    tlf_task("d2", "Task d2", comma_app_state::TaskState::Done),
+    tlf_task("p", "Task p", comma_app_state::TaskState::InProgress),
+  ])
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_only(comma_app_state::task_by_status, "done")))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("task_feed_loading")) is Some(_), "loading cards until the feed is read")
+  tlf_feed(m, [
+    tlf_entry("d1", comma_app_state::TaskState::Done, 120L, words="Shipped one"),
+    tlf_entry("d2", comma_app_state::TaskState::Done, 3000L, words="Shipped two"),
+    tlf_entry("p", comma_app_state::TaskState::InProgress, 5L, words="Halfway"),
+  ])
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Status, label=msg("task_feed_loading")) is None, "read: no loading cards")
+  let done = t.get(view::Role::Group, label=msg("task_feed_column_done")).rect
+  debug_assert(t.query(view::Role::Group, label=msg("task_feed_column_needs_review")) is None && t.query(view::Role::Group, label=msg("task_feed_column_in_progress")) is None, "only the Done column (effectiveColumns: the allowed ones holding an entry)")
+  debug_assert(shows(t, "Shipped one") && shows(t, "Shipped two") && !shows(t, "Halfway"), "its two entries, the In progress one not: \{tlf_said(t)}")
+  debug_assert(shows(t, "2"), "Done 2")
+  debug_assert(t.query(view::Role::Button, label=msg("task_feed_column_add")) is None, "no Manage columns while filtered")
+  debug_assert(done.2 >= 359.5 && done.2 <= 560.5, "one column 360 to 560 wide: \{done.2}")
+  let region = t.get(view::Role::Region, label=msg("task_feed_region")).rect
+  let mid = done.0 + done.2 * 0.5
+  let rmid = region.0 + region.2 * 0.5
+  debug_assert((mid - rmid).abs() <= 2.0, "centred in the feed (justify-center-safe): \{mid} vs \{rmid}")
+  // (a narrowing none of the entries passes: No tasks, the filter matches none)
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_only(comma_app_state::task_by_status, "cancelled")))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("tasks_filter_no_matches")) && t.query(view::Role::Status, label=msg("task_feed_loading")) is None, "the filter's empty state: \{tlf_said(t)}")
+  t.dispose()
+}
+
+test "Tasks #23: with the Filter menu open, one click on the View button closes Filter and opens View" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), tasks=[
+    tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress),
+  ])
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter")) is Some(_), "the filter's menu open")
+  t.click(view::Role::Button, label=msg("tasks_list_view"))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter")) is None, "the filter closed by the press outside it")
+  debug_assert(t.query(view::Role::Dialog, label=msg("tasks_view")) is Some(_), "and the view's panel open by the same click")
+  // (and back: the Filter button opens its menu in one click while the View panel shows)
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("tasks_view")) is None && t.query(view::Role::Menu, label=msg("tasks_filter")) is Some(_), "View closed, Filter open")
+  // (a press on the page outside both closes the menu; a press inside it does not)
+  t.click(view::Role::MenuItem, label=msg("tasks_filter_status"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter")) is Some(_), "a press in the menu keeps it")
+  t.tap_text("Alpha")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter")) is None, "a press outside closes it")
+  t.dispose()
+}
+
+test "Tasks Feed: a long file name gives way inside its chip (`max-w-60`, `min-w-0 truncate`), never drawn past the chip's edge" {
+  let name = "马喰町电车站推人事件，是仇日宣传的结果吗？ ｜ 张雨轩 ｜ 中国留学生 ｜ 在日华人 ｜ 小池百合子 ｜ 王局拍案20261207.mp4"
+  let (_m, _fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, words="Shipped", files=[comma_app_state::FeedFile::{ name, mime_type: "video/mp4" }])])
+  let chip = t.get(view::Role::Button, label=name).rect
+  debug_assert(chip.2 <= comma_ui::tw(60.0) + 0.5, "the chip no wider than max-w-60: \{chip.2}")
+  let mut seen = false
+  for d in t.drawn() {
+    if d.words == name && d.alpha > 0.5 {
+      seen = true
+      debug_assert(d.x + d.w <= chip.0 + chip.2 + 0.5, "the name ends inside its chip: \{d.x + d.w} > \{chip.0 + chip.2}")
+    }
+  }
+  debug_assert(seen, "the name drawn: \{tlf_said(t)}")
   t.dispose()
 }

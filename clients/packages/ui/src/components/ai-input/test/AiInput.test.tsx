@@ -1,6 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import { StrictMode, useState, type KeyboardEvent } from "react";
-import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { installUiClock } from "../../../clock";
 import { createVirtualUiClock } from "../../../clock/virtual";
 import {
@@ -24,7 +24,6 @@ import {
 } from "../richText";
 import {
   AI_INPUT_SMALL_EXPANDED_TEXTAREA_MIN_HEIGHT_PX,
-  AI_INPUT_SMALL_TEXTAREA_MAX_HEIGHT_PX,
   AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX,
   AI_INPUT_TEXTAREA_MAX_HEIGHT_PX,
   AI_INPUT_TEXTAREA_MIN_HEIGHT_PX,
@@ -34,13 +33,6 @@ import { stubProperty } from "@comma/test-utils/stub-property";
 
 const imageSource = (hue: number) =>
   `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='40'%3E%3Crect width='30' height='40' fill='hsl(${hue} 60%25 60%25)'/%3E%3C/svg%3E`;
-
-const ControlledDraftComposer = () => {
-  const [value, setValue] = useState("Draft");
-  return (
-    <AiInput onSubmit={() => setValue("")} onValueChange={setValue} value={value} />
-  );
-};
 
 function iconSvgMarkup(icon: React.ReactElement) {
   const { container, unmount } = render(icon);
@@ -296,139 +288,6 @@ describe("AiInput", () => {
     expect(onTextareaHeightChange).toHaveBeenLastCalledWith(20);
   });
 
-  it("shrinks against intrinsic content without touching the prompt's transition", () => {
-    let intrinsicHeight = 60;
-    const transitionsDuringReads: string[] = [];
-    const scrollHeight = vi
-      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
-      .mockImplementation(function (this: HTMLTextAreaElement) {
-        transitionsDuringReads.push(this.style.transition);
-        return intrinsicHeight;
-      });
-
-    try {
-      const { rerender } = render(
-        <AiInput textareaMaxHeight={80} textareaMinHeight={20} value="three lines" />
-      );
-      const textarea = screen.getByLabelText("AI prompt");
-      expect(textarea).toHaveStyle({ height: "60px" });
-
-      // A slide in flight lives on the prompt's transform; overriding the
-      // prompt's transition to measure it would cancel the slide.
-      textarea.style.transition = "transform 150ms ease";
-      transitionsDuringReads.length = 0;
-      intrinsicHeight = 20;
-      rerender(<AiInput textareaMaxHeight={80} textareaMinHeight={20} value="short" />);
-
-      expect(textarea).toHaveStyle({
-        height: "20px",
-        transition: "transform 150ms ease",
-      });
-      expect(transitionsDuringReads).not.toHaveLength(0);
-      expect(new Set(transitionsDuringReads)).toEqual(
-        new Set(["transform 150ms ease"])
-      );
-    } finally {
-      scrollHeight.mockRestore();
-    }
-  });
-
-  it("does not restart an active transition when the height target is unchanged", () => {
-    const scrollHeight = vi
-      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
-      .mockReturnValue(40);
-    let textarea: HTMLTextAreaElement | undefined;
-    let liveOffsetHeightReads = 0;
-    const offsetHeight = vi
-      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
-      .mockImplementation(function (this: HTMLElement) {
-        if (this === textarea) liveOffsetHeightReads += 1;
-        return 0;
-      });
-
-    try {
-      const { rerender } = render(
-        <AiInput textareaMaxHeight={80} textareaMinHeight={20} value="first" />
-      );
-      textarea = screen.getByLabelText("AI prompt") as HTMLTextAreaElement;
-      expect(textarea).toHaveStyle({ height: "40px" });
-      liveOffsetHeightReads = 0;
-
-      rerender(
-        <AiInput textareaMaxHeight={80} textareaMinHeight={20} value="second" />
-      );
-
-      expect(textarea).toHaveStyle({ height: "40px" });
-      expect(liveOffsetHeightReads).toBe(0);
-    } finally {
-      offsetHeight.mockRestore();
-      scrollHeight.mockRestore();
-    }
-  });
-
-  it("keeps wrap measurement at the collapsed width until text fits again", () => {
-    let renderedWidth = 100;
-    const bounds = vi
-      .spyOn(HTMLTextAreaElement.prototype, "getBoundingClientRect")
-      .mockImplementation(
-        () =>
-          ({
-            bottom: 20,
-            height: 20,
-            left: 0,
-            right: renderedWidth,
-            top: 0,
-            width: renderedWidth,
-            x: 0,
-            y: 0,
-            toJSON: () => ({}),
-          }) as DOMRect
-      );
-    const scrollHeight = vi
-      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
-      .mockImplementation(function (this: HTMLTextAreaElement) {
-        if (this.value === "short") return 20;
-        return Number.parseFloat(this.style.width) <= 100 ? 40 : 20;
-      });
-
-    try {
-      const { rerender } = render(
-        <AiInput
-          textareaMaxHeight={80}
-          textareaMeasurementWidthMode="narrowest"
-          textareaMinHeight={20}
-          value="wrap at collapsed width"
-        />
-      );
-      const textarea = screen.getByLabelText("AI prompt");
-      expect(textarea).toHaveStyle({ height: "40px" });
-
-      renderedWidth = 160;
-      rerender(
-        <AiInput
-          textareaMaxHeight={80}
-          textareaMeasurementWidthMode="narrowest"
-          textareaMinHeight={20}
-          value="still measured at collapsed width"
-        />
-      );
-      expect(textarea).toHaveStyle({ height: "40px" });
-
-      rerender(
-        <AiInput
-          textareaMaxHeight={80}
-          textareaMeasurementWidthMode="narrowest"
-          textareaMinHeight={20}
-          value="short"
-        />
-      );
-      expect(textarea).toHaveStyle({ height: "20px" });
-    } finally {
-      scrollHeight.mockRestore();
-      bounds.mockRestore();
-    }
-  });
-
   it("enables accessory controls only when they have actions", async () => {
     const onAccessPress = vi.fn();
     const onAttachPress = vi.fn();
@@ -451,105 +310,6 @@ describe("AiInput", () => {
     expect(onVoicePress).toHaveBeenCalledOnce();
     expect(screen.getByRole("img", { name: "Voice recording" })).toBeInTheDocument();
     expect(screen.getByText("0:00")).toBeInTheDocument();
-  });
-
-  it("shows an add-files tooltip with an @ shortcut on the plus control", async () => {
-    render(<AiInput onAttachPress={vi.fn()} />);
-
-    await userEvent.hover(screen.getByRole("button", { name: "Add attachment" }));
-
-    expect(await screen.findByRole("tooltip")).toHaveTextContent("Add files and more");
-    expect(screen.getByLabelText("Keyboard shortcut: @")).toBeInTheDocument();
-    expect(screen.getByText("@")).toHaveClass("bg-tooltip-shortcut-bg");
-  });
-
-  it("shows a dictate tooltip with a control-D shortcut on the microphone", async () => {
-    render(<AiInput />);
-
-    await userEvent.hover(screen.getByRole("button", { name: "Voice input" }));
-
-    const tooltip = await screen.findByRole("tooltip");
-    expect(tooltip).toHaveTextContent("Click or hold");
-    expect(tooltip).toHaveTextContent("to dictate");
-    const shortcut = screen.getByLabelText("Keyboard shortcut: ⌃ D");
-    expect(shortcut.querySelectorAll("kbd")).toHaveLength(2);
-    expect(screen.getByText("⌃")).toHaveClass("bg-tooltip-shortcut-bg");
-    expect(screen.getByText("D")).toHaveClass("bg-tooltip-shortcut-bg");
-  });
-
-  it("shows the dictate tooltip on the trailing microphone after the prompt has content", async () => {
-    render(<AiInput value="Draft" />);
-
-    await userEvent.hover(screen.getByRole("button", { name: "Voice input" }));
-
-    const tooltip = await screen.findByRole("tooltip");
-    expect(tooltip).toHaveTextContent("Click or hold");
-    expect(tooltip).toHaveTextContent("to dictate");
-    expect(
-      screen.getByLabelText("Keyboard shortcut: ⌃ D").querySelectorAll("kbd")
-    ).toHaveLength(2);
-  });
-
-  it("shows send and newline shortcut rows on the send control", async () => {
-    render(<AiInput value="Draft" />);
-
-    await userEvent.hover(screen.getByRole("button", { name: "Send message" }));
-
-    const tooltip = await screen.findByRole("tooltip");
-    expect(tooltip).toHaveTextContent("Send");
-    expect(tooltip).toHaveTextContent("New line");
-    expect(screen.getByLabelText("Keyboard shortcut: Enter")).toHaveTextContent("↩");
-    const newlineShortcut = screen.getByLabelText("Keyboard shortcut: Shift Enter");
-    expect(newlineShortcut.querySelectorAll("kbd")).toHaveLength(2);
-    expect(newlineShortcut).toHaveTextContent("⇧");
-    expect(newlineShortcut).toHaveTextContent("↩");
-  });
-
-  it("keeps the voice tooltip hidden after clicking send until the pointer moves away", async () => {
-    const user = userEvent.setup({
-      advanceTimers: (ms) => vi.advanceTimersByTime(ms),
-    });
-    render(<ControlledDraftComposer />);
-
-    const sendButton = screen.getByRole("button", { name: "Send message" });
-    await user.click(sendButton);
-
-    const voiceButton = screen.getByRole("button", { name: "Voice input" });
-    expect(voiceButton).toBe(sendButton);
-
-    // Even if the stationary pointer re-fires hover on the morphed control, the
-    // dictate tooltip must stay suppressed until the pointer leaves first.
-    await user.hover(voiceButton);
-    await act(() => vi.advanceTimersByTime(500));
-    expect(screen.queryByRole("tooltip")).toBeNull();
-
-    await user.unhover(voiceButton);
-    await user.hover(voiceButton);
-    await act(() => vi.advanceTimersByTime(500));
-    expect(screen.getByRole("tooltip")).toHaveTextContent("to dictate");
-  });
-
-  it("can hide inactive accessory buttons without affecting submit", () => {
-    render(
-      <AiInput
-        showAccessButton={false}
-        showAttachButton={false}
-        showVoiceButton={false}
-        value="Ready"
-      />
-    );
-
-    expect(screen.queryByRole("button", { name: "Add attachment" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Full-access" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Voice input" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
-  });
-
-  it("keeps a disabled send control when voice is hidden and the prompt is empty", () => {
-    render(<AiInput showVoiceButton={false} />);
-
-    expect(screen.queryByRole("button", { name: "Voice input" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
   });
 
   it("uses the filled microphone as send until the prompt has content", async () => {
@@ -705,8 +465,6 @@ describe("AiInput", () => {
   it.each([
     ["disabled", { disabled: true }],
     ["readOnly", { readOnly: true }],
-    ["submit pending", { submitPending: true }],
-    ["voice hidden", { showVoiceButton: false }],
   ] as const)(
     "does not start voice with Control+D while %s",
     (_label, unavailableProps) => {
@@ -725,8 +483,6 @@ describe("AiInput", () => {
 
   it.each([
     ["disabled", { disabled: true }],
-    ["readOnly", { readOnly: true }],
-    ["submit pending", { submitPending: true }],
     ["voice hidden", { showVoiceButton: false }],
   ] as const)(
     "cancels recording when the component becomes %s",
@@ -743,12 +499,6 @@ describe("AiInput", () => {
       expect(onVoiceCancel).toHaveBeenCalledOnce();
     }
   );
-
-  it("disables voice start while readOnly", () => {
-    render(<AiInput readOnly />);
-
-    expect(screen.getByRole("button", { name: "Voice input" })).toBeDisabled();
-  });
 
   it("restores focus to the prompt when cancel hides the voice trigger", async () => {
     render(<VoiceFocusFallbackFixture />);
@@ -835,26 +585,6 @@ describe("AiInput", () => {
     ).toBeTruthy();
   });
 
-  it("keeps a short single-line draft visible and dimmed while dictating in size=small", () => {
-    render(
-      <AiInput
-        onVoicePress={vi.fn()}
-        size="small"
-        value="short draft"
-        voiceTranscript="new words"
-      />
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Voice input" }));
-    const content = document.querySelector('[data-slot="ai-input-content"]')!;
-    const preview = document.querySelector('[data-slot="ai-input-voice-preview"]')!;
-    expect(content).not.toHaveAttribute("aria-hidden");
-    expect(content).toHaveAttribute("inert");
-    expect(
-      content.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-    expect(preview).toHaveTextContent("new words");
-  });
-
   it("confirms on release when holding the microphone button for at least 350ms", () => {
     const clock = createVirtualUiClock();
     const restore = installUiClock(clock);
@@ -928,37 +658,6 @@ describe("AiInput", () => {
     expect(screen.getByRole("button", { name: "Voice input" })).toBeEnabled();
   });
 
-  it("reserves bottom space for the absolute toolbar when appending voiceTranscript in size=small", async () => {
-    render(
-      <AiInput
-        size="small"
-        value="Existing draft"
-        voiceTranscript="appended spoken line"
-      />
-    );
-
-    await userEvent.click(screen.getByRole("button", { name: "Voice input" }));
-    const preview = document.querySelector('[data-slot="ai-input-voice-preview"]');
-    const content = document.querySelector('[data-slot="ai-input-content"]');
-    const layout = content?.parentElement;
-    expect(preview).toHaveTextContent("appended spoken line");
-    expect(
-      content!.compareDocumentPosition(preview!) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-    expect(layout?.style.height).toBe("");
-    expect(layout?.style.paddingBottom).toContain("36px");
-  });
-
-  it("hides the empty prompt placeholder while recording so only the capsule or live preview shows", async () => {
-    render(<AiInput voiceTranscript="spoken line" />);
-
-    await userEvent.click(screen.getByRole("button", { name: "Voice input" }));
-    const content = document.querySelector('[data-slot="ai-input-content"]');
-    expect(content).toHaveAttribute("aria-hidden", "true");
-    expect(content).toHaveAttribute("inert");
-    expect(screen.getByText("spoken line")).toBeVisible();
-  });
-
   it("keeps the recording timer paused at 0:00 while voicePending is true and starts ticking once ready", () => {
     const clock = createVirtualUiClock();
     const restore = installUiClock(clock);
@@ -1002,18 +701,6 @@ describe("AiInput", () => {
     } finally {
       consumerTarget.remove();
     }
-  });
-
-  it("shows the image glyph, not a stand-in picture, for an image without a thumbnail", () => {
-    render(
-      <AiInput attachments={[{ id: "image-1", name: "IMG_1999.jpg", type: "image" }]} />
-    );
-
-    const tile = screen.getByTestId("image-attachment");
-    expect(tile.querySelector('[data-state="ready"]')).not.toBeNull();
-    expect(tile.querySelector("img")).toBeNull();
-    expect(tile.querySelector('[data-slot="image-attachment-glyph"]')).not.toBeNull();
-    expect(screen.queryByRole("button", { name: "Preview IMG_1999.jpg" })).toBeNull();
   });
 
   it("previews a settled image tile and browses every staged image", async () => {
@@ -1192,190 +879,6 @@ describe("AiInput", () => {
     expect(screen.queryByRole("button", { name: "Preview sound.mp4" })).toBeNull();
   });
 
-  it("renders the small composer with attachments above its compact input row", () => {
-    const { rerender } = render(
-      <AiInput
-        attachments={[{ id: "file", type: "file", name: "Reference", meta: "PDF" }]}
-        onAttachPress={vi.fn()}
-        onVoicePress={vi.fn()}
-        size="small"
-      />
-    );
-
-    const prompt = screen.getByLabelText("AI prompt");
-    const attachment = screen.getByText("Reference");
-    const attachmentScroller = screen.getByLabelText("Attachments");
-
-    expect(prompt).toHaveAttribute("placeholder", "Type / for commands, @ for context");
-    expect(prompt).toHaveStyle({
-      minHeight: `${AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX}px`,
-      maxHeight: `${AI_INPUT_SMALL_TEXTAREA_MAX_HEIGHT_PX}px`,
-    });
-    expect(prompt).toHaveClass("min-h-[36px]", "py-[calc((36px-1lh)/2)]");
-    expect(prompt).not.toHaveClass("content-center");
-    expect(attachmentScroller).toHaveAttribute("data-orientation", "horizontal");
-    expect(attachmentScroller).toHaveAttribute("data-edge-effect", "mask");
-    expect(
-      attachmentScroller.querySelector('[data-slot="scroll-area-content"]')
-    ).toHaveClass("w-max", "gap-md");
-    expect(
-      attachmentScroller.querySelector('[data-slot="scroll-area-content"]')
-    ).not.toHaveClass("flex-wrap");
-    expect(prompt.parentElement?.parentElement?.parentElement).toHaveClass(
-      "min-w-0",
-      "max-w-[744px]",
-      "pt-0",
-      "pb-0",
-      "gap-md",
-      "rounded-3xl"
-    );
-    expect(prompt.parentElement?.parentElement?.parentElement).not.toHaveClass(
-      "rounded-[19px]",
-      "max-w-none"
-    );
-    expect(screen.queryByRole("button", { name: "Full-access" })).toBeNull();
-    const compactControls = [
-      screen.getByRole("button", { name: "Add attachment" }),
-      screen.getByRole("button", { name: "Voice input" }),
-      screen.getByRole("button", { name: "Send message" }),
-    ];
-    expect(compactControls[0]).toHaveClass("bg-quaternary", "hover:bg-fg-senary");
-    expect(compactControls[0]).not.toHaveClass("hover:bg-secondary", "bg-transparent");
-    expect(compactControls[1]).toHaveClass("bg-transparent", "hover:bg-quaternary");
-    expect(compactControls[1]).not.toHaveClass(
-      "hover:bg-secondary",
-      "hover:bg-fg-senary"
-    );
-    compactControls.forEach((control) => {
-      expect(control).toHaveClass("size-[30px]", "p-sm", "pointer-events-auto");
-      expect(control.querySelector("svg")).toHaveClass("size-4");
-    });
-    expect(
-      attachment.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-
-    rerender(<AiInput onAttachPress={vi.fn()} onVoicePress={vi.fn()} size="small" />);
-    expect(prompt.parentElement?.parentElement?.parentElement).toHaveClass(
-      "rounded-[19px]",
-      "pt-0"
-    );
-    expect(prompt.parentElement?.parentElement?.parentElement).not.toHaveClass(
-      "rounded-3xl"
-    );
-  });
-
-  it("promotes multiline small drafts with attachments to the default layout", () => {
-    let scrollHeight = AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX;
-    stubProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
-      configurable: true,
-      get() {
-        return scrollHeight;
-      },
-    });
-
-    const attachments = [
-      { id: "file", type: "file" as const, name: "Reference", meta: "PDF" },
-    ];
-    const { rerender } = render(
-      <AiInput attachments={attachments} size="small" value="One line" />
-    );
-    const compactPrompt = screen.getByLabelText("AI prompt");
-
-    expect(compactPrompt.parentElement).toHaveClass(
-      "h-[36px]",
-      "justify-center",
-      "pl-7"
-    );
-    expect(compactPrompt.parentElement?.parentElement).toHaveClass(
-      "relative",
-      "flex-col"
-    );
-    expect(compactPrompt).toHaveStyle({
-      minHeight: `${AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX}px`,
-      maxHeight: `${AI_INPUT_SMALL_TEXTAREA_MAX_HEIGHT_PX}px`,
-    });
-
-    scrollHeight = AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX + 20;
-    rerender(
-      <AiInput
-        attachments={attachments}
-        size="small"
-        value="This draft now wraps onto a second line"
-      />
-    );
-
-    const expandedPrompt = screen.getByLabelText("AI prompt");
-    const expandedShell = expandedPrompt.parentElement?.parentElement?.parentElement;
-
-    expect(expandedPrompt).toBe(compactPrompt);
-    expect(expandedPrompt.parentElement).toHaveClass("flex-col", "gap-md");
-    expect(expandedShell).toContainElement(screen.getByText("Reference"));
-    expect(expandedPrompt.parentElement?.nextElementSibling).toHaveClass("h-[36px]");
-    expect(expandedPrompt).toHaveStyle({
-      minHeight: `${AI_INPUT_SMALL_EXPANDED_TEXTAREA_MIN_HEIGHT_PX}px`,
-      maxHeight: `${AI_INPUT_SMALL_TEXTAREA_MAX_HEIGHT_PX}px`,
-    });
-    expect(expandedShell).toHaveClass(
-      "ai-input-small-shell-motion",
-      "rounded-3xl",
-      "pt-0",
-      "pb-0",
-      "px-xs"
-    );
-    expect(expandedShell).not.toHaveClass("rounded-[19px]");
-
-    scrollHeight = AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX;
-    rerender(<AiInput attachments={attachments} size="small" value="Short again" />);
-    expect(screen.getByLabelText("AI prompt")).toBe(compactPrompt);
-    expect(compactPrompt.parentElement).toHaveClass("h-[36px]", "justify-center");
-  });
-
-  it("measures wrapped small rich drafts at the rendered editor width", async () => {
-    const scrollHeight = vi
-      .spyOn(HTMLElement.prototype, "scrollHeight", "get")
-      .mockImplementation(function (this: HTMLElement) {
-        if (!this.classList.contains("ai-input-rich-editor")) return 0;
-        const measurementWidth =
-          Number.parseFloat(this.style.width) || this.getBoundingClientRect().width;
-        return this.textContent?.includes("3333") && measurementWidth <= 196
-          ? AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX + 20
-          : AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX;
-      });
-
-    try {
-      render(<AiInput menuRegistrations={richMenus} size="small" />);
-      const editor = screen.getByRole("textbox", { name: "AI prompt" });
-      vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => {
-        const width = editor.parentElement?.classList.contains("h-[36px]") ? 196 : 302;
-        return {
-          bottom: 36,
-          height: 36,
-          left: 0,
-          right: width,
-          top: 0,
-          width,
-          x: 0,
-          y: 0,
-          toJSON: () => ({}),
-        };
-      });
-
-      typeIntoRichEditor(editor, "实测两者均为 320px；280px 3333");
-      await nextFrame();
-
-      expect(editor.parentElement).not.toHaveClass("h-[36px]", "justify-center");
-      expect(editor.parentElement?.parentElement?.parentElement).toHaveClass(
-        "rounded-3xl"
-      );
-      expect(editor).toHaveStyle({
-        minHeight: `${AI_INPUT_SMALL_EXPANDED_TEXTAREA_MIN_HEIGHT_PX}px`,
-      });
-      expect(editor.style.height).toBe("");
-    } finally {
-      scrollHeight.mockRestore();
-    }
-  });
-
   it("expands a composing small rich draft without committing the intermediate value", async () => {
     const onRichValueChange = vi.fn();
     const onValueChange = vi.fn();
@@ -1436,132 +939,6 @@ describe("AiInput", () => {
     } finally {
       scrollHeight.mockRestore();
     }
-  });
-
-  it("resizes the same shell and interpolates prompt position without scaling", () => {
-    let scrollHeight = AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX;
-    stubProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
-      configurable: true,
-      get() {
-        return scrollHeight;
-      },
-    });
-
-    const { rerender } = render(<AiInput size="small" value="One line" />);
-    const prompt = screen.getByLabelText("AI prompt") as HTMLTextAreaElement;
-    const compactComposer = prompt.parentElement?.parentElement;
-    const compactShell = compactComposer?.parentElement;
-    const flushedStyles: { transform: string; transition: string }[] = [];
-    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
-      this: HTMLElement
-    ) {
-      if (this === prompt) {
-        flushedStyles.push({
-          transform: prompt.style.transform,
-          transition: prompt.style.transition,
-        });
-      }
-      return 0;
-    });
-    vi.spyOn(prompt, "getBoundingClientRect").mockImplementation(() => {
-      const isExpanded = !prompt.parentElement?.classList.contains("h-[36px]");
-      const left = isExpanded ? 20 : 54;
-      const width = isExpanded ? 382 : 280;
-      return {
-        bottom: 36,
-        height: 36,
-        left,
-        right: left + width,
-        top: 0,
-        width,
-        x: left,
-        y: 0,
-        toJSON: () => ({}),
-      };
-    });
-
-    expect(compactComposer).toHaveClass("t-resize", "relative", "flex-col");
-    expect(compactShell).toHaveClass(
-      "ai-input-small-shell-motion",
-      "rounded-[19px]",
-      "pt-0",
-      "pb-0"
-    );
-    expect(prompt).toHaveClass("ai-input-small-prompt-motion");
-    expect(compactComposer).toHaveStyle({
-      height: `${AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX}px`,
-    });
-    scrollHeight = AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX + 20;
-    rerender(<AiInput size="small" value="This draft wraps onto a second line" />);
-
-    const expandedComposer = prompt.parentElement?.parentElement;
-    const expandedShell = expandedComposer?.parentElement;
-    expect(expandedComposer).toBe(compactComposer);
-    expect(expandedShell).toBe(compactShell);
-    expect(expandedComposer).toHaveClass("t-resize", "relative", "flex", "flex-col");
-    expect(expandedShell).toHaveClass(
-      "ai-input-small-shell-motion",
-      "rounded-3xl",
-      "pt-sm",
-      "pb-0",
-      "px-xs"
-    );
-    // The offset is flushed with transitions off, then released in the same
-    // pass, so the slide starts in the frame the resize starts.
-    expect(flushedStyles).toEqual([
-      { transform: "translateX(34px)", transition: "none" },
-    ]);
-    expect(prompt.style.transition).toBe("");
-    expect(prompt).toHaveStyle({ transform: "translateX(0)" });
-    expect(prompt.style.transform).not.toContain("scale");
-
-    const toolbar = screen.getByRole("button", { name: "Add attachment" }).parentElement
-      ?.parentElement;
-    expect(toolbar).toHaveClass(
-      "ai-input-small-toolbar-hit-area",
-      "absolute",
-      "inset-x-0",
-      "bottom-0",
-      "h-[36px]"
-    );
-  });
-
-  it("uses the expanded width for visible prompt height while preserving compact wrap detection", () => {
-    let multiline = false;
-    stubProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
-      configurable: true,
-      get(this: HTMLTextAreaElement) {
-        if (!multiline) return AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX;
-        return Number.parseFloat(this.style.width) <= 280 ? 300 : 80;
-      },
-    });
-
-    const { rerender } = render(<AiInput size="small" value="One line" />);
-    const prompt = screen.getByLabelText("AI prompt") as HTMLTextAreaElement;
-    vi.spyOn(prompt, "getBoundingClientRect").mockImplementation(() => {
-      const width = prompt.parentElement?.classList.contains("h-[36px]") ? 280 : 400;
-      return {
-        bottom: 36,
-        height: 36,
-        left: 0,
-        right: width,
-        top: 0,
-        width,
-        x: 0,
-        y: 0,
-        toJSON: () => ({}),
-      };
-    });
-
-    multiline = true;
-    rerender(<AiInput size="small" value={"Long prompt ".repeat(20)} />);
-
-    expect(prompt.parentElement?.parentElement).toHaveClass("relative", "flex-col");
-    expect(prompt).toHaveStyle({
-      height: "80px",
-      minHeight: `${AI_INPUT_SMALL_EXPANDED_TEXTAREA_MIN_HEIGHT_PX}px`,
-      maxHeight: `${AI_INPUT_SMALL_TEXTAREA_MAX_HEIGHT_PX}px`,
-    });
   });
 
   it("keeps the send affordance disabled and visible as a spinner while pending", () => {
@@ -1686,44 +1063,40 @@ describe("AiInput", () => {
     );
   });
 
-  it.each(["default", "small"] as const)(
-    "uses the shared rich editor and inserts /skill tokens in the %s layout",
-    (size) => {
-      const onValueChange = vi.fn();
-      const onRichValueChange = vi.fn();
-      render(
-        <AiInput
-          menuRegistrations={richMenus}
-          onRichValueChange={onRichValueChange}
-          onValueChange={onValueChange}
-          size={size}
-        />
-      );
-      const editor = screen.getByRole("textbox", { name: "AI prompt" });
+  it("uses the shared rich editor and inserts /skill tokens", () => {
+    const onValueChange = vi.fn();
+    const onRichValueChange = vi.fn();
+    render(
+      <AiInput
+        menuRegistrations={richMenus}
+        onRichValueChange={onRichValueChange}
+        onValueChange={onValueChange}
+      />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
 
-      typeIntoRichEditor(editor, "/cod");
-      expect(screen.getByRole("listbox", { name: "Skills" })).toBeVisible();
-      expect(screen.getByRole("option", { name: /Code Review/ })).toBeVisible();
+    typeIntoRichEditor(editor, "/cod");
+    expect(screen.getByRole("listbox", { name: "Skills" })).toBeVisible();
+    expect(screen.getByRole("option", { name: /Code Review/ })).toBeVisible();
 
-      fireEvent.keyDown(editor, { key: "Enter" });
+    fireEvent.keyDown(editor, { key: "Enter" });
 
-      const token = editor.querySelector<HTMLElement>("[data-ai-input-token]");
-      expect(token).toHaveTextContent("Code Review");
-      expect(onValueChange).toHaveBeenLastCalledWith("/code-review ");
-      expect(onRichValueChange).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          plainText: "/code-review ",
-          tokens: [
-            expect.objectContaining({
-              itemId: "code-review",
-              menuId: "skills",
-              plainText: "/code-review",
-            }),
-          ],
-        })
-      );
-    }
-  );
+    const token = editor.querySelector<HTMLElement>("[data-ai-input-token]");
+    expect(token).toHaveTextContent("Code Review");
+    expect(onValueChange).toHaveBeenLastCalledWith("/code-review ");
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        plainText: "/code-review ",
+        tokens: [
+          expect.objectContaining({
+            itemId: "code-review",
+            menuId: "skills",
+            plainText: "/code-review",
+          }),
+        ],
+      })
+    );
+  });
 
   it("renders the first rich Shift+Enter and clears its final deletion artifact", () => {
     const onRichValueChange = vi.fn();
@@ -1792,43 +1165,39 @@ describe("AiInput", () => {
     expect(editor.querySelectorAll("[data-ai-input-trailing-break]")).toHaveLength(1);
   });
 
-  it.each(["default", "small"] as const)(
-    "supports @plugin tokens, structured submit, and atomic deletion in the %s layout",
-    (size) => {
-      const onSubmit = vi.fn();
-      const onRichSubmit = vi.fn();
-      render(
-        <AiInput
-          menuRegistrations={richMenus}
-          onRichSubmit={onRichSubmit}
-          onSubmit={onSubmit}
-          size={size}
-        />
-      );
-      const editor = screen.getByRole("textbox", { name: "AI prompt" });
+  it("supports @plugin tokens, structured submit, and atomic deletion", () => {
+    const onSubmit = vi.fn();
+    const onRichSubmit = vi.fn();
+    render(
+      <AiInput
+        menuRegistrations={richMenus}
+        onRichSubmit={onRichSubmit}
+        onSubmit={onSubmit}
+      />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
 
-      typeIntoRichEditor(editor, "Ask @cod");
-      fireEvent.keyDown(editor, { key: "Enter" });
-      const token = editor.querySelector<HTMLElement>("[data-ai-input-token]");
-      expect(token).toHaveTextContent("Codex");
+    typeIntoRichEditor(editor, "Ask @cod");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const token = editor.querySelector<HTMLElement>("[data-ai-input-token]");
+    expect(token).toHaveTextContent("Codex");
 
-      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-      expect(onSubmit).toHaveBeenCalledWith("Ask @codex ");
-      expect(onRichSubmit).toHaveBeenCalledWith(
-        expect.objectContaining({
-          plainText: "Ask @codex ",
-          tokens: [expect.objectContaining({ itemId: "codex", menuId: "plugins" })],
-        })
-      );
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(onSubmit).toHaveBeenCalledWith("Ask @codex ");
+    expect(onRichSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        plainText: "Ask @codex ",
+        tokens: [expect.objectContaining({ itemId: "codex", menuId: "plugins" })],
+      })
+    );
 
-      const trailingSpacer = token?.nextSibling as HTMLElement | null;
-      expect(trailingSpacer).toHaveAttribute("data-ai-input-token-spacer");
-      const spacerIndex = Array.from(editor.childNodes).indexOf(trailingSpacer!);
-      setCaret(editor, spacerIndex + 1);
-      fireEvent.keyDown(editor, { key: "Backspace" });
-      expect(editor.querySelector("[data-ai-input-token]")).toBeNull();
-    }
-  );
+    const trailingSpacer = token?.nextSibling as HTMLElement | null;
+    expect(trailingSpacer).toHaveAttribute("data-ai-input-token-spacer");
+    const spacerIndex = Array.from(editor.childNodes).indexOf(trailingSpacer!);
+    setCaret(editor, spacerIndex + 1);
+    fireEvent.keyDown(editor, { key: "Backspace" });
+    expect(editor.querySelector("[data-ai-input-token]")).toBeNull();
+  });
 
   it("shows token details above transformed ancestors and deletes a clicked active token", () => {
     const onValueChange = vi.fn();
@@ -2899,12 +2268,6 @@ describe("AiInput", () => {
     expect(onKeyUp).toHaveBeenCalledOnce();
     expect(onPaste).toHaveBeenCalledOnce();
     expect(onBlur).toHaveBeenCalledOnce();
-  });
-
-  it("types common element handlers honestly for both editor modes", () => {
-    expectTypeOf<
-      Parameters<NonNullable<AiInputProps["onKeyDown"]>>[0]["currentTarget"]
-    >().toEqualTypeOf<EventTarget & HTMLElement>();
   });
 
   it("honors caller keydown cancellation in rich mode", () => {

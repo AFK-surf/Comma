@@ -252,39 +252,9 @@ pub fn task_progress_text_node(parent : view::View, words : () -> String, role :
   parent.box(fn(cell : view::View) -> Unit {
     let _ = cell.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
     let now = signals::signal(signals::untracked(words))
-    let was = signals::signal("")
-    let turn = signals::signal(0)
-    let come : signals::Ref[Eased] = signals::ref_new(Eased::new(1.0))
-    let gone : signals::Ref[Eased] = signals::ref_new(Eased::new(0.0))
-    cell.reacts(words, fn(next : String) -> Unit {
-      let cur = signals::untracked(fn() { now.get() })
-      if next == cur {
-        return
-      }
-      was.set(cur)
-      now.set(next)
-      gone.v = Eased::new(1.0)
-      gone.v.go(cell, 0.0, comma_tokens::ms_state_swap_exit, comma_tokens::ease_calm_out)
-      come.v = Eased::new(0.0)
-      come.v.go(cell, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_calm_out, delay=comma_tokens::ms_state_swap_exit)
-      turn.set(signals::untracked(fn() { turn.get() }) + 1)
-    }, at_start=false)
     let rise = comma_tokens::motion_distance_reveal_item
     let look = words_in(role, max_lines=1)
-    // (the line leaving: over the cell, taking no room)
-    let _ = cell.box(fn(l : view::View) -> Unit {
-      let share = fn() { let _ = turn.get(); gone.v.shown(l) }
-      let _ = l
-      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
-      .points(view::Live::Is(false))
-      .words(view::Live::By(fn() { was.get() }), look=look)
-      .ink(view::Live::By(ink))
-      .alpha(view::Live::By(share))
-      .offset(view::Live::By(fn() { (0.0, -rise * (1.0 - share())) }))
-      .blur(view::Live::By(fn() { comma_tokens::motion_blur_menu_enter * (1.0 - share()) }))
-    })
-    let _ = cell.box(fn(line : view::View) -> Unit {
-      let share = fn() { let _ = turn.get(); come.v.shown(line) }
+    let line = cell.box(fn(line : view::View) -> Unit {
       let _ = line
       .words(view::Live::By(fn() { now.get() }), look=look)
       .ink(view::Live::By(fn() {
@@ -296,9 +266,51 @@ pub fn task_progress_text_node(parent : view::View, words : () -> String, role :
           mix(colors().text_primary, shine_share(line.cycle_resident(period, wake_from=0.4 * period) - 0.2), ink())
         }
       }))
-      .alpha(view::Live::By(share))
-      .offset(view::Live::By(fn() { (0.0, rise * (1.0 - share())) }))
-      .blur(view::Live::By(fn() { comma_tokens::motion_blur_menu_enter * (1.0 - share()) }))
     })
+    // Defer the leaving-text overlay node, `was`/`turn` signals, `come`/`gone` Eased animations, and
+    // alpha/offset/blur bindings until the first real text transition so active cards at rest pay 1 node instead of 2.
+    let swap_state : signals::Ref[Option[(signals::Signal[String], signals::Signal[Int], signals::Ref[Eased], signals::Ref[Eased])]] = signals::ref_new(None)
+    cell.reacts(words, fn(next : String) -> Unit {
+      let cur = signals::untracked(fn() { now.get() })
+      if next == cur {
+        return
+      }
+      let (was, turn, come, gone) = match swap_state.v {
+        Some(st) => st
+        None => {
+          let was = signals::signal(cur)
+          let turn = signals::signal(0)
+          let come : signals::Ref[Eased] = signals::ref_new(Eased::new(1.0))
+          let gone : signals::Ref[Eased] = signals::ref_new(Eased::new(0.0))
+          let st = (was, turn, come, gone)
+          swap_state.v = Some(st)
+          let line_share = fn() { let _ = turn.get(); come.v.shown(line) }
+          let _ = line
+          .alpha(view::Live::By(line_share))
+          .offset(view::Live::By(fn() { (0.0, rise * (1.0 - line_share())) }))
+          .blur(view::Live::By(fn() { comma_tokens::motion_blur_menu_enter * (1.0 - line_share()) }))
+          // (the line leaving: over the cell, taking no room)
+          let _ = cell.box(fn(l : view::View) -> Unit {
+            let share = fn() { let _ = turn.get(); gone.v.shown(l) }
+            let _ = l
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+            .points(view::Live::Is(false))
+            .words(view::Live::By(fn() { was.get() }), look=look)
+            .ink(view::Live::By(ink))
+            .alpha(view::Live::By(share))
+            .offset(view::Live::By(fn() { (0.0, -rise * (1.0 - share())) }))
+            .blur(view::Live::By(fn() { comma_tokens::motion_blur_menu_enter * (1.0 - share()) }))
+          })
+          st
+        }
+      }
+      was.set(cur)
+      now.set(next)
+      gone.v = Eased::new(1.0)
+      gone.v.go(cell, 0.0, comma_tokens::ms_state_swap_exit, comma_tokens::ease_calm_out)
+      come.v = Eased::new(0.0)
+      come.v.go(cell, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_calm_out, delay=comma_tokens::ms_state_swap_exit)
+      turn.set(signals::untracked(fn() { turn.get() }) + 1)
+    }, at_start=false)
   })
 }

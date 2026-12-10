@@ -8,6 +8,7 @@ import {
   packagedComputerUseAppPath,
   packagedNotchHostPath,
   packagedQuickChatHostPath,
+  packagedProactiveFileCardHostPath,
   packagedMenuBarHostAppPath,
   packagedSleepGuardPath,
 } from "./native-paths";
@@ -128,6 +129,7 @@ async function main() {
   const binaries = [
     notchHost,
     packagedQuickChatHostPath(app),
+    packagedProactiveFileCardHostPath(app),
     packagedSleepGuardPath(app),
   ].filter((path) => existsSync(path));
 

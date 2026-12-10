@@ -3157,8 +3157,9 @@ function isBrowserSidebarKeyboardActivation(input: BrowserSidebarKeyboardInputLi
 /**
  * Gives every page in the browser sidebar partition the page preload,
  * including sign-in popups, which share the partition. The preload installs
- * the WebAuthn guard from `preload/browser-page-webauthn.ts` and nothing else.
- * Register it before the first tab opens.
+ * the WebAuthn guard (`preload/browser-page-webauthn.ts`) and media
+ * permissions query guard (`preload/browser-page-permissions.ts`) and nothing
+ * else. Register it before the first tab opens.
  */
 export function registerBrowserSidebarPagePreload(
   session: Pick<Session, "registerPreloadScript">,

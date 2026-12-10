@@ -14,11 +14,11 @@ export interface TasksSearch {
   loopRule?: string;
   /** A person whose request Tasks came from (`requestPersonKey`). */
   request?: string;
-  /** Initial Tasks surface view (`feed`, `list`, `board`, or `inbox`). */
+  /** Initial Tasks surface view (`feed`, `list`, or `board`). */
   view?: TaskView;
 }
 
-const VIEWS: readonly TaskView[] = ["feed", "list", "board", "inbox"];
+const VIEWS: readonly TaskView[] = ["feed", "list", "board"];
 const taskViewStorageKey = "comma.tasks.view";
 
 /** The view that the user last chose on this device. */

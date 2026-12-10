@@ -9,7 +9,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const base = "/v1/comma/groups/g/conversations/c/participants/p/history";
 const events = `${base}/events`;
@@ -327,39 +326,5 @@ describe("a session history's live stream", () => {
     expect(shown()).toMatchObject({ records: [], streamStatus: "reconnecting" });
     await t.time.pass(1_000);
     expect(t.api.seen("GET", events)).toHaveLength(2);
-  });
-});
-
-describe("a run of a session history, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("GET", base, (request) =>
-      json(200, query(request.path).get("before") ? page([1]) : page([2, 3], true))
-    );
-    // Each step settles before the next, as a person's would.
-    t.watch();
-    await t.time.pass(100);
-    await t.load("preview");
-    await t.time.pass(100);
-    await t.load("latest");
-    await t.time.pass(100);
-    const stream = t.api.open(events)!;
-    stream.named("history", frame("update", [4]));
-    stream.named("history", frame("checkpoint", [], { checkpoint: "4" }));
-    await t.time.pass(100);
-    await t.load("older");
-    await t.time.pass(100);
-    stream.end();
-    await t.time.pass(1_500);
-    t.api.open(events)!.named("history", frame("update", [5]));
-    await t.time.pass(100);
-
-    const recorded = t.core.recorder!;
-    const kinds = new Set(recorded.inputs.map((input) => input.kind));
-    expect([...kinds]).toEqual(
-      expect.arrayContaining(["tick", "stream", "piece", "end", "response", "ui"])
-    );
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });

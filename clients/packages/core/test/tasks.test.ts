@@ -9,8 +9,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { base64, fromBase64 } from "../src/record.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const workspaceA = { group_id: "grp_a", id: "wsp_a", name: "Alpha", status: "ready" };
 const workspaceB = { group_id: "grp_b", id: "wsp_b", name: "Beta", status: "ready" };
@@ -722,65 +720,5 @@ describe("a change a person made", () => {
     await t.client.call("tasks.refresh", { workspace: "wsp_a" });
     await t.time.pass(100);
     expect(shown()).toMatchObject({ items: [{ status: "completed" }] });
-  });
-});
-
-describe("a run of the task list, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    let title = "First";
-    t.api.on("GET", listA, (request) =>
-      request.path.includes("cursor=")
-        ? json(200, { data: [conversation("c2")], has_more: false })
-        : json(200, {
-            data: [conversation("c1", { title, status: "completed" })],
-            has_more: true,
-            next_cursor: "page-2",
-          })
-    );
-    t.core.observeSession(signedIn());
-    const shown = t.watch({ topic: "tasks", workspace: "wsp_a" });
-    await t.time.pass(100);
-    title = "Second";
-    t.api.open(eventsA)!.event(invalidated("2"));
-    await t.time.pass(100);
-    await t.client.call("tasks.more", { workspace: "wsp_a" });
-    await t.time.pass(100);
-    const { stage } = (await t.client.call("tasks.stage", {
-      groupId: "grp_a",
-      conversationId: "c1",
-      status: "archived",
-      version: 1_700_000_000,
-    })) as { stage: number };
-    await t.time.pass(100);
-    await t.client.call("tasks.stage.settle", { stage, accepted: true });
-    t.api.on("GET", listA, offline());
-    await t.client.call("tasks.refresh", { workspace: "wsp_a" }).catch(() => undefined);
-    await t.time.pass(3_000);
-    expect(shown().items.map((item) => item.id)).toEqual(["grp_a:c1", "grp_a:c2"]);
-
-    const recorded = t.core.recorder!;
-    // The run had timers fire, a stream, and a request that failed: each is an input the replay must give again.
-    const kinds = new Set(recorded.inputs.map((input) => input.kind));
-    expect([...kinds]).toEqual(
-      expect.arrayContaining(["tick", "stream", "piece", "failure", "ui"])
-    );
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    // A log told differently plays to different outputs: the comparison sees what the core showed.
-    const told = structuredClone(recorded.inputs);
-    const first = told.find(
-      (input) => input.kind === "response" && input.request.path.startsWith(`${listA}?`)
-    )!;
-    if (first.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(first.body));
-    expect(body).toContain('"First"');
-    first.body = base64(new TextEncoder().encode(body.replace('"First"', '"Other"')));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

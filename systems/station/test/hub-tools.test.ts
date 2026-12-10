@@ -624,7 +624,7 @@ test("an agent names its chat once, and again only after people said enough; nev
 });
 
 test("a title that waits is given once nobody has the chat open", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_700_000_000_000 });
   const r = new Rig();
   const [key, thread] = newSession(r.hub, web("local"));
   sayIn(r.hub, thread.id, "local", "帮我看下这个");
@@ -678,7 +678,7 @@ test("a chat that starts a watch may be renamed for it at once", async () => {
   const post = (title: string) => r.call(key, "chat_post", { to, text: "ok", title });
   assert.ok((await post("CI")).endsWith('Titled the chat "CI".'));
   assert.ok((await post("监控 · CI")).includes("Title not changed: people have said too little"));
-  r.store.insertJob({ id: "job_w", sessionKey: key, name: "盯 CI", command: "sleep 600", cwd: "/", port: null, token: "tw", state: "running", pgid: null, exitCode: null, startedAt: Date.now(), endedAt: null, restarts: 0, log: "/dev/null", watch: true });
+  r.store.insertJob({ id: "job_w", sessionKey: key, name: "盯 CI", command: "sleep 600", cwd: "/", port: null, token: "tw", state: "running", pgid: null, exitCode: null, startedAt: 1_700_000_000_000, endedAt: null, restarts: 0, log: "/dev/null", watch: true });
   assert.ok((await post("监控 · CI")).endsWith('Titled the chat "监控 · CI".'), "a watch runs: at once");
   await r.close();
 });
@@ -1010,8 +1010,8 @@ test("station_* reach the transport, pretty-printed; adb_devices and feedback_se
   const page = "https://app.still.fail/w/w1/s/st1/adb";
   const none = await adbTools(() => [], () => page)[0]!.run("s", {});
   assert.ok(none.startsWith("No phone is shared") && none.includes(page));
-  const one = await adbTools(() => [{ serial: "127.0.0.1:37123", adb: "connected" }], () => page)[0]!.run("s", {});
-  assert.ok(one.includes("127.0.0.1:37123") && one.includes("adb -s <serial>") && one.includes("/s/st1/adb"));
+  const one = await adbTools(() => [{ serial: "emulator-5554", adb: "connected" }], () => page)[0]!.run("s", {});
+  assert.ok(one.includes("emulator-5554") && one.includes("adb -s <serial>") && one.includes("/s/st1/adb"));
   assert.ok(!(await adbTools(() => [], () => null)[0]!.run("s", {})).includes("http"));
   const r = new Rig();
   const [key] = newSession(r.hub, web("local"));

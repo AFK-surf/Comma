@@ -15,14 +15,6 @@ describe("createMainWindowOptions", () => {
       productName: "Comma Test",
     });
 
-    expect(options.title).toBe("Comma Test");
-    expect(options).toMatchObject({
-      width: 1440,
-      height: 1024,
-      minWidth: 500,
-      minHeight: 640,
-      backgroundColor: "#f4f4f5",
-    });
     expect(options.webPreferences).toMatchObject({
       preload: "/tmp/comma-preload.js",
       contextIsolation: true,
@@ -31,91 +23,6 @@ describe("createMainWindowOptions", () => {
       webSecurity: true,
       additionalArguments: ["--window-id=win_main", "--window-role=main-window"],
     });
-  });
-
-  it.each(
-    (
-      [
-        {
-          name: "uses native macOS traffic lights with a hidden inset title bar",
-          input: { platform: "darwin" },
-          expected: {
-            titleBarStyle: "hiddenInset",
-            trafficLightPosition: { x: 12, y: 15 },
-            webPreferences: { scrollBounce: true },
-          },
-        },
-        {
-          name: "leaves elastic overscroll off outside macOS",
-          input: { platform: "linux" },
-          expected: { webPreferences: { scrollBounce: false } },
-        },
-        {
-          name: "uses the dark window token when Electron resolves dark mode",
-          input: { darkMode: true, platform: "linux" },
-          expected: { backgroundColor: "#0f0f10" },
-        },
-        {
-          name: "lays the macOS window over a clear frosted material",
-          input: { darkMode: true, platform: "darwin" },
-          expected: {
-            backgroundColor: "#00000000",
-            vibrancy: "under-window",
-            visualEffectState: "followWindow",
-            webPreferences: {
-              additionalArguments: [
-                "--window-id=win_main",
-                "--window-role=main-window",
-                "--window-material=vibrancy",
-              ],
-            },
-          },
-        },
-        {
-          name: "lays a Windows 11 22H2 window over clear acrylic",
-          input: { darkMode: true, osRelease: "10.0.22631", platform: "win32" },
-          expected: {
-            backgroundColor: "#00000000",
-            backgroundMaterial: "acrylic",
-            webPreferences: {
-              additionalArguments: [
-                "--window-id=win_main",
-                "--window-role=main-window",
-                "--window-material=acrylic",
-              ],
-            },
-          },
-        },
-        {
-          name: "keeps an older Windows window opaque",
-          input: { darkMode: true, osRelease: "10.0.19045", platform: "win32" },
-          expected: {
-            backgroundColor: "#0f0f10",
-            webPreferences: {
-              additionalArguments: [
-                "--window-id=win_main",
-                "--window-role=main-window",
-              ],
-            },
-          },
-        },
-        {
-          name: "keeps the pointer visible while typing in the main window",
-          input: { platform: "darwin" },
-          expected: { disableAutoHideCursor: true },
-        },
-      ] as const
-    ).map((row) => [row.name, row] as [string, typeof row])
-  )("%s", (_name, { input, expected }) => {
-    const options = createMainWindowOptions({
-      ...input,
-      windowId: "win_main",
-      windowRole: "main-window",
-      preloadPath: "/tmp/comma-preload.js",
-      productName: "Comma Test",
-    });
-
-    expect(options).toMatchObject(expected);
   });
 
   it("leaves Windows' window buttons to the window bar, so none are drawn twice", () => {

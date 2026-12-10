@@ -153,7 +153,9 @@ pub fn initials(name : String) -> String {
 /// Comma's avatar in `parent` for `name`, of `size` (`square`: rounded-sm xs/sm, rounded-md larger); `online` its dot;
 /// `src` their picture (the key its bytes were given to the host by, `ui::add_image`; None: their initials); `tint` a
 /// colour of the tile's own behind white initials (Avatar.tsx `tint`: a team workspace without an icon), no ring.
-/// Read out as an image named `name`. The node.
+/// `ground`, `ink` and `ring` stand for `--color-avatar-bg`, `--color-text-tertiary` and
+/// `--color-avatar-profile-photo-border` where a surface sets them for the avatars in it (InboxItem.tsx: a deeper gray,
+/// secondary ink, no ring). Read out as an image named `name`. The node.
 pub fn avatar_node(
   parent : view::View,
   name : () -> String,
@@ -162,7 +164,28 @@ pub fn avatar_node(
   online? : () -> Option[Bool],
   src? : () -> Option[String],
   tint? : () -> Option[Int64],
+  ground? : () -> Int64,
+  ink? : () -> Int64,
+  ring? : () -> Int64,
 ) -> view::View {
+  let bg = fn() -> Int64 {
+    match ground {
+      Some(f) => f()
+      None => colors().avatar_bg
+    }
+  }
+  let letters = fn() -> Int64 {
+    match ink {
+      Some(f) => f()
+      None => colors().text_tertiary
+    }
+  }
+  let edge = fn() -> Int64 {
+    match ring {
+      Some(f) => f()
+      None => colors().avatar_profile_photo_border
+    }
+  }
   let picture = fn() -> Option[String] {
     match src {
       Some(f) => f()
@@ -191,8 +214,8 @@ pub fn avatar_node(
       .radius(view::Live::Is(corner))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
-      .ground(view::Live::By(fn() { match tinted() { Some(t) => t; None => colors().avatar_bg } }))
-      .ring(view::Live::By(fn() { if tinted() != None { (0.0, 0.0, 0L) } else { (comma_tokens::border_width_default, 0.0, colors().avatar_profile_photo_border) } }))
+      .ground(view::Live::By(fn() { match tinted() { Some(t) => t; None => bg() } }))
+      .ring(view::Live::By(fn() { if tinted() != None { (0.0, 0.0, 0L) } else { (comma_tokens::border_width_default, 0.0, edge()) } }))
       let _ = c.pick(fn() {
         let n = name()
         if picture() != None { 3 } else if n == email_seat_name { 0 } else if initials(n) == "" { 1 } else { 2 }
@@ -216,14 +239,14 @@ pub fn avatar_node(
             .image_fades(view::Live::Is(false))
           })
         } else if mode == 0 {
-          let _ = icon_node(slot, comma_icons::filled_user, side * 0.62, fn() { if tinted() != None { comma_tokens::palette_base_white } else { colors().text_tertiary } })
+          let _ = icon_node(slot, comma_icons::filled_user, side * 0.62, fn() { if tinted() != None { comma_tokens::palette_base_white } else { letters() } })
         } else if mode == 1 {
-          let _ = icon_node(slot, comma_icons::outlined_placeholder, if small(size) { tw(4.0) } else { tw(5.0) }, fn() { if tinted() != None { comma_tokens::palette_base_white } else { colors().text_tertiary } })
+          let _ = icon_node(slot, comma_icons::outlined_placeholder, if small(size) { tw(4.0) } else { tw(5.0) }, fn() { if tinted() != None { comma_tokens::palette_base_white } else { letters() } })
         } else {
           let _ = slot.box(fn(w : view::View) -> Unit {
             let _ = w
             .words(view::Live::By(fn() { initials(name()) }), look=words_in(role, weight=comma_tokens::weight_semibold))
-            .ink(view::Live::By(fn() { if tinted() != None { comma_tokens::palette_base_white } else { colors().text_tertiary } }))
+            .ink(view::Live::By(fn() { if tinted() != None { comma_tokens::palette_base_white } else { letters() } }))
           })
         }
       })

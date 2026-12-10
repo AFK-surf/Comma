@@ -1,0 +1,641 @@
+// Nearby and AirDrop on the desktop (nearby_host.pion, nearby_io.pion) against a scripted OpenDropKit, scripted
+// lanes and a hand-wound clock: every offer asked of the person before it is accepted, declined unanswered after 25 s,
+// its files put on the conversation the window shows; each result lingering as long as React's; an invite link from
+// someone nearby held for the connect card; scans and sends one at a time; the local network receiver advertised
+// beside the AirDrop one and answering an invite only once the person did; a session change forgetting it all.
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+
+// (a scripted desktop: what each lane was asked, a clock wound by hand, the conversation the window shows and what
+// attaching its files says)
+struct Rig {
+  host : NearbyHost
+  model : comma_app_state::AppModel
+  asked : Array[(NearbyLane, NearbyCmd)]
+  timers : Array[(Double, () -> Unit, signals::Ref[Bool])]
+  clock : signals::Ref[Double]
+  attached : Array[(String, Array[String])]
+  refuse : signals::Ref[Int]
+  chat : signals::Ref[(String, String, String)]
+  revealed : Array[String]
+  receiver : Array[(String, Bool)]
+  presented : signals::Ref[Int]
+}
+
+fn rig(odk~ : String = "/App/opendropkit", mdns~ : String = "/usr/bin/dns-sd") -> Rig {
+  let m = comma_app_state::AppModel::new(people=[])
+  m.user_id.set("u-lin")
+  let asked : Array[(NearbyLane, NearbyCmd)] = []
+  let timers : Array[(Double, () -> Unit, signals::Ref[Bool])] = []
+  let clock = signals::ref_new(1000.0)
+  let attached : Array[(String, Array[String])] = []
+  let refuse = signals::ref_new(0)
+  let chat = signals::ref_new(("t-1", "Plan the offsite", "ws_1"))
+  let revealed : Array[String] = []
+  let presented = signals::ref_new(0)
+  let n = signals::ref_new(0)
+  let ports = NearbyPorts::{
+    run: fn(lane : NearbyLane, cmd : NearbyCmd) { asked.push((lane, cmd)) },
+    after: fn(ms : Double, f : () -> Unit) -> (() -> Unit) {
+      let live = signals::ref_new(true)
+      timers.push((clock.v + ms, f, live))
+      fn() { live.v = false }
+    },
+    now: fn() { clock.v },
+    chat: fn() { chat.v },
+    label: fn(_ws : String) { "Lin" },
+    attach: fn(thread : String, paths : Array[ui::DroppedPath], ended : (Bool, Int) -> Unit) {
+      let ps : Array[String] = []
+      for p in paths {
+        ps.push(p.path)
+      }
+      attached.push((thread, ps))
+      ended(refuse.v < paths.length(), refuse.v)
+    },
+    reveal: fn(p : String) { revealed.push(p) },
+    present: fn() { presented.v = presented.v + 1 },
+    random: fn() {
+      n.v = n.v + 1
+      "00000000-0000-4000-8000-00000000000" + n.v.to_string()
+    },
+  }
+  let host = NearbyHost::new(m, ports, dir="/data")
+  let receiver : Array[(String, Bool)] = []
+  host.on_receiver = fn(k : String, ok : Bool) { receiver.push((k, ok)) }
+  host.helpers(odk~, mdns~, curl="/usr/bin/curl")
+  Rig::{ host, model: m, asked, timers, clock, attached, refuse, chat, revealed, receiver, presented }
+}
+
+// (the clock wound on: each timer due by then fires, in order)
+fn Rig::wind(self : Rig, ms : Double) -> Unit {
+  let until = self.clock.v + ms
+  while true {
+    let mut best = -1
+    for i, t in self.timers {
+      if t.2.v && t.0 <= until && (best < 0 || t.0 < self.timers[best].0) {
+        best = i
+      }
+    }
+    if best < 0 {
+      break
+    }
+    let t = self.timers[best]
+    t.2.v = false
+    self.clock.v = t.0
+    (t.1)()
+  }
+  self.clock.v = until
+}
+
+fn Rig::transfers(self : Rig) -> Array[comma_app_state::AirDropTransfer] {
+  signals::untracked(fn() { self.model.nearby.airdrop.get() }).transfers
+}
+
+fn Rig::nearby(self : Rig) -> comma_app_state::NearbySnapshot {
+  signals::untracked(fn() { self.model.nearby.state.get() })
+}
+
+// (the last helper run on `lane`: its tag, arguments and link)
+fn Rig::child(self : Rig, lane : NearbyLane) -> (Int, Array[String], ChildLink) {
+  let mut out : Option[(Int, Array[String], ChildLink)] = None
+  for a in self.asked {
+    match a {
+      (l, NearbyCmd::Child(tag, argv, link, _, _)) => if l == lane { out = Some((tag, argv.to_array(), link)) }
+      _ => ()
+    }
+  }
+  nb_need(out)
+}
+
+fn Rig::line(self : Rig, lane : NearbyLane, line : String) -> Unit {
+  let (tag, _, _) = self.child(lane)
+  self.host.heard(lane, NearbyEv::ChildLine(tag, line))
+}
+
+// (the receiver started and listening, as OpenDropKit says it)
+fn Rig::listening(self : Rig) -> Unit {
+  self.host.receive_start("/App/opendropkit", "Lin’s Comma", "/data/airdrop/received", "/data/airdrop/identity")
+  self.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"listening\",\"port\":51234,\"service\":\"ad-self\"}")
+}
+
+fn nb_need[T](x : Option[T]) -> T {
+  match x {
+    Some(v) => v
+    None => panic()
+  }
+}
+
+let OFFER_ID : String = "8e3c1f4a-1b2c-4d5e-8f90-1234567890ab"
+
+fn offer_line(id : String, files~ : String = "[{\"name\":\"IMG_0001.HEIC\",\"isDirectory\":false,\"size\":2048}]", links~ : String = "[]") -> String {
+  "{\"version\":1,\"type\":\"approval_requested\",\"requestId\":\"" + id + "\",\"senderName\":\"Ada’s iPhone\",\"files\":" + files + ",\"linkCount\":0,\"links\":" + links + "}"
+}
+
+fn answers(link : ChildLink) -> Array[String] {
+  link.take()
+}
+
+test "nearby receiver: OpenDropKit started as Electron starts it, listening tells the desk, a crash tells it too" {
+  let r = rig()
+  r.host.receive_start("/App/opendropkit", "Lin’s Comma", "/data/airdrop/received", "/data/airdrop/identity")
+  let (_, argv, _) = r.child(NearbyLane::Receive)
+  debug_assert(argv[0] == "/App/opendropkit" && argv[1] == "receive" && argv[3] == "Lin’s Comma" && argv[5] == "Comma", "receive under its name, model Comma")
+  debug_assert(argv.contains("--require-approval") && argv.contains("--exit-on-stdin-close") && argv.contains("--json"), "every transfer needs consent; the receiver ends with us")
+  debug_assert(argv[7].starts_with("/data/airdrop/received/") && argv[9] == "/data/airdrop/identity", "a directory of its own under received/")
+  debug_assert(r.receiver.length() == 0, "nothing told before it listens")
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"listening\",\"port\":51234,\"service\":\"ad-self\"}")
+  debug_assert(r.receiver == [("/App/opendropkit\nLin’s Comma", true)], "listening: on")
+  // (the same name again keeps it; it exits unexpectedly: failed, the desk turns the toggle off)
+  r.host.receive_start("/App/opendropkit", "Lin’s Comma", "/data/airdrop/received", "/data/airdrop/identity")
+  let (tag, _, _) = r.child(NearbyLane::Receive)
+  r.host.heard(NearbyLane::Receive, NearbyEv::ChildEnded(tag, 1, "boom"))
+  debug_assert(r.receiver[r.receiver.length() - 1] == ("", false), "an exit no one asked for fails it")
+  debug_assert(r.host.rx_error == "boom", "its stderr is why")
+}
+
+test "nearby receiver: a helper that never says it listens fails after 8 s; one that cannot start fails at once" {
+  let r = rig()
+  r.host.receive_start("/App/opendropkit", "Lin’s Comma", "/data/airdrop/received", "/data/airdrop/identity")
+  r.wind(7999.0)
+  debug_assert(r.receiver.length() == 0, "still starting")
+  r.wind(1.0)
+  debug_assert(r.receiver == [("", false)] && r.host.rx_error == "AirDrop did not start within 8 seconds.", "8 s: failed")
+  let r2 = rig()
+  r2.host.receive_start("/missing/opendropkit", "Lin’s Comma", "/data/airdrop/received", "/data/airdrop/identity")
+  let (tag, _, _) = r2.child(NearbyLane::Receive)
+  r2.host.heard(NearbyLane::Receive, NearbyEv::ChildEnded(tag, -1, "No such file or directory"))
+  debug_assert(r2.receiver == [("", false)], "a helper that cannot start: failed, never pretended on")
+}
+
+test "airdrop offer: asked in a toast, accepted, its files put on the conversation the window shows, done in 6 s" {
+  let r = rig()
+  r.listening()
+  let (_, _, link) = r.child(NearbyLane::Receive)
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  let t0 = r.transfers()
+  debug_assert(t0.length() == 1 && t0[0].phase == "offer" && t0[0].sender_name == "Ada’s iPhone" && t0[0].chat_title == "Plan the offsite", "the offer, to this chat")
+  debug_assert(t0[0].files[0].kind == "image" && t0[0].files[0].name == "IMG_0001.HEIC", "its file")
+  debug_assert(answers(link).length() == 0, "nothing answered before the person does")
+  r.host.act("accept", OFFER_ID)
+  let said = answers(link)
+  debug_assert(said.length() == 1 && said[0].index_of("\"accept\":true") >= 0 && said[0].index_of(OFFER_ID) >= 0, "accepted: " + said.join(","))
+  debug_assert(r.transfers()[0].phase == "receiving", "receiving")
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_progress\",\"requestId\":\"" + OFFER_ID + "\",\"direction\":\"receive\",\"phase\":\"transferring\",\"transferredBytes\":1024,\"totalBytes\":2048,\"fraction\":0.5}")
+  debug_assert(r.transfers()[0].progress == Some(0.5), "half way")
+  let dir = r.host.rx_dir
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_saved\",\"requestId\":\"" + OFFER_ID + "\",\"paths\":[\"" + dir + "/IMG_0001.HEIC\"],\"complete\":true}")
+  let mut stat_key = ""
+  for a in r.asked {
+    match a {
+      (NearbyLane::Browse, NearbyCmd::Stat(k, d, ps)) => {
+        debug_assert(d == dir && ps.to_array() == [dir + "/IMG_0001.HEIC"], "checked inside its directory")
+        stat_key = k
+      }
+      _ => ()
+    }
+  }
+  r.host.heard(NearbyLane::Browse, NearbyEv::Stated(stat_key, "[{\"path\":\"" + dir + "/IMG_0001.HEIC\",\"kind\":\"file\",\"size\":2048,\"empty\":false}]"))
+  debug_assert(r.attached == [("t-1", [dir + "/IMG_0001.HEIC"])], "on the conversation's draft")
+  // (its preview rendered by Quick Look, half its pixels as its size; then done)
+  let mut preview = false
+  for a in r.asked {
+    match a {
+      (NearbyLane::Browse, NearbyCmd::Preview(id, 0, _, 348, _)) => if id == OFFER_ID { preview = true }
+      _ => ()
+    }
+  }
+  debug_assert(preview, "a single file's preview at 2× its 174 px")
+  debug_assert(r.transfers()[0].phase == "receiving", "waits for its preview")
+  r.host.heard(NearbyLane::Browse, NearbyEv::Previewed(OFFER_ID, 0, "", 0, 0))
+  let done = r.transfers()[0]
+  debug_assert(done.phase == "completed" && !done.can_reveal && done.unattached == 0, "completed")
+  r.wind(5999.0)
+  debug_assert(r.transfers().length() == 1, "still shown")
+  r.wind(1.0)
+  debug_assert(r.transfers().length() == 0, "gone after 6 s")
+}
+
+test "airdrop offer: declined, unanswered for 25 s, refused without a chat, refused past four, one at a time" {
+  let r = rig()
+  r.listening()
+  let (_, _, link) = r.child(NearbyLane::Receive)
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  // (a second while the first is asked: declined at once)
+  r.line(NearbyLane::Receive, offer_line("8e3c1f4a-1b2c-4d5e-8f90-0000000000b2"))
+  let first = answers(link)
+  debug_assert(first.length() == 1 && first[0].index_of("0000000000b2") >= 0 && first[0].index_of("\"accept\":false") >= 0, "one offer asked at a time")
+  r.host.act("decline", OFFER_ID)
+  debug_assert(answers(link)[0].index_of("\"accept\":false") >= 0 && r.transfers().length() == 0, "declined: answered no, the toast gone")
+  // (unanswered)
+  r.line(NearbyLane::Receive, offer_line("8e3c1f4a-1b2c-4d5e-8f90-0000000000c3"))
+  r.wind(24999.0)
+  debug_assert(answers(link).length() == 0 && r.transfers().length() == 1, "still asked")
+  r.wind(1.0)
+  debug_assert(answers(link)[0].index_of("\"accept\":false") >= 0 && r.transfers().length() == 0, "25 s unanswered: declined")
+  // (no conversation shown: refused, said, gone after 10 s)
+  r.chat.v = ("", "", "ws_1")
+  r.line(NearbyLane::Receive, offer_line("8e3c1f4a-1b2c-4d5e-8f90-0000000000d4"))
+  let t = r.transfers()
+  debug_assert(t.length() == 1 && t[0].phase == "failed" && t[0].failure == "no_chat", "no chat to take it")
+  debug_assert(answers(link)[0].index_of("\"accept\":false") >= 0, "declined at once")
+  r.wind(10000.0)
+  debug_assert(r.transfers().length() == 0, "a failure lingers 10 s")
+}
+
+test "airdrop offer: the workspace switched while deciding fails it; files left out stay revealable; nothing attached fails" {
+  let r = rig()
+  r.listening()
+  let (_, _, link) = r.child(NearbyLane::Receive)
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  r.chat.v = ("t-1", "Plan the offsite", "ws_2")
+  r.host.act("accept", OFFER_ID)
+  debug_assert(answers(link)[0].index_of("\"accept\":false") >= 0, "not received into another workspace")
+  debug_assert(r.transfers()[0].failure == "workspace", "said why")
+  // (two files and a Live Photo's package, offered as a file and saved as a folder: one refused by the draft, the
+  // package kept on this Mac)
+  r.chat.v = ("t-1", "Plan the offsite", "ws_1")
+  let id = "8e3c1f4a-1b2c-4d5e-8f90-0000000000e5"
+  r.line(NearbyLane::Receive, offer_line(id, files="[{\"name\":\"a.pdf\",\"isDirectory\":false},{\"name\":\"b.zip\",\"isDirectory\":false},{\"name\":\"c.pvt\",\"isDirectory\":false}]"))
+  r.host.act("accept", id)
+  let dir = r.host.rx_dir
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_saved\",\"requestId\":\"" + id + "\",\"paths\":[\"" + dir + "/a.pdf\",\"" + dir + "/b.zip\",\"" + dir + "/c.pvt\"],\"complete\":true}")
+  r.refuse.v = 1
+  r.host.heard(NearbyLane::Browse, NearbyEv::Stated(id + "\n1", "[{\"path\":\"" + dir + "/a.pdf\",\"kind\":\"file\",\"size\":1,\"empty\":false},{\"path\":\"" + dir + "/b.zip\",\"kind\":\"file\",\"size\":1,\"empty\":false},{\"path\":\"" + dir + "/c.pvt\",\"kind\":\"directory\",\"size\":0,\"empty\":false}]"))
+  debug_assert(r.attached[r.attached.length() - 1].1 == [dir + "/a.pdf", dir + "/b.zip"], "files only on the draft")
+  for i in 0..<3 {
+    r.host.heard(NearbyLane::Browse, NearbyEv::Previewed(id, i, "", 0, 0))
+  }
+  let mut done = r.transfers()[r.transfers().length() - 1]
+  debug_assert(done.phase == "completed" && done.can_reveal && done.unattached == 2, "two stay on this Mac: \{done.unattached}")
+  r.wind(60000.0)
+  debug_assert(r.transfers().length() >= 1, "revealable results wait")
+  r.host.act("reveal", id)
+  debug_assert(r.revealed == [dir + "/a.pdf"], "shown in Finder")
+  r.host.act("dismiss", id)
+  // (every file refused: attaching failed)
+  let id2 = "8e3c1f4a-1b2c-4d5e-8f90-0000000000f6"
+  r.line(NearbyLane::Receive, offer_line(id2, files="[{\"name\":\"x.bin\",\"isDirectory\":false}]"))
+  r.host.act("accept", id2)
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_saved\",\"requestId\":\"" + id2 + "\",\"paths\":[\"" + dir + "/x.bin\"],\"complete\":true}")
+  r.refuse.v = 1
+  r.host.heard(NearbyLane::Browse, NearbyEv::Stated(id2 + "\n1", "[{\"path\":\"" + dir + "/x.bin\",\"kind\":\"file\",\"size\":1,\"empty\":false}]"))
+  r.host.heard(NearbyLane::Browse, NearbyEv::Previewed(id2, 0, "", 0, 0))
+  done = r.transfers()[r.transfers().length() - 1]
+  debug_assert(done.phase == "failed" && done.failure == "attach", "nothing reached the draft")
+}
+
+test "airdrop offer: a transfer that fails, a path outside the receiver's directory, the receiver stopping" {
+  let r = rig()
+  r.listening()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  r.host.act("accept", OFFER_ID)
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_failed\",\"requestId\":\"" + OFFER_ID + "\",\"message\":\"lost\"}")
+  debug_assert(r.transfers()[0].phase == "failed" && r.transfers()[0].failure == "transfer", "failed transfer")
+  let id = "8e3c1f4a-1b2c-4d5e-8f90-0000000000a7"
+  r.line(NearbyLane::Receive, offer_line(id))
+  r.host.act("accept", id)
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_saved\",\"requestId\":\"" + id + "\",\"paths\":[\"/etc/passwd\"],\"complete\":true}")
+  r.host.heard(NearbyLane::Browse, NearbyEv::Stated(id + "\n1", ""))
+  debug_assert(r.host.rx_error == "Received file is outside the AirDrop directory.", "refused")
+  debug_assert(r.attached.length() == 0, "nothing attached from outside")
+  let id3 = "8e3c1f4a-1b2c-4d5e-8f90-0000000000a8"
+  r.line(NearbyLane::Receive, offer_line(id3))
+  r.host.act("accept", id3)
+  r.host.receive_stop()
+  let last = r.transfers()[r.transfers().length() - 1]
+  debug_assert(last.request_id == id3 && last.phase == "failed", "the receiver stopping ends a transfer in flight")
+  debug_assert(received_within("/a/b", "/a/b/c.jpg") && !received_within("/a/b", "/a/b/../x") && !received_within("/a/b", "/a/bc/x") && !received_within("/a/b", "/a/b/"), "inside, never by `..` or a prefix")
+}
+
+test "nearby invite by AirDrop: held for the connect card, the main window brought forward, accepted, its saved link removed" {
+  let r = rig()
+  r.listening()
+  let (_, _, link) = r.child(NearbyLane::Receive)
+  let url = "https://app.comma.surf/#/settings?category=task-requests&invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID, files="[]", links="[\"" + url + "\"]"))
+  let s = r.nearby()
+  debug_assert(s.offers.length() == 1 && s.offers[0].invite == "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde" && s.offers[0].sender_name == "Ada’s iPhone", "held, its token")
+  debug_assert(r.transfers().length() == 0, "no toast: the card's")
+  debug_assert(r.presented.v == 1, "the main window forward")
+  r.host.answer(true, OFFER_ID)
+  debug_assert(answers(link)[0].index_of("\"accept\":true") >= 0, "accepted once the person did")
+  debug_assert(r.nearby().offers.length() == 0, "no longer held")
+  let dir = r.host.rx_dir
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_saved\",\"requestId\":\"" + OFFER_ID + "\",\"paths\":[\"" + dir + "/link.webloc\"],\"complete\":true}")
+  r.host.heard(NearbyLane::Browse, NearbyEv::Stated(OFFER_ID + "\n1", "[{\"path\":\"" + dir + "/link.webloc\",\"kind\":\"file\",\"size\":10,\"empty\":false}]"))
+  let mut removed = false
+  for a in r.asked {
+    match a {
+      (NearbyLane::Browse, NearbyCmd::Remove(ps)) => removed = ps.to_array() == [dir + "/link.webloc"]
+      _ => ()
+    }
+  }
+  debug_assert(removed && r.attached.length() == 0, "the link is spent, not attached")
+}
+
+test "nearby find: AirDrop's Comma receivers and the local network's, one row a receiver, AirDrop first" {
+  let r = rig()
+  r.host.find()
+  debug_assert(r.nearby().scan == "scanning" && r.nearby().available, "scanning")
+  let (_, argv, _) = r.child(NearbyLane::Send)
+  debug_assert(argv == ["/App/opendropkit", "find", "--seconds", "5", "--query-timeout", "3", "--max-peers", "64", "--json", "--exit-on-stdin-close"], "the scan")
+  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"peer\",\"id\":\"ad-9\",\"name\":\"Ada’s Comma\",\"model\":\"Comma\"}")
+  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"peer\",\"id\":\"mac-2\",\"name\":\"Someone's Mac\",\"model\":\"MacBookPro18,1\"}")
+  debug_assert(r.nearby().peers == [comma_app_state::NearbyPeer::{ id: "ad-9", name: "Ada’s Comma", via: "airdrop" }], "Comma's receivers only, as they come")
+  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"scan_completed\",\"truncated\":false,\"count\":2}")
+  let (tag, _, _) = r.child(NearbyLane::Send)
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+  debug_assert(r.nearby().scan == "scanning", "the local network still looks")
+  let lan = "[{\"name\":\"Ada’s Comma\",\"id\":\"r-1\",\"airDrop\":\"ad-9\",\"addresses\":[\"192.168.1.20\"],\"port\":48123},{\"name\":\"Lin’s Comma\",\"id\":\"r-2\",\"airDrop\":\"\",\"addresses\":[\"192.168.1.21\"],\"port\":48124}]"
+  r.host.heard(NearbyLane::Browse, NearbyEv::Browsed(true, lan))
+  let s = r.nearby()
+  debug_assert(s.scan == "done", "done")
+  debug_assert(s.peers.length() == 2 && s.peers[0].id == "ad-9" && s.peers[1] == comma_app_state::NearbyPeer::{ id: "lan:r-2", name: "Lin’s Comma", via: "wifi" }, "the one AirDrop found once; the other on the same Wi-Fi")
+}
+
+test "nearby ask: over AirDrop accepted; over the local network declined, unreachable, then carried by AirDrop" {
+  let r = rig()
+  // (the name this Mac's offers show is its AirDrop receiver's)
+  r.listening()
+  r.host.find()
+  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"peer\",\"id\":\"ad-9\",\"name\":\"Ada’s Comma\",\"model\":\"Comma\"}")
+  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"scan_completed\",\"truncated\":false,\"count\":1}")
+  let (scan_tag, _, _) = r.child(NearbyLane::Send)
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(scan_tag, 0, ""))
+  r.host.heard(NearbyLane::Browse, NearbyEv::Browsed(true, "[{\"name\":\"Lin’s Comma\",\"id\":\"r-2\",\"airDrop\":\"ad-lin\",\"addresses\":[\"192.168.1.21\"],\"port\":48124}]"))
+  let url = "https://app.comma.surf/#/settings?category=task-requests&invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+  // (AirDrop: the link sent, accepted once their Comma took it)
+  r.host.ask(url, "ad-9")
+  let (send_tag, argv, _) = r.child(NearbyLane::Send)
+  debug_assert(argv[1] == "send" && argv[3] == "Lin’s Comma" && argv[5] == "ad-9" && argv[7] == url, "sent under this Mac's name")
+  debug_assert(comma_app_state::nearby_peer_status(r.nearby(), "ad-9") == "asking", "asking")
+  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"send_completed\",\"peerId\":\"ad-9\"}")
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(send_tag, 0, ""))
+  debug_assert(comma_app_state::nearby_peer_status(r.nearby(), "ad-9") == "connected", "accepted")
+  // (the local network: posted; declined)
+  r.host.ask(url, "lan:r-2")
+  let mut post : Option[(Int, String)] = None
+  for a in r.asked {
+    match a {
+      (NearbyLane::Post, NearbyCmd::Post(tag, _, addrs, port, body, _)) => {
+        debug_assert(addrs.to_array() == ["192.168.1.21"] && port == 48124, "to its address and port")
+        post = Some((tag, body))
+      }
+      _ => ()
+    }
+  }
+  let (tag, body) = nb_need(post)
+  match json::parse(body) {
+    Ok(v) => debug_assert(v.get_i64("version") == Some(1L) && v.get_str("url") == Some(url) && v.get_str("senderName") == Some("Lin’s Comma"), "only the link and the name cross")
+    Err(_) => debug_assert(false, "JSON")
+  }
+  r.host.heard(NearbyLane::Post, NearbyEv::Posted(tag, "declined"))
+  debug_assert(comma_app_state::nearby_peer_status(r.nearby(), "lan:r-2") == "unanswered", "declined: unanswered")
+  // (unreachable: AirDrop carries it, a quiet scan first; it is not in reach either: unreachable)
+  r.host.ask(url, "lan:r-2")
+  let mut tag2 = 0
+  for a in r.asked {
+    match a {
+      (NearbyLane::Post, NearbyCmd::Post(t, _, _, _, _, _)) => tag2 = t
+      _ => ()
+    }
+  }
+  r.host.heard(NearbyLane::Post, NearbyEv::Posted(tag2, "unreachable"))
+  let (quiet, qargv, _) = r.child(NearbyLane::Send)
+  debug_assert(qargv[1] == "find", "a quiet scan")
+  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"scan_completed\",\"truncated\":false,\"count\":0}")
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(quiet, 0, ""))
+  debug_assert(comma_app_state::nearby_peer_status(r.nearby(), "lan:r-2") == "unreachable", "not in reach either: unreachable")
+  debug_assert(r.nearby().peers.length() == 2, "a quiet scan keeps the list")
+}
+
+test "nearby local network receiver: advertised beside the AirDrop one, an invite held until answered, bad ones refused" {
+  let r = rig()
+  r.listening()
+  let mut serve : Option[LanLink] = None
+  for a in r.asked {
+    match a {
+      (NearbyLane::Serve, NearbyCmd::Serve(l)) => serve = Some(l)
+      _ => ()
+    }
+  }
+  let link = nb_need(serve)
+  // (the receiver started before the AirDrop one named its id says it serves first, then the current one)
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48000))
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48123))
+  let (_, argv, _) = r.child(NearbyLane::Advertise)
+  debug_assert(argv.length() >= 9 && argv[0] == "/usr/bin/dns-sd" && argv[1] == "-R" && argv[2] == "Lin’s Comma" && argv[3] == "_comma-nearby._tcp" && argv[5] == "48123", "advertised under the AirDrop name")
+  debug_assert(argv.contains("v=1") && argv.contains("id=" + r.host.lan_id) && argv.contains("airdrop=ad-self"), "its id and its AirDrop receiver's")
+  r.host.heard(NearbyLane::Serve, NearbyEv::LanInvite(7, "{\"version\":1,\"url\":\"https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\",\"senderName\":\"Ada’s Comma\"}"))
+  let held = r.nearby().offers
+  debug_assert(held.length() == 1 && held[0].sender_name == "Ada’s Comma", "held for the card")
+  debug_assert(link.take().length() == 0, "not answered before the person")
+  r.host.answer(true, held[0].request_id)
+  debug_assert(link.take() == [(7, 200)], "accepted: 200")
+  r.host.heard(NearbyLane::Serve, NearbyEv::LanInvite(8, "{\"version\":1,\"url\":\"https://evil.example/\"}"))
+  r.host.heard(NearbyLane::Serve, NearbyEv::LanInvite(9, "{\"version\":1,\"url\":\"https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\",\"extra\":1}"))
+  debug_assert(link.take() == [(8, 400), (9, 400)], "not an invite, or more than one: 400")
+  r.host.heard(NearbyLane::Serve, NearbyEv::LanInvite(10, "{\"version\":1,\"url\":\"https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\"}"))
+  r.wind(25000.0)
+  debug_assert(link.take() == [(10, 403)] && r.nearby().offers.length() == 0, "25 s unanswered: 403")
+  r.host.heard(NearbyLane::Serve, NearbyEv::LanInvite(11, "{\"version\":1,\"url\":\"https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\"}"))
+  r.host.heard(NearbyLane::Serve, NearbyEv::LanGone(11))
+  debug_assert(r.nearby().offers.length() == 0, "its sender gone: no longer held")
+}
+
+test "nearby without helpers: nothing offered; a session change forgets scans, asks and held offers" {
+  let none = rig(odk="", mdns="")
+  debug_assert(!none.nearby().available, "no OpenDropKit, no mDNS tool: not offered")
+  none.host.find()
+  debug_assert(none.asked.length() == 0, "nothing run")
+  let r = rig()
+  r.listening()
+  r.host.find()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID, files="[]", links="[\"https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\"]"))
+  r.line(NearbyLane::Receive, offer_line("8e3c1f4a-1b2c-4d5e-8f90-0000000000b2"))
+  r.host.reset()
+  let s = r.nearby()
+  debug_assert(s.offers.length() == 0 && s.peers.length() == 0 && s.asks.length() == 0 && s.scan == "idle", "forgotten")
+  debug_assert(r.transfers().length() == 0, "transfers ended without a failure shown")
+}
+
+test "nearby io: the local network's requests, posts and addresses; a PNG's size" {
+  debug_assert(lan_request_of("POST /v1/nearby/invite HTTP/1.1\r\nContent-Length: 5\r\n\r\nab") is None, "still coming")
+  debug_assert(lan_request_of("POST /v1/nearby/invite HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}") == Some(Ok("{}")), "whole")
+  debug_assert(lan_request_of("GET / HTTP/1.1\r\n\r\n") == Some(Err(404)), "only the invite path")
+  debug_assert(lan_request_of("POST /v1/nearby/invite HTTP/1.1\r\nContent-Length: 5000\r\n\r\n") == Some(Err(413)), "a body past 4096")
+  debug_assert(lan_post_outcome(0, 200, true) == Some("accepted") && lan_post_outcome(0, 403, true) == Some("declined"), "the answer")
+  debug_assert(lan_post_outcome(7, 0, false) is None && lan_post_outcome(28, 0, false) is None, "not connected: the next address")
+  debug_assert(lan_post_outcome(28, 0, true) == Some("declined"), "connected, no answer in time")
+  debug_assert(lan_post_outcome(56, 0, true) == Some("failed"), "broken after the connection: never sent again")
+  debug_assert(lan_address_order(["fe80::1", "2001:db8::2", "192.168.1.20", "10.0.0.2", "192.168.1.20"]) == ["192.168.1.20", "10.0.0.2", "2001:db8::2"], "IPv4 first, no link-local, each once")
+  let png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x01\x5c\x00\x00\x00\xdc".to_bytes()
+  debug_assert(png_size(png) == Some((348, 220)), "its header")
+  debug_assert(lan_invite_of("{\"version\":1,\"url\":\"https://x/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\",\"senderName\":\"Ada\"}") == Some(("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde", "Ada")), "a valid invite")
+  debug_assert(lan_invite_of("{\"version\":2,\"url\":\"https://x/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\"}") is None, "another version")
+}
+
+// (the review's probes, kept as they were written)
+test "review approved transfer keeps original workspace at completion" {
+  let r = rig()
+  r.listening()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  r.host.act("accept", OFFER_ID)
+  r.chat.v = ("home", "Home", "ws_2")
+  r.host.heard(NearbyLane::Browse, NearbyEv::Stated(OFFER_ID + "\n1", "[{\"path\":\"/data/report.pdf\",\"kind\":\"file\",\"size\":12}]"))
+  debug_assert(r.attached.length() == 0, "previous workspace should be revalidated before attachment")
+}
+test "review account change with identical advertised name starts fresh receiver" {
+  let r = rig()
+  r.listening()
+  let old_dir = r.host.rx_dir
+  r.host.reset()
+  r.host.receive_start("/App/opendropkit", "Lin’s Comma", "/data/airdrop/received", "/data/airdrop/identity")
+  debug_assert(r.host.rx_dir != old_dir, "account switch must establish a new receiver session")
+}
+test "review regular chunked LAN HTTP request delivers JSON body" {
+  let x = lan_request_of("POST /v1/nearby/invite HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+  debug_assert(x == Some(Ok("{}")), "HTTP body survives ordinary transfer encoding")
+}
+test "review old browse result cannot finish new scan" {
+  let r = rig(odk="")
+  r.host.find()
+  r.host.reset()
+  r.host.find()
+  r.host.heard(NearbyLane::Browse, NearbyEv::Browsed(true, "[]"))
+  debug_assert(r.nearby().scan == "scanning", "new scan still awaits its own browse completion")
+}
+test "review directory offer is refused before sender uploads" {
+  let r = rig()
+  r.listening()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID, files="[{\"name\":\"Album\",\"isDirectory\":true}]"))
+  debug_assert(r.transfers().length() == 1 && r.transfers()[0].failure == "directory", "directory offer should be refused before approval")
+}
+test "review workspace label accompanies the destination" {
+  let r = rig()
+  r.listening()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  debug_assert(r.transfers()[0].workspace_label != "", "named workspace should accompany chat title")
+}
+
+test "nearby local network receiver: on with the account and Show in AirDrop, without OpenDropKit; Linux's Avahi" {
+  let r = rig(odk="", mdns="/usr/bin/avahi-browse")
+  let mut serve : Option[LanLink] = None
+  for a in r.asked {
+    match a {
+      (NearbyLane::Serve, NearbyCmd::Serve(l)) => serve = Some(l)
+      _ => ()
+    }
+  }
+  debug_assert(serve is Some(_), "no AirDrop receiver needed")
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48123))
+  let (_, argv, _) = r.child(NearbyLane::Advertise)
+  debug_assert(argv[0] == "/usr/bin/avahi-publish-service" && argv[2] == "_comma-nearby._tcp" && argv[3] == "48123" && argv.length() == 6, "Avahi, no AirDrop id")
+  r.model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInAirDrop", "false"))))
+  r.host.sync_lan()
+  debug_assert(nb_need(serve).stop.load() != 0, "hidden nearby: off")
+}
+
+test "nearby reset: an ask on its way over the local network is called off" {
+  let r = rig()
+  r.listening()
+  r.host.find()
+  r.host.heard(NearbyLane::Browse, NearbyEv::Browsed(true, "[{\"name\":\"Kai\",\"id\":\"r-3\",\"airDrop\":\"\",\"addresses\":[\"192.168.1.30\"],\"port\":4000}]"))
+  r.host.ask("https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde", "lan:r-3")
+  let mut link : Option[ChildLink] = None
+  for a in r.asked {
+    match a {
+      (NearbyLane::Post, NearbyCmd::Post(_, _, _, _, _, l)) => link = Some(l)
+      _ => ()
+    }
+  }
+  r.host.reset()
+  debug_assert(nb_need(link).stop.load() != 0, "curl ended")
+}
+
+// (the second review's probes, kept as they were written)
+test "R2 independent production Avahi-only discovery stays enabled after helper probe" {
+  let b = signed_in_bridge()
+  let (w, _ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let desk = DeskHost::new(b, w, "", script_book([], []))
+  let (workers, _ends) = nearby_workers()
+  let h = install_nearby(b, desk, workers, "")
+  let catalog = comma_protocol::encode(json::Json::Array([
+    helper_json(Helper::OpenDropKit, HelperState::Missing(HelperIssue::NotForThisSystem)),
+    helper_json(Helper::Nearby, HelperState::Found("/usr/bin/avahi-browse")),
+  ]))
+  desk.heard(DeskEv::Probed(catalog, ""))
+  h.sync_lan()
+  let visible = signals::untracked(fn() { b.model.pref_on("showInAirDrop", true) })
+  debug_assert(visible && h.lan_link is Some(_), "Avahi-only signed-in host keeps shared visibility and LAN listener")
+}
+
+test "R2 independent retired listener never owns a live advertisement" {
+  let r = rig(odk="", mdns="/usr/bin/avahi-browse")
+  r.host.reset()
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(41001))
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(41002))
+  r.model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInAirDrop", "false"))))
+  r.host.sync_lan()
+  for a in r.asked {
+    match a {
+      (NearbyLane::Advertise, NearbyCmd::Child(_, _, link, _, _)) => debug_assert(link.stop.load() != 0, "turning off visibility stops every published advertisement")
+      _ => ()
+    }
+  }
+}
+test "R2 independent changing the displayed chat invalidates approved intake" {
+  let r = rig()
+  r.listening()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  r.host.act("accept", OFFER_ID)
+  r.chat.v = ("t-2", "Budget", "ws_1")
+  let path = r.host.rx_dir + "/report.pdf"
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_saved\",\"requestId\":\"" + OFFER_ID + "\",\"paths\":[\"" + path + "\"],\"complete\":true}")
+  r.host.heard(NearbyLane::Browse, NearbyEv::Stated(OFFER_ID + "\n1", "[{\"path\":\"" + path + "\",\"kind\":\"file\",\"size\":12}]"))
+  debug_assert(r.attached.length() == 0, "file from the previous displayed chat must not attach")
+}
+test "R2 independent sending draft during approved AirDrop waits for file" {
+  let r = rig()
+  r.listening()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  r.host.act("accept", OFFER_ID)
+  let fx = r.model.dispatch(comma_app_state::AppAction::SendTo("t-1", "Review this"))
+  debug_assert(!fx.contains(comma_app_state::Effect::SendMessage("t-1", "Review this")), "message cannot be sent before its pending AirDrop attachment")
+}
+
+// (the third review's probes, kept as they were written)
+test "R3 pending offer preserves its target before positive approval" {
+  let r = rig()
+  r.listening()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  r.chat.v = ("t-2", "Other", "ws_1")
+  r.host.act("accept", OFFER_ID)
+  let (_, _, link) = r.child(NearbyLane::Receive)
+  let out = answers(link)
+  debug_assert(out.length() == 1 && out[0].index_of("\"accept\":false") >= 0, "changed conversation must decline the upload before starting")
+}
+test "R3 outstanding offer protects draft before user answers" {
+  let r = rig()
+  r.listening()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  let fx = r.model.dispatch(comma_app_state::AppAction::SendTo("t-1", "Review this"))
+  debug_assert(!fx.contains(comma_app_state::Effect::SendMessage("t-1", "Review this")), "pending offer should hold draft until decision")
+}
+
+
+test "nearby io: an invite goes straight to the receiver, never through the system's proxy" {
+  let argv = lan_post_argv("/usr/bin/curl", "http://192.168.1.20:48123/v1/nearby/invite", 30)
+  let mut at = -1
+  for i, a in argv {
+    if a == "--noproxy" {
+      at = i
+    }
+  }
+  debug_assert(at >= 0 && argv[at + 1] == "*", "--noproxy '*'")
+  debug_assert(argv[argv.length() - 1] == "http://192.168.1.20:48123/v1/nearby/invite" && argv.contains("@-"), "the link on stdin, never in the arguments")
+}

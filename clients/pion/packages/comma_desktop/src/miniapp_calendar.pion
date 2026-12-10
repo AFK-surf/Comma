@@ -1,0 +1,174 @@
+// A Mini App's `calendar.read` on this Mac (the Electron app's `MacAppsService.calendarEvents`, which MiniAppFrame's
+// `calendar.events` asks): this Mac's events in the range through the same MacAppsHost tool the Agents use,
+// `calendar_list_events`, at most 200 of them, each as an app sees it (its title, start, end, whether all day, its
+// place: no ids, attendees or notes). Only while Calendar is on in Comma > Plugins > Mac apps (its switch read with
+// each read); without macOS's calendar permission it says denied and never prompts; with no MacAppsHost on this Mac,
+// unavailable. Each read runs MacAppsHost on its own (`helper_rpc`, mac_apps_host.pion) on a thread of its own, never
+// the render thread nor the Mac apps' page's. Only macOS has it: elsewhere the Mini App host offers no calendar.
+
+import "comma_host"
+import "comma_protocol"
+import "json"
+import "ui"
+
+///|
+/// At most this many events an app gets (CALENDAR_EVENTS_LIMIT).
+pub let mini_calendar_limit : Int = 200
+
+///|
+/// What the calendar's thread is asked: a read (MacAppsHost's path, the switches' file, from, to as ISO times, the
+/// read's number).
+pub enum CalCmd {
+  CalRead(String, String, String, String, Int)
+}
+
+///|
+/// What it says: a read's answer (its number, whether Calendar was on, whether the tool answered, its result's JSON or
+/// why not, when it answered in ms since 1970).
+pub enum CalEv {
+  CalReadDone(Int, Bool, Bool, String, Int64)
+}
+
+///|
+/// The tool call that reads the events from..to.
+pub fn mini_calendar_call(from : String, to : String) -> json::Json {
+  comma_protocol::jobj([
+    ("name", comma_protocol::jstr("calendar_list_events")),
+    ("arguments", comma_protocol::jobj([
+      ("start", comma_protocol::jstr(from)),
+      ("end", comma_protocol::jstr(to)),
+      ("limit", json::Json::Int(mini_calendar_limit.to_int64())),
+    ])),
+    ("_meta", comma_protocol::jobj([])),
+  ])
+}
+
+///|
+/// The calendar's thread's step (its own thread, with a `World`).
+pub fn mini_calendar_step(w : World, cmd : CalCmd, emit : (CalEv) -> Unit) -> Unit {
+  match cmd {
+    CalCmd::CalRead(program, path, from, to, n) => {
+      if !mac_switches_of(fs_read(w, path).unwrap_or("")).contains("calendar") {
+        emit(CalEv::CalReadDone(n, false, false, "", 0L))
+        return
+      }
+      let (ok, text) = said(helper_rpc(w, program, ["serve"], "tools/call", mini_calendar_call(from, to)))
+      emit(CalEv::CalReadDone(n, true, ok, text, clock_now_ms(w)))
+    }
+  }
+}
+
+// (a text at most `most` long, or none: `clipped`; an empty one is none, as `!start` is in JavaScript)
+fn clipped(v : Option[json::Json], most : Int) -> Option[String] {
+  match v {
+    Some(json::Json::Str(s)) if s != "" => Some(if s.length() > most { s.slice(0, most) } else { s })
+    _ => None
+  }
+}
+
+///|
+/// What a read said for the app (`calendarEvents`): Calendar off; the tool's error (denied where macOS's permission is
+/// missing, else unavailable); the call failed (why); or the events, at most 200, each `{title, start, end, allDay,
+/// location?}`, one without a start or an end (or an empty one) left out.
+pub fn mini_calendar_read(on : Bool, answer : Result[json::Json, String]) -> comma_host::CalendarRead {
+  if !on {
+    return comma_host::CalendarRead::CalendarOff
+  }
+  let result = match answer {
+    Ok(r) => r
+    Err(why) => return comma_host::CalendarRead::CalendarFailed(why)
+  }
+  let data = result.get("structuredContent")
+  if result.get_bool("isError") == Some(true) {
+    let code = match data {
+      Some(d) =>
+      match d.get("error") {
+        Some(e) => e.get_str("code")
+        None => None
+      }
+      None => None
+    }
+    return if code == Some("permission_required") { comma_host::CalendarRead::CalendarDenied } else { comma_host::CalendarRead::CalendarUnavailable }
+  }
+  let listed = match data {
+    Some(d) => d.get_array("events").unwrap_or([])
+    None => []
+  }
+  let out : Array[json::Json] = []
+  for i, e in listed {
+    if i >= mini_calendar_limit {
+      break
+    }
+    let (start, end) = match (clipped(e.get("start"), 64), clipped(e.get("end"), 64)) {
+      (Some(s), Some(t)) => (s, t)
+      _ => continue
+    }
+    let fields = [
+      ("title", comma_protocol::jstr(clipped(e.get("title"), 1000).unwrap_or(""))),
+      ("start", comma_protocol::jstr(start)),
+      ("end", comma_protocol::jstr(end)),
+      ("allDay", json::Json::Bool(e.get_bool("all_day") == Some(true))),
+    ]
+    match clipped(e.get("location"), 1000) {
+      Some(l) if l != "" => fields.push(("location", comma_protocol::jstr(l)))
+      _ => ()
+    }
+    out.push(comma_protocol::jobj(fields))
+  }
+  comma_host::CalendarRead::CalendarEvents(json::Json::Array(out))
+}
+
+///|
+/// The Mini Apps' calendar on the render thread: a read carried to its thread, its answer told to whoever asked.
+pub struct MiniCalendar {
+  mac : MacAppsHost
+  worker : ui::Worker[CalCmd, CalEv]
+  // (each read's teller and the Mac apps' reset generation it was asked in)
+  waiting : Map[Int, ((comma_host::CalendarRead) -> Unit, Int)]
+  mut next : Int
+}
+
+///|
+/// The Mini App host `mini` given this Mac's calendar, read through the Mac apps `mac` on `worker`'s thread.
+pub fn install_mini_calendar(mini : comma_host::MiniAppHost, mac : MacAppsHost, worker : ui::Worker[CalCmd, CalEv]) -> MiniCalendar {
+  let c = MiniCalendar::{ mac, worker, waiting: Map::new(), next: 0 }
+  worker.bind(fn(ev : CalEv) { c.heard(ev) })
+  mini.set_calendar(fn(from : String, to : String, told : (comma_host::CalendarRead) -> Unit) { c.read(from, to, told) })
+  c
+}
+
+///|
+/// This Mac's events from..to, told to `told` once read: unavailable where MacAppsHost was not found.
+pub fn MiniCalendar::read(self : MiniCalendar, from : String, to : String, told : (comma_host::CalendarRead) -> Unit) -> Unit {
+  if self.mac.program == "" {
+    told(comma_host::CalendarRead::CalendarUnavailable)
+    return
+  }
+  self.next = self.next + 1
+  let n = self.next
+  self.waiting.set(n, (told, self.mac.reset_gen.load()))
+  if !self.worker.send(CalCmd::CalRead(self.mac.program, self.mac.path, from, to, n)) {
+    self.waiting.remove(n)
+    told(comma_host::CalendarRead::CalendarFailed("The calendar could not be read now."))
+  }
+}
+
+fn MiniCalendar::heard(self : MiniCalendar, ev : CalEv) -> Unit {
+  match ev {
+    CalEv::CalReadDone(n, on, ok, text, at_ms) =>
+    match self.waiting.get(n) {
+      Some((told, gen)) => {
+        self.waiting.remove(n)
+        let answer = mac_answer(ok, text)
+        // (a call the tool answered is one of this Mac's recent calls, as `#record` keeps it; one asked before an App
+        // Reset is not kept after it)
+        match answer {
+          Ok(result) if on && gen == self.mac.reset_gen.load() => self.mac.record("calendar", "calendar_list_events", result, at_ms)
+          _ => ()
+        }
+        told(mini_calendar_read(on, answer))
+      }
+      None => ()
+    }
+  }
+}

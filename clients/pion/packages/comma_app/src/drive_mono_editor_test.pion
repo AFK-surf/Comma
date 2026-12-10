@@ -8,22 +8,22 @@ import "view"
 test "P2-035 System Files' editor: written in the code face (each letter as wide as the next), edited and saved with its hash" {
   let (m, fx, t) = dg_drive([])
   t.tap_text(msg("drive_system_files_space"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [dg_sys_row("/Instructions.md")] })
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label="Instructions.md")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), open: Some(("/Instructions.md", "# Rules", "h:/Instructions.md")) })
-  t.run_shown(500.0)
+  t.run_for(500.0)
   t.click(view::Role::Button, label=msg("drive_editor_edit"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let label = msg("drive_editor_text", args=[("fileName", "Instructions.md")])
   t.click(view::Role::TextField, label~)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let (x0, _, _, _) = t.ime_rect()
   // (ten letters, narrow and wide: in the code face each moves the caret by the same advance)
   t.type_text("iiiiiWWWWW")
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let (x1, _, _, _) = t.ime_rect()
   let per = (x1 - x0) / 10.0 / comma_tokens::type_small.size
   debug_assert(per > 0.58 && per < 0.62, "the code face's advance (0.6 of the size on the test host), got \{per}")
@@ -32,7 +32,7 @@ test "P2-035 System Files' editor: written in the code face (each letter as wide
   let save = t.get(view::Role::Button, label=msg("drive_editor_save"))
   debug_assert(!save.disabled, "Save on once the text changed")
   t.click(view::Role::Button, label=msg("drive_editor_save"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let mut sent = ""
   for i, e in fx {
     match e {
@@ -41,5 +41,33 @@ test "P2-035 System Files' editor: written in the code face (each letter as wide
     }
   }
   debug_assert(sent.contains("iiiiiWWWWW") && sent.contains("# Rules"), "saved the whole edited text with its hash: " + sent)
+  t.dispose()
+}
+
+test "System Files' editor: an empty file says it is empty where its words would be (DriveFileEditor `drive_editor_empty`)" {
+  let (m, _fx, t) = dg_drive([])
+  t.tap_text(msg("drive_system_files_space"))
+  t.run_for(300.0)
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [dg_sys_row("/Instructions.md")] })
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Instructions.md")
+  t.run_for(200.0)
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), open: Some(("/Instructions.md", "", "h:/Instructions.md")) })
+  t.run_for(500.0)
+  t.click(view::Role::Button, label=msg("drive_editor_edit"))
+  t.run_for(300.0)
+  // (old: a blank field, nothing to say it is one)
+  let hint = msg("drive_editor_empty")
+  let mut said = t.rect_of(hint) is Some(_)
+  for d in t.drawn() {
+    let sb = StringBuilder::new()
+    for r in d.runs {
+      sb.write_string(r.text)
+    }
+    if (d.words == hint || sb.to_string() == hint) && d.alpha > 0.5 {
+      said = true
+    }
+  }
+  debug_assert(said, "the empty file's placeholder shown")
   t.dispose()
 }

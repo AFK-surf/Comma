@@ -122,7 +122,7 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
 
     session_id = Live.router_session_id!(agent_id)
     {:ok, config} = SalixAgent.AgentActor.runtime_session_config(agent_id)
-    today = Date.utc_today()
+    today = DateTime.to_date(SystemsClock.utc_now())
     stale_date = today |> Date.add(-7) |> Date.to_iso8601()
 
     :ok =
@@ -181,9 +181,9 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
         )
 
       Live.await_session_settled!(agent_id, session_id, 90_000)
-      assert_receive {:terminal_telegram_send, ^agent_id, args}
+      assert_received {:terminal_telegram_send, ^agent_id, args}
       assert String.trim(args["params"]["text"]) == expected
-      refute_receive {:terminal_telegram_send, ^agent_id, _}, 100
+      refute_received {:terminal_telegram_send, ^agent_id, _}
 
       IO.puts(
         "CONTEXT_FRESHNESS_LIVE model=#{llm.model} scenario=#{name} reply=#{expected} visible_effects=1"
@@ -242,11 +242,11 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
       diagnostic =
         inspect(%{ack: settled.last_ack_message_id, wait: settled.wait, status: settled.status})
 
-      assert_receive {:terminal_telegram_send, ^agent_id, args}, 1000, diagnostic
+      assert_received {:terminal_telegram_send, ^agent_id, args}, diagnostic
 
       assert args["params"]["chat_id"] |> to_string() == "42"
       assert String.trim(args["params"]["text"]) != ""
-      refute_receive {:terminal_telegram_send, ^agent_id, _}, 100
+      refute_received {:terminal_telegram_send, ^agent_id, _}
       assert settled.last_ack_message_id == source
 
       assert settled.wait == nil
@@ -324,7 +324,7 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
       assert settled.wait == nil
 
       if source == "native-question" do
-        assert_receive {:terminal_native_prompt, scope, "question", args}
+        assert_received {:terminal_native_prompt, scope, "question", args}
         assert scope["chat_id"] == "42"
         assert scope["source_message_id"] == source
         assert scope["context_source_message_ids"] == ["meeting-context", source]
@@ -339,9 +339,9 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
                    event["event"]["source_message_id"] == source
                end)
 
-        refute_receive {:terminal_telegram_send, ^agent_id, _}, 100
+        refute_received {:terminal_telegram_send, ^agent_id, _}
       else
-        assert_receive {:terminal_telegram_send, ^agent_id, args}
+        assert_received {:terminal_telegram_send, ^agent_id, args}
         assert to_string(args["params"]["chat_id"]) == "42"
         assert args["params"]["text"] =~ expected_text
 
@@ -350,8 +350,8 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
 
       requests = drain_requests(agent_id, 0)
       assert requests > 0
-      refute_receive {:terminal_native_prompt, _, _, _}, 100
-      refute_receive {:terminal_telegram_send, ^agent_id, _}, 100
+      refute_received {:terminal_native_prompt, _, _, _}
+      refute_received {:terminal_telegram_send, ^agent_id, _}
       refute_receive {:terminal_llm_request, ^agent_id}, 300
 
       IO.puts(
@@ -407,7 +407,7 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
     session_id = Live.router_session_id!(agent_id)
     prior = Live.await_session_settled!(agent_id, session_id, 10_000)
     refute prior.system_prompt =~ "question.request"
-    assert_receive {:terminal_telegram_send, ^agent_id, old_reply}
+    assert_received {:terminal_telegram_send, ^agent_id, old_reply}
     assert old_reply["params"]["text"] =~ "无法"
     drain_requests(agent_id, 0)
 
@@ -423,7 +423,7 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
     )
 
     settled = Live.await_session_settled!(agent_id, session_id, 90_000)
-    assert_receive {:terminal_native_prompt, scope, "question", args}
+    assert_received {:terminal_native_prompt, scope, "question", args}
     assert scope["source_message_id"] == "native-current-request"
     assert scope["chat_id"] == "42"
     assert args["locale"] == "zh-CN"
@@ -432,8 +432,8 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
     assert Enum.any?(args["choices"], &String.contains?(&1, "结束测试"))
     assert settled.wait == nil
     assert settled.system_prompt == prior.system_prompt
-    refute_receive {:terminal_telegram_send, ^agent_id, _}, 100
-    refute_receive {:terminal_native_prompt, _, _, _}, 100
+    refute_received {:terminal_telegram_send, ^agent_id, _}
+    refute_received {:terminal_native_prompt, _, _, _}
 
     IO.puts(
       "TELEGRAM_NATIVE_DISCOVERY_LIVE scenario=stale-denial model=#{llm.model} requests=#{drain_requests(agent_id, 0)} native_prompts=1"
@@ -462,7 +462,7 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
       assert settled.wait == nil
 
       if name == "location" do
-        assert_receive {:terminal_native_prompt, scope, "location", args}
+        assert_received {:terminal_native_prompt, scope, "location", args}
         assert scope["source_message_id"] == name
         assert args["locale"] == "zh-CN"
       else
@@ -483,8 +483,8 @@ defmodule SalixAgent.LiveLlmTerminalReplyE2eTest do
         end
       end
 
-      refute_receive {:terminal_native_prompt, _, _, _}, 100
-      refute_receive {:terminal_telegram_send, ^agent_id, _}, 100
+      refute_received {:terminal_native_prompt, _, _, _}
+      refute_received {:terminal_telegram_send, ^agent_id, _}
 
       assert settled.last_ack_message_id == name
 

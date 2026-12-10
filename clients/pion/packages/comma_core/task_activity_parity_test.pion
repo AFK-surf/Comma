@@ -1,0 +1,166 @@
+// A Task's Activity read as the client core reads it: each milestone's title under what it followed and the message it
+// opens, and which messages the transcript shows. Each case's rows are the server's messages as `td_msg` writes them.
+// Expected values: Cue 6070c29aa0 · clients/packages/core/src/chat/model/conversationChannel.ts
+// `normalizeServerMessages(rows, [], "agent_task", "t1")`, then clients/packages/core/src/chat/model/taskActivity.ts
+// `taskActivity` (each entry's `messageId`, "" for none) and `transcriptMessages`, run by Node 24.22.1 on the same rows.
+
+import "comma_protocol"
+import "json"
+
+fn ma_hidden(row : String) -> Bool {
+  match json::parse(row) {
+    Ok(v) =>
+      match comma_protocol::decode_message(v, "m") {
+        Ok(m) => m.is_hidden_in_chat()
+        Err(_) => true
+      }
+    Err(_) => true
+  }
+}
+
+fn ma_check(name : String, rows : Array[String], want : Array[(String, Array[(String, String)])], shown : Array[String]) -> Unit {
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page(rows)), name + ": transcript")
+  let got = h.core.task_activity("t1")
+  debug_assert(got.length() == want.length(), name + ": groups \{got.length()}")
+  for gi, g in want {
+    debug_assert(got[gi].request == g.0, name + ": group \{gi} request " + got[gi].request)
+    debug_assert(got[gi].entries.length() == g.1.length(), name + ": group \{gi} entries")
+    for ei, e in g.1 {
+      let (t, _, target) = got[gi].entries[ei]
+      debug_assert(t == e.0 && target == e.1, name + ": " + t + " opens " + target + ", Electron " + e.1)
+    }
+  }
+  for r in rows {
+    let id = match json::parse(r) { Ok(v) => v.get_str("message_id").unwrap_or(""); Err(_) => "" }
+    debug_assert(ma_hidden(r) == !shown.contains(id), name + ": " + id + " shown")
+  }
+}
+
+test "milestone activity parity: pure then interject then result" {
+  ma_check("pure_then_interject_then_result", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Prepare report\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"Drafted\"}]"),
+    td_msg("m3", 3, "agent", "delegator", ",\"agent_id\":\"agt_r\"", "[{\"type\":\"text\",\"text\":\"Tracking\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"Here is the report\"}]"),
+  ], [("follow_up", [("Drafted", "m4")])], ["m1", "m3", "m4"])
+}
+
+test "milestone activity parity: milestone with text" {
+  ma_check("milestone_with_text", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"Fetched\"},{\"type\":\"text\",\"text\":\"Done part\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"More\"}]"),
+  ], [("follow_up", [("Fetched", "m2")])], ["m1", "m2", "m3"])
+}
+
+test "milestone activity parity: same worker consecutive" {
+  ma_check("same_worker_consecutive", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"A\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"B\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"Result\"}]"),
+  ], [("follow_up", [("A", "m4"), ("B", "m4")])], ["m1", "m4"])
+}
+
+test "milestone activity parity: milestone last" {
+  ma_check("milestone_last", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "delegator", ",\"agent_id\":\"agt_r\"", "[{\"type\":\"text\",\"text\":\"Ack\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"Tail\"}]"),
+  ], [("follow_up", [("Tail", "m2")])], ["m1", "m2"])
+}
+
+test "milestone activity parity: two workers interleaved" {
+  ma_check("two_workers_interleaved", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_a\"", "[{\"type\":\"milestone\",\"title\":\"A1\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_b\"", "[{\"type\":\"milestone\",\"title\":\"B1\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_b\"", "[{\"type\":\"text\",\"text\":\"B result\"}]"),
+    td_msg("m5", 5, "agent", "worker", ",\"agent_id\":\"agt_a\"", "[{\"type\":\"text\",\"text\":\"A result\"}]"),
+  ], [("follow_up", [("A1", "m5"), ("B1", "m4")])], ["m1", "m4", "m5"])
+}
+
+test "milestone activity parity: participant ids" {
+  ma_check("participant_ids", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p1\"", "[{\"type\":\"milestone\",\"title\":\"P1\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p2\"", "[{\"type\":\"text\",\"text\":\"other session\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p1\"", "[{\"type\":\"text\",\"text\":\"mine\"}]"),
+  ], [("follow_up", [("P1", "m4")])], ["m1", "m3", "m4"])
+}
+
+test "milestone activity parity: followup resets awaiting" {
+  ma_check("followup_resets_awaiting", [
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"X\"}]"),
+    td_msg("m3", 3, "user", "", "", "[{\"type\":\"text\",\"text\":\"Also this\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"late result\"}]"),
+  ], [("brief", [("X", "m1")])], ["m1", "m3", "m4"])
+}
+
+test "milestone activity parity: no shown before" {
+  ma_check("no_shown_before", [
+    td_msg("m2", 1, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"Early\"}]"),
+    td_msg("m3", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"res\"}]"),
+  ], [("", [("Early", "m3")])], ["m3"])
+}
+
+test "milestone activity parity: router request" {
+  ma_check("router_request", [
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "delegator", ",\"agent_id\":\"agt_r\",\"metadata\":{\"task_request\":true}", "[{\"type\":\"text\",\"text\":\"handed in\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"R1\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"r result\"}]"),
+  ], [("brief", []), ("follow_up", [("R1", "m4")])], ["m1", "m2", "m4"])
+}
+
+test "milestone activity parity: router handoff" {
+  ma_check("router_handoff", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Old request\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"Old work\"}]"),
+    td_msg("m3", 3, "agent", "delegator", ",\"agent_id\":\"agt_r\",\"metadata\":{\"task_request\":true}", "[{\"type\":\"text\",\"text\":\"New request\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"New result\"}]"),
+  ], [("follow_up", [("Old work", "m1")])], ["m1", "m3", "m4"])
+}
+
+test "milestone activity parity: same worker across requests" {
+  ma_check("same_worker_across_requests", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"First\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"A\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"A done\"}]"),
+    td_msg("m4", 4, "user", "", "", "[{\"type\":\"text\",\"text\":\"Second\"}]"),
+    td_msg("m5", 5, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"B\"}]"),
+    td_msg("m6", 6, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"B done\"}]"),
+  ], [("follow_up", [("A", "m3")]), ("follow_up", [("B", "m6")])], ["m1", "m3", "m4", "m6"])
+}
+
+test "milestone activity parity: milestones on both sides of a request" {
+  ma_check("milestones_across_request", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"First\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"Before\"}]"),
+    td_msg("m3", 3, "user", "", "", "[{\"type\":\"text\",\"text\":\"Second\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"After\"}]"),
+    td_msg("m5", 5, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"Result\"}]"),
+  ], [("follow_up", [("Before", "m1")]), ("follow_up", [("After", "m5")])], ["m1", "m3", "m5"])
+}
+
+test "milestone activity parity: router handoff between one participant's milestones" {
+  ma_check("router_handoff_participant", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p1\"", "[{\"type\":\"milestone\",\"title\":\"W1\"}]"),
+    td_msg("m3", 3, "agent", "delegator", ",\"agent_id\":\"agt_r\",\"metadata\":{\"task_request\":true}", "[{\"type\":\"text\",\"text\":\"Handed in\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p1\"", "[{\"type\":\"milestone\",\"title\":\"W2\"}]"),
+    td_msg("m5", 5, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p1\"", "[{\"type\":\"text\",\"text\":\"Result\"}]"),
+  ], [("follow_up", [("W1", "m1")]), ("follow_up", [("W2", "m5")])], ["m1", "m3", "m5"])
+}
+
+test "milestone activity parity: router message without a request" {
+  ma_check("router_plain", [
+    td_msg("m1", 1, "user", "", "", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"Step\"}]"),
+    td_msg("m3", 3, "agent", "delegator", ",\"agent_id\":\"agt_r\"", "[{\"type\":\"text\",\"text\":\"Noted\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"Done\"}]"),
+  ], [("follow_up", [("Step", "m4")])], ["m1", "m3", "m4"])
+}

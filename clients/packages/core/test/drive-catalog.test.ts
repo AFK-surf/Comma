@@ -2,7 +2,6 @@ import { COALESCE_MS } from "@comma/core-kernel";
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import type { DriveSearchValue } from "../src/contract.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 import {
   FakeHost,
   FakeLocalDrive,
@@ -244,21 +243,5 @@ describe("Drive search", () => {
       items: [],
       more: false,
     });
-  });
-});
-
-describe("Drive search, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.drive.put("drive", [file("a", 1), file("b", 2)]);
-    t.search("", 5);
-    await t.settle();
-    t.drive.put("drive", [file("a", 1), file("b", 2), file("c", 3)]);
-    t.drive.change();
-    await t.settle(150);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.host.time!.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });

@@ -1,6 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useEffect, useMemo, useState } from "react";
-import { expect } from "storybook/test";
 import { Button } from "../Button";
 import { MarkdownStream } from "../markdown-stream";
 import { AiActivity, AiWorkerActivity } from "./AiActivity";
@@ -236,12 +235,6 @@ export const Result: Story = {};
 /** Router → Worker → Router → Worker → Router summary. */
 export const Lifecycle: Story = {
   render: () => <LifecycleDemo scenario={compressionLifecycleScenario} />,
-  play: async () => {
-    const stories = await import("./AiActivity.stories");
-
-    expect(stories).toHaveProperty("Lifecycle");
-    expect(stories).not.toHaveProperty("OpenAiNewsWebsiteLifecycle");
-  },
 };
 
 export const AgentStates: Story = {

@@ -9,7 +9,6 @@ import {
 } from "@tanstack/react-router";
 import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import { useCommaClientSettings } from "./components/commaClientSettings";
-import { readFloatingLayoutEnabled } from "./components/home/floatingLayoutPreference";
 import { captureCommaPageView } from "./analytics/client";
 import {
   CommaAuthenticatedLayout,
@@ -529,18 +528,14 @@ export function CommaApp() {
     adoptImClaimLinkLocation(window.location, window.history);
     // Apply the saved view once, only for an ordinary launch. Do not downgrade "people"
     // before workspaces finish loading, because People is always enabled in team workspaces.
-    // When the floating layout flag is on, Notifications is a rail popover rather than a
-    // launch page, so a legacy saved "inbox" starts on Home (matching Settings › General)
-    // while explicit `#/inbox` deep links continue to work.
-    const launchView =
-      settings.defaultHomeView === "inbox" && readFloatingLayoutEnabled()
-        ? "home"
-        : settings.defaultHomeView;
-    if (["", "#", "#/"].includes(window.location.hash) && launchView !== "home") {
+    if (
+      ["", "#", "#/"].includes(window.location.hash) &&
+      settings.defaultHomeView !== "home"
+    ) {
       window.history.replaceState(
         window.history.state,
         "",
-        `${window.location.pathname}${window.location.search}#/${launchView}`
+        `${window.location.pathname}${window.location.search}#/${settings.defaultHomeView}`
       );
     }
     return createCommaRouter();

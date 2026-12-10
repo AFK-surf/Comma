@@ -427,12 +427,11 @@ test "live W9: Apps lists the Workspace's apps; a row runs one in its sheet; the
 
 test "live W9: the default Home view this device keeps is where the phone lands after sign-in" {
   let (_app, b, nav, t) = live_phone(false)
-  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("floatingLayout", "0"))))
-  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("defaultHomeView", "inbox"))))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("defaultHomeView", "drive"))))
   demo_sign_in(b)
   t.run_shown(800.0)
-  debug_assert(nav.tab.get() == Tab::Inbox, "the Inbox tab")
-  debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "the model there too")
+  debug_assert(nav.tab.get() == Tab::Drive, "the Drive tab")
+  debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "the model there too")
   t.click(view::Role::Tab, label="Home")
   t.run_shown(400.0)
   debug_assert(nav.tab.get() == Tab::Home && b.model.route.get() == comma_app_state::Route::Home, "a tab chosen after it is the person's")

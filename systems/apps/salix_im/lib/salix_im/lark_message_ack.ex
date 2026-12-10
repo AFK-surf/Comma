@@ -1,6 +1,8 @@
 defmodule SalixIM.LarkMessageAck do
   @moduledoc """
-  The `OnIt` reaction on a Feishu or Lark request for the bot.
+  The receipt reaction on a Feishu or Lark request for the bot: one of
+  `SalixIM.Provider.LarkSuite.Emojis.receipts/0`, picked by message ID, so
+  requests do not all show the same emoji.
 
   A request is a person's message of a private chat, one that mentions the
   bot, one that answers a question card still open in its chat, or a reply
@@ -12,12 +14,10 @@ defmodule SalixIM.LarkMessageAck do
   """
 
   alias SalixIM.{OpenQuestionCards, ThreadPeople}
-  alias SalixIM.Provider.LarkSuite.Addressee
+  alias SalixIM.Provider.LarkSuite.{Addressee, Emojis}
   alias SalixIM.Provider.{Feishu, Lark}
 
   import SalixIM.Provider.Util, only: [str: 1]
-
-  @emoji_type "OnIt"
 
   @doc """
   Whether a delivered Feishu or Lark message is a request for the bot. A
@@ -60,14 +60,17 @@ defmodule SalixIM.LarkMessageAck do
     end
   end
 
-  @doc "Adds `OnIt` to one message. Answers the reaction ID to remove it."
+  @doc """
+  Adds the message's receipt reaction (`Emojis.receipt/1`). Answers the
+  reaction ID to remove it.
+  """
   @spec add(:feishu | :lark, map(), String.t()) :: {:ok, String.t()} | {:error, term()}
   def add(provider, connect, message_id) do
     {module, api} = api(provider, "add_reaction")
 
     case module.call(nil, connect, api, %{
            "message_id" => message_id,
-           "emoji_type" => @emoji_type
+           "emoji_type" => Emojis.receipt(message_id)
          }) do
       {:ok, %{"reaction_id" => reaction_id}} when is_binary(reaction_id) and reaction_id != "" ->
         {:ok, reaction_id}
@@ -80,7 +83,7 @@ defmodule SalixIM.LarkMessageAck do
     end
   end
 
-  @doc "Removes the `OnIt` reaction `add/3` answered."
+  @doc "Removes the receipt reaction `add/3` answered."
   @spec remove(:feishu | :lark, map(), String.t(), String.t()) :: :ok | {:error, term()}
   def remove(provider, connect, message_id, reaction_id) do
     {module, api} = api(provider, "remove_reaction")

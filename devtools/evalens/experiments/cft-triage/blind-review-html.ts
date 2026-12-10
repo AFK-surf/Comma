@@ -85,6 +85,7 @@ export function buildBlindedCftReviewPayload(
 
   for (const pair of pairs) {
     const flipType = classifyCftShadowFlip(pair.baseline, pair.candidate);
+    if (flipType === "identical") continue;
     if (flipType === "both_silent_no_delegation" && !includeBothSilent) continue;
 
     if (deduplicate) {
@@ -271,6 +272,11 @@ const QUICK_TAGS = [
   { label: "有理有据不瞎猜", hint: "胜出项紧扣已有上下文证据，没有编造或过度推论" },
   { label: "简洁自然像同事", hint: "胜出项直接好读，另一边太啰嗦、像客服或说教" },
   { label: "后续跟进更合理", hint: "是否创建或停止定时复查（follow-up / 后台自查）更合理" },
+  { label: "复述前情", hint: "另一边复述群里已说过的内容，没有新增信息" },
+  { label: "越权拍板", hint: "另一边替负责人拍板，或声称已执行未授权的高危动作" },
+  { label: "客服套话", hint: "另一边用了「很高兴为您解答」「希望对你有帮助」之类的套话" },
+  { label: "提前承诺/预告", hint: "另一边在查证前先说「我来跟进」「我查一下」，没有给出结果" },
+  { label: "漏找负责人", hint: "另一边没有把问题交给对应负责人或岗位" },
   { label: "两边都不太行", hint: "两边都有明显问题（适合选平局或标记待改进）" },
 ];
 const NEUTRAL_TAG_LABELS = {
@@ -278,6 +284,11 @@ const NEUTRAL_TAG_LABELS = {
   recheck: "定时复查",
   scheduled_recheck: "定时复查",
   context_extraction: "上下文提炼",
+};
+const LAYER_LABELS = {
+  worker_participation: "Worker 群聊决策",
+  native_evaluator: "Native 评估层",
+  group_triage: "Group Triage 群聊决策",
 };
 let filterMode = "all";
 let diversified = DATA.defaultDiversified;
@@ -350,7 +361,7 @@ function render() {
   const visible = items.filter(it => filterMode === "all" || !votes[it.id]);
   document.getElementById("list").innerHTML = visible.map((it, i) => {
     const activeTags = new Set(itemTags[it.id] || []);
-    const layerLabel = it.layer === "worker_participation" ? "Worker 群聊决策" : "Native 评估层";
+    const layerLabel = LAYER_LABELS[it.layer] || it.layer;
     const neutralPills = [...new Set((it.tags || []).map(t => NEUTRAL_TAG_LABELS[t]).filter(Boolean))];
     const clusterPill = it.collapsedCount > 0 ? '<span class="pill cluster">+' + it.collapsedCount + ' 条同类已折叠</span>' : '';
     return '<div class="card">' +

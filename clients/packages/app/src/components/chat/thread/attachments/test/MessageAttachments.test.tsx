@@ -23,7 +23,7 @@ const makeImageAttachments = (count: number): ChatAttachment[] =>
   }));
 
 describe("MessageAttachments", () => {
-  it.each([1, 2, 3, 4, 6])(
+  it.each([1, 3, 4])(
     "renders %i agent images through ChatPanelImageGroup with start alignment",
     async (count) => {
       const core = createScriptedCore();

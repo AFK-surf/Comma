@@ -233,7 +233,7 @@ test "session_history gate: renders timeline, merged tool rows, model metrics, d
     let _ = root.fill()
     session_history_view(root, m, tab)
   }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(120.0)
+  t.run_for(120.0)
   // P2-220: timeline overview with 3 swim lanes + zoom buttons
   debug_assert(shows(t, msg("session_timeline_title")), "timeline title rendered")
   debug_assert(shows(t, msg("session_timeline_input")) && shows(t, msg("session_timeline_model")) && shows(t, msg("session_timeline_tools")), "3 swim lane labels rendered")
@@ -248,12 +248,12 @@ test "session_history gate: renders timeline, merged tool rows, model metrics, d
   // P2-221: clicking a row expands collapsible debug JSON tree
   debug_assert(!shows(t, "\"tool_call_id\": \"call_read_1\""), "debug JSON collapsed initially")
   t.click(view::Role::Button, label=msg("session_action_read") + " · " + msg("session_item_debug"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, msg("session_item_debug")), "debug heading shown after toggle")
   let stage_lbl = "#3 · " + msg("session_item_success")
   debug_assert(shows(t, "▸ " + stage_lbl), "merged tool stages shown")
   t.click(view::Role::Button, label=stage_lbl)
-  t.run_shown(150.0)
+  t.run_for(150.0)
   let mut saw_json = false
   let mut saw_escaped = false
   for w in drawn_words(t) {
@@ -268,7 +268,7 @@ test "session_history gate: renders timeline, merged tool rows, model metrics, d
   debug_assert(saw_escaped, "JSON string with quotes/newlines is properly escaped: " + drawn_words(t).join(" | "))
   // P2-220: clicking interactive idle-gap marker reveals duration readout pill (12s gap between 2550ms and 14550ms)
   t.click(view::Role::Button, label="idle 12s")
-  t.run_shown(80.0)
+  t.run_for(80.0)
   debug_assert(shows(t, "12s"), "clicking idle-gap marker reveals its duration readout")
   t.dispose()
 }
@@ -282,7 +282,7 @@ test "session_history gate: near_top auto-loads older page without manual Load m
     let _ = root.fill()
     session_history_view(root, m, tab)
   }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(120.0)
+  t.run_for(120.0)
   // No manual "Load more" button exists; near_top automatically dispatches LoadSessionHistory with next_before.
   debug_assert(!shows(t, msg("common_load_more")), "no manual Load more button")
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::LoadSessionHistory("t-q4", "worker-q4-real", Some("cursor-0"))), "near_top auto-dispatched older page load")

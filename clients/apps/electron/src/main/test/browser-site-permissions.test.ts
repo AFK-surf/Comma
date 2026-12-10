@@ -231,6 +231,54 @@ describe("website microphone and camera permissions", () => {
     expect(tab.contents.reload).toHaveBeenCalledOnce();
   });
 
+  it("answers concurrent already-allowed media requests without rejecting the second call", async () => {
+    const h = harness();
+    const tab = h.tab();
+    expect(await tab.ask(["audio", "video"])).toBe(true);
+    expect(h.platform.prompt).toHaveBeenCalledTimes(1);
+
+    const [audio, video] = await Promise.all([tab.ask(["audio"]), tab.ask(["video"])]);
+    expect(audio).toBe(true);
+    expect(video).toBe(true);
+    expect(h.platform.prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers an already-allowed device while another prompt is open", async () => {
+    const h = harness();
+    const tab = h.tab();
+    expect(await tab.ask(["video"])).toBe(true);
+    expect(h.platform.prompt).toHaveBeenCalledTimes(1);
+
+    const prompt = h.holdPrompt();
+    const pendingAudio = tab.ask(["audio"]);
+    await prompt.shown;
+
+    expect(await tab.ask(["video"])).toBe(true);
+    prompt.answer("allow");
+    expect(await pendingAudio).toBe(true);
+  });
+
+  it("keeps an open permission prompt alive across same-document navigations", async () => {
+    const h = harness();
+    const tab = h.tab();
+    const prompt = h.holdPrompt();
+    const pending = tab.ask(["audio", "video"]);
+    await prompt.shown;
+    tab.contents.emit(
+      "did-start-navigation",
+      {},
+      "https://meet.google.com/abc-defg-hij?pli=1",
+      true,
+      true
+    );
+    prompt.answer("allow");
+    expect(await pending).toBe(true);
+    expect(h.service.choices("https://meet.google.com")).toEqual({
+      microphone: "allow",
+      camera: "allow",
+    });
+  });
+
   it("opens the page menu on a non-HTTPS page without site permissions and returns the pick", async () => {
     const h = harness();
     const tab = h.tab("http://example.com/page");

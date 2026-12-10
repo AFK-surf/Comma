@@ -1,0 +1,247 @@
+// The desktop's mesh end to end (pion.toml says how it runs): the clients' iroh loaded at run time, an endpoint bound
+// through its C ABI, a station dialled at its loopback address, `hello` taken (`welcome`), refused (`unauthorized`)
+// and answered with a broken frame (`protocol`), an expired credential renewed and its request sent again, a refused renewal closing the connection, requests
+// with and without a body, three at once, an answer before the body was read, `max_bytes`, a 204 ping, the station's
+// `error` frame, how the connection runs, and the mesh closed. Prints each step and exits 0 only if every check held.
+
+import "comma_mesh"
+import "json"
+
+fn check(world : World, ok : Bool, what : String, failures : Array[String]) -> Unit {
+  if ok {
+    io_println("  ok   " + what)
+  } else {
+    io_println("  FAIL " + what)
+    failures.push(what)
+  }
+}
+
+fn env(world : World, key : String) -> String {
+  match env_get(world, key) {
+    Some(v) => v
+    None => ""
+  }
+}
+
+fn field(body : Bytes, key : String) -> json::Json {
+  match json::parse_bytes(body) {
+    Ok(v) => match v.get(key) {
+      Some(x) => x
+      None => json::Json::Null
+    }
+    Err(_) => json::Json::Null
+  }
+}
+
+fn text(v : json::Json) -> String {
+  match v {
+    json::Json::Str(s) => s
+    _ => ""
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let failures : Array[String] = []
+  let lib = env(world, "COMMA_MESH_LIB")
+  let station_id = env(world, "COMMA_MESH_STATION_ID")
+  let station_addr = env(world, "COMMA_MESH_STATION_ADDR")
+  io_println("library " + lib + ", station " + station_id + " at " + station_addr)
+  check(world, !comma_mesh::mesh_load("/nonexistent/" + comma_mesh::mesh_library_name("linux")), "a missing library loads no mesh", failures)
+  if !comma_mesh::mesh_load(lib) {
+    io_println("  FAIL the library at COMMA_MESH_LIB loads")
+    return 1
+  }
+  check(world, true, "the library loads and the mesh starts", failures)
+  let c = comma_mesh::MeshCaller::new()
+  let key = Bytes::new(32)
+  for i in 0..<32 {
+    key[i] = (i + 1).to_byte()
+  }
+  let endpoint = match comma_mesh::mesh_bind(c, key) {
+    Ok(e) => e
+    Err(e) => {
+      io_println("  FAIL bind: " + e.code + " " + e.message)
+      return 1
+    }
+  }
+  check(world, endpoint.id.length() == 64, "an endpoint is bound with its 64-hex id " + endpoint.id, failures)
+  let addr = comma_mesh::MeshAddr::{ id: station_id, relays: [], ips: [station_addr], salix: false }
+
+  match comma_mesh::mesh_dial(c, endpoint, addr, fn() { "bad" }) {
+    Ok(_) => check(world, false, "a refused credential is refused", failures)
+    Err(e) => check(world, e.code == "unauthorized", "a refused credential is refused: " + e.code, failures)
+  }
+
+  match comma_mesh::mesh_dial(c, endpoint, addr, fn() { "garbage" }) {
+    Ok(_) => check(world, false, "a hello answered with a frame that is not JSON fails", failures)
+    Err(e) => check(world, e.code == "protocol", "a hello answered with a frame that is not JSON is a protocol error: " + e.code, failures)
+  }
+
+  // The station takes `stale` at hello and then says it expired: the next credential asked is `good`.
+  let issued : Array[String] = []
+  let credential = fn() {
+    let next = if issued.length() == 0 { "stale" } else { "good" }
+    issued.push(next)
+    next
+  }
+  let station = match comma_mesh::mesh_dial(c, endpoint, addr, credential) {
+    Ok(s) => s
+    Err(e) => {
+      io_println("  FAIL dial: " + e.code + " " + e.message)
+      return 1
+    }
+  }
+  check(world, station.remote == station_id, "the station is dialled and welcomes the credential", failures)
+  match station.next_via(c, "") {
+    Ok(via) => check(world, via == "direct", "the connection runs direct on loopback: " + via, failures)
+    Err(e) => check(world, false, "nextVia: " + e.message, failures)
+  }
+
+  match station.request(c, "GET", "/echo", headers=[("accept", "application/json")]) {
+    Ok(r) => {
+      check(world, issued.length() == 2, "an expired credential is renewed once and the request sent again (" + issued.length().to_string() + " credentials asked)", failures)
+      check(world, r.status == 200, "GET answers 200", failures)
+      check(world, text(field(r.body, "method")) == "GET" && text(field(r.body, "path")) == "/echo", "the station read the request frame", failures)
+      check(world, text(field(r.body, "body")) == "", "a request without a body sends none", failures)
+      let typed = r.headers.length() == 1 && r.headers[0].0 == "content-type"
+      check(world, typed, "the response's headers come back", failures)
+    }
+    Err(e) => check(world, false, "GET: " + e.code + " " + e.message, failures)
+  }
+
+  let sb = StringBuilder::new()
+  for i in 0..<20000 {
+    sb.write_string((i % 10).to_string())
+  }
+  let big = sb.to_string()
+  match station.request(c, "POST", "/echo-post", headers=[("content-type", "application/json")], body=big.to_bytes()) {
+    Ok(r) => check(world, r.status == 200 && text(field(r.body, "body")) == big, "a 20000-byte body goes and comes back whole (" + r.body.length().to_string() + " bytes)", failures)
+    Err(e) => check(world, false, "POST: " + e.code + " " + e.message, failures)
+  }
+
+  match station.request(c, "GET", comma_mesh::MESH_PING_PATH) {
+    Ok(r) => check(world, r.status == 204 && r.body.length() == 0, "the ping answers 204 with no body", failures)
+    Err(e) => check(world, false, "ping: " + e.message, failures)
+  }
+
+  match station.request(c, "GET", "/fail") {
+    Ok(_) => check(world, false, "an error frame is an error", failures)
+    Err(e) => check(world, e.code == "internal" && e.message == "The handler failed.", "the station's error frame is the error: " + e.code, failures)
+  }
+
+  match station.renew(c) {
+    Ok(_) => check(world, true, "a fresh credential is renewed on the control stream", failures)
+    Err(e) => check(world, false, "renew: " + e.message, failures)
+  }
+
+  // Three requests at once, each on its stream: the station holds each 300 ms, so together they take well under 900.
+  let t0 = clock_monotonic_us()
+  let got = station.requests(c, [comma_mesh::MeshCall::get("/wait/0"), comma_mesh::MeshCall::get("/wait/1"), comma_mesh::MeshCall::get("/wait/2")])
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  let mut each = 0
+  for i in 0..<got.length() {
+    match got[i] {
+      Ok(r) => if text(field(r.body, "path")) == "/wait/" + i.to_string() { each = each + 1 }
+      Err(_) => ()
+    }
+  }
+  check(world, each == 3, "three requests at once each get their own answer", failures)
+  check(world, ms < 800L, "they ran together: " + ms.to_string() + " ms for three 300 ms answers", failures)
+
+  // A station that answers before it read the body, and stops reading it: the answer is read, the 2 MiB not all sent.
+  let huge = Bytes::new(2 * 1024 * 1024)
+  match station.request(c, "POST", "/early", body=huge) {
+    Ok(r) => check(world, r.status == 413 && r.body.to_string() == "too large", "an answer before the body was read is taken: " + r.status.to_string(), failures)
+    Err(e) => check(world, false, "early: " + e.code + " " + e.message, failures)
+  }
+
+  match station.request(c, "GET", "/big", max_bytes=1000) {
+    Ok(r) => check(world, false, "a body over max_bytes is refused (" + r.body.length().to_string() + " bytes came)", failures)
+    Err(e) => check(world, e.code == "frame_too_large", "a body over max_bytes is refused: " + e.code, failures)
+  }
+  match station.request(c, "GET", "/big") {
+    Ok(r) => check(world, r.body.length() == 65536, "a body that came with its frame is whole: " + r.body.length().to_string(), failures)
+    Err(e) => check(world, false, "big: " + e.message, failures)
+  }
+  check(world, c.waiting() == 0, "nothing is left waited for: " + c.waiting().to_string(), failures)
+
+  // A renewal the station refuses closes the connection: nothing more goes on it.
+  let second : Array[String] = []
+  let refused_after = fn() {
+    let next = if second.length() == 0 { "stale" } else { "bad" }
+    second.push(next)
+    next
+  }
+  match comma_mesh::mesh_dial(c, endpoint, addr, refused_after) {
+    Ok(s2) => {
+      match s2.request(c, "GET", "/echo") {
+        Ok(_) => check(world, false, "a refused renewal fails the request", failures)
+        Err(e) => check(world, e.code == "unauthorized", "a refused renewal fails the request: " + e.code, failures)
+      }
+      match s2.next_via(c, "direct", timeout_ms=5000) {
+        Ok(via) => check(world, via == "", "the connection is closed after the refused renewal (via \"" + via + "\")", failures)
+        Err(e) => check(world, false, "nextVia after refusal: " + e.message, failures)
+      }
+      match s2.request(c, "GET", "/echo", timeout_ms=5000) {
+        Ok(_) => check(world, false, "the closed connection takes no request", failures)
+        Err(e) => check(world, e.code == "disconnected", "the closed connection takes no request: " + e.code, failures)
+      }
+    }
+    Err(e) => check(world, false, "dial stale: " + e.message, failures)
+  }
+
+  // The links as the net worker keeps them (`MeshHub`): one connection a link, let go when the account changes.
+  let hub = comma_mesh::MeshHub::new(c, endpoint)
+  let hub_ask = fn(id : Int) -> String {
+    hub.ask(id, comma_mesh::MeshAsk::{ link: station_id + "@ws_1", station: station_id, relays: [], ips: [station_addr], credential: "good", method: "GET", path: "/echo", headers: [], body: Bytes::new(0), timeout_ms: 10000 })
+    let mut said = ""
+    let mut n = 0
+    while said == "" && n < 500 {
+      for d in hub.step(20) {
+        if d.0 == id {
+          said = match d.1 {
+            comma_mesh::MeshOutcome::Answered(status, _, _) => "answered " + status.to_string()
+            comma_mesh::MeshOutcome::Refused(code, _) => "refused " + code
+            comma_mesh::MeshOutcome::Failed(code, _) => "failed " + code
+          }
+        }
+      }
+      n = n + 1
+    }
+    said
+  }
+  check(world, hub_ask(1) == "answered 200" && hub.link_count() == 1, "a link's request answered on its own connection", failures)
+  check(world, hub_ask(2) == "answered 200" && hub.link_count() == 1, "the next one on the same connection", failures)
+  hub.reset()
+  check(world, hub.link_count() == 0 && !hub.busy(), "the account changed: every link let go", failures)
+  check(world, hub_ask(3) == "answered 200" && hub.link_count() == 1, "the next request dials anew", failures)
+  hub.reset()
+
+  station.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
+  match station.request(c, "GET", "/echo", timeout_ms=5000) {
+    Ok(_) => check(world, false, "a closed connection takes no request", failures)
+    Err(e) => check(world, e.code == "disconnected", "a closed connection takes no request: " + e.code + " " + e.message, failures)
+  }
+  endpoint.close(c)
+  comma_mesh::mesh_close()
+  check(world, true, "the mesh closes", failures)
+  // Opened again: a new instance, which answers its own operations (the closed one's late answers are dropped).
+  check(world, comma_mesh::mesh_load(lib), "the mesh opens again after it closed", failures)
+  let c2 = comma_mesh::MeshCaller::new()
+  match comma_mesh::mesh_bind(c2, key) {
+    Ok(e) => {
+      check(world, e.id == endpoint.id, "the reopened mesh binds the same key's endpoint", failures)
+      e.close(c2)
+    }
+    Err(e) => check(world, false, "rebind: " + e.message, failures)
+  }
+  comma_mesh::mesh_close()
+
+  if failures.length() == 0 {
+    io_println("comma_mesh e2e: all held")
+    0
+  } else {
+    io_println("comma_mesh e2e: " + failures.length().to_string() + " failed")
+    1
+  }
+}

@@ -197,7 +197,7 @@ pub fn sandbox_task_runs(catalog : Option[ModelCatalog], profiles : Array[ModelP
       match catalog {
         Some(c) => {
           for m in models {
-            if !a.disabled_models.contains(m.id) && servable(m, a, c) {
+            if m.listed && !a.disabled_models.contains(m.id) && servable(m, a, c) {
               out.push(SandboxRun::{ ..run, model: m.id, model_name: m.name, model_family: m.family })
             }
           }
@@ -225,13 +225,42 @@ pub fn workspace_computers_path(workspace : String) -> String {
 }
 
 ///|
-/// An enrolled station (StationEndpoints `view`): its id, name ("" none), and whether the control plane says it is
-/// online.
+/// An enrolled station (StationEndpoints `view`): its id, name ("" none), whether the control plane says it is
+/// online, and where an online one may be reached as it says (`home_relay`, "" none; `addrs`, `ip:port`s; a malformed
+/// one taken as none, control.ts `reach`).
 #derive(Eq, Debug)
 pub struct EnrolledStation {
   pub id : String
   pub name : String
   pub online : Bool
+  pub home_relay : String
+  pub addrs : Array[String]
+}
+
+fn station_reach_relay(s : json::Json) -> String {
+  match s.get("home_relay") {
+    Some(json::Json::Str(r)) => if r.length() <= 512 { r } else { "" }
+    _ => ""
+  }
+}
+
+fn station_reach_addrs(s : json::Json) -> Array[String] {
+  let out : Array[String] = []
+  match s.get("addrs") {
+    Some(json::Json::Array(xs)) => {
+      if xs.length() > 16 {
+        return []
+      }
+      for x in xs {
+        match x {
+          json::Json::Str(a) => if a.length() <= 64 { out.push(a) } else { return [] }
+          _ => return []
+        }
+      }
+    }
+    _ => ()
+  }
+  out
 }
 
 pub fn decode_enrolled_stations(v : json::Json, path : String) -> Result[Array[EnrolledStation], DecodeError] {
@@ -240,7 +269,7 @@ pub fn decode_enrolled_stations(v : json::Json, path : String) -> Result[Array[E
   for i, s in req_array(v, "stations", path)? {
     let sp = path + ".stations[" + i.to_string() + "]"
     let _ = obj_of(s, sp)?
-    out.push(EnrolledStation::{ id: req_str(s, "id", sp)?, name: nullish_str(s, "name", sp)?.unwrap_or(""), online: opt_bool(s, "online", sp)?.unwrap_or(false) })
+    out.push(EnrolledStation::{ id: req_str(s, "id", sp)?, name: nullish_str(s, "name", sp)?.unwrap_or(""), online: opt_bool(s, "online", sp)?.unwrap_or(false), home_relay: station_reach_relay(s), addrs: station_reach_addrs(s) })
   }
   Ok(out)
 }
@@ -259,6 +288,7 @@ pub struct WorkspaceComputer {
   pub station_id : String
   pub device_kind : String
   pub tasks_readiness : String
+  pub access : String
 }
 
 ///|
@@ -289,6 +319,7 @@ fn decode_workspace_computer(d : json::Json, path : String) -> Result[WorkspaceC
     station_id: nullish_str(d, "station_id", path)?.unwrap_or(""),
     device_kind: nullish_str(d, "device_kind", path)?.unwrap_or(""),
     tasks_readiness: nullish_str(d, "tasks_readiness", path)?.unwrap_or(""),
+    access: nullish_str(d, "access", path)?.unwrap_or(""),
   })
 }
 
@@ -311,6 +342,7 @@ pub struct TaskInstall {
   pub device_id : String
   pub name : String
   pub outdated : Bool
+  pub needs_access : Bool
 }
 
 fn needs_station(c : WorkspaceComputer) -> Bool {
@@ -329,7 +361,7 @@ pub fn task_machines(stations : Array[EnrolledStation], computers : Array[Worksp
   for s in stations {
     if !ids.contains(s.id) {
       ids.push(s.id)
-      listed.push(TaskMachine::{ id: s.id, name: if s.name != "" { s.name } else { s.id }, online: s.online, device_id: "" })
+      listed.push(TaskMachine::{ id: s.id, name: s.name, online: s.online, device_id: "" })
     }
   }
   // (the person's own computers, by station: a connected one over one that is not)
@@ -379,13 +411,51 @@ pub fn task_machines(stations : Array[EnrolledStation], computers : Array[Worksp
     let shown = if name != "" { name } else { match computer { Some(c) => if c.name != "" { c.name } else { station }; None => station } }
     listed.push(TaskMachine::{ id: station, name: shown, online: connected, device_id: device })
   }
+  // (each row's Connector, as `deviceOfStation` says it: an enrolled station's too)
+  let devices = device_of_station(computers, own)
+  for i, m in listed {
+    for d in devices {
+      if d.0 == m.id {
+        listed[i] = TaskMachine::{ ..m, device_id: d.1 }
+      }
+    }
+  }
   let installs : Array[TaskInstall] = []
   for c in computers {
     if c.device_kind != "stillfail" && c.status == "connected" && needs_station(c) && (c.station_id == "" || !ids.contains(c.station_id)) {
-      installs.push(TaskInstall::{ device_id: c.device_id, name: if c.name != "" { c.name } else { c.device_id }, outdated: c.tasks_readiness == "station_outdated" })
+      let needs_access = c.station_id != "" && (c.access == "off" || c.access == "read")
+      installs.push(TaskInstall::{ device_id: c.device_id, name: if c.name != "" { c.name } else { c.device_id }, outdated: c.tasks_readiness == "station_outdated", needs_access })
     }
   }
   (listed, installs)
+}
+
+///|
+/// The Connector device of each station (`deviceOfStation`, NewStationTaskDialog.tsx): every device of the list that
+/// names a station, the later one kept, then the person's own computers' over them (`own`: station, name, device,
+/// connected). One map whichever list the station is in, enrolled or not.
+fn device_of_station(computers : Array[WorkspaceComputer], own : Array[(String, String, String, Bool)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let put = fn(station : String, device : String) {
+    for i, d in out {
+      if d.0 == station {
+        out[i] = (station, device)
+        return
+      }
+    }
+    out.push((station, device))
+  }
+  for c in computers {
+    if c.station_id != "" {
+      put(c.station_id, c.device_id)
+    }
+  }
+  for o in own {
+    if o.2 != "" {
+      put(o.0, o.2)
+    }
+  }
+  out
 }
 
 ///|
@@ -402,4 +472,250 @@ pub fn device_short_id(id : String) -> String {
   }
   let rest = id.slice(start, id.length())
   "ID " + (if rest.length() > 4 { rest.slice(rest.length() - 4, rest.length()) } else { rest })
+}
+
+///|
+/// A workspace's station events (`GET /v1/comma/workspaces/:workspace/stations/events`): each station's presence as it
+/// moves (`station`), and the roster changing (`stations`).
+pub fn workspace_station_events_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/stations/events"
+}
+
+
+/// The largest integer a JavaScript number holds exactly (`Number.MAX_SAFE_INTEGER`, what `z.number().int()` takes).
+let JS_SAFE_INTEGER : Int64 = 9007199254740991L
+
+fn reach_relay_value(v : json::Json) -> json::Json {
+  match v.get("home_relay") {
+    Some(json::Json::Str(r)) => if r.length() <= 512 { json::Json::Str(r) } else { json::Json::Null }
+    _ => json::Json::Null
+  }
+}
+
+fn reach_addrs_value(v : json::Json) -> json::Json {
+  match v.get("addrs") {
+    Some(json::Json::Array(xs)) => {
+      if xs.length() > 16 {
+        return json::Json::Null
+      }
+      for x in xs {
+        match x {
+          json::Json::Str(a) => if a.length() > 64 { return json::Json::Null }
+          _ => return json::Json::Null
+        }
+      }
+      json::Json::Array(xs)
+    }
+    _ => json::Json::Null
+  }
+}
+
+fn station_text(x : json::Json) -> Option[String] {
+  match x {
+    json::Json::Str(s) => if s.length() <= 4096 { Some(s) } else { None }
+    _ => None
+  }
+}
+
+fn station_id_of(v : json::Json) -> Option[String] {
+  match v.get("id") {
+    Some(json::Json::Str(s)) => if s != "" && s.length() <= 256 { Some(s) } else { None }
+    _ => None
+  }
+}
+
+/// The kind of a JSON value as zod names it in its messages (`received <kind>`).
+fn json_kind(v : Option[json::Json]) -> String {
+  match v {
+    None => "undefined"
+    Some(json::Json::Null) => "null"
+    Some(json::Json::Bool(_)) => "boolean"
+    Some(json::Json::Int(_)) | Some(json::Json::Float(_)) => "number"
+    Some(json::Json::Str(_)) => "string"
+    Some(json::Json::Array(_)) => "array"
+    Some(json::Json::Object(_)) => "object"
+    Some(_) => "unknown"
+  }
+}
+
+fn expected(kind : String, v : Option[json::Json]) -> String {
+  "Invalid input: expected " + kind + ", received " + json_kind(v)
+}
+
+/// A text field (`text`: a string of at most 4096 characters), or what zod says of it.
+fn listed_text(v : Option[json::Json]) -> Result[String, String] {
+  match v {
+    Some(json::Json::Str(s)) => if s.length() <= 4096 { Ok(s) } else { Err("Too big: expected string to have <=4096 characters") }
+    _ => Err(expected("string", v))
+  }
+}
+
+/// A JSON number that is an integer JavaScript holds exactly, by its value (`1000`, `1000.0` and `1e3` alike).
+fn safe_integer(v : json::Json) -> Option[Int64] {
+  match v {
+    json::Json::Int(n) => if n >= -JS_SAFE_INTEGER && n <= JS_SAFE_INTEGER { Some(n) } else { None }
+    json::Json::Float(f) => if f.floor() == f && f >= -9007199254740991.0 && f <= 9007199254740991.0 { Some(f.to_int64()) } else { None }
+    _ => None
+  }
+}
+
+///|
+/// A listed station's row as the control plane gives it (control.ts `stationSchema`), with its defaults: `name` ("" when
+/// none), `version` (null when none), `online` (false when none), `enrolled_at` (an integer JavaScript holds exactly,
+/// by its value) and `enrolled_by` when said, and where it may be reached when said (`home_relay`, `addrs`; a malformed
+/// one is null, one not said stays unsaid). Not one: what zod says of it.
+pub fn decode_listed_station(v : json::Json) -> Result[json::Json, String] {
+  match v {
+    json::Json::Object(_) => ()
+    _ => return Err(expected("object", Some(v)))
+  }
+  let id = match v.get("id") {
+    Some(json::Json::Str(s)) =>
+      if s == "" {
+        return Err("Too small: expected string to have >=1 characters")
+      } else if s.length() > 256 {
+        return Err("Too big: expected string to have <=256 characters")
+      } else {
+        s
+      }
+    x => return Err(expected("string", x))
+  }
+  let name = match v.get("name") {
+    None => ""
+    x => listed_text(x)?
+  }
+  let version = match v.get("version") {
+    None | Some(json::Json::Null) => json::Json::Null
+    x => json::Json::Str(listed_text(x)?)
+  }
+  let online = match v.get("online") {
+    None => false
+    Some(json::Json::Bool(b)) => b
+    x => return Err(expected("boolean", x))
+  }
+  let row : Array[(String, json::Json)] = [("id", json::Json::Str(id)), ("name", json::Json::Str(name)), ("version", version), ("online", json::Json::Bool(online))]
+  match v.get("enrolled_at") {
+    None => ()
+    Some(json::Json::Null) => row.push(("enrolled_at", json::Json::Null))
+    Some(x) =>
+      match x {
+        json::Json::Int(_) | json::Json::Float(_) =>
+          match safe_integer(x) {
+            Some(n) => row.push(("enrolled_at", json::Json::Int(n)))
+            None => return Err("Invalid input: expected int, received number")
+          }
+        _ => return Err(expected("number", Some(x)))
+      }
+  }
+  match v.get("enrolled_by") {
+    None => ()
+    Some(json::Json::Null) => row.push(("enrolled_by", json::Json::Null))
+    x => row.push(("enrolled_by", json::Json::Str(listed_text(x)?)))
+  }
+  if v.get("home_relay") is Some(_) {
+    row.push(("home_relay", reach_relay_value(v)))
+  }
+  if v.get("addrs") is Some(_) {
+    row.push(("addrs", reach_addrs_value(v)))
+  }
+  Ok(json::Json::obj(row))
+}
+
+///|
+/// A workspace's stations (control.ts `listSchema`): each row as `decode_listed_station` makes it, at most 1000. Not
+/// one (the answer, or any of its rows): what zod says of the first thing wrong.
+pub fn decode_listed_stations(v : json::Json) -> Result[Array[json::Json], String] {
+  match v {
+    json::Json::Object(_) => ()
+    _ => return Err(expected("object", Some(v)))
+  }
+  let xs = match v.get("stations") {
+    Some(json::Json::Array(xs)) => xs
+    x => return Err(expected("array", x))
+  }
+  if xs.length() > 1000 {
+    return Err("Too big: expected array to have <=1000 items")
+  }
+  let out : Array[json::Json] = []
+  for x in xs {
+    out.push(decode_listed_station(x)?)
+  }
+  Ok(out)
+}
+
+///|
+/// What a `station` event changes of its station's row (control.ts `presenceEventSchema`, stations/index.ts
+/// `#presence`): its id, and `online`, `home_relay` and `addrs` (none said is none), `name` when said and `version` when
+/// said. None when the event is not one: the whole of it is ignored.
+pub fn decode_presence_change(v : json::Json) -> Option[(String, Array[(String, json::Json)])] {
+  match v {
+    json::Json::Object(_) => ()
+    _ => return None
+  }
+  let id = station_id_of(v)?
+  let online = match v.get("online") {
+    Some(json::Json::Bool(b)) => b
+    _ => return None
+  }
+  let change : Array[(String, json::Json)] = [("online", json::Json::Bool(online)), ("home_relay", reach_relay_value(v)), ("addrs", reach_addrs_value(v))]
+  match v.get("name") {
+    None => ()
+    Some(x) => change.push(("name", json::Json::Str(station_text(x)?)))
+  }
+  match v.get("version") {
+    None => ()
+    Some(json::Json::Null) => change.push(("version", json::Json::Null))
+    Some(x) => change.push(("version", json::Json::Str(station_text(x)?)))
+  }
+  Some((id, change))
+}
+
+///|
+/// A row with `change`'s fields put over its own (`{ ...row, ...change }`).
+pub fn station_row_with(row : json::Json, change : Array[(String, json::Json)]) -> json::Json {
+  let out : Array[(String, json::Json)] = []
+  match row {
+    json::Json::Object(m) => {
+      for k in m.keys() {
+        let mut v = m.get(k).unwrap_or(json::Json::Null)
+        for c in change {
+          if c.0 == k {
+            v = c.1
+          }
+        }
+        out.push((k, v))
+      }
+    }
+    _ => ()
+  }
+  for c in change {
+    let mut had = false
+    for o in out {
+      if o.0 == c.0 {
+        had = true
+      }
+    }
+    if !had {
+      out.push(c)
+    }
+  }
+  json::Json::obj(out)
+}
+
+///|
+/// A kept station row as a station is named (stations/index.ts `named`): its name, or its id when it has none; online
+/// as the control plane last said; where it may be reached.
+pub fn station_named_of(row : json::Json) -> EnrolledStation {
+  let id = row.get_str("id").unwrap_or("")
+  let name = row.get_str("name").unwrap_or("")
+  EnrolledStation::{
+    id,
+    name: if name != "" { name } else { id },
+    online: match row.get("online") {
+      Some(json::Json::Bool(b)) => b
+      _ => false
+    },
+    home_relay: station_reach_relay(row),
+    addrs: station_reach_addrs(row),
+  }
 }

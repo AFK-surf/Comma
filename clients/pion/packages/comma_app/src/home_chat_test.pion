@@ -57,7 +57,7 @@ test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded in the 
   next_tasks.push(w12_custom_task("t-run-new", "Build nightly package", comma_app_state::TaskState::InProgress, comma_app_state::fixture_now_ms + 2000L))
   m.act(comma_app_state::AppAction::TasksLoaded(next_tasks))
   t.run_shown(250.0)
-  debug_assert(shows(t, "Approve release notes") && shows(t, "1 running") && shows(t, "冒烟任务（已更新）"), "To Decide, task panel running count (the Task the chat made: a new one it did not make is no part of it), and inline task chips/cards react to live TasksLoaded")
+  debug_assert(shows(t, "Approve release notes") && shows(t, "1 in progress") && shows(t, "冒烟任务（已更新）"), "To Decide, task panel running count (the Task the chat made: a new one it did not make is no part of it), and inline task chips/cards react to live TasksLoaded")
   // (the Tasks waiting for review wait in the dock, never in To decide (RouteScreens.tsx): its +N names them all; their
   // Mark as done, Undo and snooze are their cards', tested with `task_cards_page`)
   let all = signals::untracked(fn() { m.review_tasks().length() })
@@ -67,7 +67,7 @@ test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded in the 
   m.act(comma_app_state::AppAction::Resized(640.0, 800.0, 400.0))
   t.resize(640.0, 800.0)
   t.run_shown(250.0)
-  debug_assert(!shows(t, "To decide") && shows(t, "1 running"), "narrow viewport folds deck and keeps reactive running bar: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, "To decide") && shows(t, "1 in progress"), "narrow viewport folds deck and keeps reactive running bar: \{joined(drawn_words(t))}")
   t.dispose()
 }
 
@@ -84,16 +84,16 @@ test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/w
   let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // Verify rich markdown rendering (strikethrough, formatted link, image alt, GFM task list, quote, rust code)
   debug_assert(shows(t, "old plan and bold link") && shows(t, "arch diagram"), "strike, formatted link, image alt: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "☑") && shows(t, "☐") && shows(t, "Ship release") && shows(t, "Verify logs"), "GFM task list checkboxes: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "Quote line") && shows(t, "rust"), "blockquote and rust code block")
   // Code block Copy: the button reads "Code copied" with its check (MarkdownStream: no words beside it), back after 1.4 s
   t.click(view::Role::Button, label="Copy code")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(t.query(view::Role::Button, label=msg("markdown_code_copied")) is Some(_) && !shows(t, msg("markdown_copied")), "copied: the button says so, no inline words")
-  t.run_shown(1500.0)
+  t.run_for(1500.0)
   debug_assert(t.query(view::Role::Button, label=msg("markdown_copy_code")) is Some(_), "Copy code again after 1.4 s")
   // Highlighter unit checks across Rust, Elixir, Pion, SQL/fallback
   let rs = highlight("pub fn run(n: usize) -> bool { true } // ok", lang_of("rs"))
@@ -106,11 +106,11 @@ test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/w
   debug_assert(unk.length() == 1 && unk[0][0] == ("plain text 123", Tok::Plain), "unknown language stays plain")
   // Compact composer: prefilled draft via TryPluginInChat enables Send arrow directly
   m.act(surface(comma_app_state::SurfaceAct::TryPluginInChat("p-linear")))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(t.query(view::Role::Button, label=msg("ui_ai_send_message")) is Some(_), "prefilled composer shows Send button instead of mic")
   // Sending prefilled message emits SendMessage and clears composer field
   t.click(view::Role::Button, label=msg("ui_ai_send_message"))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   let mut sent_home = 0
   for e in fx {
     match e {
@@ -123,10 +123,10 @@ test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/w
   // Whitespace-only text (spaces/tabs) does NOT light up Send or emit SendMessage
   t.click(view::Role::TextField, label="Type / for commands, @ for context")
   t.type_text(" \t  ")
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(t.query(view::Role::Button, label=msg("ui_ai_send_message")) is None, "whitespace-only composer does not show Send button")
   t.key(ui::key_enter)
-  t.run_shown(150.0)
+  t.run_for(150.0)
   let mut sent_after_ws = 0
   for e in fx {
     match e {
@@ -139,15 +139,15 @@ test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/w
   m.act(surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [
     comma_app_state::PickedFile::{ name: "spec.pdf", size: 2048L },
   ])))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, "spec.pdf"), "attaching chip rendered")
   let att_id = m.ui.attachments.get()[0].id
   m.act(surface(comma_app_state::SurfaceAct::AttachmentSaid(att_id, comma_app_state::AttachStage::AttachRefused("Too large"))))
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(t.query(view::Role::Button, label=msg("ui_ai_send_message")) is None, "AttachRefused alone must not light up Send button")
   t.click(view::Role::TextField, label="Type / for commands, @ for context")
   t.key(ui::key_enter)
-  t.run_shown(150.0)
+  t.run_for(150.0)
   let mut sent_after_refused = 0
   for e in fx {
     match e {
@@ -157,14 +157,14 @@ test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/w
   }
   debug_assert(sent_after_refused == 1, "AttachRefused with blank composer must not emit SendMessage")
   m.act(surface(comma_app_state::SurfaceAct::RemoveAttachment(att_id)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(!shows(t, "spec.pdf"), "removed attachment chip disappears")
   // Voice toggle & unavailable state
   m.act(surface(comma_app_state::SurfaceAct::ToggleVoice))
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::StartVoice)), "voice start emitted")
   m.act(surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable("No microphone"))))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.ui.voice.get() == comma_app_state::VoiceState::VoiceIdle && shows(t, "No microphone"), "voice unavailable resets to idle and shows notice")
   t.dispose()
 }
@@ -207,24 +207,24 @@ test "Chat cards journey: QuestionCard, OptionsCard, StagesCard, and RequestCard
   let fx = effects_of(m)
   let t = page(m, h=1800.0)
   t.set_a11y(true)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // Stages and Options render their content
   debug_assert(shows(t, "Release rollout") && shows(t, "Canary") && shows(t, "NH 848 · HND → SFO"), "stages & options rendered")
   // Question card: pick Staging and submit -> receipt (clears its Send button)
   t.tap_text("Staging")
-  t.run_shown(150.0)
+  t.run_for(150.0)
   comma_ui::cause(fn() { m.act(comma_app_state::AppAction::CardSubmit(q_card)) })
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::AnswerCard("q-env", "staging")), "question card submitted")
   // Secret request card declined: masked visually & in a11y tree, never written to m.cards while typing or after Decline
   t.click(view::Role::TextField, label="Webhook Secret")
   t.type_text("tok_decline_999")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!shows(t, "tok_decline_999"), "secret field must not render plaintext visually")
   debug_assert(!t.a11y_dump().contains("tok_decline_999"), "secret field must not expose plaintext in accessibility tree")
   debug_assert(m.card_state(req_decline).values.length() == 0, "secret typing must not leak into m.cards before submit")
   t.click(view::Role::Button, label=msg("agent_request_decline"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.card_state(req_decline).answer == comma_app_state::CardAnswer::Skipped && m.card_state(req_decline).values.length() == 0, "declining secret request leaves zero plaintext in m.cards")
   // Load second secret request card and verify disabled Send when empty, masked secret, and explicit Send submission
   m.act(comma_app_state::AppAction::ChatLoaded("home", [
@@ -235,9 +235,9 @@ test "Chat cards journey: QuestionCard, OptionsCard, StagesCard, and RequestCard
       parts: [comma_app_state::Part::Card(req_card)],
     },
   ]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("chat_question_send"))
-  t.run_shown(150.0)
+  t.run_for(150.0)
   let mut filled_before = false
   for e in fx {
     match e {
@@ -248,12 +248,12 @@ test "Chat cards journey: QuestionCard, OptionsCard, StagesCard, and RequestCard
   debug_assert(!filled_before, "request card must not submit with empty required field")
   t.click(view::Role::TextField, label="API Key")
   t.type_text("tok_test_12345")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!shows(t, "tok_test_12345"), "API Key secret must be masked visually")
   debug_assert(!t.a11y_dump().contains("tok_test_12345"), "API Key secret must not leak in a11y tree")
   debug_assert(m.card_state(req_card).values.length() == 0, "API Key must not enter m.cards until explicit Send")
   t.click(view::Role::Button, label=msg("chat_question_send"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let mut filled_after = false
   for e in fx {
     match e {
@@ -268,7 +268,7 @@ test "Chat cards journey: QuestionCard, OptionsCard, StagesCard, and RequestCard
   debug_assert(filled_after, "request card submits typed secret field via Send button and closes into receipt")
   // Options card skip closes into receipt
   comma_ui::cause(fn() { m.act(comma_app_state::AppAction::CardSkip("opt-1")) })
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(fx.contains(comma_app_state::Effect::AnswerCard("opt-1", "")), "options card skip emits empty AnswerCard")
   t.dispose()
 }

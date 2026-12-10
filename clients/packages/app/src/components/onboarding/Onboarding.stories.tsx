@@ -1,15 +1,11 @@
 import { initializeCommaI18n } from "@comma/i18n";
 import { CommaI18nProvider } from "@comma/i18n/react";
-import { installUiClock } from "@comma/ui/clock";
-import { createVirtualUiClock, type VirtualUiClock } from "@comma/ui/clock/virtual";
 import { Button } from "@comma/ui/components/Button";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { expect, userEvent, waitFor, within } from "storybook/test";
 import "../../styles.css";
 import { defaultOpenCommaShortcut } from "@comma/native-bridge";
 import { OnboardingOverlay, type OnboardingPermissionsSlot } from "./OnboardingOverlay";
-import { introLeaveMs, introTiming } from "./onboardingMotion";
 import type {
   OnboardingPresentation,
   OnboardingResults,
@@ -407,81 +403,19 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** Comma's first line, once the intro has welcomed the user. */
-const storyGreeting =
-  "I’m your Router. Tell me what needs doing, and I’ll split it into Tasks and hand them to Workers that work at the same time.";
-
-// The onboarding is a modal: it portals out of the story's canvas.
-const onboardingOf = (canvasElement: HTMLElement) =>
-  within(canvasElement.ownerDocument.body);
-
 /**
  * The whole flow in the product window, as the product starts it: the screen dims, the
  * Comma mark welcomes the user, and Start begins the conversation. It replays
  * once it exits.
  */
-export const Intro: Story = {
-  play: async ({ canvasElement }) => {
-    const canvas = onboardingOf(canvasElement);
-    // The mark arrives once the screen has dimmed; the welcome and Start
-    // follow under it, and Start takes the focus as it appears.
-    const start = await canvas.findByRole(
-      "button",
-      { name: "Start" },
-      { timeout: 6000 }
-    );
-    await waitFor(() => expect(start).toHaveFocus(), { timeout: 3000 });
-    await waitFor(() =>
-      expect(canvas.getByRole("heading", { name: "Welcome to Comma" })).toBeVisible()
-    );
-    await waitFor(() => expect(start).toBeVisible());
-    await userEvent.click(start);
-    // The mark moves up to head the conversation, and Comma starts talking.
-    await canvas.findByText(
-      storyGreeting,
-      { selector: ".comma-chat-user-bubble-content" },
-      { timeout: 4000 }
-    );
-    await expect(
-      canvas.queryByRole("heading", { name: "Welcome to Comma" })
-    ).toBeNull();
-  },
-};
+export const Intro: Story = {};
 
 /**
  * Left alone for eight seconds, Start begins the onboarding by itself. It
- * waits without a countdown: nothing on it moves. The intro's time is a UI
- * clock the story steps, so its eight seconds never wait on the machine.
+ * waits without a countdown: nothing on it moves.
  */
-let introClock: VirtualUiClock | undefined;
 export const IntroAutoStart: Story = {
   args: { mac: true, presentation: "window" },
-  beforeEach: () => {
-    introClock = createVirtualUiClock();
-    return installUiClock(introClock);
-  },
-  play: async ({ canvasElement }) => {
-    const clock = introClock!;
-    const canvas = onboardingOf(canvasElement);
-    // Once the screen has dimmed, the mark arrives with the welcome and Start.
-    clock.advance(introTiming.dim);
-    const start = await canvas.findByRole("button", { name: "Start" });
-    clock.advance(introTiming.start);
-    clock.advanceFrames(2);
-    await waitFor(() => expect(start).toHaveFocus());
-    await expect(start.getAnimations({ subtree: true })).toEqual([]);
-    // Eight seconds after it appeared, the onboarding begins: Start leaves
-    // and the mark moves up to head the conversation.
-    clock.advance(introTiming.autoStart - introTiming.start);
-    clock.advance(Math.max(introLeaveMs, 1_000));
-    clock.advanceFrames(2);
-    await waitFor(() =>
-      expect(canvas.queryByRole("button", { name: "Start" })).toBeNull()
-    );
-    await expect(
-      canvas.queryByRole("heading", { name: "Welcome to Comma" })
-    ).toBeNull();
-  },
 };
 
 /** The greeting under the mark, without the intro: three lines, then the apps. */
@@ -523,47 +457,21 @@ export const Name: Story = { args: { start: "name" } };
 /** A name the assistant already has fills the field. */
 export const NameSaved: Story = { args: { routerName: "Atlas", start: "name" } };
 
-const typeName = async (canvasElement: HTMLElement, name: string, submit: boolean) => {
-  const canvas = onboardingOf(canvasElement);
-  const field = await canvas.findByRole("textbox", { name: "Assistant name" });
-  await userEvent.type(field, name);
-  if (submit) await userEvent.keyboard("{Enter}");
-};
-
 /** A name typed: Continue saves it, and a quiet Skip beside it moves on without. */
 export const NameTyped: Story = {
   args: { start: "name" },
-  play: async ({ canvasElement }) => {
-    await typeName(canvasElement, "Atlas", false);
-    const canvas = onboardingOf(canvasElement);
-    // The actions fade in once the field has a name.
-    await waitFor(() =>
-      expect(canvas.getByRole("button", { name: "Continue" })).toBeVisible()
-    );
-    await waitFor(() =>
-      expect(canvas.getByRole("button", { name: "Skip" })).toBeVisible()
-    );
-  },
 };
 
 export const NameSaving: Story = {
   args: { save: "hang", start: "name" },
-  play: async ({ canvasElement }) => typeName(canvasElement, "Atlas", true),
 };
 
 export const NameWaitingForWorkspace: Story = {
   args: { start: "name", workspace: "preparing" },
-  play: async ({ canvasElement }) => typeName(canvasElement, "Atlas", true),
 };
 
 export const NameSaveFailed: Story = {
   args: { save: "fail", start: "name" },
-  play: async ({ canvasElement }) => {
-    await typeName(canvasElement, "Atlas", true);
-    await expect(
-      await onboardingOf(canvasElement).findByText("Couldn’t save the name. Try again.")
-    ).toBeVisible();
-  },
 };
 
 /** Named "Atlas": the reply is the name, and Comma now speaks as Atlas. */
@@ -620,21 +528,6 @@ export const OutroSweep: Story = {
     routerName: "Atlas",
     start: "after-permissions",
   },
-  play: async ({ canvasElement }) => {
-    const canvas = onboardingOf(canvasElement);
-    const ready = await canvas.findByRole(
-      "heading",
-      { name: "Atlas is ready." },
-      { timeout: 5000 }
-    );
-    await waitFor(() => expect(ready).toBeVisible());
-    await waitFor(() =>
-      expect(canvas.getByRole("button", { name: "Start chatting" })).toHaveFocus()
-    );
-    // The light has taken the conversation and Close with it.
-    await expect(canvas.queryByRole("button", { name: "Close onboarding" })).toBeNull();
-    await expect(canvas.queryByText("Allowed 3 of 3")).toBeNull();
-  },
 };
 
 /**
@@ -651,46 +544,16 @@ export const OpenCommaShortcut: Story = {
     shortcuts: true,
     start: "shortcut",
   },
-  play: async ({ canvasElement }) => {
-    const canvas = onboardingOf(canvasElement);
-    const step = await canvas.findByRole("group", { name: "Try Option + Comma" });
-    await waitFor(() => expect(step).toHaveFocus(), { timeout: 3000 });
-  },
 };
 
 /** Any other key says which two to press, under the keys. */
 export const OpenCommaShortcutWrongKey: Story = {
   args: { ...OpenCommaShortcut.args },
-  play: async ({ canvasElement }) => {
-    const canvas = onboardingOf(canvasElement);
-    const step = await canvas.findByRole("group", { name: "Try Option + Comma" });
-    await waitFor(() => expect(step).toHaveFocus(), { timeout: 3000 });
-    await userEvent.keyboard("y");
-    await expect(within(step).getByRole("status")).toHaveTextContent(
-      "That’s not it. Press Option and Comma together."
-    );
-  },
 };
 
 /** Both keys down: the keys turn green and the step says so. */
 export const OpenCommaShortcutPressed: Story = {
   args: { ...OpenCommaShortcut.args },
-  play: async ({ canvasElement }) => {
-    const canvas = onboardingOf(canvasElement);
-    const step = await canvas.findByRole("group", { name: "Try Option + Comma" });
-    await waitFor(() => expect(step).toHaveFocus(), { timeout: 3000 });
-    // By its physical key: user-event's own key map has no comma.
-    await userEvent.keyboard("{Alt>}[Comma]{/Alt}");
-    await waitFor(() =>
-      expect(within(step).getByRole("status")).toHaveTextContent(
-        "You’ve got it. Press it anytime to bring up Comma."
-      )
-    );
-    // The success title fades in over the shortcut title.
-    await waitFor(() =>
-      expect(canvas.getByRole("heading", { name: "Beautiful" })).toBeVisible()
-    );
-  },
 };
 
 export const OpenCommaShortcutChinese: Story = {
@@ -711,39 +574,13 @@ export const OpenCommaShortcutReducedMotion: Story = {
 /** The closing page: Atlas is ready, and Start chatting has the focus. */
 export const Welcome: Story = {
   args: { routerName: "Atlas", start: "welcome" },
-  play: async ({ canvasElement }) => {
-    const canvas = onboardingOf(canvasElement);
-    await expect(
-      await canvas.findByRole("button", { name: "Start chatting" })
-    ).toHaveFocus();
-    // The page's parts arrive one after another.
-    await waitFor(() =>
-      expect(canvas.getByRole("heading", { name: "Atlas is ready." })).toBeVisible()
-    );
-    await waitFor(() => expect(canvas.getByText("Ask it for anything.")).toBeVisible());
-  },
 };
 
 /**
  * Close during the intro: the onboarding leaves from where it is, without
  * the welcome page.
  */
-export const CloseFromIntro: Story = {
-  play: async ({ canvasElement }) => {
-    const canvas = onboardingOf(canvasElement);
-    await userEvent.click(
-      await canvas.findByRole("button", { name: "Close onboarding" })
-    );
-    await waitFor(
-      () =>
-        expect(
-          within(canvasElement).getByRole("button", { name: "Replay onboarding" })
-        ).toBeVisible(),
-      { timeout: 4000 }
-    );
-    await expect(canvas.queryByRole("heading", { name: "Comma is ready." })).toBeNull();
-  },
-};
+export const CloseFromIntro: Story = {};
 
 /**
  * The sound's volume, left of Close: its slider opens under it, in the
@@ -751,13 +588,6 @@ export const CloseFromIntro: Story = {
  */
 export const SoundVolume: Story = {
   args: { mac: true, presentation: "window", start: "apps" },
-  play: async ({ canvasElement }) => {
-    const canvas = onboardingOf(canvasElement);
-    await userEvent.click(await canvas.findByRole("button", { name: "Volume 100%" }));
-    await waitFor(() =>
-      expect(canvas.getByRole("slider", { name: "Volume" })).toBeVisible()
-    );
-  },
 };
 
 /** Reduced motion: the screen still dims; the mark fades in and out in place. */

@@ -66,6 +66,8 @@ describe("ItemId", () => {
   });
 });
 
+const fixedCreatedAt = new Date("2026-01-01T00:00:00.000Z");
+
 describe("RunManifest", () => {
   test("requires an explicit dataset selection digest", () => {
     expect(
@@ -77,7 +79,7 @@ describe("RunManifest", () => {
         datasetDigest: "dataset-digest",
         selectedItemIds: ["one"],
         targetItemCount: 1,
-        createdAt: new Date(),
+        createdAt: fixedCreatedAt,
         status: "running",
         tags: [],
         params: {},
@@ -98,7 +100,7 @@ describe("RunManifest", () => {
         datasetSelectionDigest: "dataset-selection-digest",
         selectedItemIds: ["one"],
         targetItemCount: 1,
-        createdAt: new Date(),
+        createdAt: fixedCreatedAt,
         status: "running",
         tags: [],
         params: {},
@@ -117,7 +119,7 @@ describe("RunManifest", () => {
         datasetDigest: "dataset-digest",
         datasetSelectionDigest: "dataset-selection-digest",
         selectedItemIds: ["one"],
-        createdAt: new Date(),
+        createdAt: fixedCreatedAt,
         status: "running",
         tags: [],
         params: {},
@@ -138,7 +140,7 @@ describe("RunManifest", () => {
         datasetSelectionDigest: "dataset-selection-digest",
         selectedItemIds: ["one"],
         targetItemCount: 0,
-        createdAt: new Date(),
+        createdAt: fixedCreatedAt,
         status: "running",
         tags: [],
         params: {},
@@ -158,7 +160,7 @@ describe("RunManifest", () => {
       datasetSelectionDigest: "dataset-selection-digest",
       selectedItemIds: ["one", "one"],
       targetItemCount: 1,
-      createdAt: new Date(),
+      createdAt: fixedCreatedAt,
       status: "running",
       tags: [],
       params: {},
@@ -185,7 +187,7 @@ describe("EvalManifest", () => {
         evaluators: [{ name: "judge", version: "1" }],
         aggregatorVersion: "1",
         paramsDigest: "params-digest",
-        createdAt: new Date(),
+        createdAt: fixedCreatedAt,
         status: "running",
         params: {},
       }).success

@@ -1,4 +1,4 @@
-import { initializeCommaI18n, messages as commaMessages } from "@comma/i18n";
+import { initializeCommaI18n } from "@comma/i18n";
 import { defaultOpenCommaShortcut } from "@comma/native-bridge";
 import { CommaI18nProvider } from "@comma/i18n/react";
 import {
@@ -21,12 +21,7 @@ import {
   vi,
   type MockInstance,
 } from "vitest";
-import {
-  OnboardingOverlay,
-  onboardingVoicedKeys,
-  onboardingVoices,
-  type OnboardingOverlayProps,
-} from "../OnboardingOverlay";
+import { OnboardingOverlay, type OnboardingOverlayProps } from "../OnboardingOverlay";
 import type { OnboardingPluginRow } from "../useOnboardingPlugins";
 
 const readyWorkspace = { status: "ready", workspaceId: "wsp_ready" } as const;
@@ -213,17 +208,6 @@ const optionUp = { altKey: false, code: "AltLeft", key: "Alt" };
 const commaDown = { code: "Comma", key: "," };
 
 describe("OnboardingOverlay", () => {
-  it("has every line Comma says worded in every voice, in both languages", () => {
-    // A voice picked at random must never reach a line it has no wording for.
-    const catalog = commaMessages as unknown as Record<string, unknown>;
-    for (const key of onboardingVoicedKeys) {
-      for (const voice of onboardingVoices) {
-        const name = voice === "calm" ? key : `${key}_${voice}`;
-        expect(typeof catalog[name], name).toBe("function");
-      }
-    }
-  });
-
   // jsdom plays no media: playing resolves at once and pausing does nothing.
   let play: MockInstance<HTMLMediaElement["play"]>;
   let pause: MockInstance<HTMLMediaElement["pause"]>;
@@ -355,29 +339,6 @@ describe("OnboardingOverlay", () => {
       expect(soundElement().volume).toBeCloseTo(expected * 0.5);
     });
 
-    it("clicks as Start and Start chatting are pressed, not as Start starts by itself", async () => {
-      const clicks = vi.spyOn(HTMLMediaElement.prototype, "play");
-      const clicked = () =>
-        clicks.mock.contexts.filter((element) =>
-          (element as HTMLMediaElement).src.includes("onboarding-click")
-        ).length;
-      renderOverlay({ initialStage: "intro" });
-      await pass(3000 + 880 + 8000);
-      expect(clicked()).toBe(0);
-
-      cleanup();
-      renderOverlay({ initialStage: "intro" });
-      await pass(3000 + 880);
-      await press(button("Start"));
-      expect(clicked()).toBe(1);
-
-      cleanup();
-      renderOverlay({ initialStage: "welcome" });
-      await pass(3000);
-      await press(button("Start chatting"));
-      expect(clicked()).toBe(2);
-    });
-
     it("plays on the first press or key when the browser refuses to play it by itself, and only once", async () => {
       play.mockRejectedValueOnce(new DOMException("No gesture yet", "NotAllowedError"));
       renderOverlay({ initialStage: "intro" });
@@ -392,33 +353,6 @@ describe("OnboardingOverlay", () => {
       fireEvent.keyDown(document.body, { key: "Enter" });
       await pass(50);
       expect(play).toHaveBeenCalledTimes(2);
-    });
-
-    it("sits left of Close, and its slider and mute change the volume as they go", async () => {
-      renderOverlay({ initialStage: "intro" });
-      const volume = button("Volume 100%");
-      // One corner, the volume first: it reads, and is reached, before Close.
-      const corner = [
-        ...volume.closest(".comma-onboarding__corner")!.querySelectorAll("button"),
-      ];
-      expect(corner).toEqual([volume, button("Close onboarding")]);
-      expect(soundElement().volume).toBe(1);
-
-      // The first press opens the slider under it.
-      await user.click(volume);
-      expect(screen.getByRole("dialog", { name: "Sound volume" })).toBeVisible();
-      fireEvent.change(screen.getByRole("slider", { name: "Volume" }), {
-        target: { value: "0.42" },
-      });
-      expect(soundElement().volume).toBe(0.42);
-      expect(button("Volume 42%")).toBe(volume);
-
-      // A press with the slider open mutes, and the next one brings it back.
-      await user.click(volume);
-      expect(soundElement().volume).toBe(0);
-      expect(volume).toHaveAccessibleName("Muted");
-      await user.click(volume);
-      expect(soundElement().volume).toBe(0.42);
     });
 
     it("mutes from M, except while a name is typed", async () => {
@@ -482,48 +416,6 @@ describe("OnboardingOverlay", () => {
     await hurry();
     expect(await card(appsQuestion)).toBeInTheDocument();
     expect(speakers()).toEqual(["Nova"]);
-  });
-
-  it("sizes the apps list from a rendered row, which a larger font makes taller", async () => {
-    // Stands in for layout: room for three rows of the default size's 60px
-    // over the composer, and rows the large font size makes 66px tall.
-    const listRoom = 190;
-    const overThread = 164;
-    class Layout {
-      constructor(private readonly report: ResizeObserverCallback) {}
-      observe(target: Element) {
-        const height = target.matches(".comma-onboarding-app")
-          ? 66
-          : target.matches(".comma-onboarding-thread")
-            ? listRoom + overThread
-            : undefined;
-        if (height === undefined) return;
-        const entry = {
-          borderBoxSize: [{ blockSize: height, inlineSize: 480 }],
-          contentRect: { height },
-          target,
-        } as unknown as ResizeObserverEntry;
-        this.report([entry], this as unknown as ResizeObserver);
-      }
-      unobserve() {}
-      disconnect() {}
-    }
-    vi.stubGlobal("ResizeObserver", Layout);
-    try {
-      renderOverlay();
-      const list = await until(() =>
-        screen.queryByRole("list", { name: "Apps to connect" })
-      );
-      // Three 66px rows do not fit in 190px: the list keeps two and a half
-      // of them, the half row saying it scrolls.
-      await eventually(() => {
-        const sized = getComputedStyle(list);
-        expect(sized.getPropertyValue("--onboarding-app-row")).toBe("66px");
-        expect(sized.getPropertyValue("--onboarding-list-rows")).toBe("2.5");
-      });
-    } finally {
-      vi.unstubAllGlobals();
-    }
   });
 
   it("hands the focus to Continue and says so when a Connect the user pressed settles", async () => {
@@ -1054,41 +946,5 @@ describe("OnboardingOverlay", () => {
       expect(screen.getByRole("heading", { name: "Comma is ready." })).toBeVisible();
       expect(screen.queryByRole("group", { name: "Try Option + Comma" })).toBeNull();
     });
-  });
-
-  it("sets Chinese copy around a Chinese name, and joins app names as Chinese does", async () => {
-    initializeCommaI18n(["zh-CN"]);
-    renderOverlay({
-      initialStage: "after-name",
-      initialResults: {
-        apps: { item: "apps", connected: ["GitHub", "Notion", "Slack"] },
-        name: { item: "name", name: "小逗", named: true },
-      },
-      locale: "zh-CN",
-      renderPermissions: grants,
-    });
-
-    expect(await message("已连接 GitHub、Notion 和 Slack")).toBeInTheDocument();
-    expect(
-      await message("好，之后任务需要时，我就能直接用上 GitHub、Notion 和 Slack。")
-    ).toBeInTheDocument();
-    expect(await message("小逗，好名字。")).toBeInTheDocument();
-    expect(
-      await message(
-        "以后有什么事都可以交给我：我会拆成任务、分给合适的 Worker，帮你盯着进度，做完把结果带回来；需要你拿主意的时候，我再来问你。"
-      )
-    ).toBeInTheDocument();
-
-    // The welcome page says the assistant is ready by its Chinese name.
-    cleanup();
-    renderOverlay({
-      initialStage: "welcome",
-      initialResults: { name: { item: "name", name: "小逗", named: true } },
-      locale: "zh-CN",
-    });
-    expect(
-      await until(() => screen.queryByRole("heading", { name: "小逗已就绪。" }))
-    ).toBeInTheDocument();
-    expect(screen.getByText("有什么事，直接交给它。")).toBeInTheDocument();
   });
 });

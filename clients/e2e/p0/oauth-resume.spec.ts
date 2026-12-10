@@ -146,11 +146,9 @@ test("logged-out OAuth round trip: login resumes to authorize without product ca
     page.getByText("Signing in will take you back to the app you came from.")
   ).toBeVisible();
   await expect(page).not.toHaveURL(/oauth_handle/);
-  await expect
-    .poll(() =>
-      page.evaluate(() => sessionStorage.getItem("comma.oauth_resume_handle"))
-    )
-    .toBe(handle);
+  expect(
+    await page.evaluate(() => sessionStorage.getItem("comma.oauth_resume_handle"))
+  ).toBe(handle);
 
   // Real login boundary: email OTP through the actual login screen.
   await page.getByLabel("Email").fill(email);
@@ -168,11 +166,9 @@ test("logged-out OAuth round trip: login resumes to authorize without product ca
   expect(state.resumeRequests[0]?.cookie).toContain(`comma_session=${sessionToken}`);
 
   // Single use: the handle did not survive the handoff.
-  await expect
-    .poll(() =>
-      page.evaluate(() => sessionStorage.getItem("comma.oauth_resume_handle"))
-    )
-    .toBeNull();
+  expect(
+    await page.evaluate(() => sessionStorage.getItem("comma.oauth_resume_handle"))
+  ).toBeNull();
 
   // The heart of the review blocker: zero product API calls between
   // signing in and the resume navigation.

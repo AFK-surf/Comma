@@ -340,3 +340,36 @@ test "worker steps: a history's connection ends at 65 s and opens again after 1 
   }
   debug_assert(h.core.remembered_step("k0").is_none() && h.core.remembered_step("k1").is_some() && h.core.remembered_step("k32").is_some(), "32 kept")
 }
+
+test "worker steps: the open Task's participant feed snapshot says what it runs on, as its details' Environment shows" {
+  let h = ws_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  let feed = ws_feed_path("t1")
+  debug_assert(h.stream_accept(feed, 200, ""), "the feed accepted")
+  debug_assert(h.core.task_edit("t1").run.is_none(), "no run before the snapshot")
+  // (a finished Task's snapshot (conversationChannel.ts:2349 `taskRun(event.run)`): Comma's cloud on its own model)
+  debug_assert(h.stream_push(feed, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"t1\",\"bound_worker\":null,\"participants\":[],\"run\":{\"place\":{\"kind\":\"salix\"},\"model\":{\"kind\":\"platform\"}}}\n\n"), "the feed's snapshot")
+  match h.core.task_edit("t1").run {
+    Some(r) => debug_assert(r.place == "salix" && r.model_kind == "platform" && r.vendor == "comma", "Comma's cloud, its own model: \{r.place} \{r.model_kind} \{r.vendor}")
+    None => debug_assert(false, "the snapshot's run is the Task's")
+  }
+  // (another Task's snapshot on this feed changes nothing of it)
+  debug_assert(h.stream_push(feed, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"t2\",\"bound_worker\":null,\"participants\":[],\"run\":{\"place\":{\"kind\":\"cloud_vm\"}}}\n\n"), "another Task's snapshot")
+  debug_assert(match h.core.task_edit("t1").run { Some(r) => r.place == "salix"; None => false }, "its run kept")
+}
+
+test "worker steps: the open Task's participant feed snapshot lists who takes part, for the strip over its thread" {
+  let h = ws_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  let feed = ws_feed_path("t1")
+  debug_assert(h.stream_accept(feed, 200, ""), "the feed accepted")
+  debug_assert(h.core.task_participants("t1").length() == 0, "none before the snapshot")
+  // (conversationChannel.ts:2301 `participantStatuses`: a finished Task's Router and Worker, both stopped)
+  let listed = "[{\"conversation_id\":\"t1\",\"participant_id\":\"r1\",\"name\":\"AFK AI, Inc. Router\",\"actor_role\":\"router\",\"state\":\"stopped\",\"updated_at\":1},{\"conversation_id\":\"t1\",\"participant_id\":\"w1\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"stopped\",\"updated_at\":1}]"
+  debug_assert(h.stream_push(feed, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"t1\",\"bound_worker\":null,\"participants\":" + listed + "}\n\n"), "the feed's snapshot")
+  let ps = h.core.task_participants("t1")
+  debug_assert(ps.length() == 2 && ps[0].participant_id == "r1" && ps[0].actor_role == "router" && ps[1].actor_role == "worker" && ps[1].state == "stopped", "the Router and the Worker, in order, with their roles and states")
+  // (a snapshot listing none lets them go)
+  debug_assert(h.stream_push(feed, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"t1\",\"bound_worker\":null,\"participants\":[]}\n\n"), "an empty snapshot")
+  debug_assert(h.core.task_participants("t1").length() == 0, "none listed now")
+}

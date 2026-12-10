@@ -3996,6 +3996,8 @@ export interface CatalogModel {
   /** The line a model belongs to within its maker, such as "Opus" or "GPT mini". */
   family?: string | undefined;
   vendor: string;
+  release_date?: string | undefined;
+  listed?: boolean | undefined;
   efforts: string[];
   images?: boolean | undefined;
   context_tokens?: number | undefined;
@@ -7992,6 +7994,11 @@ export interface Calls {
         provider?: string;
         model?: string;
       };
+      /**
+       * A cloud Task's computer: one of the person's own connected computers, where its Worker does the local work
+       * (`work_device`). It still runs in Comma's cloud, on `model`. Not with `stillfail`.
+       */
+      computer?: { deviceId: string };
       text: string;
       uploads?: { name: string; path: string }[];
     };

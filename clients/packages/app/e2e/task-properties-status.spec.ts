@@ -107,7 +107,7 @@ test("an Agent-only task mounts recent messages and expands upward without movin
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
     await page
       .getByRole("region", { name: "Tasks", exact: true })
-      .getByTestId("tasks-inbox-row")
+      .locator('[data-slot="task-card"]')
       .filter({ hasText: chatSmokeTaskConversation.title })
       .click();
     const viewport = page.getByRole("log", {
@@ -117,13 +117,31 @@ test("an Agent-only task mounts recent messages and expands upward without movin
     const thread = viewport.locator(".comma-chat-thread");
     const rows = thread.locator("article[data-message-id]");
     await expect(rows.filter({ hasText: "Task update 95:" })).toHaveCount(1);
-    await expect
-      .poll(() =>
-        viewport.evaluate(
-          (node) => node.scrollHeight - node.clientHeight - node.scrollTop
-        )
+    expect(
+      await viewport.evaluate(
+        (node) =>
+          new Promise<number>((done) => {
+            const check = () => {
+              const gap = node.scrollHeight - node.clientHeight - node.scrollTop;
+              if (gap > 1) return false;
+              node.removeEventListener("scroll", onEvent);
+              resizeObserver.disconnect();
+              mutationObserver.disconnect();
+              done(gap);
+              return true;
+            };
+            const onEvent = () => {
+              check();
+            };
+            const resizeObserver = new ResizeObserver(onEvent);
+            const mutationObserver = new MutationObserver(onEvent);
+            node.addEventListener("scroll", onEvent);
+            resizeObserver.observe(node);
+            mutationObserver.observe(node, { childList: true, subtree: true });
+            check();
+          })
       )
-      .toBeLessThanOrEqual(1);
+    ).toBeLessThanOrEqual(1);
     expect(await rows.count()).toBeLessThanOrEqual(24);
     await expect(rows.filter({ hasText: "Task update 0:" })).toHaveCount(0);
     // First position above the load threshold, then cross it with reader input.
@@ -131,23 +149,82 @@ test("an Agent-only task mounts recent messages and expands upward without movin
       node.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
       node.scrollTop = 300;
     });
-    await expect.poll(() => viewport.evaluate((node) => node.scrollTop)).toBe(300);
+    expect(
+      await viewport.evaluate(
+        (node) =>
+          new Promise<number>((done) => {
+            const check = () => {
+              if (node.scrollTop !== 300) return false;
+              node.removeEventListener("scroll", onScroll);
+              done(node.scrollTop);
+              return true;
+            };
+            const onScroll = () => {
+              check();
+            };
+            node.addEventListener("scroll", onScroll);
+            check();
+          })
+      )
+    ).toBe(300);
     const anchor = await viewport.evaluate((node) => {
       const first = node.querySelector<HTMLElement>("article[data-message-id]")!;
       node.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
       node.scrollTop = 100;
       return { id: first.dataset.messageId!, top: first.getBoundingClientRect().top };
     });
-    await expect.poll(() => rows.count()).toBeGreaterThan(24);
-    expect(await rows.count()).toBeLessThanOrEqual(56);
-    await expect
-      .poll(async () =>
-        Math.abs(
-          (await thread.locator(`[data-message-id="${anchor.id}"]`).boundingBox())!.y -
-            anchor.top
-        )
+    expect(
+      await thread.evaluate(
+        (node) =>
+          new Promise<number>((done) => {
+            const check = () => {
+              const count = node.querySelectorAll("article[data-message-id]").length;
+              if (count <= 24) return false;
+              observer.disconnect();
+              done(count);
+              return true;
+            };
+            const observer = new MutationObserver(() => {
+              check();
+            });
+            observer.observe(node, { childList: true, subtree: true });
+            check();
+          })
       )
-      .toBeLessThan(2);
+    ).toBeGreaterThan(24);
+    expect(await rows.count()).toBeLessThanOrEqual(56);
+    expect(
+      await viewport.evaluate(
+        (node, expectedAnchor) =>
+          new Promise<number>((done) => {
+            const check = () => {
+              const target = node.querySelector<HTMLElement>(
+                `[data-message-id="${expectedAnchor.id}"]`
+              );
+              if (!target) return false;
+              const delta = Math.abs(
+                target.getBoundingClientRect().y - expectedAnchor.top
+              );
+              if (delta >= 2) return false;
+              node.removeEventListener("scroll", onEvent);
+              resizeObserver.disconnect();
+              mutationObserver.disconnect();
+              done(delta);
+              return true;
+            };
+            const onEvent = () => {
+              check();
+            };
+            const resizeObserver = new ResizeObserver(onEvent);
+            const mutationObserver = new MutationObserver(onEvent);
+            node.addEventListener("scroll", onEvent);
+            resizeObserver.observe(node);
+            mutationObserver.observe(node, { childList: true, subtree: true });
+            check();
+          }),
+        anchor
+      )
+    ).toBeLessThan(2);
     await expect(rows.filter({ hasText: "Task update 95:" })).toHaveCount(1);
   } finally {
     await stub.close();
@@ -172,16 +249,16 @@ test("a failed preparation leaves known properties usable while history loads", 
     });
     await page.goto("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
-    const row = page
+    const card = page
       .getByRole("region", { name: "Tasks", exact: true })
-      .getByTestId("tasks-inbox-row")
+      .locator('[data-slot="task-card"]')
       .filter({
         hasText: chatSmokeTaskConversation.title,
       });
-    await expect(row).toBeVisible();
+    await expect(card).toBeVisible();
     expect(stub.taskDetailRequestCount).toBe(0);
     stub.holdNextTaskDetail();
-    await row.click();
+    await card.click();
     await stub.waitForDelayedTaskDetail();
 
     await expect(
@@ -248,9 +325,8 @@ test("Properties keeps the Inbox status when a stale task detail arrives later",
       title: chatSmokeTaskConversation.title,
       updatedAt: chatSmokeTaskConversation.updated_at + 1,
     });
-    await expect
-      .poll(() => stub.conversationListRequestCount)
-      .toBeGreaterThan(previousListReads);
+    await stub.waitForConversationListRequestCount(previousListReads + 1);
+    expect(stub.conversationListRequestCount).toBeGreaterThan(previousListReads);
     await expect(row.locator('[data-slot="task-list-item-dot"]')).toHaveAttribute(
       "data-state",
       "visible"
@@ -273,7 +349,9 @@ test("Properties keeps the Inbox status when a stale task detail arrives later",
   }
 });
 
-test("the Inbox row draws the same status glyph as Properties", async ({ page }) => {
+test("the Inbox row reflects the task status badge alongside Properties", async ({
+  page,
+}) => {
   // `active` is a raw server status that both surfaces show as In progress.
   const stub = await startChatSmokeStub({
     includeTaskInInbox: true,
@@ -286,31 +364,27 @@ test("the Inbox row draws the same status glyph as Properties", async ({ page })
       token: "comma_sess_task_status_glyph",
     });
     await page.goto("/");
-    // The rail's bell pins the Notifications popover; its row opens the Task's
-    // own page and the pinned popover stays beside it.
-    await page.getByRole("link", { name: "Alerts" }).click();
-    const popover = page.getByTestId("notifications-popover");
-    await expect(popover).toHaveAttribute("data-mode", "pinned");
-    const row = popover
+    await page.getByRole("link", { name: "Inbox" }).click();
+    await expect(page).toHaveURL(/#\/inbox/);
+    const row = page
       .getByTestId("inbox-item")
       .filter({ hasText: chatSmokeTaskConversation.title });
     await row.click();
     await expect(page).toHaveURL(
       new RegExp(
-        `#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}$`
+        `#/inbox/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}$`
       )
     );
-    await expect(popover).toHaveAttribute("data-mode", "pinned");
     const status = page
       .getByTestId("task-panel-properties")
       .getByTestId("task-conversation-status");
-    const rowIcon = row.locator(
-      '[data-slot="task-list-item-icon"] > :not([data-motion="exit"]) svg'
-    );
-    const statusIcon = status.locator("svg");
+    const rowBadge = row.locator('[data-slot="inbox-item-badge"]');
+    const rowIcon = rowBadge.locator("svg");
 
     await expect(status).toHaveText("In progress");
-    await expect.poll(() => glyph(rowIcon)).toEqual(await glyph(statusIcon));
+    await expect(rowBadge).toHaveAttribute("data-tone", "gray");
+    await expect(rowIcon).toHaveClass(/comma-task-status-spin/);
+    const inProgressGlyph = await glyph(rowIcon);
 
     stub.publishTaskReviewUpdate({
       assistantMessages: ["The task is ready for review."],
@@ -318,7 +392,9 @@ test("the Inbox row draws the same status glyph as Properties", async ({ page })
       updatedAt: chatSmokeTaskConversation.updated_at + 1,
     });
     await expect(status).toHaveText("Needs Review");
-    await expect.poll(() => glyph(rowIcon)).toEqual(await glyph(statusIcon));
+    await expect(rowBadge).toHaveAttribute("data-tone", "warning");
+    await expect(rowIcon).not.toHaveClass(/comma-task-status-spin/);
+    expect(await glyph(rowIcon)).not.toEqual(inProgressGlyph);
   } finally {
     await stub.close();
   }
@@ -501,24 +577,25 @@ test("a prepared task shows recent content immediately while the runtime detail 
     });
     await page.goto("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
-    const row = page
+    const card = page
       .getByRole("region", { name: "Tasks", exact: true })
-      .getByTestId("tasks-inbox-row")
+      .locator('[data-slot="task-card"]')
       .filter({ hasText: chatSmokeTaskConversation.title });
-    await expect.poll(() => stub.taskPreparationRequestCount).toBe(1);
+    await stub.waitForTaskPreparationRequestCount(1);
+    expect(stub.taskPreparationRequestCount).toBe(1);
     // Let the preparation response cross the existing session cache boundary.
     await page.waitForTimeout(150);
     // Preparing the Task is not viewing it: it still needs review in the Inbox.
     await expect(
       page
         .getByRole("complementary", { name: "App sidebar" })
-        .getByRole("link", { name: "Alerts" })
+        .getByRole("link", { name: "Inbox" })
         .locator('[data-slot="left-rail-item-badge"]')
     ).toBeVisible();
     expect(stub.taskDetailRequestCount).toBe(0);
     stub.holdNextTaskDetail();
     const clickedAt = Date.now();
-    await row.click();
+    await card.click();
     await stub.waitForDelayedTaskDetail();
     const latestTurn = page.getByTestId("chat-latest-turn");
     await expect(
@@ -581,8 +658,6 @@ test("leaving a task during edge transitions releases its detached transcript", 
     );
     await page.goto("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
-    await page.locator('[data-slot="task-view-action"]').click();
-    await page.getByRole("menuitemradio", { name: "Board", exact: true }).click();
     await page.evaluate(() => {
       Object.assign(window, { taskMemoryProbes: [] });
     });

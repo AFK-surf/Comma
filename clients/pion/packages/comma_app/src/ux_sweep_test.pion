@@ -35,10 +35,10 @@ fn sweep_hover_differs(before : Array[(Int64, Int64, Double)], after : Array[(In
 fn sweep_hover_changes(t : ui::Tester, r : (Double, Double, Double, Double)) -> Bool {
   let (x, y, w, h) = r
   t.move_to(1.0, 1.0)
-  t.run_shown(160.0)
+  t.run_for(160.0)
   let before = sweep_drawn_sig_in(t, x, y, w, h)
   t.move_to(x + w * 0.5, y + h * 0.5)
-  t.run_shown(120.0)
+  t.run_for(120.0)
   let after = sweep_drawn_sig_in(t, x, y, w, h)
   sweep_hover_differs(before, after)
 }
@@ -69,6 +69,14 @@ fn sweep_hover_exempt(page_name : String, label : String, bx : Double, workspace
   // hover:text-secondary"`, no hover of its own)
   if page_name == "Drive" && label == msg("drive_sort_by", args=[("column", msg("drive_column_name"))]) {
     return true
+  }
+  // (a List group's header: TaskListGroup.tsx's Collapsible.Trigger has no hover look, `data-no-press-feedback`)
+  if page_name == "TasksList" {
+    for st in comma_app_state::task_states() {
+      if label == status_of(st).label(locale()) {
+        return true
+      }
+    }
   }
   if page_name == "Inbox" && (label == msg("inbox_actions") || label == msg("inbox_filters_actions")) {
     return true

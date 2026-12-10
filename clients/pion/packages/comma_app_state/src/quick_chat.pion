@@ -257,11 +257,27 @@ pub fn QuickChatModel::forget(self : QuickChatModel) -> Unit {
 ///|
 /// Advances the monotonic Quick Chat draft epoch and detaches any prior failed-send restoration binding
 /// whenever the user edits text, switches workspace, or adds/enqueues/removes a Quick Chat attachment.
+/// When `ws_id` is non-empty, the bump is scoped to the currently active Quick Chat workspace so a late
+/// background disk-read callback for a previous workspace never clobbers the active workspace's draft epoch.
 /// Shared single source of truth so late acceptance of an older send never wipes user-modified drafts or attachments.
-pub fn AppModel::bump_quick_chat_draft_epoch(self : AppModel) -> Unit {
+pub fn AppModel::bump_quick_chat_draft_epoch(self : AppModel, ws_id~ : String = "") -> Unit {
+  let cur = signals::untracked(fn() { self.quick_chat.state.get() })
+  if ws_id != "" {
+    let active_ws = if cur.is_open() {
+      if cur.workspace_id != "" { cur.workspace_id } else { self.quick_chat_workspace() }
+    } else if cur.kept_draft_workspace_id != "" {
+      cur.kept_draft_workspace_id
+    } else if cur.workspace_id != "" {
+      cur.workspace_id
+    } else {
+      self.quick_chat_workspace()
+    }
+    if active_ws != "" && active_ws != ws_id {
+      return
+    }
+  }
   self.quick_chat.draft_epoch = self.quick_chat.draft_epoch + 1
   self.quick_chat.unsent_draft_epoch = self.quick_chat.draft_epoch
-  let cur = signals::untracked(fn() { self.quick_chat.state.get() })
   if cur.restored_from_id != "" || cur.restored_epoch != 0 {
     self.quick_chat.state.set(QuickChatState::{ ..cur, restored_from_id: "", restored_epoch: 0 })
   }

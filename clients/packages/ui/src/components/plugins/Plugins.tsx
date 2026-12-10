@@ -11,7 +11,7 @@ import {
   type Ref,
   type ReactNode,
 } from "react";
-import { Button } from "../Button";
+import { Button, SegmentedIndicator, useSegmentedIndicator } from "../Button";
 import { Collapse, CollapseContent } from "../collapse";
 import { ArrowLeftIcon, CubeIcon, LoaderIcon, SearchIcon } from "../icons";
 import { InputField } from "../input";
@@ -1240,35 +1240,17 @@ export const PluginCatalog = ({
             {showsMcps ? mcps : null}
             {showsSkills ? skillsStatus : null}
             {showsSkills && !skillsStatus && activeSkillCategoryId !== undefined ? (
-              <fieldset
-                aria-label={resolvedCopy.skillCategoriesAriaLabel}
-                className="m-0 flex min-w-0 flex-wrap items-center gap-xs border-0 p-0"
-              >
-                {populatedSkillCategories.map((category) => {
-                  const pressed = category.id === activeSkillCategoryId;
-                  return (
-                    <button
-                      aria-pressed={pressed}
-                      className={cx(
-                        "rounded-md border-0 px-md py-xs text-sm font-medium outline-none transition-colors focus-visible:shadow-focus-gray",
-                        pressed
-                          ? "bg-secondary text-primary"
-                          : "bg-transparent text-quaternary hover:text-secondary"
-                      )}
-                      key={category.id}
-                      onClick={() => {
-                        if (skillCategoryId === undefined) {
-                          setInternalSkillCategoryId(category.id);
-                        }
-                        onSkillCategoryChange?.(category.id);
-                      }}
-                      type="button"
-                    >
-                      {category.name}
-                    </button>
-                  );
-                })}
-              </fieldset>
+              <SkillCategoryTabs
+                activeCategoryId={activeSkillCategoryId}
+                ariaLabel={resolvedCopy.skillCategoriesAriaLabel}
+                categories={populatedSkillCategories}
+                onSelect={(categoryId) => {
+                  if (skillCategoryId === undefined) {
+                    setInternalSkillCategoryId(categoryId);
+                  }
+                  onSkillCategoryChange?.(categoryId);
+                }}
+              />
             ) : null}
             {showsSkills && !skillsStatus && filteredSkills.length > 0 ? (
               <ul className="m-0 flex list-none flex-col gap-xs p-0">
@@ -1754,3 +1736,52 @@ export const PluginInstalledList = ({
     </div>
   );
 };
+
+function SkillCategoryTabs({
+  activeCategoryId,
+  ariaLabel,
+  categories,
+  onSelect,
+}: {
+  activeCategoryId: string;
+  ariaLabel: string;
+  categories: readonly { id: string; name: string }[];
+  onSelect: (categoryId: string) => void;
+}) {
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(activeCategoryId);
+  return (
+    <fieldset
+      aria-label={ariaLabel}
+      className="comma-segmented-track m-0 flex min-w-0 flex-wrap items-center gap-xs border-0 p-0"
+      data-segmented-ready={ready ? "true" : undefined}
+      ref={containerRef}
+    >
+      <SegmentedIndicator
+        className="rounded-md bg-secondary"
+        indicatorRef={indicatorRef}
+      />
+      {categories.map((category) => {
+        const pressed = category.id === activeCategoryId;
+        return (
+          <button
+            aria-pressed={pressed}
+            className={cx(
+              "rounded-md border-0 px-md py-xs text-sm font-medium outline-none transition-colors focus-visible:shadow-focus-gray",
+              pressed
+                ? ready
+                  ? "bg-transparent text-primary"
+                  : "bg-secondary text-primary"
+                : "bg-transparent text-quaternary hover:text-secondary"
+            )}
+            key={category.id}
+            onClick={() => onSelect(category.id)}
+            type="button"
+          >
+            {category.name}
+          </button>
+        );
+      })}
+    </fieldset>
+  );
+}

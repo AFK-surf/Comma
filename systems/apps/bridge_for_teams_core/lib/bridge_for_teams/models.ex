@@ -63,12 +63,12 @@ defmodule BridgeForTeams.Models do
     "xiaomi" => "Xiaomi"
   }
 
-  @doc "The catalog choices, one plain catalog choice per catalog model."
+  @doc "The catalog choices, one plain catalog choice per recent catalog model."
   @spec catalog() :: {:ok, [option()]} | {:error, term()}
   def catalog do
     with {:ok, models} <- Client.impl().model_catalog() do
       {:ok,
-       for %{"id" => id} = model <- models, is_binary(id) do
+       for %{"id" => id} = model <- filter_listed(models), is_binary(id) do
          choice = normalize(%{"kind" => "catalog", "model" => id})
 
          %{
@@ -89,7 +89,7 @@ defmodule BridgeForTeams.Models do
   @spec platform_catalog() :: {:ok, [map()]} | {:error, term()}
   def platform_catalog do
     case Client.call_optional(:platform_catalog_models, []) do
-      {:ok, models} when is_list(models) -> {:ok, models}
+      {:ok, models} when is_list(models) -> {:ok, filter_listed(models)}
       {:error, _reason} = error -> error
       other -> {:error, {:unexpected, other}}
     end
@@ -193,7 +193,7 @@ defmodule BridgeForTeams.Models do
     names = MapSet.new(catalog, & &1["choice"]["model"])
 
     listed =
-      for {id, model} <- served, not MapSet.member?(names, id) do
+      for {id, model} <- served, not MapSet.member?(names, id), is_nil(model["vendor"]) do
         choice = normalize(%{"kind" => "catalog", "model" => id})
 
         %{"key" => key(choice), "choice" => choice, "label" => model["label"] || id}
@@ -245,9 +245,14 @@ defmodule BridgeForTeams.Models do
           {:ok, [option()]} | {:error, term()}
   def allowed(%Organization{allowed_models: allowed}, catalog_result) do
     case {allowed || [], catalog_result} do
-      {[], result} -> result
-      {allowed, {:ok, catalog}} -> {:ok, Enum.map(allowed, &option(&1, catalog))}
-      {allowed, {:error, _reason}} -> {:ok, Enum.map(allowed, &option(&1, []))}
+      {[], result} ->
+        result
+
+      {allowed, {:ok, catalog}} ->
+        {:ok, options_for(allowed, catalog)}
+
+      {allowed, {:error, _reason}} ->
+        {:ok, Enum.map(allowed, &option(&1, []))}
     end
   end
 
@@ -540,22 +545,12 @@ defmodule BridgeForTeams.Models do
   the choice when the catalog does not offer it.
   """
   @spec option(choice(), [option()]) :: option()
-  def option(%{"kind" => "platform", "model" => id} = choice, catalog) when is_binary(id) do
+  def option(%{"kind" => kind, "model" => id} = choice, catalog)
+      when kind in ["catalog", "platform"] and is_binary(id) do
     choice = normalize(choice)
 
     Enum.find(catalog, &(&1["choice"] == choice)) ||
-      case Enum.find(catalog, &(&1["choice"]["model"] == id)) do
-        %{"label" => name, "vendor" => vendor} ->
-          %{
-            "key" => key(choice),
-            "choice" => choice,
-            "label" => with_effort(name, choice),
-            "vendor" => vendor
-          }
-
-        _ ->
-          %{"key" => key(choice), "choice" => choice, "label" => label(choice), "vendor" => nil}
-      end
+      option_from_catalog(choice, id, catalog, nil)
   end
 
   def option(choice, catalog) do
@@ -563,6 +558,73 @@ defmodule BridgeForTeams.Models do
 
     Enum.find(catalog, &(&1["choice"] == choice)) ||
       %{"key" => key(choice), "choice" => choice, "label" => label(choice), "vendor" => nil}
+  end
+
+  # Resolve a list of choices with at most one full-catalog lookup when any
+  # choice names an older catalog model omitted from `catalog`.
+  defp options_for(choices, catalog) do
+    known = MapSet.new(catalog, & &1["choice"]["model"])
+
+    missing? =
+      Enum.any?(choices, fn
+        %{"kind" => kind, "model" => id} when kind in ["catalog", "platform"] and is_binary(id) ->
+          not MapSet.member?(known, id)
+
+        _ ->
+          false
+      end)
+
+    full_by_id = if missing?, do: full_catalog_by_id(), else: %{}
+
+    Enum.map(choices, fn
+      %{"kind" => kind, "model" => id} = choice
+      when kind in ["catalog", "platform"] and is_binary(id) ->
+        choice = normalize(choice)
+
+        Enum.find(catalog, &(&1["choice"] == choice)) ||
+          option_from_catalog(choice, id, catalog, full_by_id)
+
+      choice ->
+        option(choice, catalog)
+    end)
+  end
+
+  defp option_from_catalog(choice, id, catalog, full_by_id) do
+    case Enum.find(catalog, &(&1["choice"]["model"] == id)) do
+      %{"label" => name, "vendor" => vendor} ->
+        %{
+          "key" => key(choice),
+          "choice" => choice,
+          "label" => with_effort(name, choice),
+          "vendor" => vendor
+        }
+
+      _ ->
+        entry =
+          if is_map(full_by_id),
+            do: Map.get(full_by_id, id),
+            else: Map.get(full_catalog_by_id(), id)
+
+        case entry do
+          %{"name" => name} ->
+            %{
+              "key" => key(choice),
+              "choice" => choice,
+              "label" => with_effort(text(name) || id, choice),
+              "vendor" => text(entry["vendor"])
+            }
+
+          _ ->
+            %{"key" => key(choice), "choice" => choice, "label" => label(choice), "vendor" => nil}
+        end
+    end
+  end
+
+  defp full_catalog_by_id do
+    case Client.call_optional(:model_catalog, []) do
+      {:ok, models} when is_list(models) -> Map.new(models, &{&1["id"], &1})
+      _ -> %{}
+    end
   end
 
   @doc """
@@ -634,4 +696,6 @@ defmodule BridgeForTeams.Models do
 
   defp text(value) when is_binary(value) and value != "", do: value
   defp text(_value), do: nil
+
+  defp filter_listed(models), do: Enum.filter(models, &Map.get(&1, "listed", true))
 end

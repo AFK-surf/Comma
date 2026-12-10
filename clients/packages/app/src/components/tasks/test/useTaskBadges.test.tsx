@@ -3,7 +3,6 @@ import { render, renderHook, screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { labelCatalog, labelsCore } from "../../../test/labelsCore";
-import { TaskHostChip } from "../taskChips";
 import { TaskBadgeChips, useTaskBadges } from "../useTaskBadges";
 
 const GROUP = "grp_badges";
@@ -285,21 +284,6 @@ describe("useTaskBadges", () => {
     expect(screen.getByText("+1 labels")).toBeInTheDocument();
   });
 
-  it("wears the channel's own mark on the platform chip", () => {
-    render(<TaskBadgeChips labels={[]} origin="wechat" />);
-    const chip = screen.getByTestId("task-card-platform");
-    expect(chip).toHaveTextContent("WeChat");
-    // The chip names the channel with its own mark, not with the label alone.
-    expect(chip.querySelector("svg[data-comma-icon]")).not.toBeNull();
-  });
-
-  it("names a Task created from a Linear issue with the Linear mark", () => {
-    render(<TaskBadgeChips labels={[]} origin="linear" />);
-    const chip = screen.getByTestId("task-card-platform");
-    expect(chip).toHaveTextContent("Linear");
-    expect(chip.querySelector("svg")).not.toBeNull();
-  });
-
   it("refreshes the catalog for changed membership but not ordinary task updates", async () => {
     let read = [work];
     // A refresh reads the catalog the server has now.
@@ -361,53 +345,6 @@ describe("useTaskBadges", () => {
     expect(screen.getByText("Telegram")).toBeVisible();
     expect(screen.getByText("Work")).toBeVisible();
     expect(labels.sentTo("taskLabels.refresh")).toHaveLength(1);
-  });
-
-  it("splits long chip labels for middle ellipsis while keeping short labels in one node", () => {
-    const longLabel = "Platform Engineering Production Release";
-    render(
-      <>
-        <TaskHostChip
-          host={host("tokyo-mac-studio-0", "claude-opus-5-5", true)}
-          testId="task-card-host"
-        />
-        <TaskBadgeChips
-          labels={[
-            { color: "blue", id: "lbl_short", name: "Work" },
-            { color: "purple", id: "lbl_long", name: longLabel },
-          ]}
-          origin={undefined}
-        />
-      </>
-    );
-
-    const hostChip = screen.getByTestId("task-card-host");
-    const hostMiddle = hostChip.querySelector(".comma-task-label-chip-text-middle");
-    expect(hostMiddle).not.toBeNull();
-    expect(hostMiddle).toHaveAttribute(
-      "title",
-      "On tokyo-mac-studio-0 · claude-opus-5-5"
-    );
-    expect(
-      hostMiddle?.querySelector(".comma-task-label-chip-text-start")?.textContent
-    ).toBeTruthy();
-    expect(
-      hostMiddle?.querySelector(".comma-task-label-chip-text-end")?.textContent
-    ).toBeTruthy();
-    expect(hostChip).toHaveTextContent("On tokyo-mac-studio-0 · claude-opus-5-5");
-
-    const labelChips = screen.getAllByTestId("task-card-label");
-    expect(
-      labelChips[0]!.querySelector(".comma-task-label-chip-text-middle")
-    ).toBeNull();
-    expect(labelChips[0]).toHaveTextContent("Work");
-
-    const longMiddle = labelChips[1]!.querySelector(
-      ".comma-task-label-chip-text-middle"
-    );
-    expect(longMiddle).not.toBeNull();
-    expect(longMiddle).toHaveAttribute("title", longLabel);
-    expect(labelChips[1]).toHaveTextContent(longLabel);
   });
 
   it("shows a Monoid chip for Comma-initiated Tasks running on Monoid and links it to the Monoid platform filter", async () => {

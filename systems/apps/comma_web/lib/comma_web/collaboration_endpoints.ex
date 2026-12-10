@@ -40,8 +40,6 @@ defmodule CommaWeb.CollaborationEndpoints do
 
   import Plug.Conn
 
-  require Logger
-
   alias Comma.Collaborations
 
   @impl SalixIM.Ports.Collaborations
@@ -133,10 +131,7 @@ defmodule CommaWeb.CollaborationEndpoints do
   # (`CommaWeb.CollaborationNotice`). The answer is already kept: a notice that
   # cannot be queued changes nothing of it.
   defp told({:ok, row} = result) do
-    with {:error, reason} <- CommaWeb.CollaborationNotice.member_changed(row) do
-      Logger.warning("collaboration notice not queued reason=#{inspect(reason)}")
-    end
-
+    CommaWeb.CollaborationNotice.notify_member_changed(row)
     result
   end
 

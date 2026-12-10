@@ -15,8 +15,7 @@ defmodule Comma.Devices do
              limit: limit,
              cursor: params["cursor"]
            ) do
-      records = Enum.filter(page.records, &device_allowed?(workspace, &1["device_id"]))
-      {:ok, %{devices: Enum.map(records, &public_device/1), next_cursor: page.next_cursor}}
+      {:ok, %{devices: Enum.map(page.records, &public_device/1), next_cursor: page.next_cursor}}
     end
   end
 
@@ -26,9 +25,7 @@ defmodule Comma.Devices do
   (`cloud_vm`, nil when it has none). Other members' computers and install
   commands never used are not listed.
 
-  A Team Workspace runs only in the cloud: its page lists none of the user's
-  computers (200 with an empty `devices`, so clients from before still render
-  the page), and still the Cloud VM.
+  Applies to both personal and Team Workspaces.
   """
   def computers(user, session, workspace_id, params) do
     with {:ok, workspace} <- scope(user, session, workspace_id),
@@ -44,9 +41,6 @@ defmodule Comma.Devices do
     end
   end
 
-  defp owned_computers(%{"kind" => "team"}, _user, _limit, _cursor),
-    do: {:ok, %{records: [], next_cursor: nil}}
-
   defp owned_computers(workspace, user, limit, cursor) do
     Control.page_owned_environments(
       workspace["default_group_id"],
@@ -55,21 +49,6 @@ defmodule Comma.Devices do
       limit: limit,
       cursor: cursor
     )
-  end
-
-  # A Team Workspace never connects a member's own computer
-  # (`Comma.Workspaces.team_group?/1`): there only the Group's Cloud VM and
-  # its Tasks' sandboxes are devices. Any other device id is refused before it
-  # is read, probed, renamed or given access; removing one stays open.
-  defp device_allowed?(%{"kind" => "team"} = workspace, device_id) do
-    device_id == SalixStore.RuntimeIds.cloud_vm_device_id(workspace["default_group_id"]) or
-      SalixStore.CodingSandboxes.device?(device_id)
-  end
-
-  defp device_allowed?(_workspace, _device_id), do: true
-
-  defp allowed_device(workspace, device_id) do
-    if device_allowed?(workspace, device_id), do: :ok, else: {:error, :forbidden}
   end
 
   # Where the Cloud VM is retired the page lists it only while the Workspace
@@ -89,7 +68,6 @@ defmodule Comma.Devices do
 
   def get(user, session, workspace_id, device_id) do
     with {:ok, workspace} <- scope(user, session, workspace_id),
-         :ok <- allowed_device(workspace, device_id),
          {:ok, device} <-
            Control.get_environment(
              device_id,
@@ -105,7 +83,6 @@ defmodule Comma.Devices do
 
   def probe(user, session, workspace_id, device_id) do
     with {:ok, workspace} <- scope(user, session, workspace_id),
-         :ok <- allowed_device(workspace, device_id),
          {:ok, device} <-
            Control.get_environment(
              device_id,
@@ -166,7 +143,6 @@ defmodule Comma.Devices do
   def set_access(user, session, workspace_id, device_id, params) do
     with {:ok, wanted} <- access_request(params),
          {:ok, workspace} <- scope(user, session, workspace_id),
-         :ok <- allowed_device(workspace, device_id),
          {:ok, device} <-
            Control.get_owned_environment(
              device_id,
@@ -237,7 +213,6 @@ defmodule Comma.Devices do
 
   def rename(user, session, workspace_id, device_id, params) do
     with {:ok, workspace} <- scope(user, session, workspace_id),
-         :ok <- allowed_device(workspace, device_id),
          {:ok, device} <-
            Control.rename_environment(
              device_id,

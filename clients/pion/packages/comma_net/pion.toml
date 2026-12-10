@@ -8,11 +8,12 @@ comma_core = { path = "../comma_core" }
 comma_i18n = { path = "../comma_i18n" }
 comma_store = { path = "../comma_store" }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.2", subdir = "packages/url" }
-http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.1.0", subdir = "packages/http1" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.1", subdir = "packages/base64" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.6.2", subdir = "packages/crypto" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.3", subdir = "packages/url" }
+http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.1.1", subdir = "packages/http1" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.2", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.1", subdir = "packages/crypto" }
 comma_tls = { path = "../comma_tls" }
+comma_mesh = { path = "../comma_mesh" }
 
 [link.macos]
 c_sources = ["native/secret_posix.c", "native/secret_apple.c"]

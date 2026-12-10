@@ -217,14 +217,65 @@ export type Entry<T> = T & { seq: number; at: number };
 const interrupted = (exit: Exit.Exit<unknown, unknown>) =>
   Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause);
 
+type NodeBufferCtor = {
+  from(
+    input: ArrayBufferLike,
+    byteOffset: number,
+    length: number
+  ): { toString(encoding: "base64"): string };
+  from(input: string, encoding: "base64"): Uint8Array;
+};
+
+const BASE64_CHUNK = 0x8000;
+const BASE64_WHITESPACE = /[\t\n\f\r ]/;
+const BASE64_WHITESPACE_GLOBAL = /[\t\n\f\r ]+/g;
+const BASE64_CHARS = /^[A-Za-z0-9+/]*={0,2}$/;
+
+function isValidBase64(clean: string): boolean {
+  const len = clean.length;
+  if (len === 0) return true;
+  if (len % 4 === 1) return false;
+  if (clean.charCodeAt(len - 1) === 61 && len % 4 !== 0) return false;
+  return BASE64_CHARS.test(clean);
+}
+
+function nodeBuffer(): NodeBufferCtor | undefined {
+  return (globalThis as { Buffer?: NodeBufferCtor }).Buffer;
+}
+
 /** Bytes as the log keeps them. */
 export function base64(bytes: Uint8Array): string {
-  let text = "";
-  for (const b of bytes) text += String.fromCharCode(b);
-  return btoa(text);
+  const Buf = nodeBuffer();
+  if (Buf) {
+    return Buf.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+      "base64"
+    );
+  }
+  if (bytes.length === 0) return "";
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += BASE64_CHUNK) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + BASE64_CHUNK)));
+  }
+  return btoa(parts.join(""));
 }
 
 export function fromBase64(text: string): Uint8Array {
+  const Buf = nodeBuffer();
+  if (Buf) {
+    const clean = BASE64_WHITESPACE.test(text)
+      ? text.replace(BASE64_WHITESPACE_GLOBAL, "")
+      : text;
+    if (!isValidBase64(clean)) {
+      throw new DOMException(
+        "The string to be decoded is not correctly encoded.",
+        "InvalidCharacterError"
+      );
+    }
+    const decoded = Buf.from(clean, "base64");
+    const bytes = new Uint8Array(decoded.length);
+    bytes.set(decoded);
+    return bytes;
+  }
   const raw = atob(text);
   const bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);

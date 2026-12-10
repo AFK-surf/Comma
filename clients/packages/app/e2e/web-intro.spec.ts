@@ -1,6 +1,5 @@
 import { expect, test } from "@playwright/test";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
-import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 
 test("a first sign-in on the web shows the intro card, not the onboarding, until it is closed", async ({
@@ -34,19 +33,37 @@ test("a first sign-in on the web shows the intro card, not the onboarding, until
     // It rests in the content panel's bottom-left corner beside the icon rail,
     // clear of the bottom-right floating Router and toasts.
     // Read once its entrance has settled.
-    await expect
-      .poll(async () => {
-        const box = (await card.boundingBox())!;
-        return [box.x, 800 - (box.y + box.height)];
-      })
-      .toEqual([88, 24]);
+    await card.evaluate(async (element) => {
+      await Promise.allSettled(
+        element.getAnimations({ subtree: true }).map((animation) => animation.finished)
+      );
+    });
+    expect(
+      await card.evaluate(
+        (element) =>
+          new Promise<[number, number]>((done) => {
+            const read = (): [number, number] => {
+              const rect = element.getBoundingClientRect();
+              return [rect.x, 800 - (rect.y + rect.height)];
+            };
+            const check = () => {
+              const pos = read();
+              if (pos[0] !== 88 || pos[1] !== 24) return false;
+              observer.disconnect();
+              done(pos);
+              return true;
+            };
+            const observer = new ResizeObserver(() => {
+              check();
+            });
+            observer.observe(element);
+            check();
+          })
+      )
+    ).toEqual([88, 24]);
     // At a narrower width, the bottom-left intro card stays clear of the
-    // bottom-right floating Router and its send button remains reachable.
+    // Home composer and its send button remains reachable.
     await page.setViewportSize({ width: 1024, height: 768 });
-    await openFloatingRouter(page);
-    const introBox = (await card.boundingBox())!;
-    const routerBox = (await page.getByTestId("floating-router-window").boundingBox())!;
-    expect(introBox.x + introBox.width).toBeLessThan(routerBox.x);
     await prompt.fill("Plan my week");
     await page
       .getByRole("region", { name: "Content" })
@@ -85,9 +102,6 @@ test("a first sign-in on the web shows the intro card, not the onboarding, until
     await expect(prompt).toBeFocused();
 
     await page.reload();
-    await expect(page.getByTestId("floating-router-button")).toBeVisible();
-    await expect(card).toHaveCount(0);
-    await openFloatingRouter(page);
     await expect(prompt).toBeVisible();
     await expect(card).toHaveCount(0);
   } finally {

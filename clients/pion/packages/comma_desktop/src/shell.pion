@@ -238,6 +238,8 @@ pub struct Shell {
   voice_call : VoiceCallHost
   // The Mac apps (mac_apps_host.pion; macOS only says any).
   mut mac : Option[MacAppsHost]
+  // (nearby and AirDrop: nearby_host.pion)
+  mut nearby : Option[NearbyHost]
   // Where Downloads is (the last saved file is kept from it); "" none known.
   mut downloads : String
   // Where the notification and request sounds are (the package's `sounds`; "" none).
@@ -280,7 +282,7 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], extras
   if mac {
     menus.push("{\"title\":\"Comma\",\"items\":[" + role("About Comma", "about") + "," + sep + "," + item(comma_app::msg("electron_tray_settings"), "settings") + "," + item(comma_app::msg("electron_tray_check_updates"), "check_updates") + "," + sep + "," + item(comma_app::en_zh("Reset Comma…", "重置 Comma…"), "reset_app") + "," + sep + "," + role("Hide Comma", "hide") + "," + role("Hide Others", "hideOthers") + "," + role("Show All", "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
     menus.push("{\"title\":\"Edit\",\"items\":[" + role("Undo", "undo") + "," + role("Redo", "redo") + "," + sep + "," + role("Cut", "cut") + "," + role("Copy", "copy") + "," + role("Paste", "paste") + "," + role("Select All", "selectAll") + "]}")
-    menus.push("{\"title\":\"View\",\"items\":[" + item(comma_app::msg("settings_toggle_left_sidebar"), "toggle_left_sidebar") + "," + item(comma_app::msg("settings_toggle_right_sidebar"), "toggle_right_sidebar") + "," + sep + "," + item_keys(comma_app::msg("settings_toggle_comma_chat"), "toggle_comma_chat", router_keys) + "," + item(comma_app::msg("nav_notifications"), "notifications") + "]}")
+    menus.push("{\"title\":\"View\",\"items\":[" + item(comma_app::msg("settings_toggle_left_sidebar"), "toggle_left_sidebar") + "," + item(comma_app::msg("settings_toggle_right_sidebar"), "toggle_right_sidebar") + "," + sep + "," + item_keys(comma_app::msg("settings_toggle_comma_chat"), "toggle_comma_chat", router_keys) + "," + item(comma_app::msg("nav_inbox"), "notifications") + "]}")
     menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + item(comma_app::en_zh("Open Preview in Window", "在窗口中打开预览"), "document_window") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
   }
   if icon {
@@ -336,7 +338,7 @@ fn window_to_front() -> Unit {
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, audio: None, voice_call, mac: None, downloads: "", sounds: "", hotkeys: ("", ""), quick_chat_enabled: true, focused_seen: ui::this_window_focused(), update_sched: UpdateSchedule::new(), tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, audio: None, voice_call, mac: None, nearby: None, downloads: "", sounds: "", hotkeys: ("", ""), quick_chat_enabled: true, focused_seen: ui::this_window_focused(), update_sched: UpdateSchedule::new(), tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
@@ -475,6 +477,7 @@ fn Shell::tray_window_tree(self : Shell, root : view::View) -> Unit {
     shadow_pad=comma_app::TRAY_SHADOW_PAD,
     max_height=fn() { sh.tray.max_height_sig.get() },
     open_rev=fn() { sh.tray.open_rev_sig.get() },
+    visible=fn() { sh.tray.open_sig.get() },
   )
 }
 
@@ -492,6 +495,10 @@ fn Shell::tray_blur(self : Shell, wid : Int) -> Unit {
 
 fn Shell::tray_tick(self : Shell) -> Unit {
   let mono_ms = (self.tray_mono_ms)()
+  if !self.tray.open {
+    let _ = self.tray.usage.poll(mono_ms, self.bridge.model, self.bridge.ports.dispatch)
+    return
+  }
   self.tray.sync(mono_ms, self.bridge.model, self.tray_extras_now(), self.bridge.ports.dispatch)
 }
 
@@ -606,7 +613,7 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
 ///|
 /// What the desktop adds once its parts are up: the desk (its windows, preferences, reset), Quick Chat, the
 /// microphone, and where Downloads is.
-pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, mac? : MacAppsHost, downloads~ : String = "", sounds~ : String = "") -> Unit {
+pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, mac? : MacAppsHost, downloads~ : String = "", sounds~ : String = "", is_macos~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
   self.desk = Some(desk)
   self.mac = mac
   self.sounds = sounds
@@ -614,13 +621,19 @@ pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? 
   self.audio = audio
   self.downloads = downloads
   // (what this desktop can do, told to the pages: the reset is the desk's, the meeting recorder the microphone's, the
-  // application menu whose commands the palette offers the window's)
+  // application menu whose commands the palette offers the window's; on macOS, General's 4 macOS rows (P1-148))
   let can : Array[String] = ["reset", comma_app_state::app_menu]
   if audio is Some(_) {
     can.push("meeting")
   }
   if quick is Some(_) {
     can.push("quick_chat")
+  }
+  if is_macos {
+    can.push("keep_awake_lid")
+    can.push("airdrop")
+    can.push("notch")
+    can.push("computer_use_notch")
   }
   self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(can))))
   // (the document windows' book is the desk's)
@@ -691,6 +704,32 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
         let running = tray_tasks(m.tasks.get()).length() > 0 && m.route.get() != comma_app_state::Route::Login
         (running, recording(), d.prefs.get().awake_while_working)
       }, fn(x : (Bool, Bool, Bool)) { d.follow_work(x.0, x.1) })
+      // macOS General settings (P1-148): drive real persistence, SleepGuard daemon, AirDrop name, Computer Use notch prefs & helpers.
+      root.reacts(fn() {
+        (
+          m.pref_on("keepAwakeWhenLidClosed", false),
+          m.pref_on("showInAirDrop", true),
+          m.pref("airDropName", ""),
+          m.pref_on("showInNotch", false),
+          m.pref_on("showComputerUseInNotch", false),
+        )
+      }, fn(x : (Bool, Bool, String, Bool, Bool)) {
+        d.set_keep_awake_when_lid_closed(x.0)
+        d.set_show_in_airdrop(x.1)
+        d.set_airdrop_name(x.2)
+        d.set_show_in_notch(x.3)
+        d.set_show_computer_use_in_notch(x.4)
+      }, at_start=false)
+      root.reacts(fn() { m.pref("openLoginItemsSettings", "") }, fn(v : String) {
+        if v != "" {
+          let _ = d.open_login_items_settings()
+        }
+      }, at_start=false)
+      root.reacts(fn() { ui::app_focused() }, fn(front : Bool) {
+        if front {
+          d.refresh_sleep_guard()
+        }
+      }, at_start=false)
       root.reacts(fn() {
         let ws = m.ui.workspace_id.get()
         if ws != "" { ws } else { m.devices.get().workspace }
@@ -791,11 +830,7 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
   if action == "settings" {
     self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   } else if action == "notifications" {
-    if signals::untracked(fn() { self.bridge.model.notifications_popover_enabled() }) {
-      self.bridge.act(comma_app_state::AppAction::NotificationsPopover(comma_app_state::NotificationsPopoverAct::TogglePinned))
-    } else {
-      self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
-    }
+    self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   } else if action == "check_updates" {
     self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
     comma_app::check_updates(self.bridge.model)
@@ -954,6 +989,11 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::More(c) => self.more_effect(c)
     comma_app_state::Effect::MacApps(fx) =>
     match self.mac {
+      Some(x) => x.effect(fx)
+      None => ()
+    }
+    comma_app_state::Effect::Nearby(fx) =>
+    match self.nearby {
       Some(x) => x.effect(fx)
       None => ()
     }

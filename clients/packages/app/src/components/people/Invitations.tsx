@@ -2,8 +2,8 @@ import { useCall, useTopic, type Collaboration } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { ContentHeader } from "@comma/ui/components/content-header";
-import { CoinsIcon, LockIcon } from "@comma/ui/components/icons";
-import { TaskListItem } from "@comma/ui/components/TaskListItem";
+import { CoinsIcon, LockIcon, PeopleGroupFilledIcon } from "@comma/ui/components/icons";
+import { InboxItem, inboxItemHover } from "@comma/ui/components/inbox-item";
 import { toast } from "@comma/ui/components/toast";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { useContext, useEffect, useState } from "react";
@@ -114,6 +114,7 @@ export function InboxInvitationRowView({
   selected: boolean;
 }) {
   const locale = useCommaLocale();
+  const m = useCommaMessages();
   const navigate = useNavigate();
   const { invitation } = row;
   return (
@@ -129,18 +130,18 @@ export function InboxInvitationRowView({
       }
       type="button"
     >
-      <TaskListItem
-        dot
-        icon={<HostAvatar host={invitation.host} size="compact" />}
-        layout="sidebar"
+      <InboxItem
+        avatar={<HostAvatar host={invitation.host} size="sm" />}
+        avatarLabel={nameOf(invitation.host)}
+        badge={<PeopleGroupFilledIcon />}
+        badgeTone="brand"
+        className={inboxItemHover}
         selected={selected}
-        tail={
-          <span>
-            {row.updatedAt ? formatCompactRelative(row.updatedAt, locale) : ""}
-          </span>
-        }
+        subtitle={m.people_invited_by({ name: nameOf(invitation.host) })}
+        time={row.updatedAt ? formatCompactRelative(row.updatedAt, locale) : ""}
         title={invitation.title}
         titleIdentity={invitation.id}
+        unread
       />
     </button>
   );

@@ -1,0 +1,1079 @@
+// The person's own computers' stations over this device's mesh (stations.pion, `clients/packages/core/src/stations/
+// index.ts` and `tasks.ts`): what is asked once, a station's profiles, a new Task with its first message, a credential
+// a station refuses, and a station that cannot be reached.
+
+import "comma_protocol"
+import "json"
+
+let KEY64 : String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+let ME : String = "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\",\"https://relay2.example.com\"],\"route_policy\":\"relay-first\"}"
+
+fn last_ask(h : FakeHost) -> (Int, MeshAskRequest) {
+  h.mesh_asks[h.mesh_asks.length() - 1]
+}
+
+fn credential_asks(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.path == "/v1/comma/workspaces/ws_1/station-credential" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// Up to the first request to a station: `me`, the endpoint, the workspace's credential.
+fn linked(h : FakeHost) -> Unit {
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, ME), "me read once")
+  debug_assert(h.mesh_opens.length() == 1, "one endpoint asked for")
+  debug_assert(h.mesh_opens[0].1 == "" && h.mesh_opens[0].3 == "relay-first", "a new key (the host makes it) and the control plane's route policy")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", KEY64)))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "credential asked")
+}
+
+test "stations: a station's profiles are read over the mesh once linked, and become what a new Task can run on" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  match h.core.station_profiles_here("mac-1") {
+    Some(v) => debug_assert(v.loading, "loading at once")
+    None => debug_assert(false, "known at once")
+  }
+  linked(h)
+  let (id, req) = last_ask(h)
+  debug_assert(req.method == "GET" && req.path == "/overview" && req.station == "mac-1" && req.credential == "cred_1", "GET /overview with the credential")
+  debug_assert(req.relays == ["https://relay.example.com"], "an own computer keeps to the first relay")
+  h.mesh_done(id, MeshResult::MeshAnswered(200, [], "{\"profiles\":[{\"id\":\"default\",\"name\":\"Default\",\"runtimes\":[\"claude\"],\"model\":\"sonnet\",\"models\":[\"sonnet\",\"opus\"]},{\"id\":\"codex\",\"runtime\":\"codex\"}]}".to_bytes()))
+  match h.core.station_profiles_here("mac-1") {
+    Some(v) => {
+      debug_assert(!v.loading && v.failed == "" && v.profiles.length() == 2, "two profiles")
+      debug_assert(v.profiles[0].models == ["sonnet", "opus"] && v.profiles[1].runtimes == ["codex"], "models and runtimes as the station said")
+    }
+    None => debug_assert(false, "profiles known")
+  }
+  // A second read goes straight to the station: what is linked is not asked again.
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  debug_assert(h.mesh_opens.length() == 1 && credential_asks(h) == 1, "no second endpoint or credential")
+  debug_assert(last_ask(h).1.path == "/overview", "asked again")
+}
+
+test "stations: a new Task on a computer is its chat made once by its key, then its first message, then the Task" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::StartStationTask("key_computer_1", "", "Build the app", "mac-1", "claude", "default", "opus", "", ""))
+  debug_assert(h.core.started_task("key_computer_1") is Some(StartState::Starting), "starting")
+  linked(h)
+  let (made, req) = last_ask(h)
+  debug_assert(req.method == "POST" && req.path == "/sessions", "POST /sessions")
+  debug_assert(req.body == Some("{\"runtime\":\"claude\",\"profile\":\"default\",\"model\":\"opus\",\"clientKey\":\"key_computer_1\"}"), "the run and the key")
+  debug_assert(req.headers.contains(("idempotency-key", "task:key_computer_1")), "made once by its key")
+  h.mesh_done(made, MeshResult::MeshAnswered(200, [], "{\"key\":\"sess_1\",\"thread\":{\"id\":7}}".to_bytes()))
+  let (first, msg_req) = last_ask(h)
+  debug_assert(msg_req.path == "/threads/7/messages" && msg_req.body == Some("{\"text\":\"Build the app\"}"), "the first message to its chat")
+  debug_assert(msg_req.headers.contains(("idempotency-key", "first:key_computer_1")), "sent once by its key")
+  h.mesh_done(first, MeshResult::MeshAnswered(200, [], "{\"n\":1}".to_bytes()))
+  match h.core.started_task("key_computer_1") {
+    Some(StartState::Started(group, conv)) => debug_assert(group == "g_1" && conv == "station:mac-1:7", "the Task is the station's chat, in the workspace's Group")
+    _ => debug_assert(false, "started")
+  }
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/station-tasks"), "the station Tasks are read again")
+}
+
+test "stations: a station that refuses the credential kept is asked once more with one issued afresh; a fresh one refused is final" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  linked(h)
+  // The credential above was issued for this request: refused, nothing more is asked.
+  h.mesh_done(last_ask(h).0, MeshResult::MeshRefused("unauthorized", "The credential was refused."))
+  match h.core.station_profiles_here("mac-1") {
+    Some(v) => debug_assert(v.failed == "unauthorized", "a fresh credential refused fails")
+    None => debug_assert(false, "known")
+  }
+  debug_assert(credential_asks(h) == 1, "no second credential for a refusing station")
+  // Another station: the credential is kept (not issued for it), so its refusal gets one fresh one.
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-2"))
+  debug_assert(last_ask(h).1.station == "mac-2" && last_ask(h).1.credential == "cred_1", "the kept credential first")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshRefused("unauthorized", "The credential was refused."))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_2\",\"expires_at\":9999999999}"), "a fresh credential issued")
+  debug_assert(last_ask(h).1.station == "mac-2" && last_ask(h).1.credential == "cred_2", "asked again with it")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"profiles\":[]}".to_bytes()))
+  match h.core.station_profiles_here("mac-2") {
+    Some(v) => debug_assert(v.failed == "" && !v.loading, "admitted with the fresh one")
+    None => debug_assert(false, "known")
+  }
+}
+
+test "stations: a station that cannot be reached is offline, a build without the mesh is unavailable, and a Task there fails so" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::StartStationTask("key_computer_2", "", "Build", "mac-off", "claude", "", "", "", ""))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("unreachable", "mesh.connect was not answered in time."))
+  match h.core.started_task("key_computer_2") {
+    Some(StartState::StartFailed(code, _)) => debug_assert(code == "machine_offline", "offline")
+    _ => debug_assert(false, "failed")
+  }
+  let w = signed_in_host()
+  w.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  debug_assert(w.respond("GET", "/v1/comma/stations/me", 200, ME), "me")
+  w.mesh_opened(w.mesh_opens[0].0, Err("unavailable: the mesh's library is not in this build"))
+  match w.core.station_profiles_here("mac-1") {
+    Some(v) => debug_assert(v.failed == "unavailable", "no mesh here: unavailable")
+    None => debug_assert(false, "known")
+  }
+}
+
+// An open station chat: its summary and its first page answered.
+fn review_chat_host() -> FakeHost {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "station:mac-1:7"))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"entries\":[{\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"u_1\",\"text\":\"draft\",\"at\":1}]}".to_bytes()))
+  h
+}
+
+test "stations: sending to a station chat leaves one periodic read per open chat, and closing it stops it" {
+  let h = review_chat_host()
+  h.cmd(CoreCmd::SetComposer("station:mac-1:7", "second"))
+  h.cmd(CoreCmd::Send("station:mac-1:7"))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"entries\":[{\"n\":2,\"kind\":\"message\",\"text\":\"second\"}]}".to_bytes()))
+  h.advance(3000L)
+  debug_assert(h.mesh_asks.length() == 1, "one poll, got " + h.mesh_asks.length().to_string())
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"entries\":[]}".to_bytes()))
+  h.cmd(CoreCmd::CloseChat("station:mac-1:7"))
+  h.advance(10000L)
+  debug_assert(h.mesh_asks.length() == 0, "closed: no read")
+}
+
+test "stations: a message sent shows once when a read brings it before the station's answer to the send" {
+  let h = review_chat_host()
+  h.cmd(CoreCmd::SetComposer("station:mac-1:7", "second"))
+  h.cmd(CoreCmd::Send("station:mac-1:7"))
+  let post = last_ask(h).0
+  h.advance(3000L)
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?after=1", "the periodic read, observed " + last_ask(h).1.path)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"entries\":[{\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"Lin@example.com\",\"text\":\"second\",\"at\":2}]}".to_bytes()))
+  debug_assert(station_chat_rows(h) == "m:draft|m:second", "read first, observed " + station_chat_rows(h))
+  h.mesh_done(post, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  debug_assert(station_chat_rows(h) == "m:draft|m:second", "answered after, observed " + station_chat_rows(h))
+}
+
+fn station_chat_rows(h : FakeHost) -> String {
+  let out = StringBuilder::new()
+  match h.core.chat_view("station:mac-1:7") {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Message(m) => out.write_string((if out.to_string() == "" { "" } else { "|" }) + "m:" + m.text())
+          ChatRow::Outgoing(s) => out.write_string((if out.to_string() == "" { "" } else { "|" }) + "o:" + s.text)
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out.to_string()
+}
+
+test "stations: a page holding only an edit applies it to its message and moves the next read past it" {
+  let h = review_chat_host()
+  h.advance(3000L)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":2,\"entries\":[{\"n\":2,\"kind\":\"edit\",\"target\":1,\"text\":\"corrected\"}]}".to_bytes()))
+  h.advance(3000L)
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?after=2", "observed " + last_ask(h).1.path)
+  match h.core.chat_view("station:mac-1:7") {
+    Some(v) =>
+      match v.rows[0] {
+        ChatRow::Message(m) => debug_assert(m.text() == "corrected" && v.rows.length() == 1, "the message holds its edited words")
+        _ => debug_assert(false, "a message")
+      }
+    None => debug_assert(false, "open")
+  }
+}
+
+test "stations: a credential the station says expired is replaced by one issued afresh, which the request goes again with" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("credential_expired", "The credential expired."))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_2\",\"expires_at\":9999999999}"), "a fresh credential issued")
+  debug_assert(last_ask(h).1.path == "/overview" && last_ask(h).1.credential == "cred_2", "asked again with it")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("credential_expired", "The credential expired."))
+  match h.core.station_profiles_here("mac-1") {
+    Some(v) => debug_assert(v.failed == "credential_expired" && credential_asks(h) == 2, "once only")
+    None => debug_assert(false, "known")
+  }
+}
+
+test "stations: an enrolled station is dialed at its own relay and addresses; a computer's at the account's first relay" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "new_task", true))
+  h.cmd(CoreCmd::ReadTaskMachines)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/stations", 200, "{\"stations\":[{\"id\":\"st_lab\",\"name\":\"Lab\",\"online\":true,\"home_relay\":\"https://relay-eu.example.com\",\"addrs\":[\"192.0.2.7:4433\"]}]}"), "roster")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/devices", 200, "{\"devices\":[]}")
+  h.cmd(CoreCmd::ReadStationProfiles("", "st_lab"))
+  linked(h)
+  debug_assert(last_ask(h).1.relays == ["https://relay-eu.example.com"] && last_ask(h).1.ips == ["192.0.2.7:4433"], "the roster's reach")
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-own"))
+  debug_assert(last_ask(h).1.station == "mac-own" && last_ask(h).1.relays == ["https://relay.example.com"] && last_ask(h).1.ips == [], "a computer at the first relay")
+}
+
+test "stations: signing out lets every link go in the net worker, and nothing of the account is kept" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"profiles\":[]}".to_bytes()))
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.mesh_resets >= 1, "the mesh's links let go")
+  debug_assert(h.core.station_profiles_here("mac-1") is None, "the account's stations forgotten")
+}
+
+test "stations: an enrolled computer keeps its Connector, as `deviceOfStation` says it, for a Team Workspace's Task" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "new_task", true))
+  h.cmd(CoreCmd::ReadTaskMachines)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/stations", 200, "{\"stations\":[{\"id\":\"s\",\"name\":\"Mac\",\"online\":true}]}"), "station listed")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices", 200, "{\"devices\":[{\"device_id\":\"d\",\"name\":\"Mac\",\"status\":\"connected\",\"station_id\":\"s\"}]}"), "Connector listed")
+  let v = h.core.task_machines()
+  debug_assert(v.known && v.stations.length() == 1 && v.stations[0].id == "s", "one known station")
+  debug_assert(v.stations[0].device_id == "d", "expected Connector d, projected <" + v.stations[0].device_id + ">")
+}
+
+// A station chat opened, its summary and its latest page (`entries`, JSON) answered.
+fn station_chat_with(entries : String) -> FakeHost {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "station:mac-1:7"))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":51}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":51,\"entries\":[" + entries + "]}").to_bytes()))
+  h
+}
+
+fn station_chat_words(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  match h.core.chat_view("station:mac-1:7") {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Message(m) => out.push(m.text())
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+test "stations: reading older messages keeps an edit already held for a message of that page" {
+  let sb = StringBuilder::new()
+  for n in 2..<51 {
+    sb.write_string("{\"n\":" + n.to_string() + ",\"kind\":\"message\",\"text\":\"other\"},")
+  }
+  sb.write_string("{\"n\":51,\"kind\":\"edit\",\"target\":1,\"text\":\"corrected\"}")
+  let h = station_chat_with(sb.to_string())
+  h.cmd(CoreCmd::LoadOlder("station:mac-1:7"))
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?before=2&limit=50", "older page requested")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"entries\":[{\"n\":1,\"kind\":\"message\",\"text\":\"original\"}]}".to_bytes()))
+  let words = station_chat_words(h)
+  debug_assert(words.length() == 50 && words[0] == "corrected", "displayed: " + words[0])
+}
+
+test "stations: an edit after its message, and two edits of one message, give the latest words whatever order they came in" {
+  let h = station_chat_with("{\"n\":1,\"kind\":\"message\",\"text\":\"original\"},{\"n\":2,\"kind\":\"edit\",\"target\":1,\"text\":\"first\"}")
+  debug_assert(station_chat_words(h) == ["first"], "the edit applies to the message held before it")
+  // (a later edit, then an earlier one again: the later wins)
+  h.advance(3000L)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":3,\"entries\":[{\"n\":3,\"kind\":\"edit\",\"target\":1,\"text\":\"second\"},{\"n\":2,\"kind\":\"edit\",\"target\":1,\"text\":\"first\"}]}".to_bytes()))
+  debug_assert(station_chat_words(h) == ["second"], "the edit with the higher number wins: " + station_chat_words(h)[0])
+  debug_assert(h.mesh_asks.length() == 0, "nothing else asked")
+}
+
+test "stations: a chat closed while its read was out, then opened again, reads its latest page anew" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.advance(3000L)
+  let poll = last_ask(h).0
+  h.cmd(CoreCmd::CloseChat(conv))
+  h.mesh_done(poll, MeshResult::MeshAnswered(200, [], "{\"entries\":[{\"n\":2,\"kind\":\"message\",\"text\":\"second\"}]}".to_bytes()))
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":2}".to_bytes()))
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?limit=50", "the latest page, observed " + last_ask(h).1.path)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":2,\"entries\":[{\"n\":1,\"kind\":\"message\",\"text\":\"draft\"},{\"n\":2,\"kind\":\"message\",\"text\":\"second\"}]}".to_bytes()))
+  debug_assert(station_chat_words(h) == ["draft", "second"], "both messages")
+}
+
+/// A chat opened (its link made) whose summary is still being read.
+fn station_chat_opening(h : FakeHost) -> Int {
+  h.cmd(CoreCmd::OpenChat("g_1", "station:mac-1:7"))
+  last_ask(h).0
+}
+
+test "stations: an answer to a chat's opening let go changes nothing of the chat opened again" {
+  let conv = "station:mac-1:7"
+  // (its summary, answered once it was closed and opened again)
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  linked(h)
+  let summary = last_ask(h).0
+  h.cmd(CoreCmd::CloseChat(conv))
+  let again = station_chat_opening(h)
+  h.mesh_done(summary, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":3}".to_bytes()))
+  debug_assert(h.mesh_asks.length() == 1 && last_ask(h).0 == again, "nothing read for the opening let go")
+  // (a page before the first, answered once it was closed and opened again)
+  let h2 = station_chat_with("{\"n\":2,\"kind\":\"message\",\"text\":\"two\"}")
+  h2.cmd(CoreCmd::LoadOlder(conv))
+  let older = last_ask(h2).0
+  h2.cmd(CoreCmd::CloseChat(conv))
+  let _ = station_chat_opening(h2)
+  h2.mesh_done(older, MeshResult::MeshAnswered(200, [], "{\"last\":51,\"entries\":[{\"n\":1,\"kind\":\"message\",\"text\":\"one\"}]}".to_bytes()))
+  match h2.core.chat_view(conv) {
+    Some(v) => debug_assert(v.loading && !v.loading_older, "the new opening still reads its latest page")
+    None => debug_assert(false, "open")
+  }
+  h2.mesh_done(last_ask(h2).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":51}".to_bytes()))
+  h2.mesh_done(last_ask(h2).0, MeshResult::MeshAnswered(200, [], "{\"last\":51,\"entries\":[{\"n\":51,\"kind\":\"message\",\"text\":\"latest\"}]}".to_bytes()))
+  debug_assert(station_chat_words(h2) == ["latest"], "only its own page: " + station_chat_words(h2).length().to_string())
+  // (closed and opened twice quickly: the first opening's answer comes last)
+  let h3 = signed_in_host()
+  h3.cmd(CoreCmd::OpenChat("g_1", conv))
+  linked(h3)
+  let first = last_ask(h3).0
+  h3.cmd(CoreCmd::CloseChat(conv))
+  let second = station_chat_opening(h3)
+  h3.cmd(CoreCmd::CloseChat(conv))
+  let third = station_chat_opening(h3)
+  h3.mesh_done(third, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1}".to_bytes()))
+  h3.mesh_done(last_ask(h3).0, MeshResult::MeshAnswered(200, [], "{\"last\":1,\"entries\":[{\"n\":1,\"kind\":\"message\",\"text\":\"now\"}]}".to_bytes()))
+  h3.mesh_done(second, MeshResult::MeshFailed("machine_offline", "The station is offline."))
+  h3.mesh_done(first, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1}".to_bytes()))
+  match h3.core.chat_view(conv) {
+    Some(v) => debug_assert(station_chat_words(h3) == ["now"] && !v.loading && v.error.is_none() && h3.mesh_asks.length() == 0, "the open chat as its own opening left it")
+    None => debug_assert(false, "open")
+  }
+}
+
+test "stations: a station's own notice is the system's, and an agent's post answers the message its station names" {
+  let h = station_chat_with("{\"n\":1,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"text\":\"Session ended\"},{\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"text\":\"question\"},{\"n\":3,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"more\"},{\"n\":4,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"answers\":2,\"text\":\"answer\"},{\"n\":5,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"and\"}")
+  let ms = station_chat_messages_shown(h)
+  debug_assert(ms[0].actor_type == "system" && ms[0].user_id.is_none(), "notice: " + ms[0].actor_type)
+  debug_assert(ms[1].actor_type == "user" && ms[1].user_id == Some("p@example.com") && ms[2].user_id == Some("u_1"), "a person, mine or not")
+  debug_assert(ms[3].reply_to_message_id == Some("station:mac-1:7:2") && ms[3].thread_root_message_id == Some("station:mac-1:7:2"), "answers the one named")
+  debug_assert(ms[4].reply_to_message_id == Some("station:mac-1:7:3"), "else the last given: " + ms[4].reply_to_message_id.unwrap_or("<none>"))
+}
+
+test "stations: a message quoting another answers it and shows the quote unless it is the whole message; an edit replaces its quotes" {
+  let h = station_chat_with("{\"n\":1,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"ts\":\"t1\",\"text\":\"long answer\"},{\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"quotes\":[{\"ts\":\"t1\",\"text\":\"long\"}],\"text\":\"why?\"},{\"n\":3,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"quotes\":[{\"ts\":\"t1\",\"text\":\"long answer\"}],\"text\":\"ok\"}")
+  let ms = station_chat_messages_shown(h)
+  let part = comma_protocol::decode_user_message(ms[1].text())
+  debug_assert(ms[1].reply_to_message_id == Some("station:mac-1:7:1") && part.quotes == ["long"] && part.body == "why?", "a part quoted shows: " + ms[1].text())
+  let whole = comma_protocol::decode_user_message(ms[2].text())
+  debug_assert(ms[2].reply_to_message_id == Some("station:mac-1:7:1") && whole.quotes.length() == 0 && whole.body == "ok", "the whole message quoted does not")
+  h.advance(3000L)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":4,\"entries\":[{\"n\":4,\"kind\":\"edit\",\"target\":2,\"quotes\":[],\"text\":\"why not?\"}]}".to_bytes()))
+  let edited = station_chat_messages_shown(h)[1]
+  debug_assert(edited.text() == "why not?" && edited.reply_to_message_id.is_none(), "the edit's quotes: " + edited.text())
+}
+
+fn station_chat_messages_shown(h : FakeHost) -> Array[comma_protocol::SalixMessage] {
+  let out : Array[comma_protocol::SalixMessage] = []
+  match h.core.chat_view("station:mac-1:7") {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Message(m) => out.push(m)
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+// ── station-chat.test.ts, scenario by scenario ──────────────────────────────────────────────────────────────────────
+
+fn station_entry(n : Int, kind : String, text : String) -> String {
+  "{\"n\":" + n.to_string() + ",\"kind\":\"message\",\"ts\":\"ts" + n.to_string() + "\",\"authorKind\":\"" + kind + "\",\"author\":\"" + (if kind == "person" { "lin@example.com" } else { "s_1" }) + "\",\"text\":\"" + text + "\",\"at\":" + n.to_string() + "}"
+}
+
+fn station_outgoing(h : FakeHost) -> Array[PendingSend] {
+  let out : Array[PendingSend] = []
+  match h.core.chat_view("station:mac-1:7") {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Outgoing(s) => out.push(s)
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+test "station chat: the latest page, older pages as asked, and new entries as the station has them (station-chat.test.ts:85)" {
+  let sb = StringBuilder::new()
+  for n in 11..=60 {
+    if n > 11 {
+      sb.write_string(",")
+    }
+    sb.write_string(station_entry(n, if n % 2 == 1 { "person" } else { "agent" }, "m" + n.to_string()))
+  }
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "station:mac-1:7"))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":60}".to_bytes()))
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?limit=50", "the latest page")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":60,\"entries\":[" + sb.to_string() + "]}").to_bytes()))
+  let ms = station_chat_messages_shown(h)
+  let seqs : Array[Int64] = []
+  for m in ms {
+    seqs.push(m.seq.unwrap_or(0L))
+  }
+  let want : Array[Int64] = []
+  for n in 11..=60 {
+    want.push(n.to_int64())
+  }
+  debug_assert(seqs == want, "entries 11 to 60, in order")
+  debug_assert(ms[0].actor_type == "user" && ms[0].text() == "m11" && ms[1].actor_type == "agent" && ms[1].text() == "m12", "a person's, then an agent's")
+  match h.core.chat_view("station:mac-1:7") {
+    Some(v) => debug_assert(v.has_older, "more before them")
+    None => debug_assert(false, "open")
+  }
+  h.cmd(CoreCmd::LoadOlder("station:mac-1:7"))
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?before=11&limit=50", "the page before: " + last_ask(h).1.path)
+  let older = StringBuilder::new()
+  for n in 1..=10 {
+    if n > 1 {
+      older.write_string(",")
+    }
+    older.write_string(station_entry(n, if n % 2 == 1 { "person" } else { "agent" }, "m" + n.to_string()))
+  }
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":60,\"entries\":[" + older.to_string() + "]}").to_bytes()))
+  match h.core.chat_view("station:mac-1:7") {
+    Some(v) => debug_assert(station_chat_messages_shown(h).length() == 60 && !v.has_older, "all 60, nothing before")
+    None => debug_assert(false, "open")
+  }
+  // (a new entry: read with what came since, as the stream would say it)
+  h.advance(3000L)
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?after=60", "what came since: " + last_ask(h).1.path)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":61,\"entries\":[" + station_entry(61, "agent", "m61") + "]}").to_bytes()))
+  let all = station_chat_messages_shown(h)
+  debug_assert(all[all.length() - 1].seq == Some(61L) && all[all.length() - 1].text() == "m61", "the new entry last")
+}
+
+test "station chat: sent through the outbox, it leaves once the chat holds it; a failed one is sent again as itself (station-chat.test.ts:122)" {
+  let conv = "station:mac-1:7"
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":1,\"entries\":[" + station_entry(1, "agent", "Hi") + "]}").to_bytes()))
+  h.cmd(CoreCmd::SetComposer(conv, " Also the docs "))
+  h.cmd(CoreCmd::Send(conv))
+  let first = last_ask(h)
+  debug_assert(first.1.method == "POST" && first.1.path == "/threads/7/messages" && first.1.body == Some("{\"text\":\"Also the docs\"}"), "sent: " + first.1.body.unwrap_or(""))
+  let crid = station_outgoing(h)[0].client_request_id
+  h.mesh_done(first.0, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":2,\"entries\":[" + station_entry(2, "person", "Also the docs") + "]}").to_bytes()))
+  let ms = station_chat_messages_shown(h)
+  debug_assert(station_outgoing(h).length() == 0, "nothing pending")
+  debug_assert(ms[1].actor_type == "user" && ms[1].text() == "Also the docs" && ms[1].client_request_id == Some(crid), "named by the id it was sent under")
+  // (the station refuses it for now: it stays, failed, with the station's words; sent again, it carries the same key)
+  h.cmd(CoreCmd::SetComposer(conv, "Second"))
+  h.cmd(CoreCmd::Send(conv))
+  let second = last_ask(h)
+  h.mesh_done(second.0, MeshResult::MeshAnswered(503, [], "{\"error\":\"station starting\"}".to_bytes()))
+  let pending = station_outgoing(h)
+  debug_assert(pending.length() == 1 && pending[0].text == "Second" && pending[0].status is SendStatus::Failed("station starting"), "failed with the station's words")
+  let again = pending[0].client_request_id
+  h.cmd(CoreCmd::RetrySend(conv, again))
+  let retried = last_ask(h)
+  let key_of = fn(req : MeshAskRequest) -> String {
+    let mut k = ""
+    for hv in req.headers {
+      if hv.0 == "idempotency-key" {
+        k = hv.1
+      }
+    }
+    k
+  }
+  debug_assert(retried.1.method == "POST" && key_of(second.1) != "" && key_of(retried.1) == key_of(second.1), "the same key: " + key_of(retried.1))
+  h.mesh_done(retried.0, MeshResult::MeshAnswered(200, [], "{\"n\":1001}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":1001,\"entries\":[" + station_entry(1001, "person", "Second") + "]}").to_bytes()))
+  let after = station_chat_messages_shown(h)
+  debug_assert(station_outgoing(h).length() == 0, "nothing pending")
+  debug_assert(after[after.length() - 1].seq == Some(1001L) && after[after.length() - 1].client_request_id == Some(again), "the second, named by its id")
+}
+
+// ── the review's probes (R4) ────────────────────────────────────────────────────────────────────────────────────────
+
+test "stations: a second message sent while the first is on its way reaches the station on its own" {
+  let conv = "station:mac-1:7"
+  let h = review_chat_host()
+  h.cmd(CoreCmd::SetComposer(conv, "first"))
+  h.cmd(CoreCmd::Send(conv))
+  let first = last_ask(h).0
+  h.cmd(CoreCmd::SetComposer(conv, "second"))
+  h.cmd(CoreCmd::Send(conv))
+  debug_assert(last_ask(h).1.method == "POST" && last_ask(h).1.body.unwrap_or("").contains("second") && last_ask(h).0 != first, "both on their way")
+}
+
+test "stations: a late answer to a message sent does not finish a chat opened again before its summary came" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::SetComposer(conv, "second"))
+  h.cmd(CoreCmd::Send(conv))
+  let post = last_ask(h).0
+  h.cmd(CoreCmd::CloseChat(conv))
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  let summary = last_ask(h).0
+  h.mesh_done(post, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  let (id, req) = last_ask(h)
+  if id != summary {
+    debug_assert(req.path == "/threads/7/entries?after=0", "what came since: " + req.path)
+    h.mesh_done(id, MeshResult::MeshAnswered(200, [], "{\"last\":2,\"entries\":[{\"n\":1,\"kind\":\"message\",\"text\":\"first\"},{\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"second\"}]}".to_bytes()))
+  }
+  match h.core.chat_view(conv) {
+    Some(v) => debug_assert(v.loading, "still loading until its own summary and page")
+    None => debug_assert(false, "open")
+  }
+}
+
+test "stations: a message answering another goes with the quote of it" {
+  let h = station_chat_with("{\"n\":1,\"kind\":\"message\",\"ts\":\"t1\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"Which version?\"}")
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::SetReplyTo(conv, Some(conv + ":1")))
+  h.cmd(CoreCmd::SetComposer(conv, "version two"))
+  h.cmd(CoreCmd::Send(conv))
+  let (_, req) = last_ask(h)
+  debug_assert(req.path == "/threads/7/messages" && req.body == Some("{\"text\":\"version two\",\"quotes\":[{\"ts\":\"t1\",\"author\":\"a\",\"text\":\"Which version?\",\"role\":\"agent\"}]}"), "sent: " + req.body.unwrap_or(""))
+}
+
+test "stations: a periodic read of a chat let go does not read the chat opened again" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  let id = match h.core.stations.open.get(conv) {
+    Some(o) => o.poll
+    None => -1
+  }
+  debug_assert(id >= 0, "its timer")
+  h.cmd(CoreCmd::CloseChat(conv))
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"entries\":[]}".to_bytes()))
+  h.inputs.push(Input::TimerFired(id))
+  h.pump()
+  debug_assert(h.mesh_asks.length() == 0, "the old timer reads nothing")
+  h.advance(3000L)
+  debug_assert(h.mesh_asks.length() == 1, "the new opening's own")
+}
+
+test "stations: a message being sent when the app stopped goes again with its key once the chat is read" {
+  let conv = "station:mac-1:7"
+  let h = review_chat_host()
+  h.cmd(CoreCmd::SetComposer(conv, "durable note"))
+  h.cmd(CoreCmd::Send(conv))
+  let (_, req) = last_ask(h)
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenChat("g_1", conv))
+  debug_assert(next.respond("GET", "/v1/comma/stations/me", 200, ME), "roster")
+  next.mesh_opened(next.mesh_opens[0].0, Ok(("ep_1", KEY64)))
+  debug_assert(next.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"new\",\"expires_at\":9999999999}"), "new connection")
+  let mut summary = -1
+  for pair in next.mesh_asks {
+    if pair.1.method == "GET" && pair.1.path == "/threads/7" {
+      summary = pair.0
+    }
+  }
+  next.mesh_done(summary, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1}".to_bytes()))
+  next.mesh_done(last_ask(next).0, MeshResult::MeshAnswered(200, [], "{\"entries\":[{\"n\":1,\"kind\":\"message\",\"text\":\"existing\"}]}".to_bytes()))
+  let mut posts = 0
+  for pair in next.mesh_asks {
+    if pair.1.method == "POST" && pair.1.path == req.path && pair.1.headers == req.headers && pair.1.body == req.body {
+      posts += 1
+    }
+  }
+  let c = match next.core.chats.get(conv) {
+    Some(c) => c
+    None => panic("no chat")
+  }
+  debug_assert(c.sends.length() == 1 && c.sends[0].text == "durable note" && c.sends[0].status is SendStatus::Sending, "restored, on its way")
+  debug_assert(posts == 1, "sent again once: " + posts.to_string())
+}
+
+// ── station-conversation.test.ts and station-new-task.test.ts, the scenarios of this change ─────────────────────────
+
+/// The chat of station-conversation.test.ts's `setup`: three entries, the last with a card.
+fn conv_entries(more : String) -> String {
+  let card = ",\"card\":{\"type\":\"options\",\"options\":[{\"label\":\"Ship\",\"recommended\":true},{\"label\":\"Wait\"}]}"
+  "{\"n\":1,\"kind\":\"message\",\"ts\":\"ts1\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"Fix the build\",\"at\":1}," +
+  "{\"n\":2,\"kind\":\"message\",\"ts\":\"ts2\",\"authorKind\":\"agent\",\"author\":\"s_1\",\"authorName\":\"Opus\",\"text\":\"**Done**\",\"at\":2}," +
+  "{\"n\":3,\"kind\":\"message\",\"ts\":\"ts3\",\"authorKind\":\"agent\",\"author\":\"s_1\",\"authorName\":\"Opus\",\"text\":\"Ship it?\",\"at\":3" + card + "}" + more
+}
+
+fn conv_message(h : FakeHost, n : Int64) -> comma_protocol::SalixMessage {
+  for m in station_chat_messages_shown(h) {
+    if m.seq == Some(n) {
+      return m
+    }
+  }
+  panic("no message " + n.to_string())
+}
+
+test "station conversation: people's words show as any Task's, and its messages thread as a Salix conversation's (station-conversation.test.ts:365)" {
+  let conv = "station:mac-1:7"
+  let routine = "Quoted from this conversation:\n> Done\n\nAttached text from Linear:\n> COMMA-1\n\nWhy?"
+  let h = station_chat_with(conv_entries(
+    ",{\"n\":4,\"kind\":\"message\",\"ts\":\"ts4\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":" + comma_protocol::encode(json::Json::Str(routine)) + ",\"at\":4}" +
+    ",{\"n\":5,\"kind\":\"message\",\"ts\":\"ts5\",\"authorKind\":\"agent\",\"author\":\"s_1\",\"text\":\"Because\",\"at\":5}" +
+    ",{\"n\":6,\"kind\":\"message\",\"ts\":\"ts6\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"Thanks\",\"quotes\":[{\"ts\":\"ts2\",\"author\":\"Opus\",\"text\":\"**Done**\",\"role\":\"agent\"}],\"at\":6}" +
+    ",{\"n\":7,\"kind\":\"message\",\"ts\":\"ts7\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"This part\",\"quotes\":[{\"ts\":\"ts5\",\"author\":\"Opus\",\"text\":\"Becau\",\"role\":\"agent\"}],\"at\":7}" +
+    ",{\"n\":8,\"kind\":\"message\",\"ts\":\"ts8\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"Fix this\",\"quotes\":[{\"author\":\"example.com\",\"text\":\"Header\",\"role\":\"page\"}],\"at\":8}" +
+    ",{\"n\":9,\"kind\":\"message\",\"ts\":\"ts9\",\"authorKind\":\"agent\",\"author\":\"s_1\",\"text\":\"Glad it helps\",\"answers\":6,\"at\":9}",
+  ))
+  let four = comma_protocol::decode_user_message(conv_message(h, 4L).text())
+  debug_assert(four.body == "Why?" && four.quotes == ["Done"] && four.texts.length() == 1 && four.texts[0].source == "Linear" && four.texts[0].text == "COMMA-1", "a Routine's text and a passage")
+  let want : Array[(Int64, String, String, Array[String])] = [
+    (1L, "", "1", []),
+    (2L, "1", "1", []),
+    (4L, "", "4", ["Done"]),
+    (5L, "4", "4", []),
+    (6L, "2", "1", []),
+    (7L, "5", "4", ["Becau"]),
+    (8L, "", "8", ["Header"]),
+    (9L, "6", "1", []),
+  ]
+  for w in want {
+    let m = conv_message(h, w.0)
+    let reply = match m.reply_to_message_id {
+      Some(r) => r.slice(conv.length() + 1, r.length()).to_string()
+      None => ""
+    }
+    let root = match m.thread_root_message_id {
+      Some(r) => r.slice(conv.length() + 1, r.length()).to_string()
+      None => ""
+    }
+    // (a person's words as the thread decodes them; an agent's as it posted them, nothing put before them)
+    let shown_ok = if m.actor_type == "user" {
+      comma_protocol::decode_user_message(m.text()).quotes == w.3
+    } else {
+      w.3.length() == 0 && m.text() == station_str(m.raw, "text")
+    }
+    debug_assert(reply == w.1 && root == w.2 && shown_ok, "message " + w.0.to_string() + ": " + reply + " " + root)
+  }
+  // (a reply from here quotes what it answers, and joins its thread)
+  h.cmd(CoreCmd::SetReplyTo(conv, Some(conv + ":2")))
+  h.cmd(CoreCmd::SetComposer(conv, "And the docs?"))
+  h.cmd(CoreCmd::Send(conv))
+  let (sent, req) = last_ask(h)
+  debug_assert(req.body == Some("{\"text\":\"And the docs?\",\"quotes\":[{\"ts\":\"ts2\",\"author\":\"Opus\",\"text\":\"**Done**\",\"role\":\"agent\"}]}"), "quoted: " + req.body.unwrap_or(""))
+  h.mesh_done(sent, MeshResult::MeshAnswered(200, [], "{\"n\":10}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":10,\"entries\":[{\"n\":10,\"kind\":\"message\",\"ts\":\"ts10\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"And the docs?\",\"quotes\":[{\"ts\":\"ts2\",\"author\":\"Opus\",\"text\":\"**Done**\",\"role\":\"agent\"}],\"at\":10}]}".to_bytes()))
+  let ten = conv_message(h, 10L)
+  debug_assert(ten.reply_to_message_id == Some(conv + ":2") && ten.thread_root_message_id == Some(conv + ":1") && comma_protocol::decode_user_message(ten.text()).quotes.length() == 0, "in the thread it answers, its whole quote not shown")
+}
+
+test "station conversation: the viewer's messages are theirs by email, other people are named, agents are Worker or Router (station-conversation.test.ts:1328)" {
+  let h = station_chat_with(
+    "{\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"authorName\":\"Lin\",\"text\":\"Check the weather\"}," +
+    "{\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"LIN@Example.COM\",\"authorName\":\"Lin\",\"text\":\"Follow up\"}," +
+    "{\"n\":3,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"kai@example.test\",\"authorName\":\"Kai\",\"text\":\"I can help\"}," +
+    "{\"n\":4,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"s_1\",\"text\":\"On it\"}," +
+    "{\"n\":5,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"salix/Router\",\"authorName\":\"Router\",\"request\":true,\"text\":\"Also check the wind\"}," +
+    "{\"n\":6,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"authorName\":\"Comma\",\"text\":\"Session restarted\"}",
+  )
+  let ms = station_chat_messages_shown(h)
+  let name = fn(m : comma_protocol::SalixMessage) -> String {
+    match m.raw.get("metadata") {
+      Some(md) => md.get_str("author_name").unwrap_or("")
+      None => ""
+    }
+  }
+  let request = fn(m : comma_protocol::SalixMessage) -> Bool {
+    match m.raw.get("metadata") {
+      Some(md) =>
+        match md.get("task_request") {
+          Some(json::Json::Bool(true)) => true
+          _ => false
+        }
+      None => false
+    }
+  }
+  debug_assert(ms[0].actor_type == "user" && ms[0].user_id == Some("u_1") && name(ms[0]) == "", "the viewer's own, by their user id")
+  debug_assert(ms[1].actor_type == "user" && ms[1].user_id == Some("u_1") && name(ms[1]) == "", "theirs whatever the email's case")
+  debug_assert(ms[2].actor_type == "user" && ms[2].user_id == Some("kai@example.test") && name(ms[2]) == "Kai", "someone else, named")
+  debug_assert(ms[3].actor_type == "agent" && ms[3].agent_id == Some("s_1") && ms[3].role_label != Some("delegator") && !request(ms[3]), "the Worker")
+  debug_assert(ms[4].actor_type == "agent" && ms[4].agent_id == Some("salix/Router") && ms[4].role_label == Some("delegator") && request(ms[4]), "the Router's request")
+  debug_assert(ms[5].actor_type == "system" && ms[5].user_id.is_none() && ms[5].agent_id.is_none() && name(ms[5]) == "", "the station's notice")
+}
+
+test "station new task: what a new Task can run on, each profile's name or else its id, its models (station-new-task.test.ts:68)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"profiles\":[{\"id\":\"work\",\"name\":\"Work\",\"runtime\":\"codex\",\"model\":\"gpt-5.5\",\"models\":[\"gpt-5.5\",\"gpt-5.4\"]},{\"id\":\"claude\",\"runtime\":\"claude\",\"runtimes\":[\"claude\"]}]}".to_bytes()))
+  match h.core.station_profiles_here("mac-1") {
+    Some(v) => {
+      let p = v.profiles
+      debug_assert(p.length() == 2 && p[0].id == "work" && p[0].name == "Work" && p[0].runtimes == ["codex"] && p[0].model == Some("gpt-5.5") && p[0].models == ["gpt-5.5", "gpt-5.4"], "the first as said")
+      debug_assert(p[1].id == "claude" && p[1].name == "claude" && p[1].runtimes == ["claude"] && p[1].model.is_none() && p[1].models.length() == 0, "the second named by its id, no model")
+    }
+    None => debug_assert(false, "known")
+  }
+}
+
+test "station new task: made with its first message once by its key, with its title, it opens as any Task (station-new-task.test.ts:95)" {
+  let h = signed_in_host()
+  let start = CoreCmd::StartStationTask("task-1-key", "", "fix the build", "mac-1", "codex", "work", "gpt-5.5", "", "Fix the build")
+  h.cmd(start)
+  linked(h)
+  let (made, req) = last_ask(h)
+  debug_assert(req.body == Some("{\"runtime\":\"codex\",\"profile\":\"work\",\"model\":\"gpt-5.5\",\"title\":\"Fix the build\",\"clientKey\":\"task-1-key\"}"), "its run, title and key: " + req.body.unwrap_or(""))
+  h.mesh_done(made, MeshResult::MeshAnswered(200, [], "{\"key\":\"s_codex_100\",\"thread\":{\"id\":100}}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"n\":1}".to_bytes()))
+  match h.core.started_task("task-1-key") {
+    Some(StartState::Started(group, conv)) => debug_assert(group == "g_1" && conv == "station:mac-1:100", "the Task, named as any is")
+    _ => debug_assert(false, "started")
+  }
+  h.cmd(CoreCmd::OpenChat("g_1", "station:mac-1:100"))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":100,\"last\":1}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":1,\"entries\":[{\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"fix the build\"}]}".to_bytes()))
+  match h.core.chat_view("station:mac-1:100") {
+    Some(v) =>
+      if v.rows.length() == 1 {
+        match v.rows[0] {
+          ChatRow::Message(m) => debug_assert(m.text() == "fix the build", "its first message: " + m.text())
+          _ => debug_assert(false, "a message")
+        }
+      } else {
+        debug_assert(false, "one message")
+      }
+    None => debug_assert(false, "open")
+  }
+  // (made again with the same key: the same Task, nothing sent twice)
+  let before = h.mesh_asks.length()
+  h.cmd(start)
+  debug_assert(h.mesh_asks.length() == before, "nothing asked again")
+  match h.core.started_task("task-1-key") {
+    Some(StartState::Started(group, conv)) => debug_assert(group == "g_1" && conv == "station:mac-1:100", "the same Task")
+    _ => debug_assert(false, "the same Task")
+  }
+}
+
+test "station new task: each profile's models' efforts as its check says them, else the runtime's, and a Task's effort goes with it (station-new-task.test.ts:186)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"profiles\":[{\"id\":\"work\",\"name\":\"Work\",\"runtime\":\"codex\",\"model\":\"gpt-6-astra\",\"models\":[\"gpt-6-astra\",\"gpt-5.6-sol\"],\"check\":{\"state\":\"ok\",\"modelEfforts\":{\"codex\":{\"gpt-6-astra\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"gpt-5.6-sol\":[]}}}}]}".to_bytes()))
+  let efforts = match h.core.station_profiles_here("mac-1") {
+    Some(v) => v.profiles[0].efforts
+    None => []
+  }
+  debug_assert(comma_protocol::station_run_efforts("codex", "openai/gpt-6-astra", efforts) == ["low", "medium", "high", "xhigh", "max"], "its check's, by the model's key")
+  debug_assert(comma_protocol::station_run_efforts("codex", "gpt-5.6-sol", efforts).length() == 0, "none said: none")
+  debug_assert(comma_protocol::station_run_efforts("codex", "gpt-6-luna", efforts) == ["minimal", "low", "medium", "high", "xhigh"], "else the runtime's")
+  debug_assert(comma_protocol::station_run_efforts("hermes", "any", []).length() == 0, "a runtime with none")
+  h.cmd(CoreCmd::StartStationTask("task-effort", "", "check carefully", "mac-1", "codex", "work", "gpt-6-astra", "xhigh", ""))
+  debug_assert(last_ask(h).1.body == Some("{\"runtime\":\"codex\",\"profile\":\"work\",\"model\":\"gpt-6-astra\",\"effort\":\"xhigh\",\"clientKey\":\"task-effort\"}"), "its effort: " + last_ask(h).1.body.unwrap_or(""))
+}
+
+test "station chat: a card with options shows its words alone, and is answered in words (cards are a later change)" {
+  let h = station_chat_with(conv_entries(""))
+  debug_assert(station_chat_words(h) == ["Fix the build", "**Done**", "Ship it?"], "the card's words")
+  debug_assert(h.core.chat_cards("station:mac-1:7").questions.length() == 0, "no question card")
+}
+
+test "stations: the read after a message was taken failing fails that message and leaves the chat opened again loading" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::SetComposer(conv, "new message"))
+  h.cmd(CoreCmd::Send(conv))
+  let post = last_ask(h).0
+  h.cmd(CoreCmd::CloseChat(conv))
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  let summary = last_ask(h).0
+  h.mesh_done(post, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  let (read, req) = last_ask(h)
+  debug_assert(read != summary && req.path == "/threads/7/entries?after=0", "what came since, read: " + req.path)
+  h.mesh_done(read, MeshResult::MeshFailed("machine_offline", "read failed"))
+  match h.core.chat_view(conv) {
+    Some(v) => {
+      debug_assert(v.loading && v.error.is_none(), "still loading, nothing said wrong of the chat")
+      let mut failed = ""
+      for r in v.rows {
+        match r {
+          ChatRow::Outgoing(s) =>
+            match s.status {
+              SendStatus::Failed(why) => failed = why
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+      debug_assert(failed == "read failed", "the message failed, with the words of why: " + failed)
+    }
+    None => debug_assert(false, "open")
+  }
+  // (its own summary and page end its loading)
+  h.mesh_done(summary, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":2}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":2,\"entries\":[]}".to_bytes()))
+  match h.core.chat_view(conv) {
+    Some(v) => debug_assert(!v.loading, "read")
+    None => debug_assert(false, "open")
+  }
+}
+
+test "stations: an older page that fails leaves the chat as it was, its page no longer being read" {
+  let sb = StringBuilder::new()
+  for n in 2..<52 {
+    if n > 2 {
+      sb.write_string(",")
+    }
+    sb.write_string("{\"n\":" + n.to_string() + ",\"kind\":\"message\",\"text\":\"m\"}")
+  }
+  let h = station_chat_with(sb.to_string())
+  h.cmd(CoreCmd::LoadOlder("station:mac-1:7"))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("machine_offline", "gone"))
+  match h.core.chat_view("station:mac-1:7") {
+    Some(v) => debug_assert(!v.loading && !v.loading_older && v.error.is_none() && v.has_older, "as it was")
+    None => debug_assert(false, "open")
+  }
+}
+
+test "stations: a message whose read after it was taken failed is sent again with the same key" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::SetComposer(conv, "delivery"))
+  h.cmd(CoreCmd::Send(conv))
+  let first = last_ask(h)
+  let id = station_outgoing(h)[0].client_request_id
+  h.mesh_done(first.0, MeshResult::MeshAnswered(200, [], "{\"n\":9}".to_bytes()))
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?after=1", "what came since: " + last_ask(h).1.path)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("machine_offline", "read failed"))
+  let pending = station_outgoing(h)
+  debug_assert(pending.length() == 1 && pending[0].status is SendStatus::Failed("read failed"), "failed, with the words of why")
+  h.cmd(CoreCmd::RetrySend(conv, id))
+  let again = last_ask(h)
+  debug_assert(again.1.method == "POST" && again.1.headers == first.1.headers && again.1.body == first.1.body, "the same message, by the same key")
+}
+
+test "stations: a message the chat already holds stays held when the read after it was taken then fails" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::SetComposer(conv, "delivery"))
+  h.cmd(CoreCmd::Send(conv))
+  let post = last_ask(h).0
+  // (the periodic read brings it first, and settles it)
+  h.advance(3000L)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":2,\"entries\":[{\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"delivery\"}]}".to_bytes()))
+  debug_assert(station_outgoing(h).length() == 0, "held: nothing pending")
+  // (the station's answer to the send then says n=3 and the read after it fails)
+  h.mesh_done(post, MeshResult::MeshAnswered(200, [], "{\"n\":3}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("machine_offline", "read failed"))
+  debug_assert(station_outgoing(h).length() == 0, "what left the outbox does not come back failed")
+}
+
+test "stations: a chat whose first read failed is read anew, its summary and latest page, and says nothing wrong once read" {
+  let h = signed_in_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":60}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("machine_offline", "read failed"))
+  match h.core.chat_view(conv) {
+    Some(v) => debug_assert(!v.loading && v.error == Some("read failed"), "it says why")
+    None => debug_assert(false, "open")
+  }
+  h.advance(3000L)
+  debug_assert(last_ask(h).1.path == "/threads/7", "its refresh again: " + last_ask(h).1.path)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":60}".to_bytes()))
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?limit=50", "its latest page: " + last_ask(h).1.path)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":60,\"entries\":[" + station_entry(11, "person", "back online") + "]}").to_bytes()))
+  match h.core.chat_view(conv) {
+    Some(v) => debug_assert(v.error.is_none() && v.has_older && !v.loading, "read, with more before")
+    None => debug_assert(false, "open")
+  }
+  h.advance(3000L)
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?after=11", "then what came since: " + last_ask(h).1.path)
+}
+
+test "stations: a periodic read that fails is followed by the chat's refresh, which reads what came since and says nothing wrong" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.advance(3000L)
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?after=1", "the periodic read")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("machine_offline", "gone"))
+  match h.core.chat_view(conv) {
+    Some(v) => debug_assert(v.error == Some("gone"), "it says why")
+    None => debug_assert(false, "open")
+  }
+  h.advance(3000L)
+  debug_assert(last_ask(h).1.path == "/threads/7", "its refresh: " + last_ask(h).1.path)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":2}".to_bytes()))
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?after=1", "what came since what it holds, not the latest page again: " + last_ask(h).1.path)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":2,\"entries\":[{\"n\":2,\"kind\":\"message\",\"text\":\"while away\"}]}".to_bytes()))
+  debug_assert(h.mesh_asks.length() == 0, "nothing else read")
+  match h.core.chat_view(conv) {
+    Some(v) => debug_assert(v.error.is_none() && station_chat_words(h) == ["draft", "while away"], "read, nothing wrong")
+    None => debug_assert(false, "open")
+  }
+  h.advance(3000L)
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?after=2", "periodic again: " + last_ask(h).1.path)
+}
+
+test "stations: two messages with the same words each settle to their own entry" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::SetComposer(conv, "ok"))
+  h.cmd(CoreCmd::Send(conv))
+  let first = last_ask(h).0
+  h.cmd(CoreCmd::SetComposer(conv, "ok"))
+  h.cmd(CoreCmd::Send(conv))
+  let second = last_ask(h).0
+  let ids = station_outgoing(h)
+  h.mesh_done(first, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  // (the read after it brings the first only; the second is still on its way)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":2,\"entries\":[{\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"ok\"}]}".to_bytes()))
+  let left = station_outgoing(h)
+  debug_assert(left.length() == 1 && left[0].client_request_id == ids[1].client_request_id, "the second still pending, not taken for the first's entry")
+  h.mesh_done(second, MeshResult::MeshAnswered(200, [], "{\"n\":3}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":3,\"entries\":[{\"n\":3,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"ok\"}]}".to_bytes()))
+  let ms = station_chat_messages_shown(h)
+  debug_assert(station_outgoing(h).length() == 0 && ms[1].client_request_id == Some(ids[0].client_request_id) && ms[2].client_request_id == Some(ids[1].client_request_id), "each its own")
+}
+
+// ── one outbox for a station chat, across a restart (review R6) ─────────────────────────────────────────────────────
+
+/// A message sent, taken by the station as `n=2` (its read after failing, or not answered), then the app started again
+/// and the chat opened, linked anew.
+fn restart_after_taken(read_failed : Bool) -> (FakeHost, String) {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::SetComposer(conv, "repeat"))
+  h.cmd(CoreCmd::Send(conv))
+  let id = station_outgoing(h)[0].client_request_id
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  if read_failed {
+    h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("machine_offline", "read failed"))
+  }
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenChat("g_1", conv))
+  debug_assert(next.respond("GET", "/v1/comma/stations/me", 200, ME), "roster")
+  next.mesh_opened(next.mesh_opens[0].0, Ok(("ep_1", KEY64)))
+  debug_assert(next.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"new\",\"expires_at\":9999999999}"), "credential")
+  (next, id)
+}
+
+fn station_posts(h : FakeHost) -> Int {
+  let mut posts = 0
+  for p in h.mesh_asks {
+    if p.1.method == "POST" {
+      posts += 1
+    }
+  }
+  posts
+}
+
+test "stations: a message the station took stays pending across a restart while the chat cannot be read" {
+  let (h, id) = restart_after_taken(false)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("machine_offline", "read failed"))
+  let sends = station_outgoing(h)
+  debug_assert(sends.length() == 1 && sends[0].text == "repeat" && sends[0].client_request_id == id && station_posts(h) == 0, "still pending, not sent again: " + sends.length().to_string())
+}
+
+test "stations: a message the station took is the chat's after a restart, by its id, and is not sent again" {
+  for read_failed in [false, true] {
+    let (h, id) = restart_after_taken(read_failed)
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":2}".to_bytes()))
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":2,\"entries\":[" + station_entry(2, "person", "repeat") + "]}").to_bytes()))
+    let ms = station_chat_messages_shown(h)
+    debug_assert(station_posts(h) == 0 && station_outgoing(h).length() == 0 && ms.length() == 1 && ms[0].client_request_id == Some(id), "held, by its id: posts " + station_posts(h).to_string() + ", pending " + station_outgoing(h).length().to_string() + ", id " + ms[0].client_request_id.unwrap_or("none"))
+  }
+}
+
+test "stations: a page read again does not take a second message with the same words for the entry of the first" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  for i in 0..<2 {
+    h.cmd(CoreCmd::SetComposer(conv, "same"))
+    h.cmd(CoreCmd::Send(conv))
+  }
+  let first = station_outgoing(h)[0].client_request_id
+  for i in 0..<2 {
+    h.advance(3000L)
+    let page = if i == 0 { station_entry(2, "person", "same") } else { "" }
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":2,\"entries\":[" + page + "]}").to_bytes()))
+  }
+  let ms = station_chat_messages_shown(h)
+  debug_assert(station_outgoing(h).length() == 1 && ms[1].client_request_id == Some(first), "the second still pending")
+}
+
+test "stations: a new Task whose first message the station refuses is made, its first message failed in its outbox and sent again by its key" {
+  let h = signed_in_host()
+  let key = "first-review"
+  h.cmd(CoreCmd::StartStationTask(key, "", "first message", "mac-1", "codex", "", "", "", ""))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"key\":\"s1\",\"thread\":{\"id\":7}}".to_bytes()))
+  let first = last_ask(h)
+  debug_assert(first.1.path == "/threads/7/messages" && first.1.headers.contains(("idempotency-key", "first:first-review")), "its first message, by its key")
+  h.mesh_done(first.0, MeshResult::MeshAnswered(503, [], "{\"error\":\"refused\"}".to_bytes()))
+  match h.core.started_task(key) {
+    Some(StartState::Started(group, conv)) => debug_assert(group == "g_1" && conv == "station:mac-1:7", "made")
+    _ => debug_assert(false, "made, not failed")
+  }
+  let c = match h.core.chats.get("station:mac-1:7") {
+    Some(c) => c
+    None => panic("its chat")
+  }
+  debug_assert(c.sends.length() == 1 && c.sends[0].text == "first message" && c.sends[0].status is SendStatus::Failed("refused"), "failed in its outbox")
+  h.cmd(CoreCmd::RetrySend("station:mac-1:7", c.sends[0].client_request_id))
+  debug_assert(last_ask(h).1.path == "/threads/7/messages" && last_ask(h).1.headers == first.1.headers, "sent again by its key")
+}
+
+test "stations: a refresh after a failed periodic read sends nothing again, so a message still on its way is not failed by its own late answer" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::SetComposer(conv, "still sending"))
+  h.cmd(CoreCmd::Send(conv))
+  let original = last_ask(h).0
+  h.advance(3000L)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshFailed("machine_offline", "poll failed"))
+  h.advance(3000L)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":1,\"entries\":[]}".to_bytes()))
+  let mut posts = 0
+  for p in h.mesh_asks {
+    if p.1.method == "POST" {
+      posts += 1
+    }
+  }
+  debug_assert(posts == 1, "only the message's own POST: " + posts.to_string())
+  h.mesh_done(original, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  let sends = station_outgoing(h)
+  debug_assert(sends.length() == 1 && sends[0].status is SendStatus::Sending, "taken, waiting to be held")
+}
+
+test "stations: a message being sent when the app stopped is not sent again when the chat's first read failed and a later one is read" {
+  let conv = "station:mac-1:7"
+  let h = review_chat_host()
+  h.cmd(CoreCmd::SetComposer(conv, "durable note"))
+  h.cmd(CoreCmd::Send(conv))
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenChat("g_1", conv))
+  debug_assert(next.respond("GET", "/v1/comma/stations/me", 200, ME), "roster")
+  next.mesh_opened(next.mesh_opens[0].0, Ok(("ep_1", KEY64)))
+  debug_assert(next.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"new\",\"expires_at\":9999999999}"), "credential")
+  next.mesh_done(last_ask(next).0, MeshResult::MeshFailed("machine_offline", "gone"))
+  next.advance(3000L)
+  next.mesh_done(last_ask(next).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1}".to_bytes()))
+  next.mesh_done(last_ask(next).0, MeshResult::MeshAnswered(200, [], "{\"last\":1,\"entries\":[{\"n\":1,\"kind\":\"message\",\"text\":\"existing\"}]}".to_bytes()))
+  let mut posts = 0
+  for p in next.mesh_asks {
+    if p.1.method == "POST" {
+      posts += 1
+    }
+  }
+  debug_assert(posts == 0 && station_outgoing(next).length() == 1, "kept, not sent again in this opening: " + posts.to_string())
+}

@@ -1,0 +1,108 @@
+// Settings' search finds only rows their pages show, in every state a person can be in (AppSettingsRoute.tsx's items
+// are its pages' rows): on macOS, Windows and Linux, in the desktop app and the browser, in a person's own workspace and
+// a Team's, with Model & API's catalog read, still loading or refused. Each item the search offers is pressed in the
+// search's own results, and the page it opens must have that row.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn search_rows_missing(platform : comma_app_state::Platform, web~ : Bool, team~ : Bool, models~ : String) -> Array[String] {
+  let m = comma_app_state::AppModel::new(platform~, tasks=[])
+  if web {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  }
+  if team {
+    m.act(comma_app_state::AppAction::WorkspaceKind(true))
+  }
+  let feed = match models {
+    "listed" => comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: team, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true }) }
+    "failed" => comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: team, models_failed: "offline" }
+    _ => comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: team }
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_for(300.0)
+  let tabs : Array[comma_app_state::SettingsTab] = []
+  for grp in comma_app_state::settings_groups_for("", tab_label, team~, platform~, web~, condensed=false) {
+    for tab in grp.1 {
+      tabs.push(tab)
+    }
+  }
+  let items = settings_items(m, tabs)
+  let missing : Array[String] = []
+  for idx, it in items {
+    // (its title searched for, as a person types it; pressed in what it found, under its own group's heading)
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search(it.title)))
+    t.run_for(200.0)
+    let group = if it.section == "" || it.section == tab_label(it.tab) { tab_label(it.tab) } else { tab_label(it.tab) + " · " + it.section }
+    // (two results alike — a person's Permissions and the organization's, both under their own name — are told apart
+    // by their order, the search's as the items')
+    let mut nth = 0
+    for k in 0..<idx {
+      let other = items[k]
+      let og = if other.section == "" || other.section == tab_label(other.tab) { tab_label(other.tab) } else { tab_label(other.tab) + " · " + other.section }
+      if og == group && other.title == it.title {
+        nth += 1
+      }
+    }
+    let hits : Array[ui::SemNode] = []
+    for g in t.all(view::Role::Group, label=group) {
+      match t.query(view::Role::Button, label=it.title, within=g) {
+        Some(n) => hits.push(n)
+        None => ()
+      }
+    }
+    if nth < hits.length() {
+      t.act_on(hits[nth], view::Action::Activate)
+    } else {
+      missing.push(tab_label(it.tab) + " › " + it.title + " (not among what the search found)")
+    }
+    t.run_for(300.0)
+    let landed = m.settings.get() == Some(it.tab)
+    // (a category found by its own name opens as itself; a row is there by its title)
+    let there = it.title == tab_label(it.tab) || settings_row_named(it.title) is Some(_) || shows(t, it.title)
+    if !landed || !there {
+      missing.push(tab_label(it.tab) + " › " + it.title + (if landed { "" } else { " (opened elsewhere)" }))
+    }
+  }
+  t.dispose()
+  missing
+}
+
+test "Settings search: every row it finds is on the page its result opens, on each platform, host, workspace and catalog state" {
+  for pair in [("macOS", comma_app_state::Platform::MacOS), ("Windows", comma_app_state::Platform::Windows), ("Linux", comma_app_state::Platform::Linux)] {
+    let (name, platform) = pair
+    for st in [(false, false, "listed"), (false, true, "listed"), (true, false, "listed"), (false, false, "failed"), (false, false, "loading")] {
+      let (web, team, models) = st
+      let missing = search_rows_missing(platform, web~, team~, models~)
+      let gone = missing.join(", ")
+      let host = if web { "web" } else { "desktop" }
+      let ws = if team { "team" } else { "personal" }
+      debug_assert(missing.length() == 0, "\{name} \{host} \{ws} catalog \{models}: the search offers rows its pages do not show: \{gone}")
+    }
+  }
+}
+
+// (expected values: the reviewer's search/electron-search.json, Electron's SettingsPage and createSettingsRegistry at Cue
+// d43b9a564c: "Worker" searched and held while Model & API's catalog loads, comes, then is refused: [] → [Worker] → [])
+test "Settings search: a search held while what the pages show changes follows it" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_for(300.0)
+  let worker = msg("settings_providers_worker")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search(worker)))
+  t.run_for(200.0)
+  let found = fn() { t.query(view::Role::Button, label=worker) is Some(_) }
+  let before = found()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true }) })))
+  t.run_for(200.0)
+  let read = found()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models_failed: "offline" })))
+  t.run_for(200.0)
+  let refused = found()
+  t.dispose()
+  debug_assert(!before && read && !refused, "loading, read, refused: \{before} \{read} \{refused}")
+}

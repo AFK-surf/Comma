@@ -60,13 +60,13 @@ defmodule CommaWeb.RecordingTranscriptionTest do
         end
       )
 
-    assert_receive {:upload, "M4A fixture", 11, "recording.m4a"}
+    assert_received {:upload, "M4A fixture", 11, "recording.m4a"}
     assert response.status == 200
     assert response.resp_body =~ "event: transcription"
     assert response.resp_body =~ Jason.encode!(%{status: "ready", result: result})
-    assert_receive {:asr_observed, %{duration: duration}, %{surface: "comma", outcome: "ok"}}
+    assert_received {:asr_observed, %{duration: duration}, %{surface: "comma", outcome: "ok"}}
     assert duration >= 0
-    refute_receive {:asr_observed, _, _}
+    refute_received {:asr_observed, _, _}
   end
 
   test "a dictation upload is observed apart from meeting recordings" do

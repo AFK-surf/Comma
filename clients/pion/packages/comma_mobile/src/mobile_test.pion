@@ -496,8 +496,8 @@ test "Router and Task composers restore drafts when the workspace changes" {
   ]))
   let nav = MobileNav::new()
   let spaces = [
-    comma_app_state::WorkspaceRef::{ id: "first", name: "First workspace", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "second", name: "Second workspace", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "first", name: "First workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "second", name: "Second workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
   ]
   let switch_workspace = fn(id : String) {
     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(spaces, id)))
@@ -824,8 +824,8 @@ test "Settings: Shared heading is localized, Router API keys opens InboundApi, S
   let effects : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { effects.push(e) })
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme Team", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme Team", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
   ], "ws-personal")))
   let nav = MobileNav::new(tab=Tab::Settings)
   let t = on_phone(ph, false, m, nav)
@@ -929,7 +929,7 @@ test "Settings mobile parity: Devices, Tailscale, Debug, Meetings & Condensed De
   t.run_shown(300.0)
   debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamMembers)) is Some(_), "Team Organization rows shown in Team Workspace")
   debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Devices)) is Some(_), "My devices stays visible in Team Workspace (matching iOS)")
-  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Tailscale)).is_none(), "Tailscale hidden in Team Workspace")
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Tailscale)) is Some(_), "Tailscale stays visible in Team Workspace")
   t.dispose()
 }
 
@@ -964,8 +964,8 @@ test "Mobile People tab shows honest loading/empty/error states (never fixture c
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
     people: Some([
-      comma_app_state::PersonRow::{ id: "u1", name: "Alex", email: "alex@example.com", sends: Some(("g1", true)), receives: "", blocked: false },
-      comma_app_state::PersonRow::{ id: "u2", name: "Sam", email: "sam@example.com", sends: Some(("g2", false)), receives: "", blocked: true },
+      comma_app_state::PersonRow::{ id: "u1", name: "Alex", email: "alex@example.com", sends: Some(("g1", true)), receives: "", blocked: false, avatar: "" },
+      comma_app_state::PersonRow::{ id: "u2", name: "Sam", email: "sam@example.com", sends: Some(("g2", false)), receives: "", blocked: true, avatar: "" },
     ]),
   })))
   t.run_shown(250.0)

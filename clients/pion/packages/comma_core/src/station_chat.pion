@@ -1,0 +1,928 @@
+// A Task a station hosts, read and written on its station over this device's mesh (`clients/packages/core/src/stations/
+// chat.ts`): its conversation `station:<station>:<thread>` shows the chat's entries (`GET /threads/:id/entries`) as
+// messages, the latest page when it opens (after its summary, `GET /threads/:id`), the page before the first held as
+// asked, and what came since the last held while it is open. A message sent goes to its chat
+// (`POST /threads/:id/messages`) once, by its client request id, and is the chat's message `n` the station gave it.
+//
+// One opening of a chat holds all it read (`Open`): opened, it is made new; closed, it goes, and an answer to a read it
+// made is let go with it. What outlives an opening is the outbox's: the messages being sent (the chat's pending sends,
+// each with the last entry held when it went) and the entry each sent one became (`#sent`), until the account changes.
+//
+// The station's own event stream is not followed: what came since is read every `STATION_CHAT_POLL_MS` while the chat is
+// open (one small request a station chat shown, one timer for it whatever read it; nothing while none is).
+
+import "comma_protocol"
+import "json"
+
+/// A page of a station chat (`PAGE`).
+let STATION_CHAT_PAGE : Int = 50
+/// How often an open station chat reads what came since.
+let STATION_CHAT_POLL_MS : Int64 = 3000L
+/// The most of a message a quote of it holds (`QUOTE_MAX`).
+let STATION_QUOTE_MAX : Int = 4000
+
+///|
+/// A station chat's place: its station and thread (`hostedChat`); None for any other id.
+pub fn station_chat_of(conv : String) -> Option[(String, String)] {
+  if !comma_protocol::is_station_hosted_task_id(conv) {
+    return None
+  }
+  let rest = conv.slice(8, conv.length())
+  let i = rest.index_of(":")
+  if i <= 0 || i >= rest.length() - 1 {
+    return None
+  }
+  Some((rest.slice(0, i), rest.slice(i + 1, rest.length())))
+}
+
+/// One opening of a station chat (`Open`): where it is, every entry read by its number, the lowest entry held (0: none
+/// read yet, `null`), whether its latest page is being read and why it failed, and its one periodic read (-1: none).
+struct StationOpen {
+  id : Int
+  ws : String
+  station : String
+  thread : String
+  entries : Map[Int64, json::Json]
+  mut first : Int64
+  mut loading : Bool
+  mut loading_older : Bool
+  mut error : Option[String]
+  mut poll : Int
+  // Whether its own refresh (`#refresh`) is read since its last failed read: until then, its periodic read is that
+  // refresh again.
+  mut refreshed : Bool
+  // Whether its first refresh is still to come (`#openThread`): once it is read, what was being sent when this device
+  // last stopped goes again; once it failed, nothing goes again in this opening (its `#fork` stops there).
+  mut opening : Bool
+}
+
+pub enum StationChatRead {
+  // `#refresh`: the chat's summary, then its latest page (or what came since what is held)
+  Summary
+  // (true: the latest page, `?limit=`; false: what came since, `?after=`)
+  Refresh(Bool)
+  // `#read`: the page before the first held (`older`); what came since the last held, read every while in place of
+  // the station's events; and what came since, read once the station took a message sent (`#deliver`: its client
+  // request id)
+  Older
+  Since
+  Delivered(String)
+}
+
+/// A message in a station chat's outbox (`Outgoing`, chat.ts:168-181): its client request id, its key (the station
+/// answers it again as it did: the id itself, or `first:<key>` for a new Task's first message), its words and when it was written, the quotes it goes with, the chat's last entry
+/// when it was added (`after`), whether it is being sent or failed and why, and its entry once the station took it
+/// (`seq`, 0: not yet). The chat's outbox is kept on the device as one document (`outboxDoc`); it is the only record of
+/// what is being sent there, which the conversation's pending sends show. A message leaves it once the chat holds it
+/// (`#settle`), not when the station takes it.
+struct StationOutgoing {
+  id : String
+  key : String
+  text : String
+  at : Int64
+  quotes : Array[json::Json]
+  after : Int64
+  mut failed : Bool
+  mut error : String
+  mut seq : Int64
+}
+
+fn station_chat_ws(self : Core, group : String) -> String {
+  for w in self.workspaces {
+    if w.group_id == group {
+      return w.id
+    }
+  }
+  self.current_workspace.unwrap_or("")
+}
+
+/// The opening `id` of `conv`, while it is the one open.
+fn Core::station_open_of(self : Core, conv : String, id : Int) -> Option[StationOpen] {
+  match self.stations.open.get(conv) {
+    Some(o) => if o.id == id { Some(o) } else { None }
+    None => None
+  }
+}
+
+/// The highest entry held (`#top`).
+fn station_chat_top(o : StationOpen) -> Int64 {
+  let mut top = 0L
+  for n in o.entries.keys() {
+    if n > top {
+      top = n
+    }
+  }
+  top
+}
+
+/// The chat opened (`#openThread`): a new opening, its summary and latest page read. Already open, it stays as it is.
+fn Core::open_station_chat(self : Core, c : ChatState) -> Unit {
+  let conv = c.conversation_id
+  if self.stations.open.get(conv) is Some(_) {
+    return
+  }
+  let place = match station_chat_of(conv) {
+    Some(p) => p
+    None => return
+  }
+  self.stations.opens = self.stations.opens + 1
+  let o = StationOpen::{
+    id: self.stations.opens,
+    ws: station_chat_ws(self, c.group_id),
+    station: place.0,
+    thread: place.1,
+    entries: Map::new(),
+    first: 0L,
+    loading: true,
+    loading_older: false,
+    error: None,
+    poll: -1,
+    refreshed: false,
+    opening: true,
+  }
+  self.stations.open.set(conv, o)
+  self.station_chat_changed(c, o)
+  self.station_ask(o.ws, o.station, "GET", "/threads/" + comma_protocol::enc(o.thread), None, "", StationPurpose::ChatRead(conv, o.id, StationChatRead::Summary))
+}
+
+/// The chat closed (`#hide`): its opening goes, with its periodic read; what it asked for is let go when it answers.
+fn Core::close_station_chat(self : Core, conv : String) -> Unit {
+  match self.stations.open.get(conv) {
+    Some(o) => {
+      if o.poll >= 0 {
+        self.cancel_timer(o.poll)
+      }
+      self.stations.open.remove(conv)
+    }
+    None => ()
+  }
+}
+
+/// Reads entries (`#read`): the latest page, the page before the first held (none when it is the chat's first), or
+/// what came since the last held.
+fn Core::station_chat_read(self : Core, conv : String, o : StationOpen, read : StationChatRead) -> Unit {
+  let top = station_chat_top(o)
+  let query = match read {
+    StationChatRead::Older => if o.first > 1L { "?before=" + o.first.to_string() + "&limit=" + STATION_CHAT_PAGE.to_string() } else { return }
+    StationChatRead::Refresh(true) => "?limit=" + STATION_CHAT_PAGE.to_string()
+    _ => "?after=" + top.to_string()
+  }
+  match read {
+    StationChatRead::Older => o.loading_older = true
+    _ => ()
+  }
+  self.station_ask(o.ws, o.station, "GET", "/threads/" + comma_protocol::enc(o.thread) + "/entries" + query, None, "", StationPurpose::ChatRead(conv, o.id, read))
+}
+
+/// The page before the first held, asked for by the person.
+fn Core::station_chat_older(self : Core, c : ChatState) -> Unit {
+  match self.stations.open.get(c.conversation_id) {
+    Some(o) => if !o.loading_older { self.station_chat_read(c.conversation_id, o, StationChatRead::Older) }
+    None => ()
+  }
+}
+
+/// What came since, read again while the chat is open.
+fn Core::poll_station_chat(self : Core, conv : String, id : Int) -> Unit {
+  match self.station_open_of(conv, id) {
+    Some(o) => {
+      o.poll = -1
+      if o.loading {
+        ()
+      } else if o.refreshed {
+        self.station_chat_read(conv, o, StationChatRead::Since)
+      } else {
+        // (its refresh failed: read it again, as `activity.onOpened` has it refreshed once its station is back)
+        self.station_ask(o.ws, o.station, "GET", "/threads/" + comma_protocol::enc(o.thread), None, "", StationPurpose::ChatRead(conv, o.id, StationChatRead::Summary))
+      }
+    }
+    None => ()
+  }
+}
+
+/// A read's answer, to the opening that asked: one let go (closed, or opened again since) keeps nothing of it.
+fn Core::station_chat_answered(self : Core, conv : String, id : Int, read : StationChatRead, r : Result[json::Json, (String, String)]) -> Unit {
+  let o = match self.station_open_of(conv, id) {
+    Some(o) => o
+    None => return
+  }
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  let v = match r {
+    Ok(v) => v
+    Err((code, message)) => {
+      self.station_chat_failed(c, o, read, if message != "" { message } else { code })
+      return
+    }
+  }
+  // (`#read`'s own check: a page that is no page fails as the station's answer would)
+  match read {
+    StationChatRead::Summary => ()
+    _ =>
+      match v.get("entries") {
+        Some(json::Json::Array(_)) => ()
+        _ => {
+          self.station_chat_failed(c, o, read, "The station's messages are unreadable.")
+          return
+        }
+      }
+  }
+  let page = match read {
+    StationChatRead::Summary => {
+      self.station_chat_read(conv, o, StationChatRead::Refresh(o.entries.length() == 0))
+      return
+    }
+    _ =>
+      match v.get("entries") {
+        Some(json::Json::Array(xs)) => xs
+        _ => []
+      }
+  }
+  // (the latest page, or the page before the first held: nothing older when it came short)
+  let from_top = match read {
+    StationChatRead::Refresh(latest) => latest
+    StationChatRead::Older => true
+    _ => false
+  }
+  self.station_chat_hold(c, o, page)
+  if from_top {
+    let mut low = 0L
+    for e in page {
+      match e.get("n") {
+        Some(json::Json::Int(n)) => if low == 0L || n < low { low = n }
+        _ => ()
+      }
+    }
+    if low > 0L {
+      o.first = low
+    } else if o.first == 0L {
+      o.first = match v.get("last") {
+        Some(json::Json::Int(last)) => last + 1L
+        _ => 1L
+      }
+    }
+  }
+  // (only the opening's own refresh says it is read: `#refresh`'s end; a read alone does not)
+  match read {
+    StationChatRead::Older => o.loading_older = false
+    StationChatRead::Refresh(_) => {
+      o.loading = false
+      o.error = None
+      o.refreshed = true
+    }
+    _ => ()
+  }
+  self.station_chat_changed(c, o)
+  match read {
+    StationChatRead::Refresh(_) | StationChatRead::Since => self.station_chat_next(conv, o)
+    _ => ()
+  }
+  match read {
+    // What was being sent when this device last stopped goes again, as the same messages (`#openThread`).
+    StationChatRead::Refresh(_) =>
+      if o.opening {
+        o.opening = false
+        self.station_chat_resend(c)
+      }
+    _ => ()
+  }
+}
+
+/// A read failed, and what that does is its asker's, as in `chat.ts`:
+/// - the opening's own refresh, and the reads in place of the station's events, are `#fork`'s (:485-497): the chat
+///   says why and is no longer loading;
+/// - the read once the station took a message is `#deliver`'s (:997-1009): that message is failed, with the words of
+///   why, and the chat is left as it is;
+/// - the page before the first is `older`'s (:409-413), whose failure goes back to its asker: the chat is left as it is
+///   but for its own mark of that page being read.
+fn Core::station_chat_failed(self : Core, c : ChatState, o : StationOpen, read : StationChatRead, why : String) -> Unit {
+  match read {
+    StationChatRead::Summary | StationChatRead::Refresh(_) | StationChatRead::Since => {
+      o.loading = false
+      o.error = Some(why)
+      // (the next read is the refresh again, as a station back has its chats refreshed: `activity.onOpened`, which
+      // sends nothing again)
+      o.refreshed = false
+      match read {
+        StationChatRead::Since => ()
+        _ => o.opening = false
+      }
+      self.station_chat_changed(c, o)
+      self.station_chat_next(c.conversation_id, o)
+    }
+    StationChatRead::Delivered(crid) => self.station_chat_unsent(c, crid, why)
+    StationChatRead::Older => {
+      o.loading_older = false
+      self.station_chat_changed(c, o)
+    }
+  }
+}
+
+/// The next read of what came since, while the chat is open: one timer an opening, whatever read asked for it.
+fn Core::station_chat_next(self : Core, conv : String, o : StationOpen) -> Unit {
+  if o.poll < 0 {
+    o.poll = self.set_timer(Timer::StationChatPoll(conv, o.id), STATION_CHAT_POLL_MS)
+  }
+}
+
+/// Entries read, held by their number whatever their kind (`#hold`); a message being sent that came with them is
+/// settled.
+fn Core::station_chat_hold(self : Core, c : ChatState, o : StationOpen, entries : Array[json::Json]) -> Unit {
+  for e in entries {
+    match e.get("n") {
+      Some(json::Json::Int(n)) => o.entries.set(n, e)
+      _ => ()
+    }
+  }
+  self.settle_station_sends(c, o)
+}
+
+/// The signed-in person: their email (lower case) and user id; ("", "") signed out.
+fn Core::station_viewer(self : Core) -> (String, String) {
+  match self.snapshot.phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => (comma_protocol::ascii_lower(p.email.trim()), p.user_id)
+    _ => ("", "")
+  }
+}
+
+fn station_same_email(author : String, viewer : String) -> Bool {
+  let a = comma_protocol::ascii_lower(author.trim())
+  a != "" && a == viewer
+}
+
+fn station_str(e : json::Json, key : String) -> String {
+  match e.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+/// The held entries in number order.
+fn station_numbers(entries : Map[Int64, json::Json]) -> Array[Int64] {
+  let ns : Array[Int64] = []
+  for n in entries.keys() {
+    let mut at = ns.length()
+    while at > 0 && ns[at - 1] > n {
+      at = at - 1
+    }
+    ns.insert(at, n)
+  }
+  ns
+}
+
+/// What the chat holds now leaves its outbox (`#settle`, chat.ts:880-914), the entry of each keeping the id it was sent
+/// under (`#sent`): one the station took, once the chat holds its entry; one it has not said it took, as the first
+/// message of this person's after what was held when it went, with its words, that no other message of theirs is.
+fn Core::settle_station_sends(self : Core, c : ChatState, o : StationOpen) -> Unit {
+  let conv = c.conversation_id
+  let outbox = self.station_outbox(conv)
+  if outbox.length() == 0 {
+    return
+  }
+  let viewer = self.station_viewer().0
+  let top = station_chat_top(o)
+  let ns = station_numbers(o.entries)
+  let mut matched = 0L
+  let kept : Array[StationOutgoing] = []
+  for x in outbox {
+    let mut held = -1L
+    if x.seq > 0L {
+      if top >= x.seq {
+        held = x.seq
+      }
+    } else if viewer != "" {
+      for n in ns {
+        // (an entry another message of theirs is already is not this one: two sent with the same words each find their
+        // own)
+        if n <= x.after || n <= matched || self.stations.sent_as.get(conv + ":" + n.to_string()).is_some() {
+          continue
+        }
+        let e = match o.entries.get(n) {
+          Some(e) => e
+          None => continue
+        }
+        if station_str(e, "kind") == "message" && station_str(e, "authorKind") == "person" && station_same_email(station_str(e, "author"), viewer) && station_str(e, "text").trim() == x.text.trim() {
+          matched = n
+          held = n
+          break
+        }
+      }
+    }
+    if held >= 0L {
+      self.stations.sent_as.set(conv + ":" + held.to_string(), x.id)
+    } else {
+      kept.push(x)
+    }
+  }
+  if kept.length() != outbox.length() {
+    self.station_outbox_set(c, kept)
+  }
+}
+
+/// A chat's messages as they read now, each with its latest edit (its words, files and quotes), and its posts of
+/// milestones alone, in number order (`messagesOf`); whatever order the entries came in, the same.
+fn station_messages_of(entries : Map[Int64, json::Json]) -> Array[json::Json] {
+  let ns = station_numbers(entries)
+  let by_n : Map[Int64, json::Json] = Map::new()
+  for n in ns {
+    let e = match entries.get(n) {
+      Some(e) => e
+      None => continue
+    }
+    let kind = station_str(e, "kind")
+    if kind == "message" || kind == "milestone" || kind == "" {
+      by_n.set(n, e)
+    } else if kind == "edit" {
+      match e.get("target") {
+        Some(json::Json::Int(target)) =>
+          match by_n.get(target) {
+            Some(t) => {
+              let mut edited = t
+              for k in ["text", "attachments", "quotes"] {
+                let with = match e.get(k) {
+                  Some(x) => x
+                  None => if k == "text" { json::Json::Null } else { json::Json::Array([]) }
+                }
+                edited = match edited.set_field(k, with) {
+                  Ok(x) => x
+                  Err(_) => edited
+                }
+              }
+              by_n.set(target, edited)
+            }
+            None => ()
+          }
+        _ => ()
+      }
+    }
+  }
+  let out : Array[json::Json] = []
+  for n in ns {
+    match by_n.get(n) {
+      Some(e) => out.push(e)
+      None => ()
+    }
+  }
+  out
+}
+
+/// A message as a quote of it holds it: its words (or its files' names), cut where the station cuts them (`quoted`).
+fn station_quoted(e : json::Json) -> String {
+  let words = comma_protocol::strip_comma_protocol_markers(station_str(e, "text"))
+  let said = if words != "" {
+    words
+  } else {
+    let names = StringBuilder::new()
+    match e.get("attachments") {
+      Some(json::Json::Array(xs)) => {
+        for i, f in xs {
+          if i > 0 {
+            names.write_string(", ")
+          }
+          names.write_string(station_str(f, "name"))
+        }
+      }
+      _ => ()
+    }
+    names.to_string()
+  }
+  if said.length() > STATION_QUOTE_MAX { said.slice(0, STATION_QUOTE_MAX).to_string() } else { said }
+}
+
+/// The chat's messages as its conversation shows them (`#messages`): who wrote each (a person, mine or not; an agent;
+/// the station itself), the one it answers and its thread, and the quotes it shows. A message answers the one it
+/// quotes and joins its thread; an agent's post answers the last message its agent was handed (`answers`, else the
+/// last given here before it); any other starts its own thread. A quote shows its words unless they are the whole
+/// message it quotes (or the card it answers).
+fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> Array[comma_protocol::SalixMessage] {
+  let (viewer, me) = self.station_viewer()
+  let list : Array[json::Json] = []
+  for e in station_messages_of(o.entries) {
+    let kind = station_str(e, "kind")
+    if kind == "message" || kind == "" {
+      list.push(e)
+    }
+  }
+  let by_ts : Map[String, json::Json] = Map::new()
+  for e in list {
+    let ts = station_str(e, "ts")
+    if ts != "" {
+      by_ts.set(ts, e)
+    }
+  }
+  let roots : Map[Int64, Int64] = Map::new()
+  let mut given = -1L
+  let out : Array[comma_protocol::SalixMessage] = []
+  for e in list {
+    let n = match e.get("n") {
+      Some(json::Json::Int(n)) => n
+      _ => continue
+    }
+    let kind = match station_str(e, "authorKind") {
+      "person" => "person"
+      "agent" => "agent"
+      _ => "system"
+    }
+    let author = station_str(e, "author")
+    let mine = kind == "person" && station_same_email(author, viewer)
+    let request = match e.get("request") {
+      Some(json::Json::Bool(true)) => true
+      _ => false
+    }
+    let mut answered = -1L
+    let shown : Array[String] = []
+    match e.get("quotes") {
+      Some(json::Json::Array(qs)) => {
+        for q in qs {
+          let words = station_str(q, "text")
+          let target = match by_ts.get(station_str(q, "ts")) {
+            Some(t) =>
+              match t.get("n") {
+                Some(json::Json::Int(tn)) => if tn < n { Some((tn, t)) } else { None }
+                _ => None
+              }
+            None => None
+          }
+          let whole = match target {
+            Some((_, t)) => t.get("card") is Some(_) || words == station_quoted(t)
+            None => false
+          }
+          match target {
+            Some((tn, _)) => if answered < 0L { answered = tn }
+            None => ()
+          }
+          if !whole && words.trim() != "" {
+            shown.push(words)
+          }
+        }
+      }
+      _ => ()
+    }
+    let reply_to = if kind == "person" {
+      answered
+    } else if kind == "agent" && !request {
+      match e.get("answers") {
+        Some(json::Json::Int(a)) => a
+        _ => given
+      }
+    } else {
+      -1L
+    }
+    let root = if reply_to < 0L {
+      n
+    } else {
+      match roots.get(reply_to) {
+        Some(r) => r
+        None => reply_to
+      }
+    }
+    roots.set(n, root)
+    if kind == "person" || request {
+      given = n
+    }
+    let name = station_str(e, "authorName").trim().to_string()
+    // (a person's quotes go before their words as the conversation's own quote block, which the thread shows as quotes)
+    let text = station_str(e, "text")
+    let words = if kind == "person" && shown.length() > 0 {
+      let sb = StringBuilder::new()
+      for q in shown {
+        sb.write_string(comma_protocol::QUOTED_TEXT_HEADER + "\n")
+        for line in q.split("\n") {
+          sb.write_string(if line == "" { ">\n" } else { "> " + line + "\n" })
+        }
+        sb.write_string("\n")
+      }
+      sb.write_string(text)
+      sb.to_string()
+    } else {
+      text
+    }
+    let at = match e.get("at") {
+      Some(json::Json::Int(t)) => Some(t.to_double())
+      Some(json::Json::Float(t)) => Some(t)
+      _ => None
+    }
+    let id = conv + ":" + n.to_string()
+    out.push(comma_protocol::SalixMessage::{
+      message_id: id,
+      reply_to_message_id: if reply_to < 0L { None } else { Some(conv + ":" + reply_to.to_string()) },
+      thread_root_message_id: Some(conv + ":" + root.to_string()),
+      kind: "message",
+      actor_type: if kind == "person" { "user" } else if kind == "agent" { "agent" } else { "system" },
+      agent_id: if kind == "agent" { Some(author) } else { None },
+      user_id: if kind != "person" { None } else if mine && me != "" { Some(me) } else { Some(author) },
+      // (as a Salix message says it (`messageActorRole`): the Router handing a request in is the delegator, any other
+      // agent the Worker, named as its station names it)
+      role_label: if kind != "agent" { None } else if request { Some("delegator") } else { Some(if name != "" { name } else { author }) },
+      content: [comma_protocol::ContentPart::Text(words)],
+      client_request_id: if mine { self.stations.sent_as.get(id) } else { None },
+      created_at: at,
+      seq: Some(n),
+      raw: station_raw(e, if kind == "person" && !mine && name != "" { name } else { "" }, request),
+    })
+  }
+  out
+}
+
+/// A message's raw as the conversation reads it, as a Salix message's says them: the name of someone else who wrote it
+/// (`authorName`), and a request the Router handed in (`routerRequest`).
+fn station_raw(e : json::Json, other_name : String, request : Bool) -> json::Json {
+  let mut raw = e
+  let meta : Array[(String, json::Json)] = []
+  if other_name != "" {
+    meta.push(("author_name", json::Json::Str(other_name)))
+  }
+  if request {
+    meta.push(("task_request", json::Json::Bool(true)))
+  }
+  if meta.length() > 0 {
+    raw = match raw.set_field("metadata", json::Json::obj(meta)) {
+      Ok(x) => x
+      Err(_) => raw
+    }
+  }
+  raw
+}
+
+/// The opening changed (`#changed`): the conversation shows it again (`#value`).
+fn Core::station_chat_changed(self : Core, c : ChatState, o : StationOpen) -> Unit {
+  c.messages = []
+  merge_messages(c, self.station_chat_messages(c.conversation_id, o))
+  self.station_outbox_shown(c)
+  c.loading = o.loading
+  c.loading_older = o.loading_older
+  c.error = o.error
+  c.has_older = o.first > 1L
+  if !o.loading {
+    c.history_known = true
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+/// The chat's outbox (`#outbox`), read from the device the first time it is asked for: what it held when this device last
+/// stopped.
+fn Core::station_outbox(self : Core, conv : String) -> Array[StationOutgoing] {
+  match self.stations.outboxes.get(conv) {
+    Some(xs) => return xs
+    None => ()
+  }
+  let out : Array[StationOutgoing] = []
+  match self.kept_json("station-outbox:" + conv) {
+    Some(json::Json::Array(rows)) => {
+      for r in rows {
+        let id = station_str(r, "id")
+        if id == "" {
+          continue
+        }
+        let num = fn(k : String) -> Int64 {
+          match r.get(k) {
+            Some(json::Json::Int(n)) => n
+            _ => 0L
+          }
+        }
+        out.push(StationOutgoing::{
+          id,
+          key: if station_str(r, "key") != "" { station_str(r, "key") } else { id },
+          text: station_str(r, "text"),
+          at: num("at"),
+          quotes: match r.get("quotes") {
+            Some(json::Json::Array(qs)) => qs
+            _ => []
+          },
+          after: num("after"),
+          failed: station_str(r, "state") == "failed",
+          error: station_str(r, "error"),
+          seq: num("seq"),
+        })
+      }
+    }
+    _ => ()
+  }
+  self.stations.outboxes.set(conv, out)
+  out
+}
+
+/// The chat's outbox now `outbox` (`#setOutbox`): kept on the device (let go once empty), and shown as the
+/// conversation's pending sends.
+fn Core::station_outbox_set(self : Core, c : ChatState, outbox : Array[StationOutgoing]) -> Unit {
+  let conv = c.conversation_id
+  self.stations.outboxes.set(conv, outbox)
+  let rows : Array[json::Json] = []
+  for x in outbox {
+    rows.push(json::Json::obj([
+      ("id", json::Json::Str(x.id)),
+      ("key", json::Json::Str(x.key)),
+      ("text", json::Json::Str(x.text)),
+      ("at", json::Json::Int(x.at)),
+      ("quotes", json::Json::Array(x.quotes)),
+      ("after", json::Json::Int(x.after)),
+      ("state", json::Json::Str(if x.failed { "failed" } else { "sending" })),
+      ("error", json::Json::Str(x.error)),
+      ("seq", json::Json::Int(x.seq)),
+    ]))
+  }
+  let k = self.acct_key("station-outbox:" + conv)
+  if rows.length() == 0 {
+    if self.kept.get(k).is_some() {
+      self.kept.remove(k)
+      self.emit(Effect::StoreDelete(k))
+    }
+  } else {
+    self.put_kept("station-outbox:" + conv, json::Json::Array(rows))
+  }
+  self.station_outbox_shown(c)
+}
+
+/// The conversation's pending sends, as its outbox has them: being sent, or failed with the station's words.
+fn Core::station_outbox_shown(self : Core, c : ChatState) -> Unit {
+  let shown : Array[PendingSend] = []
+  for x in self.station_outbox(c.conversation_id) {
+    shown.push(PendingSend::{ client_request_id: x.id, text: x.text, status: if x.failed { SendStatus::Failed(x.error) } else { SendStatus::Sending }, created_at: x.at, message_type: None })
+  }
+  c.sends.clear()
+  c.sends.extend(shown)
+  self.ver_chats = self.ver_chats + 1
+}
+
+/// The outbox message `id` changed as `change` says (`#update`); one no longer in the outbox is left as it is.
+fn Core::station_outbox_update(self : Core, c : ChatState, id : String, change : (StationOutgoing) -> Unit) -> Bool {
+  let outbox = self.station_outbox(c.conversation_id)
+  let mut found = false
+  for x in outbox {
+    if x.id == id {
+      change(x)
+      found = true
+    }
+  }
+  if found {
+    self.station_outbox_set(c, outbox)
+  }
+  found
+}
+
+/// The message `message` (`<conv>:<n>`) as a quote answering it (`#quote`); None when the chat does not hold it or its
+/// station names it by nothing.
+fn Core::station_quote(self : Core, conv : String, message : String) -> Option[json::Json] {
+  let o = self.stations.open.get(conv)?
+  let mut found : Option[json::Json] = None
+  for n in o.entries.keys() {
+    if conv + ":" + n.to_string() == message {
+      found = o.entries.get(n)
+    }
+  }
+  let e = found?
+  let ts = station_str(e, "ts")
+  let kind = station_str(e, "kind")
+  if ts == "" || (kind != "message" && kind != "") {
+    return None
+  }
+  let text = station_quoted(e)
+  if text == "" {
+    return None
+  }
+  let name = station_str(e, "authorName")
+  Some(json::Json::obj([
+    ("ts", json::Json::Str(ts)),
+    ("author", json::Json::Str(if name != "" { name } else { station_str(e, "author") })),
+    ("text", json::Json::Str(text)),
+    ("role", json::Json::Str(if station_str(e, "authorKind") == "agent" { "agent" } else { "person" })),
+  ]))
+}
+
+/// A message sent to a station chat (`send`, `#add`): into the chat's outbox, with the last entry held when it went and
+/// the quote of the message it answers, then to its station. Each goes on its own: none waits for another.
+fn Core::station_chat_add(self : Core, c : ChatState, crid : String, text : String, key~ : String = crid) -> Unit {
+  let conv = c.conversation_id
+  let quotes = match c.reply_for.get(crid) {
+    Some(r) =>
+      match self.station_quote(conv, r) {
+        Some(q) => [q]
+        None => []
+      }
+    None => []
+  }
+  let after = match self.stations.open.get(conv) {
+    Some(o) => station_chat_top(o)
+    None => 0L
+  }
+  let outbox = self.station_outbox(conv).copy()
+  outbox.push(StationOutgoing::{ id: crid, key, text, at: self.now, quotes, after, failed: false, error: "", seq: 0L })
+  self.station_outbox_set(c, outbox)
+  self.station_chat_deliver(c, crid)
+}
+
+/// An outbox message to its station, with its own key (`#deliver`): sent again, the station answers it as it did.
+fn Core::station_chat_deliver(self : Core, c : ChatState, crid : String) -> Unit {
+  let place = match station_chat_of(c.conversation_id) {
+    Some(p) => p
+    None => return
+  }
+  let mut msg : Option[StationOutgoing] = None
+  for x in self.station_outbox(c.conversation_id) {
+    if x.id == crid {
+      msg = Some(x)
+    }
+  }
+  let x = match msg {
+    Some(x) => x
+    None => return
+  }
+  let pairs : Array[(String, json::Json)] = [("text", json::Json::Str(x.text.trim()))]
+  if x.quotes.length() > 0 {
+    pairs.push(("quotes", json::Json::Array(x.quotes)))
+  }
+  let ws = station_chat_ws(self, c.group_id)
+  self.station_ask(ws, place.0, "POST", comma_protocol::station_thread_messages_path(place.1), Some(comma_protocol::encode(json::Json::obj(pairs))), x.key, StationPurpose::ChatSend(c.conversation_id, crid))
+  self.ver_chats = self.ver_chats + 1
+}
+
+/// `text` into the chat's outbox and to its station, once under `key` (`post`, chat.ts:925-938): a message the outbox
+/// has under that key already is not added again (a new Task's first message, made again). True when it was added.
+fn Core::station_chat_post(self : Core, c : ChatState, text : String, key : String) -> Bool {
+  for x in self.station_outbox(c.conversation_id) {
+    if x.key == key {
+      return false
+    }
+  }
+  self.station_chat_add(c, self.random_id("cr"), text, key~)
+  true
+}
+
+/// A failed message sent again, as the same message (`retry`).
+fn Core::station_chat_retry(self : Core, c : ChatState, crid : String) -> Unit {
+  if self.station_outbox_update(c, crid, fn(x) {
+    x.failed = false
+    x.error = ""
+  }) {
+    self.station_chat_deliver(c, crid)
+  }
+}
+
+/// A message let go from the outbox (`discard`).
+fn Core::station_chat_discard(self : Core, c : ChatState, crid : String) -> Unit {
+  let kept : Array[StationOutgoing] = []
+  for x in self.station_outbox(c.conversation_id) {
+    if x.id != crid {
+      kept.push(x)
+    }
+  }
+  self.station_outbox_set(c, kept)
+}
+
+/// What was being sent when this device last stopped goes again, as the same messages: being sent, and not yet taken
+/// (`#openThread`, chat.ts:471-476).
+fn Core::station_chat_resend(self : Core, c : ChatState) -> Unit {
+  for x in self.station_outbox(c.conversation_id) {
+    if !x.failed && x.seq == 0L {
+      self.station_chat_deliver(c, x.id)
+    }
+  }
+}
+
+/// The station's answer to a message sent (`#deliver`): taken, the message keeps its place in the outbox with its entry
+/// (`#update`), what the chat holds settles, and what came since is read when the chat does not hold it yet; not taken,
+/// it is failed with the station's words. A failure of that read fails the message too, while it is in the outbox.
+fn Core::station_chat_sent(self : Core, conv : String, crid : String, r : Result[json::Json, (String, String)]) -> Unit {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  match r {
+    Ok(v) =>
+      match comma_protocol::decode_station_sent(v, "$") {
+        Ok(n) => {
+          let _ = self.station_outbox_update(c, crid, fn(x) { x.seq = n })
+          match self.stations.open.get(conv) {
+            Some(o) => {
+              self.settle_station_sends(c, o)
+              self.station_chat_changed(c, o)
+              if station_chat_top(o) < n {
+                self.station_chat_read(conv, o, StationChatRead::Delivered(crid))
+              }
+            }
+            None => ()
+          }
+        }
+        Err(_) => self.station_chat_unsent(c, crid, "The station took no message.")
+      }
+    Err((code, message)) => self.station_chat_unsent(c, crid, if message != "" { message } else { code })
+  }
+  // (a new Task is made once its first message was sent, taken or not: `stations.newTask`, tasks.ts:335-352)
+  match self.stations.firsts.get(crid) {
+    Some(start) => {
+      self.stations.firsts.remove(crid)
+      self.station_task_made(start, conv)
+    }
+    None => ()
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+fn Core::station_chat_unsent(self : Core, c : ChatState, crid : String, why : String) -> Unit {
+  let _ = self.station_outbox_update(c, crid, fn(x) {
+    x.failed = true
+    x.error = why
+  })
+}

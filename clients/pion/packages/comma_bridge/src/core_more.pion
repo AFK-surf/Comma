@@ -398,10 +398,16 @@ pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(Strin
   self.more.attachments = all.with(thread, next)
   let ws = self.upload_workspace_for(thread)
   let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
+  let use_local_snap = self.local_files_ready_for(ws)
   for f in files {
     if start.contains(f.0) {
-      self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: Bytes::new(0), path: f.2, size: f.3, workspace_id: explicit_ws })
-      (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(f.0, ws, f.1, f.2, f.3))
+      if use_local_snap && f.2 != "" && !is_local_image_name(f.1) {
+        self.stage_local_file(thread, f.0, f.1, f.2, f.3)
+        self.more.attachments = self.more.attachments.with(thread, self.more.attachments.of(thread).mark_local_staged(f.0))
+      } else {
+        self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: Bytes::new(0), path: f.2, size: f.3, workspace_id: explicit_ws })
+        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(f.0, ws, f.1, f.2, f.3))
+      }
     }
   }
   if skipped_limit > 0 {
@@ -497,7 +503,10 @@ pub fn Bridge::retry_attachment(self : Bridge, key : String) -> Unit {
 
 pub fn Bridge::remove_attachment(self : Bridge, key : String) -> Unit {
   self.model.forget_attachment_order(key)
-  (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(key))
+  self.unstage_local_file(key)
+  if !self.has_mixed_cloud_upload(key) {
+    (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(key))
+  }
   self.more.attachments = self.more.attachments.remove(key)
   let keep : Array[KeptFile] = []
   for f in self.more.kept {
@@ -511,6 +520,7 @@ pub fn Bridge::remove_attachment(self : Bridge, key : String) -> Unit {
 ///|
 /// Every composer's attachments let go (another workspace or account), cancelling any in-flight uploads.
 pub fn Bridge::clear_attachments(self : Bridge) -> Unit {
+  self.extra.local_models.staged_local_files.clear()
   for t in self.more.attachments.by {
     for it in t.1.items {
       (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(it.key))

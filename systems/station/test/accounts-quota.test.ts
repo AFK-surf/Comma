@@ -94,7 +94,7 @@ describe("allowances and renewing", { concurrency: true }, () => {
     const dir = temp("lock");
     const path = join(dir, ".oauth_refresh.lock");
     mkdirSync(path);
-    const old = (Date.now() - 61_000) / 1000;
+    const old = 1;
     utimesSync(path, old, old);
     const owner = await RefreshLock.acquire(path);
     rmdirSync(path);
@@ -127,7 +127,7 @@ describe("allowances and renewing", { concurrency: true }, () => {
 
   test("an early 401 renews and asks the allowance once more", async () => {
     const home = temp("early");
-    writeFileSync(join(home, ".credentials.json"), JSON.stringify(credentials(Date.now() + 3_600_000)));
+    writeFileSync(join(home, ".credentials.json"), JSON.stringify(credentials(4_102_444_800_000)));
     const p = await oauthProvider(200);
     const got = await claudeWithRefresh({}, home, { ...URLS, anthropic: p.base, claudeToken: p.base });
     assert.equal(got.state, "ok");
@@ -162,7 +162,7 @@ describe("allowances and renewing", { concurrency: true }, () => {
     const renewed = claudeOAuthToken({}, home, null, "http://127.0.0.1:1");
     // Its own lock taken, it is waiting on the legacy one (taken in the same run of microtasks): the CLI saves and leaves.
     await until(() => existsSync(join(home, ".oauth_refresh.lock")), "its own lock taken");
-    const data = credentials(Date.now() + 3_600_000);
+    const data = credentials(4_102_444_800_000);
     data.claudeAiOauth.accessToken = "cli-won";
     writeFileSync(path, JSON.stringify(data));
     rmdirSync(lock);

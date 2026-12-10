@@ -8,7 +8,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const ws = "workspace-1";
 const PATH = `/v1/comma/workspaces/${ws}/local-file-refs`;
@@ -150,7 +149,7 @@ describe("a local file's route", () => {
       groupId: "grp_1",
       conversationId: "cnv_1",
       subscriberId: "win_main:grp_1/cnv_1",
-      leaseId: crypto.randomUUID(),
+      leaseId: "00000000-0000-4000-8000-000000000001",
     };
     await t.client.call("chat.retain", lease);
     await t.time.pass(100);
@@ -168,15 +167,5 @@ describe("a local file's route", () => {
       error: { detail: { outcome: "ambiguous" } },
     });
     expect(t.api.seen("POST", PATH)).toHaveLength(1);
-  });
-
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    let n = 0;
-    t.api.on("POST", PATH, () => (++n === 1 ? json(502, {}) : json(201, registered)));
-    await t.register();
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });

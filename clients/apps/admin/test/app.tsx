@@ -12,7 +12,7 @@ import { fakeFetchLayer, jsonResponse, type FakeFetch } from "./http";
 import { onTestFinished } from "vitest";
 import { fakeBrowser, settle, onTestClock } from "./support";
 
-export const adminTestApiBaseUrl = "http://127.0.0.1:4200";
+export const adminTestApiBaseUrl = "https://salix-staging.comma.surf";
 export const adminTestSessionId = "11111111-1111-4111-8111-111111111111";
 
 /** The session the auth endpoints answer with, for `email`. */

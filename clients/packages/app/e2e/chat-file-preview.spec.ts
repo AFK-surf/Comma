@@ -684,27 +684,66 @@ test("image attachments preview from their bytes, and MP3 and MP4 attachments pl
   try {
     const panel = page.getByTestId("file-preview-panel");
     await page.getByRole("button", { name: "Preview image.png", exact: true }).click();
-    await expect
-      .poll(() =>
-        panel
-          .getByRole("img", { name: "image.png" })
-          .evaluate((element: HTMLImageElement) => element.naturalWidth)
-      )
-      .toBeGreaterThan(0);
+    const previewImg = panel.getByRole("img", { name: "image.png" });
+    await expect(previewImg).toBeVisible();
+    const imgWidth = await previewImg.evaluate((element: HTMLImageElement) =>
+      element.complete
+        ? element.naturalWidth
+        : new Promise<number>((resolve, reject) => {
+            element.addEventListener("load", () => resolve(element.naturalWidth), {
+              once: true,
+            });
+            element.addEventListener(
+              "error",
+              () => reject(new Error("image failed to load")),
+              { once: true }
+            );
+          })
+    );
+    expect(imgWidth).toBeGreaterThan(0);
     await page.getByRole("button", { name: "Preview audio.mp3", exact: true }).click();
-    await expect
-      .poll(() =>
-        panel
-          .locator("audio")
-          .evaluate((element: HTMLAudioElement) => element.readyState)
-      )
-      .toBeGreaterThan(0);
+    const previewAudio = panel.locator("audio");
+    await expect(previewAudio).toBeAttached();
+    const audioReady = await previewAudio.evaluate((element: HTMLAudioElement) =>
+      element.readyState > 0
+        ? element.readyState
+        : new Promise<number>((resolve, reject) => {
+            element.addEventListener(
+              "loadedmetadata",
+              () => resolve(element.readyState),
+              {
+                once: true,
+              }
+            );
+            element.addEventListener(
+              "error",
+              () => reject(new Error("audio failed to load")),
+              { once: true }
+            );
+          })
+    );
+    expect(audioReady).toBeGreaterThan(0);
     const inlineVideo = page.locator(".comma-chat-inline-video video");
-    await expect
-      .poll(() =>
-        inlineVideo.evaluate((element: HTMLVideoElement) => element.videoWidth)
-      )
-      .toBeGreaterThan(0);
+    await expect(inlineVideo).toBeAttached();
+    const inlineVideoWidth = await inlineVideo.evaluate((element: HTMLVideoElement) =>
+      element.videoWidth > 0
+        ? element.videoWidth
+        : new Promise<number>((resolve, reject) => {
+            element.addEventListener(
+              "loadedmetadata",
+              () => resolve(element.videoWidth),
+              {
+                once: true,
+              }
+            );
+            element.addEventListener(
+              "error",
+              () => reject(new Error("video failed to load")),
+              { once: true }
+            );
+          })
+    );
+    expect(inlineVideoWidth).toBeGreaterThan(0);
     // The web's media element reads the attachment in ranges, never as a whole read.
     expect(await inlineVideo.getAttribute("src")).toMatch(
       /^http:\/\/127\.0\.0\.1:\d+\/v1\/.*\/messages\/msg_file_2\/attachments\/0$/
@@ -913,10 +952,25 @@ for (const [extension, mime] of [
         ? page.locator(".comma-chat-inline-video")
         : page.getByTestId("file-preview-panel");
       const video = panel.locator("video");
+      await expect(video).toBeAttached();
       // A streamed player (`preload="metadata"`) has its metadata; the rest may wait until it plays.
-      await expect
-        .poll(() => video.evaluate((v) => (v as HTMLVideoElement).readyState))
-        .toBeGreaterThan(0);
+      const videoReady = await video.evaluate((v: HTMLVideoElement) =>
+        v.readyState > 0
+          ? v.readyState
+          : new Promise<number>((resolve, reject) => {
+              v.addEventListener("loadedmetadata", () => resolve(v.readyState), {
+                once: true,
+              });
+              v.addEventListener(
+                "error",
+                () => reject(new Error("video failed to load")),
+                {
+                  once: true,
+                }
+              );
+            })
+      );
+      expect(videoReady).toBeGreaterThan(0);
       await video.hover();
       // Hover slides the controls in. A press during that slide focuses the
       // button, focus-within ends the transition and moves the controls under
@@ -925,9 +979,20 @@ for (const [extension, mime] of [
       await expect(controls).toHaveCSS("opacity", "1");
       await expect(controls).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, 0)");
       await panel.getByRole("button", { name: "Play video", exact: true }).click();
-      await expect
-        .poll(() => video.evaluate((v) => (v as HTMLVideoElement).currentTime))
-        .toBeGreaterThan(0.25);
+      const playedTime = await video.evaluate((v: HTMLVideoElement) =>
+        v.currentTime > 0.25
+          ? v.currentTime
+          : new Promise<number>((resolve) => {
+              const onTimeUpdate = () => {
+                if (v.currentTime > 0.25) {
+                  v.removeEventListener("timeupdate", onTimeUpdate);
+                  resolve(v.currentTime);
+                }
+              };
+              v.addEventListener("timeupdate", onTimeUpdate);
+            })
+      );
+      expect(playedTime).toBeGreaterThan(0.25);
       await panel.getByRole("button", { name: "Pause video", exact: true }).click();
       await video.click({ button: "right" });
       const menu = page.getByRole("menu", { name: "Video actions" });

@@ -143,6 +143,13 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
     None => None
     Some(c) => {
       let rows : Array[ChatRow] = []
+      // (the messages read around one it did not hold come first, those it holds left out (useReplyHistory.ts
+      // `historyPrefix`))
+      for m in c.context {
+        if !comma_protocol::hidden_runtime_message(m) && !holds_message(c.messages, m.message_id) {
+          rows.push(ChatRow::Message(m))
+        }
+      }
       for m in c.messages {
         // (the runtime's notes for a Task's Router or Worker are never shown to a person: #6515)
         if !comma_protocol::hidden_runtime_message(m) {
@@ -177,6 +184,30 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
       })
     }
   }
+}
+
+///|
+/// Where a conversation's held messages begin after the messages read around one it did not hold (useReplyHistory.ts
+/// `historyBoundaryMessageId`): the first held message shown when any of those comes before it, else "". The thread
+/// starts a new group there and says that later messages follow.
+pub fn Core::history_boundary(self : Core, conv : String) -> String {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return "" }
+  let mut before = false
+  for m in c.context {
+    if !comma_protocol::hidden_runtime_message(m) && !m.is_hidden_in_chat() && !holds_message(c.messages, m.message_id) {
+      before = true
+      break
+    }
+  }
+  if !before {
+    return ""
+  }
+  for m in c.messages {
+    if !comma_protocol::hidden_runtime_message(m) && !m.is_hidden_in_chat() {
+      return m.message_id
+    }
+  }
+  ""
 }
 
 pub fn Core::open_chats(self : Core) -> Array[String] {

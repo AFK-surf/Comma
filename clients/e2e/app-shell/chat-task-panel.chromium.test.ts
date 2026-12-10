@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from "./support/page";
+import { expect, test } from "./support/page";
 import { waitForSettledMotion } from "./support/motion";
 import type { WebAppStubOptions } from "./fixtures/web-app/stub";
 import {
@@ -209,51 +209,10 @@ const app = useWebApp(
   { records: true }
 );
 
-async function waitForFloatingRouterTransition(page: Parameters<typeof app.open>[0]) {
-  // Let Chromium commit the new data-open/data-expanded styles so all morph
-  // transitions (including delayed stage opacity/transform) exist before
-  // fast-forwarding them deterministically to rest.
-  await testClock().advanceFrames(2);
-  await page.evaluate(() => {
-    const shell = document.querySelector<HTMLElement>(
-      '[data-testid="floating-router-window"]'
-    );
-    if (!shell) return;
-    void shell.getBoundingClientRect();
-    const targets = [
-      shell,
-      document.querySelector<HTMLElement>(".comma-router-trigger-host"),
-    ];
-    for (const target of targets) {
-      if (!target) continue;
-      for (const animation of target.getAnimations()) {
-        if (animation.effect?.getComputedTiming().iterations !== Infinity) {
-          animation.finish();
-        }
-      }
-    }
-  });
-  await testClock().advanceFrames(1);
-}
-
-async function openFloatingRouter(page: Parameters<typeof app.open>[0]) {
-  await page.getByTestId("floating-router-button").click();
-  await expect(page.getByTestId("floating-router-window")).toHaveAttribute(
-    "data-open",
-    "true"
-  );
-  await waitForFloatingRouterTransition(page);
-  // The conversation mounts in a transition after the window frame paints.
-  await expect(
-    page.getByTestId("floating-router-window").locator(".comma-chat-composer")
-  ).toBeVisible();
-}
-
 test("inline tasks reuse independent sidebar tabs and route explicit opens to task details", async ({
   page,
 }) => {
   await app.open(page);
-  await openFloatingRouter(page);
   const main = page.locator('.comma-chat-route[data-variant="home"]');
   await main.getByRole("textbox", { name: "AI prompt" }).fill("Create tasks");
   await main.getByRole("button", { name: "Send", exact: true }).click();
@@ -329,47 +288,22 @@ test("inline tasks reuse independent sidebar tabs and route explicit opens to ta
   await expect(page).toHaveURL(new RegExp(`#${taskPath}$`));
 });
 
-test("a Loop Task's inline hover card stays at its chip", async ({ page }) => {
-  await app.open(page);
-  await openFloatingRouter(page);
-  // Expand the floating window so the inline chip sits away from the right
-  // viewport edge and its hover card aligns directly with the chip rather than
-  // clamping against the window boundary.
-  await page.getByTestId("floating-router-expand").click();
-  await waitForFloatingRouterTransition(page);
-  const main = page.locator('.comma-chat-route[data-variant="home"]');
-  await main.getByRole("textbox", { name: "AI prompt" }).fill("Create tasks");
-  await main.getByRole("button", { name: "Send", exact: true }).click();
-  const chip = main.getByTestId(`chat-inline-task-${smokeTaskId}`);
-  await expect(chip).toBeVisible();
-  await stepUntilAnimationsFinish();
-  await chip.hover();
-  const card = page.locator('[data-slot="hover-card"]');
-  await expect(card).toBeVisible();
-  await expect(card.locator('[data-chip="schedule"]')).toBeVisible();
-  await eventually(
-    async () => {
-      const [cardBox, chipBox] = await Promise.all([
-        card.boundingBox(),
-        chip.boundingBox(),
-      ]);
-      return Math.abs(cardBox!.x - chipBox!.x);
-    },
-    (distance) => expect(distance).toBeLessThanOrEqual(1)
-  );
-});
-
 test("archived inline tasks remain visible and inert, and task previews stay outside the browser sidebar", async ({
   page,
 }) => {
   await app.open(page);
-  await openFloatingRouter(page);
   const main = page.locator('.comma-chat-route[data-variant="home"]');
   await main
     .getByRole("textbox", { name: "AI prompt" })
     .fill(`Check [${taskTitle}](comma:task/${smokeTaskId})`);
   await main.getByRole("button", { name: "Send", exact: true }).click();
-  await main.getByRole("link", { name: "Open docs" }).click();
+  // Open the browser sidebar without hovering the link so opening the sidebar
+  // does not shift the neighbouring inline task chip under the pointer before
+  // setTaskPreviewsFailing(true) runs below.
+  await main
+    .getByRole("link", { name: "Open docs" })
+    .dispatchEvent("click", { bubbles: true, cancelable: true });
+  await page.mouse.click(0, 0);
   const sidebar = page.getByTestId("chat-sidebar");
   await expect(sidebar).toBeVisible();
   const external = sidebar
@@ -434,7 +368,6 @@ test("agent-created task docks above the composer, reveals its turn, and opens i
   page,
 }) => {
   await app.open(page);
-  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   const composer = content.locator(".comma-chat-composer");
@@ -444,7 +377,7 @@ test("agent-created task docks above the composer, reveals its turn, and opens i
   const panel = content.getByTestId("chat-task-panel");
   await expect(panel).toBeVisible();
   const toggle = panel.getByTestId("chat-task-panel-toggle");
-  await expect(toggle).toContainText("1 running");
+  await expect(toggle).toContainText("1 in progress");
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
 
   for (const width of [1280, 800, 500]) {
@@ -541,7 +474,6 @@ test("Quick Chat shows the person's words before a Router reply creates a Task c
   page,
 }) => {
   await app.open(page);
-  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   // The chat's next read brings the spoken words, without creating a Task.
@@ -600,7 +532,6 @@ test("Quick Chat shows the person's words before a Router reply creates a Task c
 
 test("a stored Quick Chat message still opens the Task it names", async ({ page }) => {
   await app.open(page);
-  await openFloatingRouter(page);
   const spoken = page.locator(
     '[data-slot="chat-user-output"][data-message-id="msg-quick-chat"]'
   );
@@ -611,95 +542,6 @@ test("a stored Quick Chat message still opens the Task it names", async ({ page 
   await expect(
     page.getByTestId(`chat-sidebar-conversation-${smokeTaskId}`)
   ).toBeVisible();
-});
-
-test("archive sits with a settled task's reveal actions", async ({ page }) => {
-  await app.open(page);
-  await openFloatingRouter(page);
-
-  const content = page.getByRole("region", { name: "Content" });
-  const composer = content.locator(".comma-chat-composer");
-  await composer.getByRole("textbox", { name: "AI prompt" }).fill("创建可归档任务");
-  await composer.getByRole("button", { name: "Send" }).click();
-
-  const panel = content.getByTestId("chat-task-panel");
-  const item = panel.getByTestId(`chat-task-item-${smokeTaskId}`);
-  const archive = item.getByRole("button", {
-    name: "Archive task",
-    exact: true,
-  });
-  const dismiss = item.locator(".comma-chat-task-item-dismiss");
-  const reveal = item.locator(".comma-chat-task-item-reveal");
-  const toggleSidebar = page
-    .getByTestId("comma-window-bar")
-    .getByRole("button", { name: "New tab" });
-
-  // Open the Task, Dismiss, Reveal in Chat, Archive — one hover cluster.
-  await expect(item.getByRole("button")).toHaveCount(4);
-  await expect(archive).toHaveCount(1);
-  await item.hover();
-  await expect(archive).toBeVisible();
-  await eventually(
-    async () => reveal.evaluate((element) => getComputedStyle(element).opacity),
-    (value) => expect(value).toBe("1")
-  );
-
-  await archive.hover();
-  await waitForSettledMotion(archive);
-  await eventually(
-    async () => dismiss.evaluate((element) => getComputedStyle(element).opacity),
-    (value) => expect(value).toBe("1")
-  );
-  await eventually(
-    async () => reveal.evaluate((element) => getComputedStyle(element).opacity),
-    (value) => expect(value).toBe("1")
-  );
-
-  await toggleSidebar.hover();
-  await waitForSettledMotion(toggleSidebar);
-  const toggleSidebarHover = await readIconHoverSurface(toggleSidebar);
-  expect(toggleSidebarHover).toMatchObject({ height: 28, width: 28 });
-  await archive.hover();
-  await waitForSettledMotion(archive);
-  const archiveHover = await readIconHoverSurface(archive);
-  expect(archiveHover.backgroundColor).toBe(toggleSidebarHover.backgroundColor);
-  expect(archiveHover.borderRadius).toBe(toggleSidebarHover.borderRadius);
-  expect(archiveHover.color).toBe(toggleSidebarHover.color);
-  expect(archiveHover).toMatchObject({
-    height: 20,
-    width: 20,
-    paddingBottom: "2px",
-    paddingLeft: "2px",
-    paddingRight: "2px",
-    paddingTop: "2px",
-  });
-
-  for (const action of [dismiss, reveal]) {
-    const radius = await action.evaluate((element) => {
-      const style = getComputedStyle(element);
-      return {
-        actual: style.borderRadius,
-        expected: style.getPropertyValue("--radius-full").trim(),
-      };
-    });
-    expect(radius.actual).toBe(radius.expected);
-  }
-
-  const revealBox = await reveal.boundingBox();
-  const archiveBox = await archive.boundingBox();
-  expect(revealBox).not.toBeNull();
-  expect(archiveBox).not.toBeNull();
-  expect(revealBox!.x + revealBox!.width).toBeLessThanOrEqual(archiveBox!.x);
-
-  await archive.click();
-  await expect(
-    page.getByRole("menuitem", { name: "Archive task", exact: true })
-  ).toBeVisible();
-  // Opening the clustered menu must not open, reveal, or dismiss the row.
-  await expect(item).toBeVisible();
-  await expect(
-    page.getByTestId(`chat-sidebar-conversation-${smokeTaskId}`)
-  ).toHaveCount(0);
 });
 
 for (const arrivalMode of ["settled", "in-flight", "reduced-motion"] as const) {
@@ -747,7 +589,6 @@ for (const arrivalMode of ["settled", "in-flight", "reduced-motion"] as const) {
       },
       { taskId: smokeTaskId, pause: arrivalMode === "in-flight" }
     );
-    await openFloatingRouter(page);
     const home = page.locator('.comma-chat-route[data-variant="home"]');
     await home.getByRole("textbox", { name: "AI prompt" }).fill("创建可归档任务");
     await home.getByRole("button", { name: "Send" }).click();
@@ -793,14 +634,12 @@ for (const arrivalMode of ["settled", "in-flight", "reduced-motion"] as const) {
     const ownerReads = (await app
       .stub()
       .call("conversationListRequestCount")) as number;
-    await page.getByTestId("floating-router-close").click();
-    await waitForFloatingRouterTransition(page);
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
     await expect(page.locator('[data-slot="task-view-action"]')).toHaveAttribute(
       "data-current-view",
-      "inbox"
+      "board"
     );
-    // The list changes while Split view shows it: the client core reads it again.
+    // The list changes while Board view shows it: the client core reads it again.
     await app.stub().call("invalidateTaskList");
     await eventually(
       async () => (await app.stub().call("conversationListRequestCount")) as number,
@@ -810,7 +649,7 @@ for (const arrivalMode of ["settled", "in-flight", "reduced-motion"] as const) {
     await expect(archive).toHaveCount(1);
     expect(await originalItem!.evaluate((element) => element.isConnected)).toBe(true);
     if (arrivalMode === "in-flight") {
-      // Resume the browser's real CSS animation while the Router window is hidden.
+      // Resume the browser's real CSS animation while Home is hidden.
       // No synthetic animation events stand in for completion or cancellation.
       await expect(item).toHaveAttribute("data-arriving", "true");
       await page.evaluate(() =>
@@ -819,7 +658,6 @@ for (const arrivalMode of ["settled", "in-flight", "reduced-motion"] as const) {
     }
     await expect(item).not.toHaveAttribute("data-arriving");
     await page.getByRole("link", { name: "Home", exact: true }).click();
-    await openFloatingRouter(page);
     await expect(item).toBeVisible();
     await expect(archive).toHaveCount(1);
     expect(
@@ -836,7 +674,6 @@ test("a revealed task turn releases the bounded window after handoff", async ({
   page,
 }) => {
   await app.open(page);
-  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   const composer = content.locator(".comma-chat-composer");
@@ -878,7 +715,6 @@ test("a revealed task turn releases the bounded window after handoff", async ({
 
 test("six tasks keep creation order and scroll inside the panel", async ({ page }) => {
   await app.open(page);
-  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   const composer = content.locator(".comma-chat-composer");
@@ -889,11 +725,13 @@ test("six tasks keep creation order and scroll inside the panel", async ({ page 
   await expect(panel).toBeVisible();
 
   // Needs-review tasks split into the left focus strip (+1 for the second);
-  // running tasks split into the right active pill (4 running).
+  // running tasks split into the right active pill (4 in progress).
   const focus = panel.getByTestId("chat-dock-attention-focus");
   await expect(focus).toContainText(taskFleet[1].title);
   await expect(panel.getByTestId("chat-dock-attention-toggle")).toContainText("+1");
-  await expect(panel.getByTestId("chat-task-panel-toggle")).toContainText("4 running");
+  await expect(panel.getByTestId("chat-task-panel-toggle")).toContainText(
+    "4 in progress"
+  );
 
   // Open the attention popover: both Needs Review tasks keep creation order.
   await panel.getByTestId("chat-dock-attention-toggle").click();
@@ -965,7 +803,6 @@ test("a revealed turn holds while the run keeps working", async ({ page }) => {
   // thinking indicator a second later (COMMA-269); its next message belongs in
   // the unseen pill, and the reader decides when to go back.
   await app.open(page);
-  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   const composer = content.locator(".comma-chat-composer");
@@ -1024,13 +861,7 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
   // message lands in view instead of in the unseen pill. Focus the reader
   // moved by keyboard still takes the thread with it.
   await app.open(page);
-  // Give the expanded floating Router window (which has its own header and
-  // sits above the bottom-right launcher) enough height and width that the
-  // committed reply fits in one viewport alongside the open task sidebar.
   await page.setViewportSize({ width: 1440, height: 1000 });
-  await openFloatingRouter(page);
-  await page.getByTestId("floating-router-expand").click();
-  await waitForFloatingRouterTransition(page);
 
   const content = page.getByRole("region", { name: "Content" });
   // The pressed chip opens the Task beside the chat, with a composer of its own.
@@ -1039,7 +870,7 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
   await prompt.fill("请完成冒烟任务");
   await composer.getByRole("button", { name: "Send" }).click();
   await expect(content.getByTestId("chat-task-panel-toggle")).toContainText(
-    "1 running"
+    "1 in progress"
   );
 
   const viewport = content.locator(
@@ -1139,23 +970,3 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
   await expect(chip).toBeInViewport();
   await expect(pill).toBeVisible();
 });
-
-const readIconHoverSurface = (control: Locator) =>
-  control.evaluate((element) => {
-    const icon = element.querySelector("svg")?.getBoundingClientRect();
-    const style = getComputedStyle(element);
-    const bounds = element.getBoundingClientRect();
-    return {
-      backgroundColor: style.backgroundColor,
-      borderRadius: style.borderRadius,
-      color: style.color,
-      height: Math.round(bounds.height),
-      iconHeight: icon ? Math.round(icon.height) : null,
-      iconWidth: icon ? Math.round(icon.width) : null,
-      paddingBottom: style.paddingBottom,
-      paddingLeft: style.paddingLeft,
-      paddingRight: style.paddingRight,
-      paddingTop: style.paddingTop,
-      width: Math.round(bounds.width),
-    };
-  });

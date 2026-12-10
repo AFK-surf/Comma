@@ -1202,7 +1202,7 @@ defmodule CommaWeb.ProactiveMailTest do
     assert {:ok, %{fired: [^id], failed: []}} =
              SalixCluster.Schedules.run_once(now: scheduled["run_at"])
 
-    assert_receive {:mail_decision, _, request}
+    assert_received {:mail_decision, _, request}
 
     assert request["state"]["source"]["messages"] |> hd() |> Map.fetch!("body") =~
              "Please approve"
@@ -3016,13 +3016,13 @@ defmodule CommaWeb.ProactiveMailTest do
     assert {:ok, _} = SalixCluster.Schedules.get(scheduled["schedule_id"])
     assert {:ok, status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
     assert hd(status["sources"])["saving"]
-    assert_receive {:mail_decision, _, _}
+    assert_received {:mail_decision, _, _}
     :ok = unblock.()
 
     assert {:ok, %{failed: []}} =
              SalixCluster.Schedules.run_once(now: scheduled["run_at"] + 60_000)
 
-    refute_receive {:mail_decision, _, _}, 100
+    refute_received {:mail_decision, _, _}
     # The original visible message stays. The resumed due event wakes only the Router.
     assert length(home_messages(f)) == 1
     assert length(router_inputs(f)) == 1
@@ -4913,7 +4913,19 @@ defmodule CommaWeb.ProactiveMailTest do
              )
 
     # Round 1: Router immediately finishes in ONE LLM turn using end_turn(reply: im_api.internal.send_message).
-    {llm_pid, _messages, _tools} = await_single_round_llm!()
+    {llm_pid, round1_messages, _tools} = await_single_round_llm!()
+
+    # Evidence explicitly carries home_conversation_id (so fresh/compacted sessions never spin searching for Home)
+    # and instructs clickable Notebook deep links instead of plain-text Drive paths.
+    assert Enum.any?(round1_messages, fn m ->
+             content = to_string(m[:content] || m["content"] || "")
+
+             content =~ ~s("home_conversation_id":"#{home}") and
+               content =~ "comma:system-file/Comma/Notebook.md"
+           end)
+
+    assert {:ok, %{"home_conversation_id" => ^home}} =
+             CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
 
     SystemsRuntime.Proc.send(
       llm_pid,

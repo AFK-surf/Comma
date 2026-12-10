@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -229,40 +230,62 @@ it("observes a succeeded claim on Continue, respects a later cloud stop, and giv
 async function observingClaim() {
   const f = await fixture();
   const nativeFile = join(f.filePath + ".native.json");
-  const helper = join(f.filePath + ".helper");
   await writeFile(
     nativeFile,
     JSON.stringify({ connected: false, unreadable: false, calls: [], receipt: null })
   );
-  await writeFile(
-    helper,
-    `#!${process.execPath}
-const fs = require('node:fs');
-const file = ${JSON.stringify(nativeFile)};
-const state = JSON.parse(fs.readFileSync(file, 'utf8'));
-const args = process.argv.slice(2), command = args[0];
-state.calls.push(command);
-let result;
-if (command === 'status') result = {contractVersion:1,hostInstalled:true,hostLoaded:true,hostReadable:true,hostHealthy:true,connectorInstalled:true,connectorLoaded:state.connected,registrationRead:state.receipt?'present':'absent',registrationState:'enabled'};
-else if (command === 'operation') result = state.unreadable ? {invalid:'receipt'} : state.receipt;
-else if (command === 'registration-claim') {
- const descriptor = JSON.parse(fs.readFileSync(0, 'utf8'));
- state.receipt = {requestId:args[args.indexOf('--request-id')+1],targetRegistrationId:descriptor.registration_id,kind:'registration-claim',outcome:'succeeded'};
- result = state.receipt;
-} else throw new Error('Unexpected native mutation: '+command);
-fs.writeFileSync(file, JSON.stringify(state));
-process.stdout.write(JSON.stringify(result));
-`,
-    { mode: 0o700 }
-  );
+  const run = async (_file: string, args: string[], stdin?: string) => {
+    const state = JSON.parse(readFileSync(nativeFile, "utf8")) as {
+      connected: boolean;
+      unreadable: boolean;
+      calls: string[];
+      receipt: NativeRequestReceipt | null;
+    };
+    const command = args[0]!;
+    state.calls.push(command);
+    let result: unknown;
+    if (command === "status") {
+      result = {
+        contractVersion: 1,
+        hostInstalled: true,
+        hostLoaded: true,
+        hostReadable: true,
+        hostHealthy: true,
+        connectorInstalled: true,
+        connectorLoaded: state.connected,
+        registrationRead: state.receipt ? "present" : "absent",
+        registrationState: "enabled",
+      };
+    } else if (command === "operation") {
+      result = state.unreadable ? { invalid: "receipt" } : state.receipt;
+    } else if (command === "registration-claim") {
+      const descriptor = JSON.parse(stdin ?? "") as { registration_id?: string };
+      state.receipt = {
+        requestId: args[args.indexOf("--request-id") + 1]!,
+        ...(descriptor.registration_id !== undefined
+          ? { targetRegistrationId: descriptor.registration_id }
+          : {}),
+        kind: "registration-claim",
+        outcome: "succeeded",
+      };
+      result = state.receipt;
+    } else {
+      throw new ComputeNodeCommandError(
+        "Unexpected native mutation: " + command,
+        "command_failed"
+      );
+    }
+    writeFileSync(nativeFile, JSON.stringify(state));
+    return JSON.stringify(result);
+  };
   let now = 1000,
     nextId = 0;
   const timers = new Map<number, { delay: number; run: () => void }>();
   const clock: MainClock = {
     now: () => now,
-    setTimer: (delay, run) => {
+    setTimer: (delay, runTimer) => {
       const key = ++nextId;
-      timers.set(key, { delay, run });
+      timers.set(key, { delay, run: runTimer });
       return () => {
         timers.delete(key);
       };
@@ -272,7 +295,7 @@ process.stdout.write(JSON.stringify(result));
     | ((state: import("@comma/native-bridge").ComputeNodeState) => void)
     | undefined;
   const ensure = vi.fn(async () => {});
-  const adapter = new AgentVMMCommandAdapter(helper);
+  const adapter = new AgentVMMCommandAdapter("/native/helper", run);
   f.owner.inspect = vi.fn(async () => ({
     status: "ready" as const,
     workActivity: "idle" as const,
@@ -1376,7 +1399,6 @@ it("observes settled legacy installs without requesting root recovery or replay"
 async function refusedClaim(code = "invalid_ticket") {
   const f = await fixture();
   const requestId = "saved-claim-request";
-  const helper = f.filePath + ".helper";
   const nativeFile = f.filePath + ".native";
   await writeFile(
     f.filePath,
@@ -1404,25 +1426,61 @@ async function refusedClaim(code = "invalid_ticket") {
       },
     })
   );
-  await writeFile(
-    helper,
-    `#!${process.execPath}
-const fs=require('node:fs'), file=${JSON.stringify(nativeFile)};
-const state=JSON.parse(fs.readFileSync(file,'utf8')), args=process.argv.slice(2), command=args[0];
-const requestId=args[args.indexOf('--request-id')+1];
-state.calls.push({command,requestId,descriptor:args.includes('--descriptor-stdin')});
-let result;
-if(command==='operation') result=state.unreadable?{invalid:'receipt'}:state.receipt;
-else if(command==='status') result={contractVersion:1,hostInstalled:true,hostLoaded:true,hostReadable:true,hostHealthy:true,connectorLoaded:state.receipt.outcome==='succeeded',registrationRead:state.receipt.outcome==='succeeded'?'present':'absent'};
-else if(command==='registration-claim') {
- if(args.includes('--descriptor-stdin')) {const descriptor=JSON.parse(fs.readFileSync(0,'utf8'));if(descriptor.registration_id!=='reg-1'||descriptor.ticket!=='new-ticket')throw new Error('wrong descriptor');}
- state.receipt={requestId,targetRegistrationId:'reg-1',kind:'registration-claim',outcome:'succeeded'};
- result=state.receipt;
-} else throw new Error('unexpected mutation '+command);
-fs.writeFileSync(file,JSON.stringify(state));process.stdout.write(JSON.stringify(result));
-`,
-    { mode: 0o700 }
-  );
+  const run = async (_file: string, args: string[], stdin?: string) => {
+    const state = JSON.parse(readFileSync(nativeFile, "utf8")) as {
+      calls: { command: string; requestId: string; descriptor: boolean }[];
+      receipt: NativeRequestReceipt;
+      unreadable?: boolean;
+    };
+    const command = args[0]!;
+    const reqId = args[args.indexOf("--request-id") + 1]!;
+    state.calls.push({
+      command,
+      requestId: reqId,
+      descriptor: args.includes("--descriptor-stdin"),
+    });
+    let result: unknown;
+    if (command === "operation") {
+      result = state.unreadable ? { invalid: "receipt" } : state.receipt;
+    } else if (command === "status") {
+      result = {
+        contractVersion: 1,
+        hostInstalled: true,
+        hostLoaded: true,
+        hostReadable: true,
+        hostHealthy: true,
+        connectorLoaded: state.receipt.outcome === "succeeded",
+        registrationRead: state.receipt.outcome === "succeeded" ? "present" : "absent",
+      };
+    } else if (command === "registration-claim") {
+      if (args.includes("--descriptor-stdin")) {
+        const descriptor = JSON.parse(stdin ?? "") as {
+          registration_id?: string;
+          ticket?: string;
+        };
+        if (
+          descriptor.registration_id !== "reg-1" ||
+          descriptor.ticket !== "new-ticket"
+        ) {
+          throw new ComputeNodeCommandError("wrong descriptor", "command_failed");
+        }
+      }
+      state.receipt = {
+        requestId: reqId,
+        targetRegistrationId: "reg-1",
+        kind: "registration-claim",
+        outcome: "succeeded",
+      };
+      result = state.receipt;
+    } else {
+      throw new ComputeNodeCommandError(
+        "unexpected mutation " + command,
+        "command_failed"
+      );
+    }
+    writeFileSync(nativeFile, JSON.stringify(state));
+    return JSON.stringify(result);
+  };
   f.owner.retry = vi.fn(async () => ({
     registrationId: "reg-1",
     descriptor: '{"registration_id":"reg-1","ticket":"new-ticket"}',
@@ -1430,16 +1488,16 @@ fs.writeFileSync(file,JSON.stringify(state));process.stdout.write(JSON.stringify
   const timers = new Set<() => void>();
   const service = await ComputeNodeService.open({
     filePath: f.filePath,
-    adapter: new AgentVMMCommandAdapter(helper),
+    adapter: new AgentVMMCommandAdapter("/native/helper", run),
     installAuthorization: f.owner,
     platform: "darwin",
     arch: "arm64",
     clock: {
       now: () => 1000,
-      setTimer: (_ms, run) => {
-        timers.add(run);
+      setTimer: (_ms, runTimer) => {
+        timers.add(runTimer);
         return () => {
-          timers.delete(run);
+          timers.delete(runTimer);
         };
       },
     },

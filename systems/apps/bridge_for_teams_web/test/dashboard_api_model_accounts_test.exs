@@ -323,16 +323,18 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
       assert data["servable_status"] == "ok"
 
       assert %{"served_by" => "subscription", "plans" => ["codex"], "key_sources" => []} =
-               option.(data, "catalog:gpt-5.6-sol")
+               option.(data, "catalog:gpt-6.1-sol")
 
       # This page uses the local catalog even if remote model discovery fails.
-      assert %{"served_by" => "subscription"} = option.(data, "catalog:gpt-6.1-sol")
-      assert %{"served_by" => nil} = option.(data, "catalog:claude-opus-4-8")
-      refute option.(data, "catalog:claude-opus-4-8+paid")
+      assert %{"served_by" => "subscription"} = option.(data, "catalog:gpt-6-luna")
+      assert %{"served_by" => nil} = option.(data, "catalog:claude-opus-5-5")
+      refute option.(data, "catalog:claude-opus-5-5+paid")
+      refute option.(data, "catalog:claude-opus-4-8")
+      refute option.(data, "catalog:gpt-5.6-sol")
 
       # A subscription serves a pay-per-use choice of its model with no key:
       # it runs there first, so the page does not call it unserved.
-      sol = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => true}
+      sol = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "allow_paid" => true}
 
       refute data["pay_per_use_fallback"]
 
@@ -365,18 +367,18 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
 
       # Pay-per-use is a choice of its own, naming the keys that may serve it.
       data = get_data(ctx.conn, path)
-      refute option.(data, "catalog:claude-opus-4-8")
+      refute option.(data, "catalog:claude-opus-5-5")
 
       assert %{
                "served_by" => "api_key",
                "key_sources" => ["OpenRouter"],
                "choice" => %{"allow_paid" => true} = paid
-             } = option.(data, "catalog:claude-opus-4-8+paid")
+             } = option.(data, "catalog:claude-opus-5-5+paid")
 
       assert %{"served_by" => "subscription", "key_sources" => ["OpenRouter"]} =
-               option.(data, "catalog:gpt-5.6-sol")
+               option.(data, "catalog:gpt-6.1-sol")
 
-      assert %{"served_by" => "api_key"} = option.(data, "catalog:gpt-5.6-sol+paid")
+      assert %{"served_by" => "api_key"} = option.(data, "catalog:gpt-6.1-sol+paid")
 
       # Allowing it and making it the Worker default lets a Router choose it
       # pay-per-use, the way a Worker can run it.
@@ -386,8 +388,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
         |> json_response(200)
         |> data()
 
-      assert [%{"key" => "catalog:claude-opus-4-8+paid"}] = data["allowed_models"]
-      assert %{"key" => "catalog:claude-opus-4-8+paid"} = data["default_task_model"]
+      assert [%{"key" => "catalog:claude-opus-5-5+paid"}] = data["allowed_models"]
+      assert %{"key" => "catalog:claude-opus-5-5+paid"} = data["default_task_model"]
 
       project = bare_project_fixture(ctx.org, %{name: "Paid"})
       assert {:ok, ^paid} = Models.router_choice(project.id, nil)

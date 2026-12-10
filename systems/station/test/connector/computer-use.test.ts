@@ -33,9 +33,11 @@ const darwin = process.platform === "darwin";
 const macOnly = { skip: darwin ? false : "macOS only" };
 const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect);
 
+let daemonSeq = 0;
+
 /** A daemon socket that answers the hello and then one request with `response`; the request it got is returned. */
 function fakeDaemon(response: string) {
-  const path = join("/tmp", `cu-${process.pid}-${Math.random().toString(36).slice(2)}.sock`);
+  const path = join("/tmp", `cu-${process.pid}-${++daemonSeq}.sock`);
   let resolveRequest: (request: Record<string, any>) => void = () => {};
   const request = new Promise<Record<string, any>>((resolve) => (resolveRequest = resolve));
   const server: Server = createServer((conn) => {

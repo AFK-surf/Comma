@@ -1,0 +1,278 @@
+// A thread's rows as the React thread draws them: a Task together's writers named by their user id (MessageRow.tsx
+// `otherWriter`, usePersonName.ts, MessageReplyPreview.tsx), Send to collaboration beside Copy wherever a message may go
+// (MessageForwarding.tsx `useCanForwardFrom`), and the thread's edge fades (CHAT_EDGE_MASK).
+
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+// (a Task together: another person's question and the Worker's reply to it, shown as a preview of their message)
+fn ctw_model(people : Array[comma_app_state::TaskPerson]) -> comma_app_state::AppModel {
+  let msgs = [
+    comma_app_state::Message::{ id: "pm1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Is anyone fixing this yet?")] },
+    comma_app_state::Message::{ id: "pa1", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("Not yet: the host has to confirm the repository first.")] },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  fed(comma_app_state::MoreFeed::Together(["t-smoke"]))
+  // (the roster names its people by their seats, never by their user ids: it cannot name a writer)
+  fed(comma_app_state::MoreFeed::Roster([comma_app_state::CollabMember::{ id: "seat-7", name: "Kai Chen", email: "kai@example.com", pending: false }]))
+  fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::People([comma_app_state::TaskPeople::{ task: "t-smoke", role: "member", membership: "", people, open: false, limit: 0, count: people.length() }])))
+  fed(comma_app_state::MoreFeed::ChatSenders([
+    comma_app_state::ChatSender::{ message: "pm1", role: "member", actor: "u-kai", participant: "", name: "", platform: false, root: "pm1" },
+    comma_app_state::ChatSender::{ message: "pa1", role: "worker", actor: "ag-w", participant: "", name: "", platform: false, root: "pm1" },
+  ]))
+  fed(comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "pa1", reply_to: "pm1", thread_root: "pm1" }]))
+  m
+}
+
+// (the words drawn whole, as they read)
+fn ctw_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 && d.w > 0.0 && d.h > 0.0 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn ctw_count(xs : Array[String], w : String) -> Int {
+  let mut n = 0
+  for x in xs {
+    if x == w {
+      n += 1
+    }
+  }
+  n
+}
+
+test "Task together: another person's message and the preview of it in a reply name them by the Task's people, never User or Unnamed member" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  // Old: the row looked its writer up in the roster by user id (the roster is by seat), so it read `User` over a
+  // face with no initials (the placeholder's dashed box), and the reply's preview read `Unnamed member` (UM).
+  // New: both read the name the Task's people give the writer's user id, and the face shows its initials.
+  let m = ctw_model([comma_app_state::TaskPerson::{ id: "u-kai", name: "Kai Chen", email: "", seat: "seat-7", at_sign: false, guest: false, role: "active" }])
+  let t = page(m)
+  t.run_for(400.0)
+  let words = ctw_words(t)
+  debug_assert(ctw_count(words, "Kai Chen") >= 2, "the name over the message and in the reply's preview: \{words.join(" | ")}")
+  debug_assert(ctw_count(words, msg("chat_reply_user")) == 0, "no `User` for a known writer: \{words.join(" | ")}")
+  debug_assert(ctw_count(words, msg("people_member_unnamed")) == 0, "no `Unnamed member` for a known writer: \{words.join(" | ")}")
+  debug_assert(ctw_count(words, "KC") >= 2, "their initials on their face beside the message and the preview: \{words.join(" | ")}")
+  debug_assert(ctw_count(words, "Is anyone fixing this yet?") == 2, "their message once and its words again in the reply's preview: \{words.join(" | ")}")
+  t.dispose()
+}
+
+test "Task together: a writer no one knows reads User over their message and Unnamed member in a preview, as the React thread does" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let m = ctw_model([])
+  let t = page(m)
+  t.run_for(400.0)
+  let words = ctw_words(t)
+  debug_assert(ctw_count(words, msg("chat_reply_user")) == 1, "User over their message: \{words.join(" | ")}")
+  debug_assert(ctw_count(words, msg("people_member_unnamed")) == 1, "Unnamed member in the preview: \{words.join(" | ")}")
+  t.dispose()
+}
+
+test "Task together: a writer's name comes from the Tasks together the account joined (their host and members)" {
+  let m = ctw_model([])
+  let feed = signals::untracked(fn() { m.settings_feed.get() })
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    collabs: Some([comma_app_state::CollabRow::{ id: "col-1", invited: false, title: "Fix it", task: "t-smoke", group: "g-1", workspace: "ws-team", host: "u-ann", host_name: "Ann Lee", host_avatar: "", members: ["u-kai"], member_people: [("u-kai", "Kai Chen", "")], at_ms: 0L }]),
+  })))
+  debug_assert(name_in(signals::untracked(fn() { person_names(m, "t-smoke") }), "u-kai") == "Kai Chen", "a member's name")
+  debug_assert(name_in(signals::untracked(fn() { person_names(m, "t-smoke") }), "u-ann") == "Ann Lee", "the host's name")
+  debug_assert(name_in(signals::untracked(fn() { person_names(m, "t-smoke") }), "seat-7") == "Kai Chen", "a roster seat keeps its own name")
+  debug_assert(name_in(signals::untracked(fn() { person_names(m, "t-smoke") }), "u-nobody") == "", "no one knows them")
+}
+
+test "Chat edge fades: 16 at the thread's top and 24 at its foot while it scrolls on past each, none at an end" {
+  // Old: 24 at both ends. New: the thread's scroll area's CHAT_EDGE_MASK (startSize 16, endSize 24).
+  debug_assert(thread_edge_fades(0.0, 800.0) == (0.0, 0.0, 0.0, 24.0), "at its top: only the foot fades")
+  debug_assert(thread_edge_fades(400.0, 800.0) == (0.0, 16.0, 0.0, 24.0), "in its middle: both")
+  debug_assert(thread_edge_fades(800.0, 800.0) == (0.0, 16.0, 0.0, 0.0), "at its foot: only the top fades")
+  debug_assert(thread_edge_fades(6.0, 800.0) == (0.0, 6.0, 0.0, 24.0), "coming off its top: as far as it is")
+}
+
+// (Home's Router chat: the person's question and Comma's answer, the Workspaces given)
+fn crp_home(workspaces : Array[comma_app_state::WorkspaceRef]) -> comma_app_state::AppModel {
+  let msgs = [
+    comma_app_state::Message::{ id: "hu1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("What changed in the build?")] },
+    comma_app_state::Message::{ id: "ha1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("The installer is signed now.")] },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(workspaces, "ws-own")))
+  m
+}
+
+fn crp_buttons(t : ui::Tester, label : String) -> Array[ui::SemNode] {
+  let out : Array[ui::SemNode] = []
+  for b in t.all(view::Role::Button) {
+    if b.label == label {
+      out.push(b)
+    }
+  }
+  out
+}
+
+test "Home's Router chat: Send to collaboration stands beside Copy on a reply where a Team Workspace is there to send into" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  // Old: Home's thread never offered it (only Copy on hover). New: as MessageForwarding.tsx, the person's own
+  // Workspace's thread offers it once a Team Workspace is there; a Workspace with none (or a guest's) does not.
+  let own = comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None }
+  let team = comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None }
+  let t = page(crp_home([own, team]))
+  t.run_for(400.0)
+  debug_assert(crp_buttons(t, msg("chat_copy_reply")).length() == 1, "Copy beside the reply")
+  let fwd = crp_buttons(t, msg("chat_forward_collaboration"))
+  debug_assert(fwd.length() == 2, "Send to collaboration beside the reply and the person's message: \{fwd.length()}")
+  t.act_on(fwd[fwd.length() - 1], view::Action::Activate)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("collab_forward_title")) is Some(_), "its dialog opens")
+  t.dispose()
+  let t = page(crp_home([own]))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_copy_reply")) is Some(_), "Copy beside the reply")
+  debug_assert(crp_buttons(t, msg("chat_forward_collaboration")).length() == 0, "nowhere to send it: no Send to collaboration")
+  t.dispose()
+  let guest = comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Partner", kind: "guest", org_name: "", icon_hash: "", status: "", org_status: None }
+  let t = page(crp_home([guest, team]))
+  t.run_for(400.0)
+  debug_assert(crp_buttons(t, msg("chat_forward_collaboration")).length() == 0, "a guest's Workspace sends nothing on")
+  t.dispose()
+}
+
+test "A Task together's own thread offers no Send to collaboration: it runs in a Group of its own" {
+  let m = ctw_model([])
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-own")))
+  debug_assert(!signals::untracked(fn() { can_forward_from(m, "t-smoke") }), "a Task together: none")
+  debug_assert(signals::untracked(fn() { can_forward_from(m, "home") }), "Home's Router chat: yes")
+}
+
+test "A Task in Home's Router chat: its card wears its labels and where it was asked from, as the board's card does" {
+  // Old: the card showed its glyph, title and date only. New: MessageTaskCards.tsx's TaskBadgeChips (label, platform).
+  let task = comma_app_state::TaskItem::{ id: "t-yt", title: "Deliver the video", state: comma_app_state::TaskState::Done, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let msgs = [
+    comma_app_state::Message::{ id: "hu1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Get me the video")] },
+    comma_app_state::Message::{ id: "ha1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("Done, it is attached."), comma_app_state::Part::TaskCard("t-yt")] },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[task])
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(ctw_count(ctw_words(t), "Deliver the video") == 1 && ctw_count(ctw_words(t), "Work") == 0, "no chips before its meta: \{ctw_words(t).join(" | ")}")
+  let origin_before = ctw_count(ctw_words(t), msg("task_panel_origin_comma"))
+  let feed = signals::untracked(fn() { m.settings_feed.get() })
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    labels: Some([comma_app_state::LabelRow::{ id: "l-work", name: "Work", color: "blue", description: "", created_ms: 0L, task_count: None }]),
+  })))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id: "t-yt", activity: "", labels: ["l-work"], origin: "comma", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
+  ]))))
+  t.run_for(400.0)
+  let words = ctw_words(t)
+  debug_assert(ctw_count(words, "Work") == 1, "its label: \{words.join(" | ")}")
+  debug_assert(ctw_count(words, msg("task_panel_origin_comma")) == origin_before + 1, "where it was asked from: \{words.join(" | ")}")
+  t.dispose()
+}
+
+test "Home: a person's wide reply leaves the column's start to the hook that turns into it, never under the hook" {
+  // Old: the bubble took all but Copy's room, so a long URL's bubble began left of the hook's end (target.x + 24) and
+  // the line's end and its round cap lay over the blue. New: the bubble leaves 42 (70 with Send to collaboration),
+  // as `.comma-chat-user-bubble-slot` does, and the hook ends clear of it.
+  let url = "https://www.example.com/video/BV1abcdefghij/?trackid=web_pegasus_0.router-web-pegasus-2479516-f6fct.1796877243447.665&spm_id_from=333.1007.tianma.4-2-12.click find the original"
+  let msgs = [
+    comma_app_state::Message::{ id: "cu0", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Download it")] },
+    comma_app_state::Message::{ id: "ca1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("The video is downloaded and attached.")] },
+    comma_app_state::Message::{ id: "cu1", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said(url)] },
+  ]
+  for team in [false, true] {
+    let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+    if team {
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+        comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+        comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+      ], "ws-own")))
+    }
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "cu1", reply_to: "ca1", thread_root: "ca1" }]))))
+    let (t, lines) = ux_lines_of(m, h=900.0)
+    reply_line_probe[0] = None
+    let hook = match lines.get("cu1") { Some(e) => e; None => { debug_assert(false, "cu1's hook drawn (team \{team})"); return } }
+    let words = match ux_word_rect(t, "https://www.example.com") { Some(r) => r; None => { debug_assert(false, "the URL drawn"); return } }
+    let bubble_left = words.0 - user_bubble_pad_x
+    debug_assert(hook.3 + reply_line_width * 0.5 < bubble_left, "the hook's end and cap clear of the bubble (team \{team}): end \{hook.3} bubble \{bubble_left}")
+    t.dispose()
+  }
+}
+
+test "Task together: the people read after the thread shows name its rows and the preview in a reply as they come" {
+  // Old: the row took the name once the people came, the reply's preview stayed `Unnamed member` (UM). New: both.
+  let m = ctw_model([])
+  let t = page(m)
+  t.run_for(400.0)
+  let people = [comma_app_state::TaskPerson::{ id: "u-kai", name: "Kai Chen", email: "", seat: "seat-7", at_sign: false, guest: false, role: "active" }]
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::People([comma_app_state::TaskPeople::{ task: "t-smoke", role: "member", membership: "", people, open: false, limit: 0, count: 1 }])))))
+  t.run_for(400.0)
+  let words = ctw_words(t)
+  debug_assert(ctw_count(words, "Kai Chen") == 2 && ctw_count(words, msg("people_member_unnamed")) == 0, "the row and the preview: \{words.join(" | ")}")
+  t.dispose()
+}
+
+test "Home: Send to collaboration and the room it takes come as the Team Workspace is read after the thread shows" {
+  // Old: whether a message may go was read once as its row was made: Workspaces read later left it out. New: it follows them.
+  let own = comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None }
+  let team = comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None }
+  let m = crp_home([own])
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(crp_buttons(t, msg("chat_forward_collaboration")).length() == 0, "none before")
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([own, team], "ws-own")))
+  t.run_for(400.0)
+  debug_assert(crp_buttons(t, msg("chat_forward_collaboration")).length() == 2, "beside the reply and the person's message: \{crp_buttons(t, msg("chat_forward_collaboration")).length()}")
+  t.dispose()
+}
+
+// (a Task the Router briefed and its Worker answered under the brief)
+fn crn_model() -> comma_app_state::AppModel {
+  let msgs = [
+    comma_app_state::Message::{ id: "r1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Find where this video was first posted.")] },
+    comma_app_state::Message::{ id: "w1", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("It was first posted on X.")] },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-brief")), threads=[("t-brief", msgs)])
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  fed(comma_app_state::MoreFeed::ChatSenders([
+    comma_app_state::ChatSender::{ message: "r1", role: "router", actor: "ag-r", participant: "", name: "", platform: false, root: "r1" },
+    comma_app_state::ChatSender::{ message: "w1", role: "worker", actor: "ag-w", participant: "", name: "", platform: false, root: "r1" },
+  ]))
+  fed(comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "w1", reply_to: "r1", thread_root: "r1" }]))
+  m
+}
+
+test "#20: a Task's Router rows are called by the workspace's Router's name (routerDisplayName), Comma until it is read" {
+  let m = crn_model()
+  let t = page(m)
+  t.run_for(600.0)
+  let before = ctw_words(t)
+  debug_assert(ctw_count(before, "Comma") >= 1 && ctw_count(before, "AFK AI, Inc. Router") == 0, "Comma before the name is read: " + before.join(" | "))
+  m.act(comma_app_state::AppAction::RouterNamed("AFK AI, Inc. Router"))
+  t.run_for(400.0)
+  let after = ctw_words(t)
+  debug_assert(ctw_count(after, "AFK AI, Inc. Router") >= 1, "the Router's row named by its name: " + after.join(" | "))
+  debug_assert(ctw_count(after, "Worker") >= 1, "the Worker's still Worker")
+  t.dispose()
+}
+
+test "#14: a Worker's reply right under the brief it answers runs a line from it, never a quoted preview of it" {
+  let m = crn_model()
+  let t = page(m)
+  t.run_for(600.0)
+  let words = ctw_words(t)
+  debug_assert(ctw_count(words, "Find where this video was first posted.") == 1, "the brief drawn once, no preview quoting it: " + words.join(" | "))
+  t.dispose()
+}

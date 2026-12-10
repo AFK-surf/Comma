@@ -24,6 +24,7 @@ describe("Workspace capabilities", () => {
     expect([...getWorkspaceCapabilities({ kind: "team" })].toSorted()).toEqual([
       "cftSwarmRequests",
       "isolatedBrowser",
+      "localComputers",
       "orgPeople",
       "orgPlugins",
       "orgSettings",

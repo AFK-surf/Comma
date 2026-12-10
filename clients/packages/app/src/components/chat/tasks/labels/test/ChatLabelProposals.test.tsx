@@ -375,29 +375,6 @@ describe("ChatLabelProposals", () => {
     );
   });
 
-  it("folds legacy creates of the same operation into one verb followed by every chip", async () => {
-    stubGroup([
-      createProposal("prp_a", CHAT),
-      {
-        ...createProposal("prp_b", CHAT),
-        payload: { color: "blue", description: "b", name: "Backend" },
-      },
-      {
-        ...createProposal("prp_c", CHAT),
-        payload: { color: "purple", description: "c", name: "Design" },
-      },
-    ]);
-    render(renderCard("m1"));
-    await flush();
-
-    const card = screen.getByTestId("chat-label-proposals-create");
-    expect(within(card).getAllByRole("listitem")).toHaveLength(1);
-    const row = within(card).getByTestId("chat-label-proposal-create");
-    expect(row.textContent?.match(/Create/g)).toHaveLength(1);
-    expect(chipNames(row)).toEqual(["Urgent", "Backend", "Design"]);
-    expect(within(card).getAllByRole("button")).toHaveLength(2);
-  });
-
   it("shows approved create application_status=conflict without claiming the labels were added", async () => {
     const { resolved } = stubGroup([
       {

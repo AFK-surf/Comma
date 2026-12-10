@@ -3,15 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import { NativeSurfaceService, NativeWindowCommandService } from "../modules/surfaces";
 
 describe("NativeSurfaceService", () => {
-  it("does not expose the old list alias on the Main service", () => {
-    const service = new NativeSurfaceService({
-      getNativeInfo: () => nativeInfo,
-      getNotchStatus: async () => notchStatus,
-    });
-
-    expect("list" in service).toBe(false);
-  });
-
   it("returns the registered main window with platform and notch facts", async () => {
     const service = new NativeSurfaceService({
       getNativeInfo: () => nativeInfo,

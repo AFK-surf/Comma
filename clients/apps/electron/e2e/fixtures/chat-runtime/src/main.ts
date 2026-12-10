@@ -60,6 +60,7 @@ sendButton.addEventListener("click", () => {
 
 window.chatRuntimeFixture = {
   getSnapshot: () => channel.getSnapshot(),
+  subscribe: (listener) => channel.subscribe(listener),
   pickLocalForWorkspace: (workspaceId) =>
     bridge.localFiles.pick({
       maxFiles: 50,
@@ -113,6 +114,7 @@ declare global {
   interface Window {
     chatRuntimeFixture: {
       getSnapshot: () => ReturnType<CoreConversationChannel["getSnapshot"]>;
+      subscribe: (listener: () => void) => () => void;
       pickLocalForWorkspace: (
         workspaceId: string
       ) => ReturnType<ReturnType<typeof getNativeBridge>["localFiles"]["pick"]>;

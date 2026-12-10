@@ -67,8 +67,52 @@ test "sidebar tabs: Ctrl+W closes off macOS and Cmd+W there, neither the other's
 }
 
 test "sidebar width: what is drawn leaves the route its minimum and never changes the width chosen" {
-  // (960 wide, the Inbox: 960 - 68 - 4 - 560)
-  debug_assert(sidebar_drawn_width(440.0, 960.0, true, 560.0) == 328.0, "yields to the route")
+  // (960 wide, the Inbox: 960 - 68 - 4 - 560 - 8, the gap between the route's card and the sidebar's)
+  debug_assert(sidebar_drawn_width(440.0, 960.0, true, 560.0) == 320.0, "yields to the route")
   debug_assert(sidebar_drawn_width(440.0, 1440.0, true, 560.0) == 440.0, "as chosen where it fits")
   debug_assert(sidebar_drawn_width(440.0, 500.0, false, 560.0) == 0.0 && sidebar_drawn_width(440.0, 0.0, true, 560.0) == 440.0, "no room, and a window not measured")
+}
+
+test "sidebar_follow and more_thread_left skip redundant writes on empty route switches while restoring saved sessions" {
+  let m = AppModel::new()
+  let rev0 = m.sidebar.pages_rev.get()
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  debug_assert(m.sidebar.pages_rev.get() == rev0, "empty-to-empty route switches do not bump pages_rev")
+  // Open a browser page on task A, switch to task B (empty), then back to task A: session and pages_rev update properly.
+  side_to(m, "t-a")
+  side_page(m, "example.com/a")
+  let rev1 = m.sidebar.pages_rev.get()
+  debug_assert(rev1 > rev0 && m.right_sidebar_open.get(), "opening page bumps pages_rev and opens sidebar")
+  side_to(m, "t-b")
+  debug_assert(!m.right_sidebar_open.get() && m.ui.browser_tabs.get().is_empty(), "empty task hides sidebar")
+  let rev2 = m.sidebar.pages_rev.get()
+  side_to(m, "t-c")
+  debug_assert(m.sidebar.pages_rev.get() == rev2, "empty-to-empty switch with kept sessions skips pages_rev bump")
+  side_to(m, "t-a")
+  debug_assert(m.right_sidebar_open.get() && m.ui.browser_tabs.get().length() == 1 && m.ui.browser_tabs.get()[0].url == "https://example.com/a", "returning to task A restores saved sidebar")
+}
+
+test "sidebar toggle: opened with nothing in it, it opens on a blank browser page; toggled again it keeps that page" {
+  let m = AppModel::new()
+  debug_assert(m.sidebar_view().panel == SidebarPanel::PanelEmpty, "nothing yet")
+  // (ChatSidebarContext.tsx `toggleActive`: a host without a session opens on `createBlankBrowserPage()`)
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  let v = m.sidebar_view()
+  let blank = match v.panel {
+    SidebarPanel::PanelItem(SidebarItem::SidePage(p)) => p.url == ""
+    _ => false
+  }
+  debug_assert(m.right_sidebar_open.get() && blank && v.items.length() == 1, "open on a blank page: \{v.items.length()}")
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(!m.right_sidebar_open.get(), "closed")
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().items.length() == 1, "open again on the same page, no second one: \{m.sidebar_view().items.length()}")
+  // (a sidebar with something in it opens on that, as before)
+  let m2 = AppModel::new()
+  side_file(m2, "a")
+  let _ = m2.dispatch(AppAction::ToggleRightSidebar)
+  let _ = m2.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(m2.right_sidebar_open.get() && m2.sidebar_view().items.length() == 1 && m2.sidebar_view().active() == "file:a", "its file, no page added")
 }

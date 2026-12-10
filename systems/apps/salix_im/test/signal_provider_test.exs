@@ -475,25 +475,23 @@ defmodule SalixIM.SignalProviderTest do
     end
   end
 
-  defp router_inputs(group_id, source_id, retries \\ 1200) do
-    {:ok, conversation} = SalixIM.RouterConversationInput.ensure(group_id)
+  defp router_inputs(group_id, source_id) do
+    settle_until(fn ->
+      {:ok, conversation} = SalixIM.RouterConversationInput.ensure(group_id)
 
-    {:ok, messages} =
-      SalixIM.Conversations.list_group_conversation_messages(
-        group_id,
-        conversation["conversation_id"],
-        limit: 50
-      )
+      {:ok, messages} =
+        SalixIM.Conversations.list_group_conversation_messages(
+          group_id,
+          conversation["conversation_id"],
+          limit: 50
+        )
 
-    found =
-      Enum.filter(messages, fn message ->
-        get_in(message, ["agent_input", :trusted_origin, "source_message_id"]) == source_id
-      end)
-
-    cond do
-      found != [] -> found
-      retries > 0 -> SystemsClock.sleep(25) && router_inputs(group_id, source_id, retries - 1)
-      true -> flunk("Router input missing #{inspect(source_id)}")
-    end
+      case Enum.filter(messages, fn message ->
+             get_in(message, ["agent_input", :trusted_origin, "source_message_id"]) == source_id
+           end) do
+        [] -> nil
+        found -> found
+      end
+    end)
   end
 end

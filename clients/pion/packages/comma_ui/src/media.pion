@@ -1066,6 +1066,24 @@ pub fn video_frame_size(w : Double, h : Double, room : Double) -> (Double, Doubl
 }
 
 ///|
+/// A video played in a message (chat-messages.css `.comma-chat-inline-video` over `.chat-panel-video`): its ratio held
+/// within 3:4 and 21:9, at most `container-sm` wide and `container-xs` tall, never narrower than `container-xxs` less
+/// `4xl` (the controls' least), no wider than `room`. Its height its width over its ratio.
+pub fn inline_video_frame_size(w : Double, h : Double, room : Double) -> (Double, Double) {
+  let r0 = if w > 0.0 && h > 0.0 { w / h } else { 16.0 / 9.0 }
+  let r = if r0 < 3.0 / 4.0 { 3.0 / 4.0 } else if r0 > 21.0 / 9.0 { 21.0 / 9.0 } else { r0 }
+  // (container-sm 480, container-xs 384, container-xxs 320: tw(120), tw(96), tw(80))
+  let most_w = tw(120.0)
+  let by_h = tw(96.0) * r
+  let least = tw(80.0) - comma_tokens::space_4xl
+  let w0 = if most_w < by_h { most_w } else { by_h }
+  let w1 = if w0 < least { least } else { w0 }
+  // (`max-width: 100%`)
+  let fw = if room > 0.0 && w1 > room { room } else { w1 }
+  (fw, fw / r)
+}
+
+///|
 /// A video's window in picture in picture (`.chat-panel-video-pip`): its ratio held within 9:16 and 21:9, `container-xs`
 /// wide for 16:9, as much less as a taller one needs, never narrower than `container-xxs` less `4xl`.
 pub fn video_pip_size(w : Double, h : Double) -> (Double, Double) {
@@ -1212,7 +1230,9 @@ fn media_control(parent : view::View, icons : Array[comma_icons::Icon], which : 
 /// its own `xl` from the window's top right corner (`pip`), dragged by any of it that is not a control and kept `md`
 /// inside the window, its controls slid in under the pointer (Full window, `return_label` (`return_to` given: what it
 /// does as well), Close), "Playing in picture in picture" and Play here in its frame. Space plays or pauses, ← → seek 5 s.
-/// Each control's tooltip says its shortcut. Read out a group named `label`. The node.
+/// Each control's tooltip says its shortcut. Read out a group named `label`. `inline`: a video played in a message
+/// (`.comma-chat-inline-video`): its frame by `inline_video_frame_size`, `rounded-md` with a `border-0-5`
+/// `border-primary` ring, its stage `rounded-[md-0.5]`. The node.
 pub fn media_player_node(
   parent : view::View,
   layer : Layer,
@@ -1223,6 +1243,7 @@ pub fn media_player_node(
   download? : () -> Unit,
   return_to? : () -> Unit,
   return_label~ : String = "Back to video",
+  inline~ : Bool = false,
 ) -> view::View {
   let in_pip = match pip {
     Some(p) => p
@@ -1456,14 +1477,31 @@ pub fn media_player_node(
       }
       MediaKind::Video => {
         let _ = root.by_room(fn(r : view::View, room : view::Room) {
+          let frame = fn(w : Double, h : Double) { if inline { inline_video_frame_size(w, h, room.width()) } else { video_frame_size(w, h, room.width()) } }
+          // (`.chat-panel-video` `rounded-xl`; in a message `rounded-md` in a `border-0-5 border-primary` ring, its stage
+          // `rounded-[calc(md-0.5)]`)
+          let corner = if inline { comma_tokens::radius_md } else { comma_tokens::radius_xl }
+          let stage_corner = if inline { comma_tokens::radius_md - comma_tokens::border_width_0_5 } else { comma_tokens::radius_xl }
           let _ = r
-          .width(view::Live::By(fn() { let (w, h) = size(); Some(video_frame_size(w, h, room.width()).0) }))
-          .height(view::Live::By(fn() { let (w, h) = size(); Some(video_frame_size(w, h, room.width()).1) }))
-          .radius(view::Live::Is(comma_tokens::radius_xl))
+          .width(view::Live::By(fn() { let (w, h) = size(); Some(frame(w, h).0) }))
+          .height(view::Live::By(fn() { let (w, h) = size(); Some(frame(w, h).1) }))
+          .radius(view::Live::Is(corner))
           .says(said)
-          face(r, fn() { comma_tokens::radius_xl }, fn() { 0L }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+          if inline {
+            face(r, fn() { corner }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+          } else {
+            face(r, fn() { corner }, fn() { 0L }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+          }
           let _ = r.box(fn(stage : view::View) -> Unit {
-            let _ = stage.over(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_xl)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { colors().markdown_sound_video_bg_preview }))
+            // (`.chat-panel-video-stage`: clear; the player's dark backdrop only behind the words it leaves in picture in
+            // picture (`[data-picture-in-picture="true"]`))
+            if inline {
+              let b = Some(comma_tokens::border_width_0_5)
+              let _ = stage.over(view::Live::Is(true), edges=(b, b, b, b))
+            } else {
+              let _ = stage.over(view::Live::Is(true))
+            }
+            let _ = stage.radius(view::Live::Is(stage_corner)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { if in_pip.get() { colors().markdown_sound_video_bg_preview } else { 0L } }))
             picture(stage, fn() { !in_pip.get() && !full.get() })
             // (in picture in picture: what plays where, and Play here)
             stage.show(fn() { in_pip.get() }, fn(ph : view::View) -> Unit {

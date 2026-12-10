@@ -58,7 +58,8 @@ final class MentionModelsModel {
     nonisolated static func models(_ value: NSDictionary?) -> [MentionModel]? {
         guard let value, value.object("catalog") != nil else { return value?.bool("error") == true ? [] : nil }
         return value.objects("models").compactMap { model in
-            guard let id = model.string("id"), let name = model.string("name"),
+            guard (model["listed"] as? NSNumber)?.boolValue ?? true,
+                  let id = model.string("id"), let name = model.string("name"),
                   let serving = model.array("serving"), serving.count > 0 else { return nil }
             return MentionModel(id: id, name: name, vendor: model.string("vendor") ?? "", efforts: model.strings("efforts"))
         }

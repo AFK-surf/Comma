@@ -249,8 +249,8 @@ defmodule SalixAgent.ToolsWebTest do
       assert Jason.decode!(content) == true
       assert [%{tool_name: "im_api.internal.send_message", status: "completed"}] = observations
 
-      assert_receive {:nested_file_send, _,
-                      %{"params" => %{"conversation_id" => "conversation-source"}}}
+      assert_received {:nested_file_send, _,
+                       %{"params" => %{"conversation_id" => "conversation-source"}}}
 
       assert [egress] = Enum.filter(events, &(&1["kind"] == "visible_reply_egress"))
       assert egress["method"] == "im_api.internal.send_message"

@@ -1,7 +1,5 @@
 // Settings › Meeting (AppSettingsRoute.tsx `meeting` + useMeetingRecordingRecovery.tsx):
-// - Recording preferences: Start recording (`reminder` [Ask] / `auto` / `manual`), Hide recorder notch (macOS only),
-//   and Smart summary toggle, plus in-app manual Start / live Pause & Stop controls when recording (keeping controls
-//   reachable inside Comma even when `meetingHideRecorder` hides the floating recorder window).
+// - Recording preferences: Start recording (`reminder` [Ask] / `auto`), Hide recorder (macOS only) and Smart summary.
 // - Local recordings & recovery: Open local recordings folder (repairs crash-interrupted WAV headers and toasts
 //   `settings_meeting_recovery_repaired_toast`), and pending/failed sync queue with localized upload vs post-upload
 //   archive status badges (`#6831`) and actions (Check summary, Send to current workspace, Retry, Show in Drive /
@@ -42,7 +40,6 @@ fn recovery_status(item : comma_app_state::MeetingPendingSync) -> (String, comma
 /// Settings › Meeting category: recording preferences + Local recordings & recovery section.
 fn settings_meeting_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
-  let is_mac = m.platform == comma_app_state::Platform::MacOS
   section(c, msg("settings_meeting"), fn(card : view::View) {
     row(card, msg("settings_meeting_start"), msg("settings_meeting_start_description"), fn(x : view::View) {
       let _ = choice(
@@ -53,137 +50,22 @@ fn settings_meeting_category(c : view::View, f : Frame) -> Unit {
           [
             ("reminder", msg("settings_meeting_reminder")),
             ("auto", msg("settings_meeting_auto")),
-            ("manual", en_zh("Manual", "手动")),
           ]
         },
-        fn() {
-          let cur = m.pref("meetingStartRecording", "reminder")
-          if cur == "auto" { "auto" } else if cur == "manual" { "manual" } else { "reminder" }
-        },
+        fn() { if m.pref("meetingStartRecording", "reminder") == "auto" { "auto" } else { "reminder" } },
         fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("meetingStartRecording", id)) },
       )
     })
-    if is_mac {
+    if meeting_hide_shown(m) {
       row(card, msg("settings_meeting_hide"), msg("settings_meeting_hide_description"), fn(x : view::View) {
         pref_toggle(x, m, "meetingHideRecorder", false, msg("settings_meeting_hide"))
       })
     }
-    let has_meeting = fn() { m.more.abilities.get().contains("meeting") }
+    // (AppSettingsRoute.tsx `meeting.recording`: Start recording, Hide recorder and Smart summary, nothing else; the
+    // recorder's own state and controls are its floating bar's and the menus')
     row(card, msg("settings_meeting_summary"), msg("settings_meeting_summary_description"), fn(x : view::View) {
       pref_toggle(x, m, "meetingSmartSummary", true, msg("settings_meeting_summary"))
-    }, last=!signals::untracked(has_meeting))
-    card.show(has_meeting, fn(ctrl_slot : view::View) -> Unit {
-      ctrl_slot.switch_by(fn() { (m.more.meeting.get(), m.more.meeting_paused.get(), m.pref_on("meetingHideRecorder", false), m.more.meeting_tracks_ready.get(), m.more.meeting_sys_active.get(), m.more.meeting_mic_active.get(), m.more.meeting_capture_issue.get(), locale()) }, fn(v : view::View, k : (comma_app_state::MeetingRecorder, Bool, Bool, Bool, Bool, Bool, String, comma_i18n::Locale)) -> Unit {
-        let (rec, paused, hide_on, tracks_ready, sys_on, mic_on, issue, _) = k
-        match rec {
-          comma_app_state::MeetingRecorder::Recording(_, mic_dropped) => {
-            let eff_mic = mic_on && !mic_dropped
-            let status_title = if !tracks_ready {
-              en_zh("Connecting audio…", "正在连接音频…")
-            } else if !sys_on && !eff_mic {
-              en_zh("Recording paused — no audio input", "无音频输入")
-            } else if paused {
-              msg("ui_meeting_recorder_paused")
-            } else {
-              msg("ui_meeting_recorder_block_recording")
-            }
-            let track_desc = if !tracks_ready {
-              en_zh("Connecting audio inputs…", "正在连接音频输入…")
-            } else if !sys_on && !eff_mic {
-              en_zh("No audio input active. Select a microphone to resume or stop recording.", "当前无任何音频输入，请选择麦克风恢复或停止录制。")
-            } else if sys_on && eff_mic {
-              en_zh("Recording system audio and microphone.", "正在录制系统音频与麦克风。")
-            } else if sys_on && !eff_mic {
-              en_zh("Recording system audio only (microphone unavailable or off).", "仅录制系统音频（麦克风不可用或已关闭）。")
-            } else {
-              en_zh("Recording microphone only (system audio unavailable).", "仅录制麦克风（系统音频不可用）。")
-            }
-            let status_desc = if hide_on && (!tracks_ready || sys_on || eff_mic) {
-              en_zh("Floating recorder is hidden. ", "录制期间已隐藏浮动窗口。") + track_desc
-            } else {
-              track_desc
-            }
-            row(v, status_title, status_desc, fn(x : view::View) {
-              let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-              let _ = comma_ui::button_node(
-                x,
-                fn() { if paused { msg("ui_meeting_recorder_block_resume") } else { msg("ui_meeting_recorder_block_pause") } },
-                fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::MeetingPause(!paused))) },
-                hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                size=comma_ui::Size::Sm,
-                leading=ic(if paused { "PlayIcon" } else { "PauseIcon" }),
-              )
-              let _ = comma_ui::button_node(
-                x,
-                fn() { msg("ui_meeting_recorder_block_stop") },
-                fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(signals::untracked(fn() { m.clock.get() }))))) },
-                hierarchy=comma_ui::Hierarchy::Destructive,
-                size=comma_ui::Size::Sm,
-                leading=ic("VoiceRecordIcon"),
-              )
-            }, last=true)
-          }
-          comma_app_state::MeetingRecorder::Uploading(_) => {
-            let desc = if hide_on {
-              en_zh("Floating recorder is hidden. Saving recording…", "浮动窗口已隐藏，正在保存录音…")
-            } else {
-              msg("ui_meeting_recorder_saving")
-            }
-            row(v, msg("ui_meeting_recorder_saving"), desc, fn(_x : view::View) { () }, last=true)
-          }
-          comma_app_state::MeetingRecorder::Saved(saved_path) => {
-            let local_path = signals::untracked(fn() { m.more.meeting_local_path.get() })
-            let reveal_target = if local_path != "" { local_path } else { saved_path }
-            let title = if issue != "" { en_zh("Recording interrupted", "录音中途中断") } else { msg("ui_meeting_recorder_saved") }
-            let desc = if issue != "" {
-              en_zh("Partial audio saved: " + issue, "已保留已录音频：" + issue)
-            } else if reveal_target != "" {
-              en_zh("Saved locally and synced to your meeting task.", "录音已保存到本地并同步到会议任务。")
-            } else {
-              msg("ui_meeting_recorder_saved")
-            }
-            row(v, title, desc, fn(x : view::View) {
-              let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-              if reveal_target != "" {
-                let _ = comma_ui::button_node(
-                  x,
-                  fn() { en_zh("Show in folder", "在文件夹中显示") },
-                  fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(reveal_target)))) },
-                  hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                  size=comma_ui::Size::Sm,
-                  leading=ic("FolderIcon"),
-                )
-              }
-              let _ = comma_ui::button_node(
-                x,
-                fn() { msg("ui_meeting_recorder_start") },
-                fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(signals::untracked(fn() { m.clock.get() }))))) },
-                hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                size=comma_ui::Size::Sm,
-                leading=ic("MicrophoneIcon"),
-              )
-            }, last=true)
-          }
-          _ => {
-            let desc = if issue != "" {
-              en_zh("Last recording was interrupted (partial audio kept): " + issue, "上次录音中途中断（已保留已录音频）：" + issue)
-            } else {
-              en_zh("Start recording anytime, even when no meeting is detected.", "随时手动开始录制，无需等待会议检测。")
-            }
-            row(v, en_zh("Manual recording", "手动录制"), desc, fn(x : view::View) {
-              let _ = comma_ui::button_node(
-                x,
-                fn() { msg("ui_meeting_recorder_start") },
-                fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(signals::untracked(fn() { m.clock.get() }))))) },
-                hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                size=comma_ui::Size::Sm,
-                leading=ic("MicrophoneIcon"),
-              )
-            }, last=true)
-          }
-        }
-      })
-    })
+    }, last=true)
   })
 
   // Local recordings & recovery (useMeetingRecordingRecovery.tsx + #6831).

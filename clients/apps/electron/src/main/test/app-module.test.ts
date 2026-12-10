@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -1176,6 +1176,294 @@ describe("Electron main composition root", () => {
       expect(attachLocalFiles.mock.invocationCallOrder[0]).toBeLessThan(
         attach.mock.invocationCallOrder[1]!
       );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("replays a cold-start ready empty workspaces list to pruneWorkspaces after connectorRuntime is constructed", async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "comma-main-empty-ws-"));
+    tempDirs.push(rootDir);
+    const connectorsRootDir = join(rootDir, "connectors");
+    const instancesDir = join(rootDir, "station", "connector", "instances");
+    let connectorMintCount = 0;
+    const restoredMint = Promise.withResolvers<string>();
+    let workspacesListener: ((value: unknown) => void) | undefined;
+
+    const app = await createTestElectronMainContext({
+      connectorsRootDir,
+      createCoreHost: ({ session }) =>
+        ({
+          start() {
+            const base = session.state();
+            const generation = base.generation + 1;
+            const snapshot = {
+              authority: base.authority,
+              cleanup: base.cleanup,
+              contractVersion: base.contractVersion,
+              generation,
+              phase: "signed_in" as const,
+              principal: {
+                displayName: "Empty User",
+                email: "empty@comma.test",
+                userId: "empty-user",
+              },
+              revision: base.revision + 1,
+              session: {
+                audience: "https://salix.test",
+                expiresAtEpochSeconds: 4_102_444_800,
+                sessionId: "empty-ws-session",
+              },
+            };
+            session.gate(snapshot, {
+              audience: "https://salix.test",
+              authorityInstanceId: base.authority.authorityInstanceId,
+              generation,
+              sessionId: "empty-ws-session",
+            });
+          },
+          close() {},
+          driveChanged() {},
+          setVoiceCall() {},
+          setMeeting() {},
+          voiceCallEvent() {},
+          meetingEvent() {},
+          onExit: () => () => {},
+          attach: () => () => {},
+          client() {
+            return {
+              onRejoin: () => () => {},
+              subscribe(topic: { topic: string }, onValue: (value: unknown) => void) {
+                if (topic.topic === "workspaces") {
+                  workspacesListener = onValue;
+                  // Emit synchronously during startup BEFORE connectorRuntime is constructed.
+                  onValue({ status: "ready", workspaces: [] });
+                }
+                return () => {};
+              },
+              async call(name: string, params?: Record<string, unknown>) {
+                if (name === "connector.createToken") {
+                  connectorMintCount += 1;
+                  const wsId = String(params?.workspaceId ?? "");
+                  restoredMint.resolve(wsId);
+                  return {
+                    alias: "comma",
+                    device_id: `dev_${wsId}`,
+                    name: `Connector ${wsId}`,
+                    server: "wss://salix.test",
+                    token: `tok_${wsId}`,
+                  };
+                }
+                if (name === "connector.revokeToken") {
+                  return { revoked: true };
+                }
+                return {};
+              },
+            };
+          },
+        }) as unknown as ReturnType<
+          NonNullable<ElectronMainRuntimeDeps["createCoreHost"]>
+        >,
+      station: {
+        carried: true,
+        commandPath: join(rootDir, "station", "comma-station"),
+        instancesDir,
+        start() {},
+      },
+      startupSession: {
+        audience: "https://salix.test",
+        email: "empty@comma.test",
+        expiresAtEpochSeconds: 4_102_444_800,
+        sessionId: "empty-ws-session",
+        token: "empty-secret",
+        userId: "empty-startup-placeholder",
+      },
+    });
+
+    try {
+      expect(app.session.state().phase).toBe("signed_in");
+      app.connectorRuntime.prewarm("wsp_stale_cached");
+      expect(
+        await app.connectorRuntime.registrationTarget("wsp_stale_cached")
+      ).toBeNull();
+      expect(connectorMintCount).toBe(0);
+
+      // Positive control: once a confirmed workspace arrives, the same runtime mints normally.
+      workspacesListener?.({
+        status: "ready",
+        workspaces: [
+          {
+            id: "wsp_restored",
+            kind: "team",
+            name: "Restored Team",
+          },
+        ],
+      });
+      app.connectorRuntime.prewarm("wsp_restored");
+      await expect(restoredMint.promise).resolves.toBe("wsp_restored");
+      expect(connectorMintCount).toBe(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("grants SYNCH_DATA_DIR to confirmed legacy personal workspaces with omitted kind while withholding it for Team workspaces", async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "comma-main-legacy-drive-"));
+    tempDirs.push(rootDir);
+    const connectorsRootDir = join(rootDir, "connectors");
+    const instancesDir = join(rootDir, "station", "connector", "instances");
+    const synchDataDir = join(rootDir, "synchronicity");
+    const synchBinaryPath = join(rootDir, "synch");
+    await writeFile(synchBinaryPath, "#!/bin/sh\n");
+
+    type InstanceConfig = {
+      connector?: { workspace_id?: string };
+      electron?: { bin_dir?: string; env?: Record<string, string> };
+    };
+    const legacyConfigReady = Promise.withResolvers<InstanceConfig>();
+    const teamConfigReady = Promise.withResolvers<InstanceConfig>();
+    const checkWrittenInstances = () => {
+      if (!existsSync(instancesDir)) return;
+      for (const entry of readdirSync(instancesDir)) {
+        if (!entry.endsWith(".json") || entry.endsWith(".status.json")) continue;
+        const parsed = JSON.parse(
+          readFileSync(join(instancesDir, entry), "utf8")
+        ) as InstanceConfig;
+        if (parsed.connector?.workspace_id === "wsp_legacy_personal") {
+          legacyConfigReady.resolve(parsed);
+        } else if (parsed.connector?.workspace_id === "wsp_team_1") {
+          teamConfigReady.resolve(parsed);
+        }
+      }
+    };
+    const testClock = {
+      now: () => 1_800_000_000_000,
+      setTimer: () => {
+        checkWrittenInstances();
+        return () => {};
+      },
+    };
+
+    const app = await createTestElectronMainContext({
+      clock: testClock,
+      connectorsRootDir,
+      createCoreHost: ({ session }) =>
+        ({
+          start() {
+            const base = session.state();
+            const generation = base.generation + 1;
+            const snapshot = {
+              authority: base.authority,
+              cleanup: base.cleanup,
+              contractVersion: base.contractVersion,
+              generation,
+              phase: "signed_in" as const,
+              principal: {
+                displayName: "Legacy User",
+                email: "legacy@comma.test",
+                userId: "legacy-user",
+              },
+              revision: base.revision + 1,
+              session: {
+                audience: "https://salix.test",
+                expiresAtEpochSeconds: 4_102_444_800,
+                sessionId: "legacy-drive-session",
+              },
+            };
+            session.gate(snapshot, {
+              audience: "https://salix.test",
+              authorityInstanceId: base.authority.authorityInstanceId,
+              generation,
+              sessionId: "legacy-drive-session",
+            });
+          },
+          close() {},
+          driveChanged() {},
+          setVoiceCall() {},
+          setMeeting() {},
+          voiceCallEvent() {},
+          meetingEvent() {},
+          onExit: () => () => {},
+          attach: () => () => {},
+          client() {
+            return {
+              onRejoin: () => () => {},
+              subscribe(topic: { topic: string }, onValue: (value: unknown) => void) {
+                if (topic.topic === "workspaces") {
+                  onValue({
+                    status: "ready",
+                    workspaces: [
+                      {
+                        id: "wsp_legacy_personal",
+                        name: "Legacy Personal",
+                        // Intentionally omit `kind` to match older servers
+                      },
+                      {
+                        id: "wsp_team_1",
+                        kind: "team",
+                        name: "Acme Team",
+                      },
+                    ],
+                  });
+                }
+                return () => {};
+              },
+              async call(name: string, params?: Record<string, unknown>) {
+                if (name === "connector.createToken") {
+                  const wsId = String(params?.workspaceId ?? "");
+                  return {
+                    alias: "comma",
+                    device_id: `dev_${wsId}`,
+                    name: `Connector ${wsId}`,
+                    server: "wss://salix.test",
+                    token: `tok_${wsId}`,
+                  };
+                }
+                if (name === "connector.revokeToken") {
+                  return { revoked: true };
+                }
+                return {};
+              },
+            };
+          },
+        }) as unknown as ReturnType<
+          NonNullable<ElectronMainRuntimeDeps["createCoreHost"]>
+        >,
+      station: {
+        carried: true,
+        commandPath: join(rootDir, "station", "comma-station"),
+        instancesDir,
+        start() {},
+      },
+      startupSession: {
+        audience: "https://salix.test",
+        email: "legacy@comma.test",
+        expiresAtEpochSeconds: 4_102_444_800,
+        sessionId: "legacy-drive-session",
+        token: "legacy-secret",
+        userId: "legacy-startup-placeholder",
+      },
+      synchronicity: {
+        binaryPath: synchBinaryPath,
+        dataDir: synchDataDir,
+        localRoot: join(rootDir, "comma-drive"),
+      },
+    });
+
+    try {
+      expect(app.session.state().phase).toBe("signed_in");
+      app.connectorRuntime.prewarm("wsp_legacy_personal");
+      app.connectorRuntime.prewarm("wsp_team_1");
+
+      const [legacyCfg, teamCfg] = await Promise.all([
+        legacyConfigReady.promise,
+        teamConfigReady.promise,
+      ]);
+
+      expect(legacyCfg.electron?.env?.SYNCH_DATA_DIR).toBe(synchDataDir);
+      expect(existsSync(join(legacyCfg.electron?.bin_dir ?? "", "synch"))).toBe(true);
+      expect(teamCfg.electron?.env?.SYNCH_DATA_DIR).toBeUndefined();
+      expect(existsSync(join(teamCfg.electron?.bin_dir ?? "", "synch"))).toBe(false);
     } finally {
       await app.close();
     }

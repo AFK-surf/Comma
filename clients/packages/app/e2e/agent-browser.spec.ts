@@ -9,11 +9,12 @@ test("Settings clears the shared browser logins after a confirmation", async ({
 }) => {
   const stub = await startChatSmokeStub({ taskStatus: "active" });
   let cleared = false;
+  const clearRequested = Promise.withResolvers<void>();
   await page.route("**/v1/comma/workspaces/*/browsers**", async (route) => {
     const request = route.request();
     const headers = {
       "access-control-allow-origin":
-        request.headers().origin ?? "http://127.0.0.1:4173",
+        request.headers().origin ?? new URL(page.url()).origin,
       "access-control-allow-credentials": "true",
       "access-control-allow-headers":
         "authorization,content-type,x-comma-session-transport",
@@ -23,6 +24,7 @@ test("Settings clears the shared browser logins after a confirmation", async ({
     const url = new URL(request.url());
     if (request.method() === "POST" && url.pathname.endsWith("/clear-storage")) {
       cleared = true;
+      clearRequested.resolve();
       return route.fulfill({
         headers,
         contentType: "application/json",
@@ -57,7 +59,8 @@ test("Settings clears the shared browser logins after a confirmation", async ({
     await clearDialog
       .getByRole("button", { name: "Clear shared logins", exact: true })
       .click();
-    await expect.poll(() => cleared).toBe(true);
+    await clearRequested.promise;
+    expect(cleared).toBe(true);
     await expect(page.getByText("Saved browser logins cleared.")).toBeVisible();
   } finally {
     await stub.close();

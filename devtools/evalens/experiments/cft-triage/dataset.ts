@@ -10,6 +10,7 @@ import { z } from "zod";
 export const CftTriageLayerSchema = z.enum([
   "worker_participation",
   "native_evaluator",
+  "group_triage",
 ]);
 export type CftTriageLayer = z.infer<typeof CftTriageLayerSchema>;
 
@@ -27,6 +28,7 @@ export const CftSilenceReasonSchema = z.enum([
   "low_confidence",
   "duplicate",
   "worker_pending",
+  "ambient_chatter",
 ]);
 export type CftSilenceReason = z.infer<typeof CftSilenceReasonSchema>;
 
@@ -168,6 +170,67 @@ export const CftNativeScenarioSchema = z
   .strict();
 export type CftNativeScenario = z.infer<typeof CftNativeScenarioSchema>;
 
+export const CftGroupTriageProviderSchema = z.enum([
+  "slack",
+  "feishu",
+  "lark",
+  "telegram",
+]);
+export type CftGroupTriageProvider = z.infer<typeof CftGroupTriageProviderSchema>;
+
+export const CftGroupTriageMessageSchema = z
+  .object({
+    messageId: z.string().min(1),
+    senderName: z.string().min(1),
+    actorKind: z.enum(["human", "agent", "bot", "system"]),
+    text: z.string().min(1),
+    sentAtMs: z.number().int().positive(),
+    replyToMessageId: z.string().min(1).optional(),
+  })
+  .strict();
+export type CftGroupTriageMessage = z.infer<typeof CftGroupTriageMessageSchema>;
+
+export const CftTeamKnowledgeEntrySchema = z
+  .object({
+    kind: z.enum(["project_fact", "decision"]),
+    subject: z.string().min(1),
+    value: z.string().min(1),
+  })
+  .strict();
+export type CftTeamKnowledgeEntry = z.infer<typeof CftTeamKnowledgeEntrySchema>;
+
+/**
+ * One `SalixIM.GroupTriage` batch as `SalixWeb.GroupTriageEvaluator` receives it.
+ * `actorKind`, `teamContext.charter`, and `stillfailCoordination` are scenario facts
+ * for scoring and judging. The replay runner does not send them, as production does not.
+ */
+export const CftGroupTriageScenarioSchema = z
+  .object({
+    itemId: z.string().min(1),
+    provider: CftGroupTriageProviderSchema,
+    chatId: z.string().min(1).optional(),
+    chatName: z.string().min(1),
+    threadKey: z.string().min(1).optional(),
+    inThread: z.boolean(),
+    threadEscalation: z.enum(["task_thread", "router_reply"]),
+    teamContext: z
+      .object({
+        name: z.string().min(1).optional(),
+        description: z.string().min(1).optional(),
+        charter: z.string().min(1).optional(),
+      })
+      .strict()
+      .optional(),
+    teamKnowledge: z.array(CftTeamKnowledgeEntrySchema).default([]),
+    messages: z.array(CftGroupTriageMessageSchema).min(1),
+    recentContext: z.array(CftGroupTriageMessageSchema).default([]),
+    expressionContext: CftExpressionContextSchema.optional(),
+    stillfailCoordination: CftStillfailCoordinationSchema.optional(),
+    capturedAt: z.string().datetime({ offset: true }).optional(),
+  })
+  .strict();
+export type CftGroupTriageScenario = z.infer<typeof CftGroupTriageScenarioSchema>;
+
 export const CftScenarioPayloadSchema = z.discriminatedUnion("layer", [
   z
     .object({
@@ -179,6 +242,12 @@ export const CftScenarioPayloadSchema = z.discriminatedUnion("layer", [
     .object({
       layer: z.literal("native_evaluator"),
       native: CftNativeScenarioSchema,
+    })
+    .strict(),
+  z
+    .object({
+      layer: z.literal("group_triage"),
+      groupTriage: CftGroupTriageScenarioSchema,
     })
     .strict(),
 ]);
@@ -247,9 +316,14 @@ export const CftTriageEvalItemSchema = z
 export type CftTriageEvalItem = LoadedDatasetItem<typeof CftTriageEvalItemSchema>;
 
 export function payloadItemId(payload: CftScenarioPayload): string {
-  return payload.layer === "worker_participation"
-    ? payload.worker.itemId
-    : payload.native.itemId;
+  switch (payload.layer) {
+    case "worker_participation":
+      return payload.worker.itemId;
+    case "native_evaluator":
+      return payload.native.itemId;
+    case "group_triage":
+      return payload.groupTriage.itemId;
+  }
 }
 
 const TEMPLATE_URL_RE = /https?:\/\/[^\s|>]+/gu;
@@ -281,7 +355,7 @@ export function extractCftDiversityKeys(payload: CftScenarioPayload): {
   templateKey: string;
 } {
   const itemId = payloadItemId(payload);
-  const runKey = itemId.replace(/^(?:worker|native)_/iu, "").toLowerCase();
+  const runKey = itemId.replace(/^(?:worker|native|group)_/iu, "").toLowerCase();
 
   if (payload.layer === "worker_participation") {
     const w = payload.worker;
@@ -298,6 +372,23 @@ export function extractCftDiversityKeys(payload: CftScenarioPayload): {
         ? { threadKey: `${w.channelId}/${w.threadTs}` }
         : {}),
       templateKey: `w:${w.isRecheck ? "rc" : "am"}:${templateHash}`,
+    };
+  }
+
+  if (payload.layer === "group_triage") {
+    const g = payload.groupTriage;
+    const targetMsg = g.messages[g.messages.length - 1]?.text ?? "";
+    const skeleton = normalizeTemplateSkeleton(targetMsg);
+    const templateHash = createHash("sha256")
+      .update(`group:${g.provider}:${skeleton}`)
+      .digest("hex")
+      .slice(0, 12);
+    const channelKey = `${g.provider}:${g.chatId ?? g.chatName}`;
+    return {
+      runKey,
+      channelKey,
+      ...(g.threadKey ? { threadKey: `${channelKey}/${g.threadKey}` } : {}),
+      templateKey: `g:${g.provider}:${templateHash}`,
     };
   }
 

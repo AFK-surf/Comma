@@ -60,13 +60,37 @@ defmodule CommaWeb.MemberSourceIngest do
   def wake(group, owner) when is_binary(group) and is_binary(owner) do
     now = SystemsClock.utc_now()
 
-    from(j in Oban.Job,
-      where:
-        j.worker == "CommaWeb.MemberSourceIngest" and
-          j.state == "scheduled" and
-          fragment("? = ?", j.args, ^%{"group_id" => group, "user_id" => owner})
-    )
-    |> Comma.Repo.update_all(set: [state: "available", scheduled_at: now])
+    {updated, _} =
+      from(j in Oban.Job,
+        where:
+          j.worker == "CommaWeb.MemberSourceIngest" and
+            j.state == "scheduled" and
+            fragment("? = ?", j.args, ^%{"group_id" => group, "user_id" => owner})
+      )
+      |> Comma.Repo.update_all(set: [state: "available", scheduled_at: now])
+
+    if updated == 0 do
+      revivable? =
+        from(j in Oban.Job,
+          where:
+            j.worker == "CommaWeb.MemberSourceIngest" and
+              j.state in ["discarded", "cancelled"] and
+              fragment("? = ?", j.args, ^%{"group_id" => group, "user_id" => owner}),
+          limit: 1
+        )
+        |> Comma.Repo.exists?()
+
+      if revivable? do
+        _ =
+          insert(%{"group_id" => group, "user_id" => owner},
+            unique: [
+              period: :infinity,
+              fields: [:worker, :args],
+              states: [:available, :scheduled, :executing]
+            ]
+          )
+      end
+    end
 
     :ok
   rescue
@@ -101,6 +125,11 @@ defmodule CommaWeb.MemberSourceIngest do
   def backoff(_job), do: 60
 
   @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"reconcile_chains" => true}}) do
+    reconcile_stalled_chains()
+    :ok
+  end
+
   def perform(%Oban.Job{args: %{"profile_id" => profile_id, "source_id" => source_id}}) do
     # Every line of this job names whose source it reads.
     Logger.metadata(profile_id: profile_id, source_id: source_id)
@@ -207,9 +236,12 @@ defmodule CommaWeb.MemberSourceIngest do
 
             if enabled != [] and
                  (MemberSourceItems.pending?(profile.id) or
-                    CommaWeb.ProactiveMeetingPrep.due?(profile.id)),
-               do: with({:ok, _job} <- ProactiveCheck.enqueue(profile.id), do: {:ok, counts}),
-               else: {:ok, counts}
+                    CommaWeb.ProactiveMeetingPrep.due?(profile.id)) do
+              with {:ok, _job} <- ProactiveCheck.enqueue(profile.id), do: {:ok, counts}
+            else
+              if enabled != [], do: ProactiveCheck.schedule_wakeup(profile.id)
+              {:ok, counts}
+            end
           else
             {:ok, counts}
           end
@@ -260,9 +292,12 @@ defmodule CommaWeb.MemberSourceIngest do
     end
   end
 
-  defp permanent_reconnect_state?(%{failure: %{"class" => class}})
-       when class in ~w(reconnect identity),
-       do: true
+  defp permanent_reconnect_state?(%{failure: %{"class" => class}} = state)
+       when class in ~w(reconnect identity) do
+    is_nil(state.collected_at) or
+      is_nil(state.attempted_at) or
+      DateTime.compare(state.attempted_at, state.collected_at) == :gt
+  end
 
   defp permanent_reconnect_state?(_state), do: false
 
@@ -275,7 +310,7 @@ defmodule CommaWeb.MemberSourceIngest do
   defp reconnect_backoff_s(states, now) do
     since =
       states
-      |> Enum.map(&(&1.collected_at || &1.baseline_at || &1.inserted_at || now))
+      |> Enum.map(&(&1.collected_at || &1.baseline_at || &1.attempted_at || now))
       |> Enum.max(DateTime, fn -> now end)
 
     age_s = max(DateTime.diff(now, since, :second), 0)
@@ -285,6 +320,65 @@ defmodule CommaWeb.MemberSourceIngest do
       age_s >= 2 * 3_600 -> @reconnect_backoff_medium_s
       true -> @reconnect_backoff_short_s
     end
+  end
+
+  @doc false
+  def reconcile_stalled_chains(limit \\ 200) do
+    active_pairs =
+      from(j in Oban.Job,
+        where:
+          j.worker == "CommaWeb.MemberSourceIngest" and
+            j.state in ["available", "scheduled", "executing"] and
+            fragment(
+              "(? ->> 'group_id') IS NOT NULL AND (? ->> 'user_id') IS NOT NULL",
+              j.args,
+              j.args
+            ),
+        select: {fragment("?->>'group_id'", j.args), fragment("?->>'user_id'", j.args)}
+      )
+      |> Comma.Repo.all()
+      |> MapSet.new()
+
+    candidates =
+      from(p in RecommendationProfile,
+        join: w in Comma.Data.Workspace,
+        on: w.id == p.workspace_id,
+        where:
+          w.status == "active" and
+            w.owner_user_id == p.user_id and
+            not is_nil(w.salix_group_id) and
+            fragment("jsonb_array_length(coalesce(?, '[]'::jsonb)) > 0", p.sources),
+        select: {w.salix_group_id, p.user_id, p.sources},
+        limit: ^limit
+      )
+      |> Comma.Repo.all()
+
+    Enum.reduce(candidates, 0, fn {group_id, user_id, sources}, revived ->
+      enabled? = Enum.any?(sources || [], &(&1["enabled"] == true))
+
+      if enabled? and not MapSet.member?(active_pairs, {group_id, user_id}) and
+           match?({:ok, true}, Proactive.automatic?(group_id, user_id)) do
+        case insert(%{"group_id" => group_id, "user_id" => user_id},
+               unique: [
+                 period: :infinity,
+                 fields: [:worker, :args],
+                 states: [:available, :scheduled, :executing]
+               ]
+             ) do
+          {:ok, _} -> revived + 1
+          _ -> revived
+        end
+      else
+        revived
+      end
+    end)
+  rescue
+    e ->
+      Logger.warning(
+        "member_source_ingest reconcile_stalled_chains failed: #{Exception.message(e)}"
+      )
+
+      0
   end
 
   defp has_enabled_slack?(%RecommendationProfile{sources: sources}) do
@@ -464,8 +558,8 @@ defmodule CommaWeb.MemberSourceIngest do
     }
   end
 
-  defp candidate(item),
-    do: %{
+  defp candidate(item) do
+    base = %{
       "title" => item.title,
       "url" => item.url,
       "excerpt" => item.excerpt,
@@ -476,6 +570,22 @@ defmodule CommaWeb.MemberSourceIngest do
       "quote" => item.quote,
       "sourceVersion" => item.fingerprint
     }
+
+    case item.attention do
+      %{} = att ->
+        due = get_in(att, ["assessment", "due"])
+
+        summary =
+          att
+          |> Map.take(~w(role outcome urgency due_at))
+          |> then(&if(is_binary(due) and due != "", do: Map.put(&1, "due", due), else: &1))
+
+        if map_size(summary) > 0, do: Map.put(base, "attention", summary), else: base
+
+      _ ->
+        base
+    end
+  end
 
   @doc """
   After the mail Task projection removed handled or finished mail, the pooled

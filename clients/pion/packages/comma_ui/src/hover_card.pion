@@ -125,39 +125,53 @@ pub fn hover_card_node(
       if ww > 0.0 { hover_card_width(width, ww) } else { width }
     }
   }
-  let h = layer.holder(anchor)
-  escape_closes(h, fn() { is_open.get() }, shut)
-  h.show(fn() { is_open.get() }, leave=comma_tokens::ms_hover_card_exit, fn(slot : view::View) -> Unit {
-    let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
-    let _ = hc.card(slot, fn() { label }, fn(c : view::View) -> Unit {
-      let e = opening(c, fn() { is_open.get() }, comma_tokens::ms_hover_card_enter, comma_tokens::ms_hover_card_exit)
-      let piece = match boundary {
-        Some(b) => Some(fn(aw : Double, ah : Double) -> Option[(Double, Double, Double, Double)] {
-          let (ax, _, _, _) = anchor.rect()
-          let (bx, _, bw, _) = b.rect()
-          if bw <= 0.0 {
-            return None
+  let holder_mounted : signals::Ref[Bool] = signals::ref_new(false)
+  let ensure_holder = fn() {
+    if holder_mounted.v {
+      return
+    }
+    holder_mounted.v = true
+    signals::untracked(fn() {
+      let h = layer.holder(anchor)
+      escape_closes(h, fn() { is_open.get() }, shut)
+      h.show(fn() { is_open.get() }, leave=comma_tokens::ms_hover_card_exit, fn(slot : view::View) -> Unit {
+        let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
+        let _ = hc.card(slot, fn() { label }, fn(c : view::View) -> Unit {
+          let e = opening(c, fn() { is_open.get() }, comma_tokens::ms_hover_card_enter, comma_tokens::ms_hover_card_exit)
+          let piece = match boundary {
+            Some(b) => Some(fn(aw : Double, ah : Double) -> Option[(Double, Double, Double, Double)] {
+              let (ax, _, _, _) = anchor.rect()
+              let (bx, _, bw, _) = b.rect()
+              if bw <= 0.0 {
+                return None
+              }
+              let cw = signals::untracked(room)
+              Some((hover_card_x(ax, aw, cw, bx, bw, end=end) - ax, 0.0, aw, ah))
+            })
+            None => None
           }
-          let cw = signals::untracked(room)
-          Some((hover_card_x(ax, aw, cw, bx, bw, end=end) - ax, 0.0, aw, ah))
+          let along = if end && boundary is None { view::Along::End } else { view::Along::Start }
+          let _ = c.beside(anchor.id(), side=side, along=along, offset=comma_tokens::space_md, padding=hover_card_boundary_padding, piece?=piece)
+          let _ = c
+          .width(view::Live::By(fn() { Some(room()) }))
+          .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+          // (taking the pointer only while open: from the cause that closes it, what is under it is pressed again)
+          .points(view::Live::By(fn() { is_open.get() }))
+          .on_press(fn() { () })
+          face(c, fn() { comma_tokens::radius_xl }, fn() { colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+          let from = comma_tokens::motion_scale_menu_enter
+          let shown = fn() { if instant.get() { if is_open.get() { 1.0 } else { 0.0 } } else { e.shown(c) } }
+          let _ = c
+          .scale(view::Live::By(fn() { if is_open.get() { from + (1.0 - from) * shown() } else { 1.0 } }))
+          .alpha(view::Live::By(fn() { let s = shown(); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
+          body(c)
         })
-        None => None
-      }
-      let along = if end && boundary is None { view::Along::End } else { view::Along::Start }
-      let _ = c.beside(anchor.id(), side=side, along=along, offset=comma_tokens::space_md, padding=hover_card_boundary_padding, piece?=piece)
-      let _ = c
-      .width(view::Live::By(fn() { Some(room()) }))
-      .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
-      // (taking the pointer only while open: from the cause that closes it, what is under it is pressed again)
-      .points(view::Live::By(fn() { is_open.get() }))
-      .on_press(fn() { () })
-      face(c, fn() { comma_tokens::radius_xl }, fn() { colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
-      let from = comma_tokens::motion_scale_menu_enter
-      let shown = fn() { if instant.get() { if is_open.get() { 1.0 } else { 0.0 } } else { e.shown(c) } }
-      let _ = c
-      .scale(view::Live::By(fn() { if is_open.get() { from + (1.0 - from) * shown() } else { 1.0 } }))
-      .alpha(view::Live::By(fn() { let s = shown(); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
-      body(c)
+      })
     })
+  }
+  anchor.reacts(fn() { is_open.get() }, fn(open : Bool) {
+    if open {
+      ensure_holder()
+    }
   })
 }

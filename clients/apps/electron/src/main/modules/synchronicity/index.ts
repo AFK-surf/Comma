@@ -175,6 +175,7 @@ export interface SynchronicityNodeServiceOptions {
  */
 const DAEMON_START_TIMEOUT_MS = 130_000;
 const DAEMON_START_RETRY_MS = 100;
+const DAEMON_STATUS_TIMEOUT_MS = 5_000;
 const DAEMON_STOP_TIMEOUT_MS = 20_000;
 const COMMAND_TERMINATE_GRACE_MS = 1_000;
 const DAEMON_LIFECYCLE_BUSY =
@@ -437,6 +438,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   #cancelNameRecheck: (() => void) | undefined;
   #starting: Promise<void> | undefined;
   #lifecycleTail: Promise<void> = Promise.resolve();
+  #lifecyclePending = 0;
   #activeLifecycle: AbortController | undefined;
   #closing: Promise<void> | undefined;
   #closed = false;
@@ -483,6 +485,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
    */
   async whenStarted(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return;
+    if (this.#status === "error" && this.#lifecyclePending === 0) void this.start();
     const pending = this.#lifecycleTail;
     if (!signal) {
       await pending;
@@ -505,6 +508,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   #reportFailure(work: Promise<void>, signal: AbortSignal) {
     return work.catch((error: unknown) => {
       if (this.#closed || signal.aborted) return;
+      this.#starting = undefined;
       this.#status = "error";
       this.#reason = error instanceof Error ? error.message : String(error);
       this.#options.log?.warn(`synchronicity node failed to start: ${this.#reason}`);
@@ -890,6 +894,45 @@ export class SynchronicityNodeService implements SynchronicityProvider {
     return { ...parseSynchAdoptTree(result.stdout), status: "done" };
   }
 
+  /**
+   * Brings a failed or exited node up without stopping a live daemon.
+   * Checks daemon liveness inside the lifecycle queue at execution time so
+   * stale error snapshots or transient read failures never kill an active node.
+   */
+  async ensureStarted(): Promise<SynchronicityState> {
+    if (this.#closed) return this.state();
+    if (this.#lifecyclePending > 0) {
+      await this.whenStarted();
+      if (!this.#closed) this.#changed();
+      return this.state();
+    }
+    let changed = false;
+    try {
+      await this.#enqueueLifecycle(async (signal) => {
+        if (this.#status === "ready") {
+          if (!this.#options.binaryPath) return;
+          const status = await this.#daemonStatus(signal);
+          this.#assertLifecycleOpen(signal);
+          if (status.code === 0) return;
+        }
+        this.#assertLifecycleOpen(signal);
+        this.#stopWaitingForName();
+        this.#status = "unavailable";
+        this.#reason = undefined;
+        await this.#startWithReporting(false, signal);
+        this.#assertLifecycleOpen(signal);
+        changed = true;
+      });
+    } catch (error) {
+      if (this.#closed || error instanceof SynchronicityLifecycleClosedError) {
+        return this.state();
+      }
+      throw error;
+    }
+    if (changed && !this.#closed) this.#changed();
+    return this.state();
+  }
+
   /** Brings the node down and up again — the way out of an `error` state. */
   async restart(): Promise<SynchronicityState> {
     if (this.#closed) return this.state();
@@ -1170,11 +1213,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   async #startDaemon(force: boolean, signal: AbortSignal) {
     this.#assertLifecycleOpen(signal);
     if (!force) {
-      const status = await this.#run(
-        this.#binary(),
-        ["daemon", "status", ...this.#dataDirArgs()],
-        { signal }
-      );
+      const status = await this.#daemonStatus(signal);
       this.#assertLifecycleOpen(signal);
       if (status.code === 0) return;
     }
@@ -1314,7 +1353,14 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   }
 
   #enqueueLifecycleTurn<T>(operation: () => Promise<T>): Promise<T> {
-    const turn = this.#lifecycleTail.then(operation);
+    this.#lifecyclePending += 1;
+    const turn = this.#lifecycleTail.then(async () => {
+      try {
+        return await operation();
+      } finally {
+        this.#lifecyclePending -= 1;
+      }
+    });
     this.#lifecycleTail = turn.then(
       () => undefined,
       () => undefined
@@ -1326,6 +1372,15 @@ export class SynchronicityNodeService implements SynchronicityProvider {
     if (this.#closed || signal.aborted) {
       throw new SynchronicityLifecycleClosedError();
     }
+  }
+
+  #daemonStatus(signal: AbortSignal) {
+    return this.#runWithDeadline(
+      ["daemon", "status", ...this.#dataDirArgs()],
+      signal,
+      DAEMON_STATUS_TIMEOUT_MS,
+      "synch daemon status timed out"
+    );
   }
 
   async #runWithDeadline(

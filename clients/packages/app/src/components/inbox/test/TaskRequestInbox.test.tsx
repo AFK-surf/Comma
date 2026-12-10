@@ -12,7 +12,6 @@ import {
   useParams,
 } from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
-import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
 import { Toaster, toast } from "@comma/ui/components/toast";
 import { afterEach, expect, it, vi } from "vitest";
 import { useEffect } from "react";
@@ -266,14 +265,16 @@ function TaskChat() {
   return <div data-testid="task-chat">{conversationId}</div>;
 }
 
-/** A request chip's way (from or to) and its words. */
-const chip = (testId: string) => {
-  const element = screen.getByTestId(testId);
-  return [
-    element.querySelector("[data-direction]")?.getAttribute("data-direction"),
-    element.textContent,
-  ];
-};
+/** A row's notification, as it reads from its avatar on. */
+const line = (testId: string) =>
+  screen.getByTestId(testId).querySelector('[data-slot="inbox-item"]')!;
+
+/** Who a row's avatar names when the pointer rests on it. */
+const avatarOf = (rowName: string) =>
+  screen
+    .getByRole("link", { name: rowName })
+    .querySelector('[data-slot="inbox-item-avatar"]')
+    ?.getAttribute("title");
 
 const titles = () =>
   [...document.querySelectorAll("[data-inbox-row-id]")].map(
@@ -370,18 +371,24 @@ it("lists each person a request came from and went to in the Request filter, wit
     [sentRequest({ created_at: 1_790_000_200, task_updated_at: null })]
   );
   await flush();
-  // Each row names its person by avatar alone, and says which way the request went in words for assistive
-  // technology; hovering the avatar shows the person.
-  // A waiting request is no Task yet: its row's avatar says who sent it, without a chip.
-  expect(screen.queryByTestId("inbox-request-chip")).toBeNull();
-  expect(chip("inbox-item-request")).toEqual(["from", "SFrom Sam"]);
-  expect(chip("inbox-sent-request-chip")).toEqual(["to", "CTo CatsJuice"]);
-  setInteractionModality("pointer");
-  await user().hover(screen.getByTestId("inbox-sent-request-chip"));
-  await advance(250);
-  expect(screen.getByRole("tooltip")).toHaveTextContent(/^ToCCatsJuice$/);
-  await user().unhover(screen.getByTestId("inbox-sent-request-chip"));
-  await advance(250);
+  // Each row leads with the person it is from or went to, and says which way in its second line.
+  // A Task from a request is named with who asked, and its avatar shows their name on hover.
+  const asker = screen.getByRole("link", { name: "Task t2, From Sam" });
+  expect(asker.querySelector('[data-slot="inbox-item-avatar"]')).toHaveAttribute(
+    "title",
+    "Sam"
+  );
+  expect(
+    screen
+      .getByTestId("inbox-task-request-sent")
+      .querySelector('[data-slot="inbox-item-avatar"]')
+  ).toHaveAttribute("title", "CatsJuice");
+  expect(line("inbox-task-request")).toHaveTextContent(
+    /^SRequest trq_1New request from Sam/
+  );
+  expect(line("inbox-task-request-sent")).toHaveTextContent(
+    /^CSummarize Q3To CatsJuice · Accepted/
+  );
 
   await user().click(screen.getByTestId("inbox-filter-trigger"));
   await user().click(screen.getByRole("menuitem", { name: "Request" }));
@@ -403,13 +410,33 @@ it("lists each person a request came from and went to in the Request filter, wit
   expect(titles()).toEqual(["w1:t1", "task-request-sent:trq_9"]);
 });
 
-it("names whom a sent request went to only once it is a Task", async () => {
+it("names the chat app a Task came from on its avatar", async () => {
+  renderInbox(
+    [],
+    [
+      { ...task("t1", 1_790_000_100_000), origin: "imessage" },
+      { ...task("t2", 1_790_000_200_000), origin: "wecom" },
+      { ...task("t3", 1_790_000_300_000), origin: "slack" },
+      task("t4", 1_790_000_400_000),
+    ]
+  );
+  await flush();
+  expect(["Task t1", "Task t2", "Task t3", "Task t4"].map(avatarOf)).toEqual([
+    "iMessage",
+    "WeCom",
+    "Slack",
+    "Comma",
+  ]);
+});
+
+it("names whom a sent request went to and where it stands", async () => {
   renderInbox([], [], undefined, [
     sentRequest({ status: "pending", task_status: null, decided_at: null }),
   ]);
   await flush();
-  expect(screen.getByTestId("inbox-task-request-sent")).toBeTruthy();
-  expect(screen.queryByTestId("inbox-sent-request-chip")).toBeNull();
+  expect(screen.getByTestId("inbox-task-request-sent")).toHaveTextContent(
+    /To CatsJuice · Waiting/
+  );
 });
 
 it("says the Inbox is empty only without Tasks or requests", async () => {
@@ -442,57 +469,6 @@ it("looks up a deep-linked request outside the first page before opening its rev
   ).toBeVisible();
   expect(calls).toContain("taskRequests.getIncoming");
   expect(router.state.location.pathname).toBe("/inbox/request/trq_older");
-});
-
-it("opens a request in the detail pane as a Task behind a blur, with its card where the message box would be", async () => {
-  const { router } = renderPane([request("trq_1", 1_000)]);
-  await flush();
-
-  await user().click(screen.getByTestId("inbox-task-request"));
-  await flush();
-  expect(router.state.location.pathname).toBe("/inbox/request/trq_1");
-  expect(screen.getByTestId("inbox-task-request").getAttribute("aria-current")).toBe(
-    "page"
-  );
-  const pane = screen.getByTestId("inbox-request-pane");
-  // The Task's own header and conversation, the conversation hidden from reading and from assistive technology.
-  expect(pane.querySelector(".comma-chat-header h1")?.textContent).toBe(
-    "Request trq_1"
-  );
-  expect(screen.getByTestId("inbox-request-preview").getAttribute("aria-hidden")).toBe(
-    "true"
-  );
-  // The card sits in the message box's frame, below the conversation.
-  const card = screen.getByTestId("task-request-card");
-  expect(card.closest(".comma-chat-composer-frame")).toBeTruthy();
-  expect(screen.getByRole("textbox", { name: "What should it do?" })).toHaveProperty(
-    "value",
-    "Do trq_1"
-  );
-});
-
-it("opens the Task made from a request in its place, coming out of the blur once", async () => {
-  const { calls, router } = renderPane(
-    [request("trq_1", 1_000)],
-    "/inbox/request/trq_1"
-  );
-  await flush();
-
-  await user().click(screen.getByRole("button", { name: "Create task" }));
-  await flush();
-  expect(calls).toContain("taskRequests.accept");
-  // It stays in the Inbox: the Task's conversation takes the request's place in the detail pane.
-  expect(decodeURIComponent(router.state.location.pathname)).toBe("/inbox/w1/g1/c9");
-  expect(screen.getByTestId("task-chat").textContent).toBe("c9");
-  const detail = screen.getByTestId("inbox-detail-pane");
-  expect(detail.getAttribute("data-launch")).toBe("true");
-  // jsdom has no AnimationEvent: the event the browser sends as the Task's launch animation ends.
-  const end = Object.assign(new Event("animationend", { bubbles: true }), {
-    animationName: "comma-inbox-task-launch",
-  });
-  fireEvent(screen.getByTestId("task-chat"), end);
-  await flush();
-  expect(detail.getAttribute("data-launch")).toBeNull();
 });
 
 it("closes a request's pane when it is declined", async () => {

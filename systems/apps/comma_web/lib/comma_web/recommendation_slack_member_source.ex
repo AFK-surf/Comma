@@ -45,7 +45,10 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
          true <- Regex.match?(~r/^[UW][A-Z0-9]+$/, user) and Regex.match?(~r/^T[A-Z0-9]+$/, team),
          :ok <- verify_subject(user, team, expected_subject),
          after_date = now |> DateTime.add(-604_800, :second) |> DateTime.to_date(),
-         since = now |> DateTime.add(-86_400, :second) |> DateTime.to_date(),
+         # Use a 2-day lookback for Slack `after:YYYY-MM-DD` (which Slack evaluates in
+         # the member's local timezone) so neither UTC midnight nor UTC-8 evenings hit a
+         # future-date blackout window.
+         since = now |> DateTime.add(-172_800, :second) |> DateTime.to_date(),
          {:ok, [mentions, direct, threads, own], failures} <-
            slack_read_searches(request, user, after_date),
          _ = SlackLocalMirror.register_channels(team, user, mentions ++ direct ++ threads ++ own),

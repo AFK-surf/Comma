@@ -68,9 +68,10 @@ fn media_take(gone : (MediaAsk) -> Bool) -> Array[MediaAsk] {
 }
 
 ///|
-/// Tab `tab`'s web view asks (`ask`) for `kinds` ("audio", "video") for a frame of `origin`: answered at once by what is
-/// kept, or once the person answers.
-fn media_asked(tab : Int, ask : Int, origin : String, main_frame : Bool, kinds : Array[String]) -> Unit {
+/// Tab `tab`'s web view asks (`ask`) for `kinds` ("audio", "video") for a frame of `origin` (`main_frame`: the page's own
+/// document, a frame in it, or not told): answered at once by what is kept, or once the person answers. A third-party
+/// page's ask whose frame its host cannot tell is judged as a frame's (`main_frame` false in `SitePermissions`).
+fn media_asked(tab : Int, ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) -> Unit {
   let a = fn(ticket : Int) { MediaAsk::{ ticket, tab, ask } }
   let page = match browser_view_of(tab) {
     Some(v) => signals::untracked(fn() { v.view.page_at() }).0
@@ -81,7 +82,7 @@ fn media_asked(tab : Int, ask : Int, origin : String, main_frame : Bool, kinds :
     return
   }
   let sites = browser_sites[0]
-  match sites.request(tab, page, main_frame, origin, kinds) {
+  match sites.request(tab, page, main_frame == Some(true), origin, kinds) {
     comma_host::SiteDecision::Granted => {
       media_granted_tabs.set(tab, origin)
       media_tell(a(0), true)

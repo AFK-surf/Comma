@@ -539,6 +539,122 @@ defmodule SalixStore.StationTaskIndexTest do
     assert [] == StationTaskIndex.list_for_members(@group)
   end
 
+  test "list_for_owner/4 pushes ownership filter into SQL across active Comma and still.fail stations" do
+    {:ok, comma_st, _} = Stations.admit(@tenant, @group, id(10))
+    {:ok, sf_a} = SalixStore.StillfailStations.ensure(@tenant, @group, "dev_sf_owner")
+    {:ok, sf_revoked} = SalixStore.StillfailStations.ensure(@tenant, @group, "dev_sf_revoked")
+
+    {:ok, sf_other_group} =
+      SalixStore.StillfailStations.ensure(@tenant, @other_group, "dev_sf_og")
+
+    assert {:ok, _} =
+             StationTaskIndex.apply_page(
+               comma_st,
+               "dev_comma",
+               page(
+                 "c1",
+                 [
+                   row("comma-own", 1, %{
+                     "last_activity_at" => 5_000,
+                     "created_by" => "  Owner@Comma.Test "
+                   }),
+                   row("comma-peer", 2, %{
+                     "last_activity_at" => 99_000,
+                     "created_by" => "peer@co.test"
+                   })
+                 ],
+                 reset: true
+               )
+             )
+
+    # 15 newer teammate rows would crowd out limit=5 if filtering happened post-LIMIT.
+    peer_flood =
+      for i <- 1..15 do
+        row("peer-#{i}", i, %{
+          "last_activity_at" => 50_000 + i,
+          "created_by" => "teammate@co.test",
+          "url" => "https://still.fail/c/peer-#{i}"
+        })
+      end
+
+    owner_sf_rows = [
+      row("sf-own-comma-email", 20, %{
+        "last_activity_at" => 6_000,
+        "created_by" => "owner@comma.test",
+        "url" => "https://still.fail/c/sf-own-comma"
+      }),
+      row("sf-own-alias", 21, %{
+        "last_activity_at" => 7_000,
+        "created_by" => "  Personal@Stillfail.Test ",
+        "url" => "https://still.fail/c/sf-own-alias"
+      }),
+      row("sf-nil-creator", 22, %{
+        "last_activity_at" => 80_000,
+        "created_by" => nil,
+        "url" => "https://still.fail/c/sf-nil"
+      })
+    ]
+
+    assert {:ok, _} =
+             StationTaskIndex.apply_page(
+               sf_a,
+               "dev_sf_owner",
+               page("s1", peer_flood ++ owner_sf_rows, reset: true)
+             )
+
+    assert {:ok, _} =
+             StationTaskIndex.apply_page(
+               sf_revoked,
+               "dev_sf_revoked",
+               page(
+                 "r1",
+                 [
+                   row("sf-revoked-own", 1, %{
+                     "last_activity_at" => 90_000,
+                     "created_by" => "owner@comma.test"
+                   })
+                 ],
+                 reset: true
+               )
+             )
+
+    assert :ok = SalixStore.StillfailStations.remove("dev_sf_revoked")
+
+    assert {:ok, _} =
+             StationTaskIndex.apply_page(
+               sf_other_group,
+               "dev_sf_og",
+               page(
+                 "o1",
+                 [
+                   row("sf-other-group-own", 1, %{
+                     "last_activity_at" => 95_000,
+                     "created_by" => "owner@comma.test"
+                   })
+                 ],
+                 reset: true
+               )
+             )
+
+    device_emails = %{"dev_sf_owner" => "personal@stillfail.test"}
+    rows = StationTaskIndex.list_for_owner(@group, "Owner@Comma.Test", device_emails, 5)
+    assert Enum.map(rows, & &1.thread) == ["sf-own-alias", "sf-own-comma-email", "comma-own"]
+
+    # Without device alias, only direct owner_email rows match.
+    strict = StationTaskIndex.list_for_owner(@group, "owner@comma.test", %{}, 5)
+    assert Enum.map(strict, & &1.thread) == ["sf-own-comma-email", "comma-own"]
+
+    # Fail-closed on blank/nil owner email.
+    assert [] == StationTaskIndex.list_for_owner(@group, nil, device_emails, 5)
+    assert [] == StationTaskIndex.list_for_owner(@group, "   ", device_emails, 5)
+
+    # Client Comma Tasks list still excludes still.fail rows.
+    member_threads = StationTaskIndex.list_for_members(@group) |> Enum.map(& &1.thread)
+    refute "sf-own-alias" in member_threads
+    refute "sf-own-comma-email" in member_threads
+    assert "comma-own" in member_threads
+  end
+
   test "removing a station, moving it or replacing the Cloud VM station deletes its rows" do
     {:ok, _} = apply_page(page("e1", [row("EMBER/1", 1)], reset: true))
     assert :ok = Stations.remove(@tenant, @group, id(1))

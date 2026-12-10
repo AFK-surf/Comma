@@ -1,0 +1,480 @@
+// This device's endpoint on the mesh, through the clients' iroh (clients/packages/mesh/native: the phones' library,
+// built for the desktops too, `systems/station/scripts/native.ts` part client-mesh): its `mesh.*` operations
+// (`clients/packages/core/src/hosts/mobile-mesh.ts` says each), and a station reached on it over `comma/mesh/1`
+// (`clients/packages/mesh/src/client.ts`: the control stream's `hello`, then a stream for each request).
+//
+// The library is loaded where the app carries it (`mesh_load`); without it the mesh is unavailable, and said so. The
+// mesh answers on its own threads; `MeshCaller` takes the answers on the thread that asks, so it belongs to one
+// thread: the worker that reaches stations. It keeps only the operations it still waits for: an answer to one it gave
+// up or forgot is dropped as it comes, and one aborted never comes.
+
+import "json"
+
+extern "C" fn comma_mesh_load(path : Ptr) -> Int
+extern "C" fn comma_mesh_open() -> Int
+extern "C" fn comma_mesh_send(id : Int64, op : Ptr, args : Ptr, args_len : Int64, bytes : Ptr, bytes_len : Int64, has_bytes : Int) -> Unit
+extern "C" fn comma_mesh_cancel(id : Int64) -> Unit
+extern "C" fn comma_mesh_next(timeout_ms : Int) -> Ptr
+extern "C" fn comma_mesh_answer_free(a : Ptr) -> Unit
+extern "C" fn comma_mesh_close() -> Unit
+
+///|
+/// The library's file name on `os` ("macos", "linux", "windows"), as native.ts names the part's file.
+pub fn mesh_library_name(os : String) -> String {
+  match os {
+    "macos" => "libcomma_mesh.dylib"
+    "windows" => "comma_mesh.dll"
+    _ => "libcomma_mesh.so"
+  }
+}
+
+///|
+/// Loads the library at `path` and starts the mesh: false when there is no such library, or it is not the mesh's.
+pub fn mesh_load(path : String) -> Bool {
+  if path == "" {
+    return false
+  }
+  if comma_mesh_load(path.as_cstr()) == 0 {
+    return false
+  }
+  comma_mesh_open() != 0
+}
+
+///|
+/// Stops the mesh: every endpoint, connection and stream goes, and what was under way is never answered.
+pub fn mesh_close() -> Unit {
+  comma_mesh_close()
+}
+
+///|
+/// An operation's answer: its JSON (`Null` when it failed), its error ("" when it succeeded), its bytes if it has any.
+pub struct MeshAnswer {
+  pub id : Int64
+  pub json : json::Json
+  pub error : String
+  pub bytes : Option[Bytes]
+}
+
+fn take_answer(p : Ptr) -> MeshAnswer {
+  let id = ptr_read_i64(p, 0L)
+  let jl = ptr_read_i64(p, 16L).to_int()
+  let el = ptr_read_i64(p, 32L).to_int()
+  let bl = ptr_read_i64(p, 48L).to_int()
+  let has = ptr_read_i64(p, 56L) != 0L
+  let j = if jl > 0 {
+    match json::parse_bytes(bytes_from_ptr(ptr_read_ptr(p, 8L), jl)) {
+      Ok(v) => v
+      Err(_) => json::Json::Null
+    }
+  } else {
+    json::Json::Null
+  }
+  let error = if el > 0 { bytes_from_ptr(ptr_read_ptr(p, 24L), el).to_string() } else { "" }
+  let bytes = if has { Some(if bl > 0 { bytes_from_ptr(ptr_read_ptr(p, 40L), bl) } else { Bytes::new(0) }) } else { None }
+  comma_mesh_answer_free(p)
+  MeshAnswer::{ id, json: j, error, bytes }
+}
+
+///|
+/// Asks the mesh and takes its answers, on one thread.
+pub struct MeshCaller {
+  mut next : Int64
+  // The operations asked and not yet answered, given up or forgotten.
+  pending : Map[Int64, Bool]
+  // Answers taken while another was waited for.
+  early : Map[Int64, MeshAnswer]
+}
+
+pub fn MeshCaller::new() -> MeshCaller {
+  MeshCaller::{ next: 1L, pending: Map::new(), early: Map::new() }
+}
+
+///|
+/// How many operations are asked and not yet answered, given up or forgotten.
+pub fn MeshCaller::waiting(self : MeshCaller) -> Int {
+  self.pending.length()
+}
+
+///|
+/// Starts operation `op` with `args`, and `bytes` when given: its id.
+pub fn MeshCaller::start(self : MeshCaller, op : String, args : json::Json, bytes : Option[Bytes]) -> Int64 {
+  let id = self.next
+  self.next = id + 1L
+  self.pending.set(id, true)
+  let text = match json::stringify(args) {
+    Ok(s) => s
+    Err(_) => "{}"
+  }
+  let raw = text.to_bytes()
+  match bytes {
+    Some(b) => comma_mesh_send(id, op.as_cstr(), bytes_data_ptr(raw), raw.length().to_int64(), bytes_data_ptr(b), b.length().to_int64(), 1)
+    // (no bytes: the library reads none, whatever the pointer)
+    None => comma_mesh_send(id, op.as_cstr(), bytes_data_ptr(raw), raw.length().to_int64(), bytes_data_ptr(raw), 0L, 0)
+  }
+  id
+}
+
+///|
+/// Forgets operation `id`: its answer is dropped when it comes.
+pub fn MeshCaller::forget(self : MeshCaller, id : Int64) -> Unit {
+  self.pending.remove(id)
+  self.early.remove(id)
+}
+
+///|
+/// Gives operation `id` up: the mesh stops it, and an answer already on its way is dropped.
+pub fn MeshCaller::cancel(self : MeshCaller, id : Int64) -> Unit {
+  comma_mesh_cancel(id)
+  self.forget(id)
+}
+
+///|
+/// The next answer to an operation `want` says, waiting at most `timeout_ms`: none when none came.
+pub fn MeshCaller::next_for(self : MeshCaller, want : (Int64) -> Bool, timeout_ms : Int) -> Option[MeshAnswer] {
+  for k in self.early.keys() {
+    if want(k) {
+      match self.early.get(k) {
+        Some(a) => {
+          self.early.remove(k)
+          return Some(a)
+        }
+        None => ()
+      }
+    }
+  }
+  let t0 = clock_monotonic_us()
+  while true {
+    let left = timeout_ms - ((clock_monotonic_us() - t0) / 1000L).to_int()
+    if left <= 0 {
+      return None
+    }
+    let p = comma_mesh_next(if left > 100 { 100 } else { left })
+    if ptr_is_null(p) {
+      continue
+    }
+    let a = take_answer(p)
+    if !(self.pending.get(a.id) is Some(_)) {
+      continue
+    }
+    self.pending.remove(a.id)
+    if want(a.id) {
+      return Some(a)
+    }
+    self.early.set(a.id, a)
+  }
+  None
+}
+
+///|
+/// `op` asked and answered: its answer, or what went wrong (`unreachable` when the mesh did not answer in time, and the
+/// operation is given up).
+pub fn MeshCaller::call(self : MeshCaller, op : String, args : json::Json, bytes~ : Option[Bytes] = None, timeout_ms~ : Int = 30000) -> Result[MeshAnswer, MeshError] {
+  let id = self.start(op, args, bytes)
+  match self.next_for(fn(k : Int64) { k == id }, timeout_ms) {
+    None => {
+      self.cancel(id)
+      Err(MeshError::new("unreachable", op + " was not answered in time."))
+    }
+    Some(a) => if a.error != "" { Err(MeshError::new("unreachable", a.error)) } else { Ok(a) }
+  }
+}
+
+fn jid(id : Int64) -> json::Json {
+  json::Json::obj([("id", json::Json::Int(id))])
+}
+
+fn answer_id(a : MeshAnswer) -> Int64 {
+  match a.json.get("id") {
+    Some(json::Json::Int(n)) => n
+    _ => -1L
+  }
+}
+
+fn answer_str(a : MeshAnswer, key : String) -> String {
+  match a.json.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+///|
+/// This device's endpoint: its handle and its id (its public key, hex).
+pub struct MeshEndpoint {
+  pub handle : Int64
+  pub id : String
+}
+
+///|
+/// Binds an endpoint with the 32-byte secret `key`: through the iroh relays `relays` when there are any, through
+/// Salix too with `salix_relay`; `route_policy` is the control plane's (`relay-first`, or "" for its default).
+pub fn mesh_bind(c : MeshCaller, key : Bytes, relays~ : Array[String] = [], salix_relay~ : Bool = false, route_policy~ : String = "") -> Result[MeshEndpoint, MeshError] {
+  let urls : Array[json::Json] = []
+  for r in relays {
+    urls.push(json::Json::Str(r))
+  }
+  let args : Array[(String, json::Json)] = [("relayUrls", json::Json::Array(urls)), ("salixRelay", json::Json::Bool(salix_relay))]
+  if route_policy != "" {
+    args.push(("routePolicy", json::Json::Str(route_policy)))
+  }
+  let a = c.call("mesh.bind", json::Json::obj(args), bytes=Some(key))?
+  Ok(MeshEndpoint::{ handle: answer_id(a), id: answer_str(a, "endpoint") })
+}
+
+pub fn MeshEndpoint::close(self : MeshEndpoint, c : MeshCaller) -> Unit {
+  let _ = c.call("mesh.endpointClose", jid(self.handle))
+}
+
+///|
+/// Where a station is, as the control plane says it: its id, its relays, its `ip:port` addresses, and whether
+/// through Salix too.
+pub struct MeshAddr {
+  pub id : String
+  pub relays : Array[String]
+  pub ips : Array[String]
+  pub salix : Bool
+}
+
+fn addr_json(a : MeshAddr) -> json::Json {
+  let relays : Array[json::Json] = []
+  for r in a.relays {
+    relays.push(json::Json::Str(r))
+  }
+  let ips : Array[json::Json] = []
+  for ip in a.ips {
+    ips.push(json::Json::Str(ip))
+  }
+  json::Json::obj([("id", json::Json::Str(a.id)), ("relays", json::Json::Array(relays)), ("ips", json::Json::Array(ips)), ("salix", json::Json::Bool(a.salix))])
+}
+
+/// The next control frame on the control stream, reading as needed.
+fn control_frame(c : MeshCaller, stream : Int64, r : MeshFrameReader, timeout_ms : Int) -> Result[MeshControl, MeshError] {
+  while true {
+    match r.next_frame()? {
+      MeshRead::Frame(v) => return mesh_control_frame(v)
+      MeshRead::Ended => return Err(MeshError::new("disconnected", "The control stream ended."))
+      MeshRead::NeedMore => {
+        let a = c.call("mesh.read", jid(stream), timeout_ms~)?
+        match a.bytes {
+          Some(b) => r.feed(b)
+          None => r.end()
+        }
+      }
+    }
+  }
+  Err(MeshError::new("protocol", "unreachable"))
+}
+
+fn write_control(c : MeshCaller, stream : Int64, frame : MeshControl) -> Result[Unit, MeshError] {
+  let bytes = mesh_encode_frame(mesh_control_json(frame))?
+  let _ = c.call("mesh.write", jid(stream), bytes=Some(bytes))?
+  Ok(())
+}
+
+///|
+/// A station reached over `comma/mesh/1`: its connection, and its control stream, on which it took the credential.
+/// `credential` gives one each time one is needed (the hello, a renewal), as the TypeScript client asks its caller.
+pub struct MeshStation {
+  pub conn : Int64
+  pub remote : String
+  control : Int64
+  control_reader : MeshFrameReader
+  credential : () -> String
+}
+
+fn close_conn(c : MeshCaller, conn : Int64, code : Int, reason : String) -> Unit {
+  let _ = c.call("mesh.close", json::Json::obj([("id", json::Json::Int(conn)), ("code", json::Json::Int(code.to_int64())), ("reason", json::Json::Str(reason))]))
+}
+
+///|
+/// Dials the station at `addr` from `endpoint` and says `hello` with a credential from `credential`: the station,
+/// once it said `welcome`. A refusal is the code it gave (`unauthorized`); on any failure after the connection opened,
+/// the connection is closed.
+pub fn mesh_dial(c : MeshCaller, endpoint : MeshEndpoint, addr : MeshAddr, credential : () -> String, timeout_ms~ : Int = 30000) -> Result[MeshStation, MeshError] {
+  let a = c.call("mesh.connect", json::Json::obj([("id", json::Json::Int(endpoint.handle)), ("addr", addr_json(addr))]), bytes=Some(MESH_ALPN.to_bytes()), timeout_ms~)?
+  let conn = answer_id(a)
+  match hello(c, conn, answer_str(a, "remote"), credential, timeout_ms) {
+    Ok(s) => Ok(s)
+    Err(e) => {
+      close_conn(c, conn, if e.code == "protocol" || e.code == "frame_too_large" { MESH_CLOSE_PROTOCOL } else { MESH_CLOSE_UNAUTHORIZED }, e.code)
+      Err(e)
+    }
+  }
+}
+
+fn hello(c : MeshCaller, conn : Int64, remote : String, credential : () -> String, timeout_ms : Int) -> Result[MeshStation, MeshError] {
+  let opened = c.call("mesh.openBi", jid(conn))?
+  let control = answer_id(opened)
+  let reader = MeshFrameReader::new()
+  write_control(c, control, MeshControl::Hello(credential()))?
+  match control_frame(c, control, reader, timeout_ms)? {
+    MeshControl::Welcome => Ok(MeshStation::{ conn, remote, control, control_reader: reader, credential })
+    MeshControl::Refused(code, message) => Err(MeshError::new(code, message))
+    _ => Err(MeshError::new("protocol", "The station did not answer hello."))
+  }
+}
+
+///|
+/// Gives the station a fresh credential on the control stream: done once it said `renewed`. Otherwise (refused, another
+/// answer, none) the connection is closed, as the TypeScript client drops it: a station that refused waits for the
+/// client to close, and nothing more goes on it.
+pub fn MeshStation::renew(self : MeshStation, c : MeshCaller, timeout_ms~ : Int = 30000) -> Result[Unit, MeshError] {
+  let r = match write_control(c, self.control, MeshControl::Credential((self.credential)())) {
+    Err(e) => Err(e)
+    Ok(_) => match control_frame(c, self.control, self.control_reader, timeout_ms) {
+      Err(e) => Err(e)
+      Ok(MeshControl::Renewed) => Ok(())
+      Ok(MeshControl::Refused(code, message)) => Err(MeshError::new(code, message))
+      Ok(_) => Err(MeshError::new("protocol", "The station did not answer the credential."))
+    }
+  }
+  match r {
+    Ok(_) => ()
+    Err(e) => close_conn(c, self.conn, if e.code == "protocol" || e.code == "frame_too_large" { MESH_CLOSE_PROTOCOL } else { MESH_CLOSE_UNAUTHORIZED }, e.code)
+  }
+  r
+}
+
+///|
+/// A request to send: its method, path, headers and body.
+pub struct MeshCall {
+  pub method : String
+  pub path : String
+  pub headers : Array[(String, String)]
+  pub body : Bytes
+}
+
+pub fn MeshCall::get(path : String) -> MeshCall {
+  MeshCall::{ method: "GET", path, headers: [], body: Bytes::new(0) }
+}
+
+/// Runs `xs` together, each on its stream, until each is done or `timeout_ms` passed (then it fails `unreachable`).
+fn drive(c : MeshCaller, xs : Array[Exchange], timeout_ms : Int) -> Unit {
+  // Each operation asked: whose, and for what.
+  let owner : Map[Int64, (Int, ExSlot)] = Map::new()
+  let ask = fn(i : Int, asks : Array[ExAsk]) {
+    for q in asks {
+      let id = c.start(q.op, q.args, q.bytes)
+      if q.slot == ExSlot::Reset {
+        c.forget(id)
+      } else {
+        owner.set(id, (i, q.slot))
+      }
+    }
+  }
+  for i in 0..<xs.length() {
+    ask(i, xs[i].begin())
+  }
+  let t0 = clock_monotonic_us()
+  while true {
+    let mut open = false
+    for x in xs {
+      if !x.done() {
+        open = true
+      }
+    }
+    if !open {
+      break
+    }
+    let left = timeout_ms - ((clock_monotonic_us() - t0) / 1000L).to_int()
+    let got = if left > 0 { c.next_for(fn(k : Int64) { owner.get(k) is Some(_) }, left) } else { None }
+    match got {
+      Some(a) => match owner.get(a.id) {
+        Some((i, slot)) => {
+          owner.remove(a.id)
+          ask(i, xs[i].on(slot, a))
+        }
+        None => ()
+      }
+      None => {
+        for i in 0..<xs.length() {
+          ask(i, xs[i].fail(MeshError::new("unreachable", "The station did not answer in time.")))
+        }
+      }
+    }
+  }
+  // What a done exchange still asked (a write the station stopped reading, a finish) is given up.
+  for id in owner.keys() {
+    c.cancel(id)
+  }
+}
+
+fn result_of(x : Exchange) -> Result[MeshResponse, MeshError] {
+  match x.result {
+    Some(r) => r
+    None => Err(MeshError::new("unreachable", "No answer."))
+  }
+}
+
+///|
+/// Requests `calls` together, each on its own stream, and their answers in that order. A station that says the
+/// credential expired gets a fresh one (`renew`) and those requests again, once.
+pub fn MeshStation::requests(self : MeshStation, c : MeshCaller, calls : Array[MeshCall], timeout_ms~ : Int = 30000, max_bytes~ : Int = 4194304) -> Array[Result[MeshResponse, MeshError]] {
+  let make = fn(k : MeshCall) { Exchange::new(self.conn, MeshRequest::{ method: k.method, path: k.path, headers: k.headers }, k.body, max_bytes~) }
+  let xs : Array[Exchange] = []
+  for k in calls {
+    xs.push(make(k))
+  }
+  drive(c, xs, timeout_ms)
+  let out : Array[Result[MeshResponse, MeshError]] = []
+  for x in xs {
+    out.push(result_of(x))
+  }
+  let again : Array[Int] = []
+  for i in 0..<out.length() {
+    match out[i] {
+      Err(e) if e.code == "credential_expired" => again.push(i)
+      _ => ()
+    }
+  }
+  if again.length() == 0 {
+    return out
+  }
+  match self.renew(c, timeout_ms~) {
+    Err(e) => {
+      for i in again {
+        out[i] = Err(e)
+      }
+    }
+    Ok(_) => {
+      let ys : Array[Exchange] = []
+      for i in again {
+        ys.push(make(calls[i]))
+      }
+      drive(c, ys, timeout_ms)
+      for j in 0..<again.length() {
+        out[again[j]] = result_of(ys[j])
+      }
+    }
+  }
+  out
+}
+
+///|
+/// One request (`requests` with one).
+pub fn MeshStation::request(
+  self : MeshStation,
+  c : MeshCaller,
+  method : String,
+  path : String,
+  headers~ : Array[(String, String)] = [],
+  body~ : Bytes = Bytes::new(0),
+  timeout_ms~ : Int = 30000,
+  max_bytes~ : Int = 4194304,
+) -> Result[MeshResponse, MeshError] {
+  self.requests(c, [MeshCall::{ method, path, headers, body }], timeout_ms~, max_bytes~)[0]
+}
+
+///|
+/// How the connection runs once that is not `last` ("" for none yet): "direct", "relay" or "salix", or "" once it
+/// closed.
+pub fn MeshStation::next_via(self : MeshStation, c : MeshCaller, last : String, timeout_ms~ : Int = 30000) -> Result[String, MeshError] {
+  let l = if last == "" { json::Json::Null } else { json::Json::Str(last) }
+  let a = c.call("mesh.nextVia", json::Json::obj([("id", json::Json::Int(self.conn)), ("last", l)]), timeout_ms~)?
+  Ok(answer_str(a, "via"))
+}
+
+///|
+/// Closes the connection with `code` (`MESH_CLOSE_*`) and `reason`.
+pub fn MeshStation::close(self : MeshStation, c : MeshCaller, code : Int, reason : String) -> Unit {
+  close_conn(c, self.conn, code, reason)
+}

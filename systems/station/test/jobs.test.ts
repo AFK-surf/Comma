@@ -113,11 +113,13 @@ function testClock() {
   return { clock, adjust: (by: Duration.Input) => Effect.runPromise(test.adjust(by)), asked: () => asked, over: () => over };
 }
 
+let gateSeq = 0;
+
 /// A fifo a job's command waits at (`cat` it) until the test opens it.
 /// What a job's command waits at (`wait`, shell) until the test lets it go on (`open`): a fifo; on Windows, which has
 /// none for sh, a file looked for until it is there.
 function gate(dir: string): { wait: string; open: () => Promise<void> } {
-  const path = join(dir, `gate-${Math.random().toString(36).slice(2)}`);
+  const path = join(dir, `gate-${++gateSeq}`);
   if (WINDOWS) return { wait: `until [ -e '${path}' ]; do sleep 0.05; done`, open: () => writeFile(path, "go") };
   execFileSync("mkfifo", [path]);
   // Off the main thread: opening a fifo to write waits for its reader.

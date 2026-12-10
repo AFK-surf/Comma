@@ -1,0 +1,290 @@
+// Local-file snapshot store (`P1-301`) for local Agent direct read without leaking host filesystem paths:
+// 1:1 with `clients/apps/electron/src/main/modules/local-files/snapshot-store.ts` and `registration.ts`.
+//
+// Layout under `<data_dir>/local-file-index/`:
+//   - `entries/<local_file_ref>.json` (V2 JSON record, `0600` atomic write)
+//   - `objects/<object_id>` (immutable content-addressed copy, <= 512 MiB)
+//   - `tmp/` (staging)
+
+import "base64"
+import "comma_net"
+import "comma_protocol"
+import "crypto"
+import "json"
+
+pub let LOCAL_FILE_SNAPSHOT_MAX_BYTES : Int64 = 536870912L
+pub let LOCAL_FILE_SNAPSHOT_MAX_REGISTER_ATTEMPTS : Int = 2
+
+#derive(Eq, Debug)
+pub struct LocalFileSnapshotEntry {
+  pub version : Int
+  pub local_file_ref : String
+  pub object_id : String
+  pub display_name : String
+  pub media_type : String
+  pub size : Int64
+  pub sha256 : String
+  pub owner_user_id : String
+  // "draft" | "registered" | "bound" | "revoked"
+  pub state : String
+  pub created_at_ms : Int64
+}
+
+pub struct LocalFileSnapshotStore {
+  pub root : String
+}
+
+pub fn LocalFileSnapshotStore::new(data_dir : String) -> LocalFileSnapshotStore {
+  LocalFileSnapshotStore::{ root: data_dir + "/local-file-index" }
+}
+
+fn LocalFileSnapshotStore::ensure_dirs(self : LocalFileSnapshotStore) -> Bool {
+  fs_mkdir_private(self.root) &&
+  fs_mkdir_private(self.root + "/entries") &&
+  fs_mkdir_private(self.root + "/objects") &&
+  fs_mkdir_private(self.root + "/tmp")
+}
+
+fn bytes_to_hex(b : Bytes) -> String {
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let v = b[i].to_int()
+    sb.write_char(hex.code_unit_at((v >> 4) & 0xF).unsafe_to_char())
+    sb.write_char(hex.code_unit_at(v & 0xF).unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+fn fresh_local_file_ref() -> String {
+  let raw = Bytes::new(32)
+  for k in 0..<4 {
+    let v = comma_net::os_random_i64()
+    for j in 0..<8 {
+      raw[k * 8 + j] = ((v >> (j * 8)) & 0xFFL).to_int().to_byte()
+    }
+  }
+  "lfi1_" + base64::url_encode_no_pad(raw)
+}
+
+pub fn encode_snapshot_entry(e : LocalFileSnapshotEntry) -> String {
+  comma_protocol::encode(comma_protocol::jobj([
+    ("version", comma_protocol::jint(e.version.to_int64())),
+    ("local_file_ref", comma_protocol::jstr(e.local_file_ref)),
+    ("object_id", comma_protocol::jstr(e.object_id)),
+    ("display_name", comma_protocol::jstr(e.display_name)),
+    ("media_type", comma_protocol::jstr(e.media_type)),
+    ("size", comma_protocol::jint(e.size)),
+    ("sha256", comma_protocol::jstr(e.sha256)),
+    ("owner_user_id", comma_protocol::jstr(e.owner_user_id)),
+    ("state", comma_protocol::jstr(e.state)),
+    ("created_at_ms", comma_protocol::jint(e.created_at_ms)),
+  ]))
+}
+
+pub fn decode_snapshot_entry(text : String) -> Option[LocalFileSnapshotEntry] {
+  match json::parse(text) {
+    Ok(v) => {
+      let version = match v.get("version") {
+        Some(json::Json::Int(n)) => n.to_int()
+        Some(json::Json::Float(n)) => n.to_int()
+        _ => 0
+      }
+      if version != comma_protocol::LOCAL_FILE_INDEX_VERSION {
+        return None
+      }
+      let ref_id = v.get_str("local_file_ref").unwrap_or("")
+      if !comma_protocol::is_valid_local_file_ref(ref_id) {
+        return None
+      }
+      let size = match v.get("size") {
+        Some(json::Json::Int(n)) => n
+        Some(json::Json::Float(n)) => n.to_int64()
+        _ => -1L
+      }
+      let created_at_ms = match v.get("created_at_ms") {
+        Some(json::Json::Int(n)) => n
+        Some(json::Json::Float(n)) => n.to_int64()
+        _ => 0L
+      }
+      Some(LocalFileSnapshotEntry::{
+        version,
+        local_file_ref: ref_id,
+        object_id: v.get_str("object_id").unwrap_or(""),
+        display_name: v.get_str("display_name").unwrap_or(""),
+        media_type: v.get_str("media_type").unwrap_or("application/octet-stream"),
+        size,
+        sha256: v.get_str("sha256").unwrap_or(""),
+        owner_user_id: v.get_str("owner_user_id").unwrap_or(""),
+        state: v.get_str("state").unwrap_or("draft"),
+        created_at_ms,
+      })
+    }
+    Err(_) => None
+  }
+}
+
+///|
+/// Snapshots a local file on disk into `<root>/objects/<sha256>` and writes its V2 entry record under
+/// `<root>/entries/<lfi1_...>.json` in `"draft"` state. Enforces the 512 MiB cap and returns only the
+/// opaque `LocalFileSnapshotEntry` (never exposing the original host path).
+pub fn LocalFileSnapshotStore::snapshot_file(
+  self : LocalFileSnapshotStore,
+  source_path : String,
+  display_name : String,
+  media_type : String,
+  owner_user_id : String,
+  now_ms : Int64,
+) -> Result[LocalFileSnapshotEntry, String] {
+  if source_path == "" || !ls_fs_exists(source_path) {
+    return Err("source_not_found")
+  }
+  if owner_user_id == "" {
+    return Err("owner_missing")
+  }
+  if !self.ensure_dirs() {
+    return Err("store_dir_failed")
+  }
+  let size = ls_fs_size(source_path)
+  if size < 0L {
+    return Err("source_stat_failed")
+  }
+  if size == 0L {
+    return Err("empty_file")
+  }
+  if size > LOCAL_FILE_SNAPSHOT_MAX_BYTES {
+    return Err("file_too_large")
+  }
+  let bytes = match ls_fs_read_bytes(source_path) {
+    Some(b) => b
+    None => return Err("source_read_failed")
+  }
+  if bytes.length().to_int64() > LOCAL_FILE_SNAPSHOT_MAX_BYTES {
+    return Err("file_too_large")
+  }
+  let digest = bytes_to_hex(crypto::sha256(bytes))
+  let ref_id = fresh_local_file_ref()
+  // 1:1 with `systems/station/src/connector/local-file-index.ts:130,215-218,262`:
+  // `object_id` is the exact 43-char base64url suffix of `lfi1_<43>`, entry is `entries/<object_id>.json`,
+  // and object blob is `objects/<object_id>`.
+  let object_id = ref_id.slice(5, ref_id.length())
+  let obj_path = self.root + "/objects/" + object_id
+  let tmp_path = self.root + "/tmp/" + object_id + "." + comma_net::os_random_i64().to_string()
+  if !native_write_private(tmp_path, bytes) {
+    return Err("object_write_failed")
+  }
+  if !ls_fs_rename(tmp_path, obj_path) {
+    let _ = ls_fs_remove(tmp_path)
+    return Err("object_commit_failed")
+  }
+  let entry = LocalFileSnapshotEntry::{
+    version: comma_protocol::LOCAL_FILE_INDEX_VERSION,
+    local_file_ref: ref_id,
+    object_id,
+    display_name: if display_name != "" { display_name } else { "file" },
+    media_type: if media_type != "" { media_type } else { "application/octet-stream" },
+    size: bytes.length().to_int64(),
+    sha256: digest,
+    owner_user_id,
+    state: "draft",
+    created_at_ms: now_ms,
+  }
+  let entry_path = self.root + "/entries/" + object_id + ".json"
+  if !fs_write_atomic(entry_path, encode_snapshot_entry(entry), mode_0600=true) {
+    return Err("entry_write_failed")
+  }
+  Ok(entry)
+}
+
+///|
+/// Reads a V2 snapshot entry by its `lfi1_...` ref (`entries/<43-char-object-id>.json`).
+pub fn LocalFileSnapshotStore::read_entry(self : LocalFileSnapshotStore, ref_id : String) -> Option[LocalFileSnapshotEntry] {
+  if !comma_protocol::is_valid_local_file_ref(ref_id) {
+    return None
+  }
+  let object_id = ref_id.slice(5, ref_id.length())
+  let p = self.root + "/entries/" + object_id + ".json"
+  match ls_fs_read_text(p) {
+    Some(t) => decode_snapshot_entry(t)
+    None => None
+  }
+}
+
+///|
+/// Transitions a snapshot entry's state (`"draft" -> "registered" -> "bound"` or `"revoked"`).
+pub fn LocalFileSnapshotStore::mark_state(
+  self : LocalFileSnapshotStore,
+  ref_id : String,
+  new_state : String,
+) -> Result[LocalFileSnapshotEntry, String] {
+  let cur = match self.read_entry(ref_id) {
+    Some(e) => e
+    None => return Err("entry_not_found")
+  }
+  let next = LocalFileSnapshotEntry::{ ..cur, state: new_state }
+  let entry_path = self.root + "/entries/" + cur.object_id + ".json"
+  if !fs_write_atomic(entry_path, encode_snapshot_entry(next), mode_0600=true) {
+    return Err("entry_write_failed")
+  }
+  Ok(next)
+}
+
+///|
+/// Converts a registered snapshot entry into the `comma_protocol::LocalFileBlock` sent in chat messages
+/// (carries only `local_file_ref`, `display_name`, `media_type`, `size` — zero host path).
+pub fn LocalFileSnapshotEntry::to_block(self : LocalFileSnapshotEntry) -> comma_protocol::LocalFileBlock {
+  comma_protocol::LocalFileBlock::{
+    local_file_ref: self.local_file_ref,
+    display_name: self.display_name,
+    media_type: self.media_type,
+    size: self.size,
+  }
+}
+
+///|
+/// Prunes expired draft/revoked entries older than `max_age_ms` and removes unreferenced object blobs.
+pub fn LocalFileSnapshotStore::prune(self : LocalFileSnapshotStore, max_age_ms : Int64, now_ms : Int64) -> Int {
+  let entries_dir = self.root + "/entries"
+  let objects_dir = self.root + "/objects"
+  if !ls_fs_exists(entries_dir) {
+    return 0
+  }
+  let mut removed = 0
+  let live_objects : Map[String, Bool] = Map::new()
+  for f in ls_fs_list_dir(entries_dir) {
+    if !f.ends_with(".json") {
+      continue
+    }
+    let full = entries_dir + "/" + f
+    match ls_fs_read_text(full) {
+      Some(text) =>
+        match decode_snapshot_entry(text) {
+          Some(e) => {
+            let expired = (e.state == "draft" || e.state == "revoked") && now_ms - e.created_at_ms > max_age_ms
+            if expired {
+              if ls_fs_remove(full) {
+                removed = removed + 1
+              }
+            } else {
+              live_objects.set(e.object_id, true)
+            }
+          }
+          None =>
+            if ls_fs_remove(full) {
+              removed = removed + 1
+            }
+        }
+      None => ()
+    }
+  }
+  if ls_fs_exists(objects_dir) {
+    for o in ls_fs_list_dir(objects_dir) {
+      if !live_objects.contains(o) {
+        if ls_fs_remove(objects_dir + "/" + o) {
+          removed = removed + 1
+        }
+      }
+    }
+  }
+  removed
+}

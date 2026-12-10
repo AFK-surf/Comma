@@ -260,3 +260,22 @@ test "inbox: revision marks never move back and keep the newest past their limit
   debug_assert(!inbox_item_unread(seen, m0, "g:c2", "c2", false, 1.0), "only needs-review rows")
   debug_assert(inbox_item_unread(seen, mk(m0.merge([("g:c2", 1.0)], 500)), "g:c2", "c2", false, 1.0), "marked unread")
 }
+
+test "plugins: a Colab account's compute units and VMs decode from its source's metadata" {
+  // (plugin_connections.ex `personal_source` for `oauth_code_paste`: `ccuBalance` may be null, `activeVmCount` 0)
+  let src = "{\"sources\":[{\"bindingId\":\"b1\",\"connectionId\":\"google-colab-oauth\",\"toolkit\":\"google-colab\",\"kind\":\"oauth_code_paste\",\"state\":\"ready\",\"selectedAccountId\":\"lin@example.com\",\"candidates\":[],\"metadata\":{\"ccuBalance\":12.345,\"consumptionRateHourly\":1.5,\"activeVmCount\":2}}," +
+    "{\"connectionId\":\"google-colab-oauth\",\"toolkit\":\"google-colab\",\"kind\":\"oauth_code_paste\",\"state\":\"ready\",\"candidates\":[],\"metadata\":{\"ccuBalance\":null,\"activeVmCount\":0}}," +
+    "{\"connectionId\":\"gmail\",\"toolkit\":\"gmail\",\"kind\":\"composio\",\"state\":\"ready\",\"candidates\":[]}]}"
+  match decode_plugin_personal_sources(j(src), "$") {
+    Ok(xs) => {
+      debug_assert(xs[0].ccu_balance == Some(12.345) && xs[0].active_vm_count == 2, "the account's units and VMs")
+      debug_assert(xs[1].ccu_balance is None && xs[1].active_vm_count == 0, "units unknown")
+      debug_assert(xs[2].ccu_balance is None && xs[2].active_vm_count == 0, "a source with no metadata")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_plugin_personal_sources(j("{\"sources\":[{\"connectionId\":\"c\",\"toolkit\":\"t\",\"kind\":\"oauth_code_paste\",\"state\":\"ready\",\"candidates\":[],\"metadata\":{\"ccuBalance\":\"12\"}}]}"), "$") {
+    Ok(_) => debug_assert(false, "a balance that is no number is refused")
+    Err(_) => ()
+  }
+}

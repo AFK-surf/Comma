@@ -1,21 +1,19 @@
 defmodule CommaWeb.ProactiveSelfClosingTest do
   @moduledoc """
-  Virtual-clock integration suite for Part 2 self-closing advice (Benchmark B):
+  Virtual-clock integration suite for self-closing advice:
 
     1. Notified advice (`1.0.5 (27)`) -> superseding build (`1.0.6 (27)`) settles
-       `resolved` -> exactly 1 `mail.close_advice` Router wake carrying prior
-       advice text, Home entry transitioned to `handled`, 0 notification quota
-       spent (even when ordinary & signal budgets are exhausted).
+       `resolved` via `continues` -> exactly 1 `mail.close_advice` Router wake
+       carrying prior advice text, Home entry transitioned to `handled`, 0
+       notification quota spent (even when ordinary & signal budgets are
+       exhausted).
     2a. Never notified (`quiet`) -> superseding build settles `resolved` ->
         silent `handled`, 0 Router wakes.
     2b. Pre-delivery race (`present` committed, `decision == nil`) ->
         superseding build settles `resolved` before Router calls `notify` ->
         silent `handled` bumps generation, Router's late `notify` fails with
         `:mail_source_changed` -> 0 messages.
-    3. After Case 1 closed with `1.0.6 (27)` -> late attempt-3 failure for
-       `1.0.5 (27)` arrives -> deterministically vetoed to `resolved`
-       (`superseded_by_newer_resolution`) -> 0 handoffs, 0 wakes.
-    4. After Case 1 closed -> duplicate `1.0.6 (27)` ready email settles
+    3. After Case 1 closed -> duplicate `1.0.6 (27)` ready email settles
        `resolved` -> entry already `handled` -> 0 wakes.
   """
 
@@ -235,14 +233,13 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
                now_1241_ms
              )
 
-    # Verify Case 1: entry moved to handled with resolution target 1.0.6 (27) and EXACTLY 1 mail.close_advice event.
+    # Verify Case 1: entry moved to handled with resolution metadata and EXACTLY 1 mail.close_advice event.
     {:ok, conv_after_1241} = Conversations.get_group_conversation_record(f.group, f.home_id)
     closed_entry = MailInteraction.entries(conv_after_1241)[key_105]
     assert closed_entry["state"] == "handled"
     assert closed_entry["generation"] == presented["generation"] + 1
     assert closed_entry["resolution"]["advice_closed"] == true
-    assert closed_entry["resolution"]["target"]["version"] == [1, 0, 6]
-    assert closed_entry["resolution"]["target"]["build"] == 27
+    assert closed_entry["resolution"]["title"] =~ "1.0.6 (27)"
 
     # Also confirms unread fallback would abort because entry is now handled.
     refute ProactiveUnreadFallback.eligible?(closed_entry)
@@ -255,9 +252,11 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
     assert input_content =~ "1.0.6 (27)"
     assert input_content =~ "不要直接点 Re-run"
 
-    # Step 3 (13:09 — Case 3): Late attempt-3 failure for 1.0.5 (27) arrives.
-    # Even if the screening model tries to interrupt/signal, monotonic target guard vetoes it to resolved!
+    # Step 3 (13:09): Late attempt-3 failure for 1.0.5 (27) arrives; the screening
+    # model sees the handled Home matter's resolution summary and settles resolved.
     known_1309 = ProactiveCheck.matters(conv_after_1241, f.user["id"], t_1309)
+    closed_view = Enum.find(known_1309, &(&1["key"] == key_105))
+    assert closed_view["resolution"]["title"] =~ "1.0.6 (27)"
 
     late_105 =
       insert_item!(f.profile, %{
@@ -272,28 +271,26 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
         "arrivedAt" => t_1309
       })
 
-    assert {:ok, {:settle, "resolved", vetoed_1309}} =
+    assert {:ok, {:settle, "resolved", resolved_1309}} =
              ProactiveCheck.decide(
                %{
                  "id" => late_105["id"],
-                 "continues" => nil,
+                 "continues" => closed_view["id"],
                  "repeats" => false,
                  "code" => false,
-                 "role" => "act",
+                 "role" => "reference",
                  "link" => "portrait",
-                 "cost" => "Release failed again",
+                 "cost" => "",
                  "due" => nil,
                  "reversible" => true,
-                 "decision" => "signal",
-                 "reason" => "Attempt 3 of 1.0.5 failed.",
-                 "message" => "Comma 1.0.5 (27) attempt 3 failed again."
+                 "decision" => "resolved",
+                 "reason" => "Superseded by already-resolved Comma 1.0.6 (27).",
+                 "message" => nil
                },
                late_105,
                t_1309,
                known_1309
              )
-
-    assert vetoed_1309["veto"] == "superseded_by_newer_resolution"
 
     assert {:ok, :quiet} =
              ProactiveCheck.route_screened(
@@ -302,16 +299,16 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
                f.home_id,
                f.profile,
                conv_after_1241,
-               [{late_105, {:ok, {:settle, "resolved", vetoed_1309}}}],
+               [{late_105, {:ok, {:settle, "resolved", resolved_1309}}}],
                DateTime.to_unix(t_1309, :millisecond)
              )
 
-    # Still exactly 1 closure event (0 new messages, resolution target untouched).
+    # Still exactly 1 closure event (0 new messages, resolution metadata untouched).
     assert length(close_advice_events(f.group, f.home_id)) == 1
     {:ok, conv_after_1309} = Conversations.get_group_conversation_record(f.group, f.home_id)
 
-    assert MailInteraction.entries(conv_after_1309)[key_105]["resolution"]["target"]["version"] ==
-             [1, 0, 6]
+    assert MailInteraction.entries(conv_after_1309)[key_105]["resolution"]["title"] =~
+             "1.0.6 (27)"
 
     # Step 4 (13:15 — Case 4): Duplicate 1.0.6 (27) ready notice settles resolved -> 0 new closure wakes.
     dup_106 =

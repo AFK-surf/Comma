@@ -40,6 +40,8 @@ import {
   notificationAuthorizationAddonDistPath,
   platformNativeDistDir,
   quickChatBinaryName,
+  proactiveFileCardBinaryName,
+  proactiveFileCardHostDistPath,
   windowsQuickChatFontName,
   windowsQuickChatDistPath,
   quickChatHostDistPath,
@@ -89,6 +91,10 @@ const releaseConfig = getCommaReleaseConfig();
 const notchPackageDir = resolve(appDir, "native/macos/NotchHost");
 const micCapturePackageDir = resolve(appDir, "native/macos/MicCaptureHost");
 const quickChatPackageDir = resolve(appDir, "native/macos/QuickChatHost");
+const proactiveFileCardPackageDir = resolve(
+  appDir,
+  "native/macos/ProactiveFileCardHost"
+);
 const windowsQuickChatCrateDir = resolve(appDir, "native/windows/QuickChatHost");
 const macAppsPackageDir = resolve(appDir, "native/macos/MacAppsHost");
 const sleepGuardDir = resolve(appDir, "native/macos/SleepGuard");
@@ -141,6 +147,7 @@ const outputDir = sharedMacOSNativeDistDir(appDir);
 const notchHostOutput = notchHostDistPath(appDir);
 const micCaptureHostOutput = micCaptureHostDistPath(appDir);
 const quickChatHostOutput = quickChatHostDistPath(appDir);
+const proactiveFileCardHostOutput = proactiveFileCardHostDistPath(appDir);
 const menuBarHostOutput = menuBarHostDistAppPath(appDir);
 const macAppsHostOutput = macAppsHostDistPath(appDir);
 const notificationAuthorizationOutput = notificationAuthorizationAddonDistPath(appDir);
@@ -285,6 +292,24 @@ function buildQuickChatHost() {
   assertFile(quickChatHostOutput, "Native QuickChatHost");
 
   console.log(`Native QuickChatHost built (${configuration}).`);
+}
+
+function buildProactiveFileCardHost() {
+  run("swift", ["build", "-c", configuration], proactiveFileCardPackageDir);
+  mkdirSync(outputDir, { recursive: true });
+  copyNativeFile(
+    resolve(
+      proactiveFileCardPackageDir,
+      ".build",
+      configuration,
+      proactiveFileCardBinaryName
+    ),
+    proactiveFileCardHostOutput,
+    incremental
+  );
+  assertFile(proactiveFileCardHostOutput, "Native ProactiveFileCardHost");
+
+  console.log(`Native ProactiveFileCardHost built (${configuration}).`);
 }
 
 function buildNotchHost() {
@@ -712,6 +737,7 @@ function verifyNativeOutputs() {
   assertFile(notchHostOutput, "Native NotchHost");
   assertFile(micCaptureHostOutput, "Native MicCaptureHost");
   assertFile(quickChatHostOutput, "Native QuickChatHost");
+  assertFile(proactiveFileCardHostOutput, "Native ProactiveFileCardHost");
   assertFile(macAppsHostOutput, "Native MacAppsHost");
   assertFile(sleepGuardOutput, "Native CommaSleepGuard");
   assertFile(sleepGuardAddonOutput, "Native sleep guard addon");
@@ -867,6 +893,7 @@ async function buildNative() {
   buildNotchHost();
   buildMicCaptureHost();
   buildQuickChatHost();
+  buildProactiveFileCardHost();
   buildMacAppsHost();
   buildSleepGuard();
   await buildAirDrop();

@@ -482,7 +482,7 @@ func rewriteLifecycleE2EJob(body []byte, script string) ([]byte, error) {
 }
 
 func lifecycleEpochE2ELog(releaseID string, action LifecycleEpochAction, generation int64) []byte {
-	now := time.Now().UTC()
+	now := e2eNow()
 	evidence := LifecycleEpochEvidence{
 		SchemaVersion:  1,
 		Action:         action,
@@ -658,7 +658,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	newEngine := func(t *testing.T, plan Plan, runner *namespaceFaultRunner) (Engine, *namespacePlatform) {
 		t.Helper()
 		platform := &namespacePlatform{KubectlPlatform: KubectlPlatform{Kubectl: runner, Spec: EnvironmentSpec{Namespace: namespace, Environment: "e2e"}}, plan: plan}
-		return Engine{Store: KubectlStore{Runner: runner, Namespace: namespace}, Platform: platform, Now: time.Now}, platform
+		return Engine{Store: KubectlStore{Runner: runner, Namespace: namespace}, Platform: platform, Now: e2eNow}, platform
 	}
 
 	t.Run("public ingress ownership rejects a rogue Gateway route", func(t *testing.T) {
@@ -822,7 +822,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 
 	t.Run("legacy provider durable phase fails closed without mutation", func(t *testing.T) {
 		reset(t)
-		state := NewState("e2e", "legacy-provider-phase", "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", "legacy-provider-phase", "busybox:1.36", 1, e2eNow())
 		state.Phase = Phase("provider")
 		stateBody, err := json.Marshal(state)
 		if err != nil {
@@ -877,7 +877,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 
 	t.Run("provider completion owner observes one real asynchronous Job", func(t *testing.T) {
 		reset(t)
-		state := NewState("e2e", "provider-complete", "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", "provider-complete", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		state.ManifestDigest = "sha256:" + strings.Repeat("a", 64)
 		state.Provider = ProviderFacts{Status: "pending", AllowedIDs: []string{"billing-provider"}}
@@ -905,7 +905,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 
 	t.Run("provider failure retries with a second fenced Job", func(t *testing.T) {
 		reset(t)
-		state := NewState("e2e", "provider-retry", "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", "provider-retry", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		state.ManifestDigest = "sha256:" + strings.Repeat("b", 64)
 		state.Provider = ProviderFacts{Status: "pending", AllowedIDs: []string{"billing-provider"}}
@@ -932,7 +932,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 
 	t.Run("provider create response loss reuses the exact landed Job", func(t *testing.T) {
 		reset(t)
-		state := NewState("e2e", "provider-create-loss", "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", "provider-create-loss", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		state.ManifestDigest = "sha256:" + strings.Repeat("c", 64)
 		state.Provider = ProviderFacts{Status: "pending", AllowedIDs: []string{"billing-provider"}}
@@ -955,7 +955,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 
 	t.Run("provider outage times out degraded without reopening core", func(t *testing.T) {
 		reset(t)
-		state := NewState("e2e", "provider-timeout", "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", "provider-timeout", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		state.ManifestDigest = "sha256:" + strings.Repeat("d", 64)
 		state.Provider = ProviderFacts{Status: "pending", AllowedIDs: []string{"billing-provider"}}
@@ -976,7 +976,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 
 	t.Run("partial V3 cutover with retired availability fails closed without mutation", func(t *testing.T) {
 		reset(t)
-		state := NewState("e2e", "partial-v3-cutover", "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", "partial-v3-cutover", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		var rawState map[string]any
 		stateBody, err := json.Marshal(state)
@@ -1079,7 +1079,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		state := NewState("e2e", releaseID, "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", releaseID, "busybox:1.36", 1, e2eNow())
 		state.BundleName = bundleName
 		state.Phase = PhaseVerifying
 		state.RequiredMode = ModeOnline
@@ -1089,7 +1089,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		store := &failTerminalUpdateStore{StateStore: baseStore}
-		engine := Engine{Store: store, Platform: terminalCleanupPlatform{namespacePlatform: platform}, Now: time.Now}
+		engine := Engine{Store: store, Platform: terminalCleanupPlatform{namespacePlatform: platform}, Now: e2eNow}
 
 		if _, err = engine.Verify(ctx); err == nil || !strings.Contains(err.Error(), "injected terminal state update failure") {
 			t.Fatalf("terminal update failure was not injected: %v", err)
@@ -1183,7 +1183,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		if _, err := base.Run(ctx, manifest, "create", "-f", "-"); err != nil {
 			t.Fatal(err)
 		}
-		state := NewState("e2e", releaseID, "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", releaseID, "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseRecovered
 		state.Attempts = []JobAttempt{attempt}
 		store := KubectlStore{Runner: base, Namespace: namespace}
@@ -1191,7 +1191,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		platform := KubectlPlatform{Kubectl: base, Spec: EnvironmentSpec{Namespace: namespace, Environment: "e2e"}}
-		got, err := (Engine{Store: store, Platform: platform, Now: time.Now}).Recover(ctx, releaseID)
+		got, err := (Engine{Store: store, Platform: platform, Now: e2eNow}).Recover(ctx, releaseID)
 		if err != nil || got.Attempts[0].Status != "aborted" {
 			t.Fatalf("recovered live attempt did not converge: %#v %v", got, err)
 		}
@@ -1214,7 +1214,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			plan:            plan,
 		}
 		store := KubectlStore{Runner: runner, Namespace: namespace}
-		engine := Engine{Store: store, Platform: platform, Now: time.Now}
+		engine := Engine{Store: store, Platform: platform, Now: e2eNow}
 		if _, err := engine.Prepare(ctx, "e2e", releaseID, "busybox:1.36", bundle); err != nil {
 			t.Fatal(err)
 		}
@@ -1257,7 +1257,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		}
 		store := KubectlStore{Runner: runner, Namespace: namespace}
 		engine := Engine{
-			Store: store, Platform: platform, Now: time.Now,
+			Store: store, Platform: platform, Now: e2eNow,
 			RequireLifecycleWriterEpoch: true,
 		}
 		if _, err := engine.Prepare(ctx, "e2e", releaseID, "busybox:1.36", bundle); err != nil {
@@ -1311,7 +1311,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		}
 		store := KubectlStore{Runner: runner, Namespace: namespace}
 		engine := Engine{
-			Store: store, Platform: platform, Now: time.Now,
+			Store: store, Platform: platform, Now: e2eNow,
 			RequireLifecycleWriterEpoch: true,
 		}
 		if _, err := engine.Prepare(ctx, "e2e", releaseID, "busybox:1.36", bundle); err != nil {
@@ -1418,13 +1418,13 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		}
 		runner := &replaceBeforeAbortRunner{base: base, target: attempt.Name, replacement: job("replacement-release")}
 		platform := KubectlPlatform{Kubectl: runner, Spec: EnvironmentSpec{Namespace: namespace, Environment: "e2e"}}
-		state := NewState("e2e", releaseID, "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", releaseID, "busybox:1.36", 1, e2eNow())
 		state.Attempts = []JobAttempt{attempt}
 		store := KubectlStore{Runner: runner, Namespace: namespace}
 		if _, err := store.Create(ctx, state); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := (Engine{Store: store, Platform: platform, Now: time.Now}).Recover(ctx, releaseID); err == nil || !strings.Contains(err.Error(), "fence mismatch") {
+		if _, err := (Engine{Store: store, Platform: platform, Now: e2eNow}).Recover(ctx, releaseID); err == nil || !strings.Contains(err.Error(), "fence mismatch") {
 			t.Fatalf("same-name replacement race was not rejected: %v", err)
 		}
 		body, err := base.Run(ctx, nil, "-n", namespace, "get", "job/"+attempt.Name, "-o", "jsonpath={.metadata.annotations.comma\\.surf/fence}")
@@ -1466,7 +1466,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		if _, err := base.Run(ctx, job(), "create", "-f", "-"); err != nil {
 			t.Fatal(err)
 		}
-		state := NewState("e2e", releaseID, "busybox:1.36", 1, time.Now())
+		state := NewState("e2e", releaseID, "busybox:1.36", 1, e2eNow())
 		state.Attempts = []JobAttempt{attempt}
 		if _, err := (KubectlStore{Runner: base, Namespace: namespace}).Create(ctx, state); err != nil {
 			t.Fatal(err)
@@ -1474,7 +1474,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		runner := &replaceAfterClaimRunner{base: base, namespace: namespace, target: attempt.Name, replacement: job()}
 		store := KubectlStore{Runner: runner, Namespace: namespace}
 		platform := KubectlPlatform{Kubectl: runner, Spec: EnvironmentSpec{Namespace: namespace, Environment: "e2e"}}
-		got, err := (Engine{Store: store, Platform: platform, Now: time.Now}).Recover(ctx, releaseID)
+		got, err := (Engine{Store: store, Platform: platform, Now: e2eNow}).Recover(ctx, releaseID)
 		if err != nil || got.Phase != PhaseRecovered || got.Attempts[0].Status != "aborted" || !runner.replaced || !runner.sawRecovering {
 			t.Fatalf("post-claim replacement did not converge under durable recovery ownership: %#v %v runner=%#v", got, err, runner)
 		}
@@ -2075,6 +2075,12 @@ spec:
 	if _, err := runner.Run(ctx, []byte(manifest), "apply", "-f", "-"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// e2eNow returns a deterministic timestamp for E2E release states and engines
+// whose assertions do not depend on wall-clock time.
+func e2eNow() time.Time {
+	return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 }
 
 // stoppedAt is a clock that reads at on every call: a provider budget

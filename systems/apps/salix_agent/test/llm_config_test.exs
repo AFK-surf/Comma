@@ -6,6 +6,7 @@ defmodule SalixAgent.LlmConfigTest do
   snapshot.
   """
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
 
   alias SalixStore.{Agent, Keys}
   alias SalixAgent.{ModelChoice, State}
@@ -108,7 +109,7 @@ defmodule SalixAgent.LlmConfigTest do
         source_message_id: "llm-config-platform:#{a}"
       )
 
-    assert_receive {:llm_called, opts}
+    settle_receive({:llm_called, opts})
     assert opt(opts, "model") == "mock"
     assert opt(opts, "base_url") == SalixAgent.TestSupport.platform_model_base_url()
     assert opt(opts, "credential_scope") == "platform"

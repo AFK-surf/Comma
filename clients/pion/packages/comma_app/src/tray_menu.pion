@@ -116,27 +116,69 @@ pub struct TrayMenuSnapshot {
 // --- Pure formatting helpers (1:1 port of status-tray-usage.ts & StatusMenuController.swift) -----------------------
 
 fn tray_upper_ascii(s : String) -> String {
-  let out = StringBuilder::new()
-  for i in 0..<s.length() {
+  let n = s.length()
+  let mut first_lower = -1
+  for i in 0..<n {
     let c = s.code_unit_at(i)
     if c >= 0x61 && c <= 0x7A {
-      out.write_byte((c - 32).to_byte())
-    } else {
-      out.write_string(s.slice(i, i + 1))
+      first_lower = i
+      break
     }
+  }
+  if first_lower < 0 {
+    return s
+  }
+  let out = StringBuilder::new()
+  if first_lower > 0 {
+    out.write_string(s.view(0, first_lower).to_string())
+  }
+  let mut run_start = first_lower
+  for i in first_lower..<n {
+    let c = s.code_unit_at(i)
+    if c >= 0x61 && c <= 0x7A {
+      if i > run_start {
+        out.write_string(s.view(run_start, i).to_string())
+      }
+      out.write_byte((c - 32).to_byte())
+      run_start = i + 1
+    }
+  }
+  if run_start < n {
+    out.write_string(s.view(run_start, n).to_string())
   }
   out.to_string()
 }
 
 fn tray_lower_ascii(s : String) -> String {
-  let out = StringBuilder::new()
-  for i in 0..<s.length() {
+  let n = s.length()
+  let mut first_upper = -1
+  for i in 0..<n {
     let c = s.code_unit_at(i)
     if c >= 0x41 && c <= 0x5A {
-      out.write_byte((c + 32).to_byte())
-    } else {
-      out.write_string(s.slice(i, i + 1))
+      first_upper = i
+      break
     }
+  }
+  if first_upper < 0 {
+    return s
+  }
+  let out = StringBuilder::new()
+  if first_upper > 0 {
+    out.write_string(s.view(0, first_upper).to_string())
+  }
+  let mut run_start = first_upper
+  for i in first_upper..<n {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      if i > run_start {
+        out.write_string(s.view(run_start, i).to_string())
+      }
+      out.write_byte((c + 32).to_byte())
+      run_start = i + 1
+    }
+  }
+  if run_start < n {
+    out.write_string(s.view(run_start, n).to_string())
   }
   out.to_string()
 }
@@ -157,6 +199,30 @@ fn tray_title_word(word : String) -> String {
 }
 
 fn tray_collapse_spaces(s : String) -> String {
+  let n = s.length()
+  if n == 0 {
+    return ""
+  }
+  let mut clean = true
+  let mut prev_space = true
+  for i in 0..<n {
+    let c = s.code_unit_at(i)
+    if c == 0x20 {
+      if prev_space {
+        clean = false
+        break
+      }
+      prev_space = true
+    } else if c <= 0x1F {
+      clean = false
+      break
+    } else {
+      prev_space = false
+    }
+  }
+  if clean && !prev_space {
+    return s
+  }
   let words : Array[String] = []
   for w in s.split(" ") {
     let t = w.trim().to_string()
@@ -343,15 +409,31 @@ fn tray_ordered_windows(p : comma_app_state::ProfileRow) -> Array[(String, comma
   out
 }
 
+fn tray_has_ordered_window(p : comma_app_state::ProfileRow) -> Bool {
+  let src = tray_lower_ascii(p.source)
+  let is_claude = src == "claude" || src == "anthropic"
+  for w in p.windows {
+    if w.percent >= 0 {
+      if (w.period == "5h" || w.period == "week") && w.model == "" {
+        return true
+      }
+      if is_claude && w.period == "week" && w.model != "" {
+        return true
+      }
+    }
+  }
+  false
+}
+
 ///|
 /// Selects up to `TRAY_USAGE_ACCOUNT_LIMIT` usable personal subscription profiles that have quota windows to display.
 pub fn tray_usage_profiles(profiles : Array[comma_app_state::ProfileRow]) -> Array[comma_app_state::ProfileRow] {
-  let out : Array[comma_app_state::ProfileRow] = []
+  let out : Array[comma_app_state::ProfileRow] = Array::with_capacity(TRAY_USAGE_ACCOUNT_LIMIT)
   for p in profiles {
     if out.length() >= TRAY_USAGE_ACCOUNT_LIMIT {
       break
     }
-    if tray_profile_usable(p) && tray_ordered_windows(p).length() > 0 {
+    if tray_profile_usable(p) && tray_has_ordered_window(p) {
       out.push(p)
     }
   }
@@ -383,33 +465,32 @@ pub fn tray_shortcut_display(accel : String, platform : comma_app_state::Platfor
 ///|
 /// Up to `TRAY_MENU_TASK_LIMIT` newest In-progress tasks (1:1 with `status-tray.ts` & `tray_tasks.pion`).
 pub fn tray_in_progress_tasks(tasks : Array[comma_app_state::TaskItem]) -> Array[(String, String)] {
-  let live : Array[comma_app_state::TaskItem] = []
+  // Single-pass O(N) top-K selection (K = TRAY_MENU_TASK_LIMIT) preserving input order on ties.
+  let top : Array[comma_app_state::TaskItem] = Array::with_capacity(TRAY_MENU_TASK_LIMIT)
   for t in tasks {
-    if t.state == comma_app_state::TaskState::InProgress {
-      live.push(t)
+    if t.state != comma_app_state::TaskState::InProgress {
+      continue
     }
-  }
-  let order : Array[Int] = []
-  for i in 0..<live.length() {
-    order.push(i)
-  }
-  let mut i = 1
-  while i < order.length() {
-    let mut j = i
-    while j > 0 && live[order[j - 1]].updated_ms < live[order[j]].updated_ms {
-      order.swap(j - 1, j)
+    let n = top.length()
+    if n == TRAY_MENU_TASK_LIMIT && t.updated_ms <= top[n - 1].updated_ms {
+      continue
+    }
+    if n < TRAY_MENU_TASK_LIMIT {
+      top.push(t)
+    } else {
+      top[n - 1] = t
+    }
+    let mut j = top.length() - 1
+    while j > 0 && top[j - 1].updated_ms < top[j].updated_ms {
+      top.swap(j - 1, j)
       j = j - 1
     }
-    i = i + 1
   }
-  let out : Array[(String, String)] = []
-  for k in order {
-    if out.length() >= TRAY_MENU_TASK_LIMIT {
-      break
-    }
-    let cleaned = tray_collapse_spaces(live[k].title)
+  let out : Array[(String, String)] = Array::with_capacity(top.length())
+  for t in top {
+    let cleaned = tray_collapse_spaces(t.title)
     let title = if cleaned == "" { msg("electron_tray_untitled_task") } else { cleaned }
-    out.push((live[k].id, title))
+    out.push((t.id, title))
   }
   out
 }
@@ -449,8 +530,8 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
     _ => false
   }
   let now_ms = if extras.now_ms > 0L { extras.now_ms } else { m.clock.get() }
-  let rows : Array[TrayRowKind] = []
-  let row_ids : Array[String] = []
+  let rows : Array[TrayRowKind] = Array::with_capacity(28)
+  let row_ids : Array[String] = Array::with_capacity(28)
 
   // 1. Top brand + workspace/account status header (live active workspace from m.ui.workspaces / m.ui.workspace_id;
   // never fall back to the fixture "Smoke Workspace" literal before the workspace list arrives)
@@ -776,12 +857,27 @@ fn tray_row_slot(r : TrayRowKind) -> TrayRowSlot {
   }
 }
 
-fn tray_rows_shape(rows : Array[TrayRowKind]) -> Array[TrayRowSlot] {
-  let out : Array[TrayRowSlot] = []
-  for r in rows {
-    out.push(tray_row_slot(r))
+// Structural key for `tray_menu_tree`: captures row IDs, slot kinds/actions, and fixed meter bar geometry
+// (52pt bar vs 24pt text-only) so structurally identical warm reopens reuse the full 260pt view tree in place.
+#derive(Eq)
+struct TrayMenuShape {
+  row_ids : Array[String]
+  slots : Array[TrayRowSlot]
+  fixed_bars : Array[Bool]
+}
+
+fn tray_menu_shape(snap : TrayMenuSnapshot) -> TrayMenuShape {
+  let n = snap.rows.length()
+  let slots : Array[TrayRowSlot] = Array::with_capacity(n)
+  let fixed_bars : Array[Bool] = Array::with_capacity(n)
+  for r in snap.rows {
+    slots.push(tray_row_slot(r))
+    fixed_bars.push(match r {
+      TrayRowKind::MeterRow(_, _, f, _) => f >= 0.0
+      _ => false
+    })
   }
-  out
+  TrayMenuShape::{ row_ids: snap.row_ids, slots, fixed_bars }
 }
 
 fn tray_meter_row_view(parent : view::View, row_at : () -> TrayRowKind, fixed_bar~ : Bool = true) -> Unit {
@@ -968,7 +1064,7 @@ fn tray_mount_slot(
       let get_badge = fn() {
         match row_at() {
           TrayRowKind::BrandHeader(_, _, signed_in, recording) =>
-            if recording { TrayBrandBadge::Rec } else if signed_in { TrayBrandBadge::Online } else { TrayBrandBadge::None }
+          if recording { TrayBrandBadge::Rec } else if signed_in { TrayBrandBadge::Online } else { TrayBrandBadge::None }
           _ => TrayBrandBadge::None
         }
       }
@@ -1061,6 +1157,7 @@ pub fn tray_menu_tree(
   shadow_pad~ : Double = 0.0,
   max_height~ : () -> Double = fn() { 0.0 },
   open_rev~ : () -> Int = fn() { 0 },
+  visible~ : () -> Bool = fn() { true },
 ) -> Unit {
   let _ = root.on_key(fn(k : view::Key) -> Bool {
     if k.code == ui::key_escape {
@@ -1070,7 +1167,27 @@ pub fn tray_menu_tree(
       false
     }
   })
-  let snap_sig = signals::computed(fn(_was : Option[TrayMenuSnapshot]) { tray_menu_snapshot(m, extras()) }, loc="tray_menu.pion:snap")
+  // Gate reactive snapshot evaluation on `visible()` so background task/settings updates do zero tray snapshot work
+  // while the floating panel is hidden, returning the last snapshot unchanged until the panel opens again.
+  let snap_sig = signals::computed(fn(was : Option[TrayMenuSnapshot]) {
+    if !visible() {
+      match was {
+        Some(prev) => return prev
+        None => ()
+      }
+    }
+    tray_menu_snapshot(m, extras())
+  }, loc="tray_menu.pion:snap")
+  // 1:1 with `StatusMenuController.swift:101-113, 226-258`: evaluate structural shape ONLY when `open_rev` changes
+  // (reading `snap_sig` untracked so row IDs, order, and heights stay strictly frozen while open), and reuse the
+  // existing view tree on warm reopens when the structural shape is unchanged.
+  let shape_sig = signals::computed(
+    fn(_was : Option[TrayMenuShape]) {
+      let _ = open_rev()
+      tray_menu_shape(signals::untracked(fn() { snap_sig.get() }))
+    },
+    loc="tray_menu.pion:shape",
+  )
   let _ = root.box(fn(frame : view::View) -> Unit {
     if shadow_pad > 0.0 {
       let _ = frame.padding(view::Live::Is((shadow_pad, shadow_pad, shadow_pad, shadow_pad)))
@@ -1094,15 +1211,14 @@ pub fn tray_menu_tree(
         .min_height(view::Live::Is(Some(0.0)))
         .shrink(view::Live::Is(1.0))
         let _ = inner.scrolls(view::Scroll::new(), fn(sc : view::View) -> Unit {
-          // 1:1 with `StatusMenuController.swift:101-113, 226-258`: rebuild row structure ONLY on open (`open_rev`).
-          // While open, freeze row IDs, order, and heights; update matching stable row IDs in place only.
-          sc.switch_by(open_rev, fn(body : view::View, _rev : Int) -> Unit {
+          sc.switch_by(fn() { shape_sig.get() }, fn(body : view::View, shape : TrayMenuShape) -> Unit {
             let _ = body.width(view::Live::Is(Some(TRAY_MENU_WIDTH)))
             let init_snap = signals::untracked(fn() { snap_sig.get() })
             let init_rows = init_snap.rows
-            let init_ids = init_snap.row_ids
-            let slots = tray_rows_shape(init_rows)
-            let row_sigs : Array[signals::Signal[TrayRowKind]] = []
+            let init_ids = shape.row_ids
+            let slots = shape.slots
+            let fixed_bars = shape.fixed_bars
+            let row_sigs : Array[signals::Signal[TrayRowKind]] = Array::with_capacity(init_rows.length())
             for r0 in init_rows {
               row_sigs.push(signals::signal(r0))
             }
@@ -1113,6 +1229,13 @@ pub fn tray_menu_tree(
               for idx, slot in slots {
                 let target_id = if idx < init_ids.length() { init_ids[idx] } else { "" }
                 if target_id == "" {
+                  continue
+                }
+                // O(1) direct-index fast path when row structure/order is unchanged; scan fallback while frozen open.
+                if idx < n_next && next_ids[idx] == target_id && tray_row_slot(next_rows[idx]) == slot {
+                  if signals::untracked(fn() { row_sigs[idx].get() }) != next_rows[idx] {
+                    row_sigs[idx].set(next_rows[idx])
+                  }
                   continue
                 }
                 for j in 0..<n_next {
@@ -1134,14 +1257,19 @@ pub fn tray_menu_tree(
                 for idx, slot in slots {
                   let rsig = row_sigs[idx]
                   let row_at = fn() { rsig.get() }
-                  let fixed_bar = match init_rows[idx] {
-                    TrayRowKind::MeterRow(_, _, f, _) => f >= 0.0
-                    _ => false
-                  }
+                  let fixed_bar = if idx < fixed_bars.length() { fixed_bars[idx] } else { false }
                   tray_mount_slot(mv, menu, slot, row_at, on_action, fixed_bar~)
                 }
-                // Place non-visible keyboard focus on the menu container so Down + Enter works immediately from a fresh window.
+                // Place non-visible keyboard focus on the menu container so Down + Enter works immediately from a fresh
+                // open, including warm reopens that reuse the existing view tree.
                 let _ = mv.ask_focus(visible=false)
+                let mut last_rev = signals::untracked(open_rev)
+                mv.reacts(open_rev, fn(rev : Int) -> Unit {
+                  if rev != last_rev {
+                    last_rev = rev
+                    let _ = mv.tree.focus_to(None)
+                  }
+                })
               },
             )
           })

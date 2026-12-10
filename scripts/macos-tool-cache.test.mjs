@@ -220,6 +220,7 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
   // The gateway serves one unified read view; each host writes its own view.
   const objects = new Map();
   const puts = [];
+  const s3BaseMs = Date.parse("2026-01-01T00:00:00.000Z");
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://gateway");
     const [, bucket, ...rest] = url.pathname.split("/");
@@ -240,7 +241,7 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
         puts.push(`${bucket}/${key}`);
         objects.set(key, {
           body: Buffer.concat(chunks),
-          at: new Date(Date.now() + puts.length).toISOString(),
+          at: new Date(s3BaseMs + puts.length * 1000).toISOString(),
         });
         res.end();
       });
@@ -671,7 +672,7 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
     );
     objects.set(object, {
       body: Buffer.from("truncated archive"),
-      at: new Date().toISOString(),
+      at: new Date(s3BaseMs + (puts.length + 1) * 1000).toISOString(),
     });
     await snapshot(hosts[1], "restore", archiveB);
     assert.equal(existsSync(archiveB), false);

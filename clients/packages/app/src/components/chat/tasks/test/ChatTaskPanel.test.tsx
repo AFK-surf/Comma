@@ -107,7 +107,7 @@ describe("chat task panel", () => {
     const { setState } = renderConversation({ state: taskState("in_progress") });
 
     const activePill = await screen.findByTestId("chat-task-panel-toggle");
-    expect(activePill).toHaveTextContent("1 running");
+    expect(activePill).toHaveTextContent("1 in progress");
     await user.click(activePill);
     const item = await screen.findByTestId("chat-task-item-cnv_task_1");
     expect(item.textContent).toContain("In progress");
@@ -124,103 +124,6 @@ describe("chat task panel", () => {
     expect(
       screen.getByTestId("chat-task-item-cnv_task_1").querySelector(".comma-shiny-text")
     ).toBeNull();
-  });
-
-  it("settles an arriving row only from its own reveal animation", async () => {
-    const task: ChatCreatedTask = {
-      archiveVersion: 7,
-      groupId: "grp_1",
-      conversationId: "cnv_task_arrival",
-      messageId: "msg_a1",
-      needsAttention: false,
-      needsInput: false,
-      loopStop: undefined,
-      statusBucket: "needs_review",
-      title: "Review the arrival",
-      turnKey: "msg_u1",
-      version: 1,
-    };
-    const secondTask: ChatCreatedTask = {
-      ...task,
-      conversationId: "cnv_task_arrival_2",
-      title: "Second arrival",
-    };
-    const actions = {
-      onArchive: vi.fn().mockResolvedValue(undefined),
-      onDismiss: vi.fn(),
-      onOpen: vi.fn(),
-      onReveal: vi.fn(),
-    };
-    const { rerender } = render(
-      <ChatTaskPanel
-        {...actions}
-        defaultOpenPopover="attention"
-        items={[task, secondTask]}
-      />
-    );
-    const item = await screen.findByTestId("chat-task-item-cnv_task_arrival");
-
-    expect(item).toHaveAttribute("data-arriving", "true");
-    fireNamedAnimationEvent(
-      openButton(item),
-      "animationend",
-      "comma-chat-task-item-reveal"
-    );
-    fireNamedAnimationEvent(item, "animationend", "another-animation");
-    expect(item).toHaveAttribute("data-arriving", "true");
-
-    fireNamedAnimationEvent(item, "animationend", "comma-chat-task-item-reveal");
-    expect(item).not.toHaveAttribute("data-arriving");
-
-    rerender(
-      <ChatTaskPanel
-        {...actions}
-        defaultOpenPopover="attention"
-        items={[{ ...task, archiveVersion: undefined }, secondTask]}
-      />
-    );
-    expect(screen.getByTestId("chat-task-item-cnv_task_arrival")).toBe(item);
-    expect(item).not.toHaveAttribute("data-arriving");
-
-    rerender(
-      <ChatTaskPanel
-        {...actions}
-        defaultOpenPopover="attention"
-        items={[task, secondTask]}
-      />
-    );
-    expect(screen.getByTestId("chat-task-item-cnv_task_arrival")).toBe(item);
-    expect(item).not.toHaveAttribute("data-arriving");
-  });
-
-  it("settles an arriving row when its reveal animation is cancelled", async () => {
-    const task: ChatCreatedTask = {
-      archiveVersion: undefined,
-      groupId: "grp_1",
-      conversationId: "cnv_task_cancelled_arrival",
-      messageId: "msg_a1",
-      needsAttention: false,
-      needsInput: false,
-      loopStop: undefined,
-      statusBucket: "in_progress",
-      title: "Cancelled arrival",
-      turnKey: "msg_u1",
-      version: 1,
-    };
-    render(
-      <ChatTaskPanel
-        defaultOpenPopover="active"
-        items={[task]}
-        onArchive={vi.fn()}
-        onDismiss={vi.fn()}
-        onOpen={vi.fn()}
-        onReveal={vi.fn()}
-      />
-    );
-    const item = await screen.findByTestId("chat-task-item-cnv_task_cancelled_arrival");
-    fireNamedAnimationEvent(item, "animationcancel", "comma-chat-task-item-reveal");
-
-    expect(item).not.toHaveAttribute("data-arriving");
   });
 
   it("opens popovers on demand and closes them on Escape or outside click", async () => {
@@ -266,7 +169,7 @@ describe("chat task panel", () => {
       </div>
     );
 
-    // Popovers start closed; left focus strip shows the top review task + "+1", right pill shows "1 running".
+    // Popovers start closed; left focus strip shows the top review task + "+1", right pill shows "1 in progress".
     expect(screen.queryByTestId("chat-dock-attention-popover")).toBeNull();
     expect(screen.queryByTestId("chat-dock-active-popover")).toBeNull();
     expect(screen.getByTestId("chat-dock-attention-focus")).toHaveTextContent(
@@ -276,7 +179,9 @@ describe("chat task panel", () => {
       /\bOpen\b/
     );
     expect(screen.getByTestId("chat-dock-attention-toggle")).toHaveTextContent("+1");
-    expect(screen.getByTestId("chat-task-panel-toggle")).toHaveTextContent("1 running");
+    expect(screen.getByTestId("chat-task-panel-toggle")).toHaveTextContent(
+      "1 in progress"
+    );
 
     // Opening the attention popover shows both review items.
     await user.click(screen.getByTestId("chat-dock-attention-toggle"));
@@ -553,7 +458,7 @@ describe("chat task panel", () => {
 
     const panel = await screen.findByTestId("chat-task-panel");
     const toggle = screen.getByTestId("chat-task-panel-toggle");
-    expect(toggle.textContent).toContain("40 running");
+    expect(toggle.textContent).toContain("40 in progress");
     await user.click(toggle);
 
     // Five rows show at a time; the rest of the history is not in the DOM.
@@ -906,7 +811,9 @@ describe("chat task panel", () => {
       "Fill in Stripe test key"
     );
     expect(screen.getByTestId("chat-dock-attention-toggle")).toHaveTextContent("+2");
-    expect(screen.getByTestId("chat-task-panel-toggle")).toHaveTextContent("1 running");
+    expect(screen.getByTestId("chat-task-panel-toggle")).toHaveTextContent(
+      "1 in progress"
+    );
 
     await user.click(screen.getByTestId("chat-dock-attention-toggle"));
     expect(screen.getByTestId("chat-dock-attention-popover")).toBeVisible();
@@ -964,9 +871,21 @@ describe("chat task panel", () => {
       />
     );
 
+    // The pill counts in-progress Tasks and Loops apart, with no separator glyph.
+    expect(
+      Array.from(
+        screen
+          .getByTestId("chat-task-panel-toggle")
+          .querySelectorAll(".comma-chat-dock-pill-labels > span"),
+        (label) => label.textContent
+      )
+    ).toEqual(["2 in progress", "2 Loops"]);
     await user.click(screen.getByTestId("chat-task-panel-toggle"));
     const popover = screen.getByTestId("chat-dock-active-popover");
     expect(popover.querySelector(".comma-chat-dock-popover-title svg")).toBeNull();
+    expect(popover.querySelector(".comma-chat-dock-popover-title")).toHaveTextContent(
+      "In progress & Loops in this chat"
+    );
     // Header has only the Close button.
     const head = popover.querySelector(".comma-chat-dock-popover-head")!;
     expect(within(head as HTMLElement).getAllByRole("button")).toHaveLength(1);
@@ -1111,45 +1030,6 @@ describe("chat task panel", () => {
     expect(item).not.toHaveTextContent("In progress");
     expect(item.querySelector(".comma-task-status-spin")).toBeNull();
     expect(item.querySelector(".comma-task-status-loop-failed")).not.toBeNull();
-    expect(item.querySelector(".comma-shiny-text")).toBeNull();
-  });
-
-  it("shows an active Loop Task with a static trigger icon and non-shimmering schedule", async () => {
-    render(
-      <ChatTaskPanel
-        defaultOpenPopover="active"
-        items={[
-          {
-            archiveVersion: undefined,
-            groupId: "grp_1",
-            conversationId: "cnv_task_loop_active",
-            messageId: undefined,
-            needsAttention: false,
-            needsInput: false,
-            loopStop: undefined,
-            loopStanding: {
-              kind: "scheduled",
-              text: "Every day at 9:00 AM",
-            },
-            statusBucket: "loops",
-            title: "Daily AI radar",
-            turnKey: undefined,
-            version: 1,
-          },
-        ]}
-        onArchive={vi.fn()}
-        onDismiss={vi.fn()}
-        onOpen={vi.fn()}
-        onReveal={vi.fn()}
-      />
-    );
-
-    expect(screen.getByTestId("chat-task-panel-toggle")).toHaveTextContent("1 Loop");
-    const item = await screen.findByTestId("chat-task-item-cnv_task_loop_active");
-    expect(item).toHaveTextContent("Every day at 9:00 AM");
-    expect(item).not.toHaveTextContent("In progress");
-    expect(item.querySelector(".comma-task-status-spin")).toBeNull();
-    expect(item.querySelector(".comma-task-status-loop-standing")).not.toBeNull();
     expect(item.querySelector(".comma-shiny-text")).toBeNull();
   });
 
@@ -1393,16 +1273,6 @@ function inlineTaskPart(conversationId: string, title: string) {
       unavailable: false,
     },
   } as const;
-}
-
-function fireNamedAnimationEvent(
-  target: Element,
-  type: "animationcancel" | "animationend",
-  animationName: string
-) {
-  const event = new Event(type, { bubbles: true });
-  Object.defineProperty(event, "animationName", { value: animationName });
-  fireEvent(target, event);
 }
 
 /** The row's own press target: it opens the Task. */

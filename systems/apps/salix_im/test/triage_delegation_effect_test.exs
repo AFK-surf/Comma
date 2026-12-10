@@ -20,13 +20,13 @@ defmodule SalixIM.Triage.DelegationEffectTest do
                port_opts: [test_pid: SystemsRuntime.Proc.self()]
              )
 
-    assert_receive {:freshness_check, ^claim}
+    assert_received {:freshness_check, ^claim}
 
-    assert_receive {:delegation_prepare, ^claim, %{"task" => "Inspect the rollout"},
-                    "triage-delegation:obligation-1:0"}
+    assert_received {:delegation_prepare, ^claim, %{"task" => "Inspect the rollout"},
+                     "triage-delegation:obligation-1:0"}
 
-    assert_receive {:freshness_check, ^claim}
-    assert_receive {:delegation_commit, "triage-delegation:obligation-1:0"}
+    assert_received {:freshness_check, ^claim}
+    assert_received {:delegation_commit, "triage-delegation:obligation-1:0"}
   end
 
   test "a changed authority after preparation suppresses creation" do
@@ -45,7 +45,7 @@ defmodule SalixIM.Triage.DelegationEffectTest do
                port_opts: [test_pid: SystemsRuntime.Proc.self()]
              )
 
-    refute_receive {:delegation_commit, _request_id}
+    refute_received {:delegation_commit, _request_id}
   end
 
   test "unanchored persisted delegations suppress in place without shifting sibling ordinals" do

@@ -22,6 +22,7 @@ defmodule CommaWeb.CollaborationNotice do
   repeated job tells no one twice.
   """
   use Oban.Worker, queue: :comma_external, max_attempts: 5
+  require Logger
 
   import Ecto.Query
 
@@ -66,6 +67,19 @@ defmodule CommaWeb.CollaborationNotice do
   end
 
   def member_changed(_row), do: :ok
+
+  @doc """
+  Best-effort host Home notification after a member declines or leaves.
+  The answer is already committed: a notice that cannot be queued is logged and
+  never fails the caller.
+  """
+  def notify_member_changed(row) do
+    with {:error, reason} <- member_changed(row) do
+      Logger.warning("collaboration notice not queued reason=#{inspect(reason)}")
+    end
+
+    :ok
+  end
 
   defp enqueue(args) do
     case args

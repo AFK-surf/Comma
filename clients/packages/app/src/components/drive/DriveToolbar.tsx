@@ -225,6 +225,7 @@ export function DriveToolbar({
   className,
   device,
   devices,
+  localSyncAvailable = device,
   localSyncEnabled,
   localSyncRoot,
   onLocalSyncEnabledChange,
@@ -243,6 +244,7 @@ export function DriveToolbar({
   /** Whether this device's node is behind the list: only then is there a copy to pick or a folder to sync. */
   device: boolean;
   devices: readonly DriveDevice[];
+  localSyncAvailable?: boolean;
   localSyncEnabled: boolean;
   localSyncRoot: string;
   onLocalSyncEnabledChange: (enabled: boolean) => void;
@@ -271,13 +273,15 @@ export function DriveToolbar({
               originDeviceId={originDeviceId}
               versionPolicy={versionPolicy}
             />
-            <DriveSyncPanel
-              enabled={localSyncEnabled}
-              localRoot={localSyncRoot}
-              onEnabledChange={onLocalSyncEnabledChange}
-              onOpenHistory={onOpenSyncHistory}
-              onOpenLocally={onOpenLocalRoot}
-            />
+            {localSyncAvailable ? (
+              <DriveSyncPanel
+                enabled={localSyncEnabled}
+                localRoot={localSyncRoot}
+                onEnabledChange={onLocalSyncEnabledChange}
+                onOpenHistory={onOpenSyncHistory}
+                onOpenLocally={onOpenLocalRoot}
+              />
+            ) : null}
           </>
         ) : null}
       </div>

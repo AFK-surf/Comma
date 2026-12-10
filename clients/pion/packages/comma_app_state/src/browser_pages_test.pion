@@ -28,7 +28,9 @@ test "browser P2-374: a page that went on of its own is its tab's address and ti
   let copy = m.ui.browser_at.get()
   debug_assert(copy != a && page_of(m, copy).url == "https://shop.example/b" && page_of(m, copy).title == "Order 42 · paid", "the copy is of where the page is now")
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::BrowseTo(a, "example.org")))
-  debug_assert(page_of(m, a) == BrowserTab::{ id: a, url: "https://example.org", title: "" }, "the page left's title is not the next one's")
+  // (old behavior: "https://example.org"; normalizeBrowserAddress serializes it as `new URL` does: "https://example.org/",
+  // electron-parity row, Cue 01b21cfed9 · ChatSidebar.tsx · normalizeBrowserAddress · script browser-address.mjs)
+  debug_assert(page_of(m, a) == BrowserTab::{ id: a, url: "https://example.org/", title: "" }, "the page left's title is not the next one's")
   // (the same address typed again changes nothing)
   let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PageAt(a, "https://example.org/", "Example")))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::BrowseTo(a, "https://example.org/")))

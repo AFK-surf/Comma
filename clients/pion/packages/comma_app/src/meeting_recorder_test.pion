@@ -17,7 +17,7 @@ fn mr_page(m : comma_app_state::AppModel) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(500.0)
+  t.run_for(500.0)
   t
 }
 
@@ -31,7 +31,7 @@ fn mr_shows(t : ui::Tester, w : String) -> Bool {
 }
 
 test "Meeting settings: meetingStartRecording auto starts directly, reminder shows prompt, meetingHideRecorder hides recording bar" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
@@ -41,34 +41,34 @@ test "Meeting settings: meetingStartRecording auto starts directly, reminder sho
   // meetingStartRecording = reminder (default) -> MeetingFound shows detected bar
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "reminder"))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::Detected("Zoom"), "reminder shows detected bar")
   debug_assert(mr_shows(t, msg("ui_meeting_recorder_detected_title")), "detected prompt shown when reminder")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingGone)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
 
   // meetingStartRecording = auto -> MeetingFound starts recording directly without detected bar
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(match m.more.meeting.get() { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "auto starts recording immediately")
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RecordMeeting)), "auto emits RecordMeeting")
   debug_assert(!mr_shows(t, msg("ui_meeting_recorder_detected_title")), "no detected prompt when auto")
 
   // meetingHideRecorder = true -> hides floating status bar while recording
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "true"))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is None, "meetingHideRecorder=true hides recording bar")
 
   // meetingHideRecorder = false -> bar reappears
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "false"))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is Some(_), "meetingHideRecorder=false shows recording bar")
   t.dispose()
 }
 
 test "Meeting recorder: detected width grows up to 480; mic selector and discard menu work; manual start works" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
@@ -78,34 +78,34 @@ test "Meeting recorder: detected width grows up to 480; mic selector and discard
 
   // Detected bar with long app name grows past 370 and caps at 480
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Microsoft Teams Enterprise Meeting"))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   match t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) {
     Some(s) => debug_assert(s.rect.2 >= comma_tokens::meeting_recorder_width && s.rect.2 <= comma_tokens::meeting_recorder_detected_max_width + 1.0, "detected width in [370, 480]: \{s.rect.2}")
     None => debug_assert(false, "detected card shown")
   }
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingGone)))
-  t.run_shown(400.0)
+  t.run_for(400.0)
 
   // Manual start via application menu (`RecordStart` -> `StartManual`)
   debug_assert(m.palette_menus().contains(comma_app_state::MenuCommand::RecordStart), "RecordStart offered when idle")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(10000L))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(match m.more.meeting.get() { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "StartManual enters Recording")
 
   // Hover card to expand and open microphone selector menu
   match t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) {
     Some(s) => {
       t.move_to(s.rect.0 + s.rect.2 / 2.0, s.rect.1 + s.rect.3 / 2.0)
-      t.run_shown(300.0)
+      t.run_for(300.0)
     }
     None => debug_assert(false, "recording card shown")
   }
   t.click(view::Role::Button, label=msg("ui_meeting_recorder_choose_microphone"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListMeetingMics)), "mic menu requests device list")
   debug_assert(mr_shows(t, "USB Studio Mic"), "mic menu lists available device")
   t.click(view::Role::MenuItem, label="USB Studio Mic")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::SelectMeetingMic("USB Studio Mic"))), "selecting mic emits SelectMeetingMic")
   // Closing the menu collapses immediately to compact width (`menuDismissed`)
   match t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) {
@@ -117,15 +117,15 @@ test "Meeting recorder: detected width grows up to 480; mic selector and discard
   match t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) {
     Some(s) => {
       t.move_to(s.rect.0 + s.rect.2 / 2.0, s.rect.1 + s.rect.3 / 2.0)
-      t.run_shown(300.0)
+      t.run_for(300.0)
     }
     None => debug_assert(false, "recording card still shown")
   }
   t.click(view::Role::Button, label=msg("ui_meeting_recorder_stop_options"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(mr_shows(t, msg("ui_meeting_recorder_discard")), "discard menu item shown")
   t.click(view::Role::MenuItem, label=msg("ui_meeting_recorder_discard"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::NotRecording, "discard returns to NotRecording")
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DiscardMeeting)), "discard emits DiscardMeeting")
   t.dispose()
@@ -133,21 +133,21 @@ test "Meeting recorder: detected width grows up to 480; mic selector and discard
 
 test "Settings › Meeting: recovery panel opens folder, shows localized upload/archive statuses, and shows meetingHideRecorder only on macOS" {
   // Windows and Linux both hide meetingHideRecorder row (macOS-only)
-  let mw = comma_app_state::AppModel::new(platform=comma_app_state::Platform::Windows)
+  let mw = comma_app_state::AppModel::new(platform=comma_app_state::Platform::Windows, tasks=[])
   mw.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Meeting))
   let tw = mr_page(mw)
   debug_assert(!mr_shows(tw, msg("settings_meeting_hide")), "Windows hides meetingHideRecorder setting row")
   debug_assert(mr_shows(tw, msg("settings_meeting_recovery_folder_title")), "Windows still shows recovery folder row")
   tw.dispose()
 
-  let ml = comma_app_state::AppModel::new(platform=comma_app_state::Platform::Linux)
+  let ml = comma_app_state::AppModel::new(platform=comma_app_state::Platform::Linux, tasks=[])
   ml.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Meeting))
   let tl = mr_page(ml)
   debug_assert(!mr_shows(tl, msg("settings_meeting_hide")), "Linux hides meetingHideRecorder setting row")
   tl.dispose()
 
   // macOS shows meetingHideRecorder + recovery folder + pending/archive sync items
-  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([
@@ -201,62 +201,48 @@ test "Settings › Meeting: recovery panel opens folder, shows localized upload/
   t.dispose()
 }
 
-test "Meeting recorder Part 2B: manual/ask/auto modes, DismissMeeting on Not now, hide-while-recording keeps Settings controls, and 5s ending notice" {
-  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+test "Meeting recorder Part 2B: ask mode, DismissMeeting on Not now, a hidden recorder stopped from the menu, and 5s ending notice" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
   m.act(comma_app_state::AppAction::Clock(20000L))
   let t = mr_page(m)
 
-  // Manual mode ignores MeetingFound (neither prompt nor auto-start)
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "manual"))))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
-  t.run_shown(300.0)
-  debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::NotRecording, "manual mode ignores MeetingFound")
-  debug_assert(!mr_shows(t, msg("ui_meeting_recorder_detected_title")), "manual mode shows no detected prompt")
-
   // Ask mode shows detected prompt on the floating bar; clicking Not now emits DismissMeeting
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "ask"))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::Detected("Zoom"), "ask mode shows Detected(Zoom)")
   t.click(view::Role::Button, label=msg("ui_meeting_recorder_not_now"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::NotRecording, "Not now dismisses detected bar")
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DismissMeeting)), "Not now emits DismissMeeting")
 
   // 5s ending countdown notice shows on floating recording bar when MeetingEnding(true) is fed
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(20000L))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingEnding(true))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(mr_shows(t, msg("ui_meeting_recorder_call_ended")), "MeetingEnding(true) shows call-ended notice")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingEnding(false))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
 
-  // Open Settings › Meeting: manual Start recording button works in manual mode with no detected meeting
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "manual"))))
-  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Meeting))
-  t.run_shown(400.0)
-  t.click(view::Role::Button, label=msg("ui_meeting_recorder_start"))
-  t.run_shown(300.0)
-  debug_assert(match m.more.meeting.get() { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "Settings Start recording button starts manual recording")
-
-  // Enabling meetingHideRecorder hides floating recorder bar while Settings › Meeting keeps Pause and Stop controls reachable
+  // A recording started from the menu, its floating bar hidden (meetingHideRecorder), stopped from the menu
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(20000L))))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "true"))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is None, "floating bar hidden when meetingHideRecorder=true")
-  debug_assert(t.query(view::Role::Button, label=msg("ui_meeting_recorder_block_stop")) is Some(_), "Settings keeps Stop control visible while floating bar is hidden")
-  t.click(view::Role::Button, label=msg("ui_meeting_recorder_block_stop"))
-  t.run_shown(300.0)
-  debug_assert(match m.more.meeting.get() { comma_app_state::MeetingRecorder::Uploading(_) => true; _ => false }, "Stop control in Settings stops hidden recording")
+  // (the menu's Stop recording: model.pion `run_menu_command(RecordStop)`)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(25000L))))
+  t.run_for(300.0)
+  debug_assert(match m.more.meeting.get() { comma_app_state::MeetingRecorder::Uploading(_) => true; _ => false }, "the menu's Stop stops the hidden recording")
   t.dispose()
 }
 
-test "Meeting recorder R2: atomic offer replacement, dynamic Settings active-track copy, no-input notice, and interrupted recovery UI" {
-  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+test "Meeting recorder R2: atomic offer replacement, no-input notice, and the hidden recorder's states" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
@@ -266,69 +252,49 @@ test "Meeting recorder R2: atomic offer replacement, dynamic Settings active-tra
 
   // 1. Atomic MeetingOffered replacement updates label & bound key; clicking Not now emits DismissMeetingFor(new_key).
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingOffered("us.zoom.xos:1", "Zoom"))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingOffered("com.microsoft.teams2:2", "Microsoft Teams"))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::Detected("Microsoft Teams"), "candidate replacement updated Detected app")
   debug_assert(m.more.meeting_detected_key.get() == "com.microsoft.teams2:2", "candidate replacement updated detected key")
   t.click(view::Role::Button, label=msg("ui_meeting_recorder_not_now"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DismissMeetingFor("com.microsoft.teams2:2"))), "Not now dispatches DismissMeetingFor with exact bound key")
 
-  // 2. Dynamic Settings › Meeting status copy: starts in Connecting state before TracksChanged confirms active inputs (P2-6).
-  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Meeting))
+  // 2. The floating bar does not flash no-input before TracksChanged confirms active inputs (P2-6), then says it.
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(30000L))))
-  t.run_shown(300.0)
-  debug_assert(mr_shows(t, "Connecting audio inputs…"), "Settings shows Connecting before TracksChanged confirms active tracks")
+  t.run_for(300.0)
   debug_assert(!mr_shows(t, "No audio input — choose a mic or stop"), "floating bar does not flash no-input before TracksChanged")
-
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingTracks(true, true))))
-  t.run_shown(200.0)
-  debug_assert(mr_shows(t, "Recording system audio and microphone."), "Settings shows dual-track status after TracksChanged(true, true)")
-
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingTracks(false, true))))
-  t.run_shown(200.0)
-  debug_assert(mr_shows(t, "Recording microphone only (system audio unavailable)."), "Settings shows mic-only status")
-
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingTracks(true, false))))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MicDropped)))
-  t.run_shown(200.0)
-  debug_assert(mr_shows(t, "Recording system audio only (microphone unavailable or off)."), "Settings shows system-only status")
-
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingTracks(false, false))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingCaptureIssue("no_input"))))
-  t.run_shown(300.0)
-  debug_assert(mr_shows(t, "No audio input active. Select a microphone to resume or stop recording."), "Settings shows no-input status")
+  t.run_for(300.0)
   debug_assert(mr_shows(t, "No audio input — choose a mic or stop"), "floating bar expands with no-input notice")
-
-  // 3. Interrupted recording Saved state shows honest warning + Start recording recovery button.
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(42000L))))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingCaptureIssue("the microphone stopped"))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded("/tmp/partial.wav"))))
-  t.run_shown(300.0)
-  debug_assert(mr_shows(t, "Recording interrupted"), "interrupted Saved card displays warning title instead of silent Saved")
-  debug_assert(mr_shows(t, "Partial audio saved: the microphone stopped"), "interrupted Saved card explains partial audio saved and reason")
 
-  // 4. P2-5: meetingHideRecorder=true hides floating bar across Recording, Uploading, AND Saved (while Detected & UploadFailed remain visible and Settings keeps result controls).
+  // 3. P2-5: meetingHideRecorder=true hides floating bar across Recording, Uploading, AND Saved (while Detected & UploadFailed remain visible).
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "true"))))
-  t.run_shown(400.0)
-  debug_assert(mr_shows(t, "Recording interrupted"), "Settings keeps interrupted result visible while floating bar is hidden")
-  // Close Settings modal to query the shell's floating recorder overlay directly.
-  m.act(comma_app_state::AppAction::CloseSettings)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is None, "meetingHideRecorder=true hides Saved floating bar")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(50000L))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is None, "meetingHideRecorder=true hides Recording floating bar")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(55000L))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is None, "meetingHideRecorder=true hides Uploading floating bar")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("network"))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is Some(_), "meetingHideRecorder=true still shows UploadFailed floating bar")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingOffered("us.zoom.xos:99", "Zoom"))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")) is Some(_), "meetingHideRecorder=true still shows Detected floating bar")
   t.dispose()
+}
+
+test "Meeting recorder: a manual start mode kept from before offers recording, as Reminder does" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "manual"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
+  debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::Detected("Zoom"), "the meeting offered")
 }

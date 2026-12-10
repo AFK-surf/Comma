@@ -14,10 +14,11 @@ import { Effect, Option, Semaphore } from "effect";
 import { z } from "zod";
 import type { TranscriptionFailureKind } from "./contract.ts";
 import type { Ctx } from "./ctx.ts";
+import { CORE_LIMITS } from "./limits.ts";
 import { readEvents } from "./sse.ts";
 
 const PATH = "/v1/comma/me/recordings/transcribe";
-export const MAX_TRANSCRIBED_BYTES = 256 * 1024 * 1024;
+export const MAX_TRANSCRIBED_BYTES = CORE_LIMITS.maxTranscribedBytes;
 const MAX_IN_FLIGHT = 2;
 const MAX_DICTATIONS_IN_FLIGHT = 3;
 const TRANSCRIBE_TIMEOUT_MS = 620_000;
@@ -73,7 +74,7 @@ export class Recordings {
             purpose !== "quick_chat_send"
           )
             throw CoreError.invalid("purpose is not known");
-          if (audio.length > MAX_TRANSCRIBED_BYTES)
+          if (audio.length > ctx.limits.maxTranscribedBytes)
             return Effect.fail(
               unavailable(
                 "ASR accepts recordings up to 256 MiB. The audio remains in Drive.",

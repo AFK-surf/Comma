@@ -351,8 +351,10 @@ function MarkdownStreamFixture() {
         setOutgoingUserText("");
       },
     };
+    document.documentElement.dataset.markdownStreamFixtureReady = "true";
 
     return () => {
+      delete document.documentElement.dataset.markdownStreamFixtureReady;
       delete window.markdownStreamFixture;
     };
   }, []);
@@ -1123,7 +1125,7 @@ function DelayedActivityConversationView() {
       retry: () => undefined,
       retryAttachment: () => undefined,
       send: (text) => {
-        const createdAt = Date.now();
+        const createdAt = timestampFixtureStartedAt + 60_000;
         const pending: PendingSend = {
           clientRequestId: turnKey,
           createdAt,
@@ -1276,7 +1278,7 @@ function delayedParticipantStatus(): ChatParticipantStatus {
     participantId: "delayed-activity-route-participant",
     state: "active",
     status: "is thinking...",
-    updatedAt: Date.now(),
+    updatedAt: timestampFixtureStartedAt + 60_000,
   };
 }
 
@@ -1358,7 +1360,7 @@ function PlainPromiseRejectedSendFixture() {
 
         const pending: PendingSend = {
           clientRequestId: rejectedSendClientRequestId,
-          createdAt: Date.now(),
+          createdAt: timestampFixtureStartedAt + 60_000,
           error: undefined,
           skills: undefined,
           status: "sending",

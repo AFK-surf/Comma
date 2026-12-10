@@ -8,11 +8,11 @@ import "ui"
 import "view"
 
 fn mention_home() -> comma_app_state::AppModel {
-  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
     models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", listed: true, profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }], models: [comma_app_state::PickModel::{ id: "claude-opus-4", name: "Claude Opus 4", family: "Claude", vendor: "anthropic", efforts: [], serving: ["p1"] }] }),
-    people: Some([comma_app_state::PersonRow::{ id: "u-mia", name: "Mia Chen", email: "mia@example.com", sends: None, receives: "", blocked: false }]),
+    people: Some([comma_app_state::PersonRow::{ id: "u-mia", name: "Mia Chen", email: "mia@example.com", sends: None, receives: "", blocked: false, avatar: "" }]),
   })))
   let rows : Array[comma_app_state::MentionRow] = []
   for i in 1..<8 {
@@ -91,27 +91,27 @@ test "`@` menu: a Task together's chat offers Add and its Worker, `@Comma`, alon
 test "`@` menu keys: → or Enter on View more steps into all the Tasks, ← and Esc back; Enter picks a Task as the Agent reads it" {
   let m = mention_home()
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
   t.type_text("Fix @Task")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("chat_menu_tasks_view_more")) && shows(t, "Task 6") && !shows(t, "Task 7"), "five, then View more: \{joined(drawn_words(t))}")
   // (down past the five onto View more, then →)
   for _ in 0..<5 {
     t.key(ui::key_code_down)
-    t.run_shown(30.0)
+    t.run_for(30.0)
   }
   t.key(ui::key_code_right)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, "Task 7") && !shows(t, msg("chat_menu_tasks_view_more")), "→ on View more: every Task the words find: \{joined(drawn_words(t))}")
   t.key(ui::key_code_left)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!shows(t, "Task 7") && shows(t, msg("chat_menu_tasks_view_more")), "← back: \{joined(drawn_words(t))}")
   t.key(ui::key_enter)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, "Task 7"), "Enter on View more steps in too")
   t.key(ui::key_escape)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!shows(t, "Task 7") && shows(t, msg("chat_menu_tasks_view_more")), "Esc back")
   debug_assert(composer_value(t) == "Fix @Task", "the words untouched while stepping: \{composer_value(t)}")
   t.dispose()
@@ -119,16 +119,16 @@ test "`@` menu keys: → or Enter on View more steps into all the Tasks, ← and
   let m2 = mention_home()
   let fx2 = effects_of(m2)
   let t2 = page(m2)
-  t2.run_shown(400.0)
+  t2.run_for(400.0)
   t2.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
   t2.type_text("Fix @Ship")
-  t2.run_shown(300.0)
+  t2.run_for(300.0)
   t2.key(ui::key_enter)
-  t2.run_shown(200.0)
+  t2.run_for(200.0)
   debug_assert(composer_value(t2) == "Fix Ship v2 ", "the Task a token in the words, its title shown (old behavior: its link written out): \{composer_value(t2)}")
   t2.type_text("now")
   t2.key(ui::key_enter)
-  t2.run_shown(200.0)
+  t2.run_for(200.0)
   debug_assert(fx2.contains(comma_app_state::Effect::SendMessage("home", "Fix [Ship v2](comma:task/t-1) now")), "sent as the Agent reads it")
   t2.dispose()
 }
@@ -146,22 +146,22 @@ test "`@` menu: a Drive file is read and attached, its `@…` taken away" {
 }
 
 test "`/` menu: a skill is written as `/<skill id>`, what the message's `skills` reads" {
-  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
   t.type_text("/rel")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   more_fed(m, comma_app_state::MoreFeed::Skills([comma_app_state::SkillRow::{ id: "release-notes", name: "Release Notes", description: "Draft release notes" }], false))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label="Release Notes")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(composer_value(t) == "Release Notes ", "a token named as the skill (old behavior: \"/release-notes \" written out): \{composer_value(t)}")
   t.dispose()
 }
 
 test "Edit in chat: the card's text staged as a tile, the words kept; × takes it off; sent, it leads the words as attached text" {
-  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
   let fx = effects_of(m)
   let t = page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
@@ -172,14 +172,14 @@ test "Edit in chat: the card's text staged as a tile, the words kept; × takes i
       comma_app_state::RoutineItem::{ id: "r1", title: "Review the next mock issue", text: "Review COMMA-NEXT", action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "", prompt: "Look into it", href: "" }), source_id: "s-r1", source_url: "https://linear.app/acme/issue/COMMA-2", image_url: "", detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, quote: "Review COMMA-NEXT", link_href: "https://linear.app/acme/issue/COMMA-2", source_name: "Linear", app_id: "linear" } },
     ] }],
   }))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
   t.type_text("abc")
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let edit = fn() {
     let (ex, ey, ew, eh) = t.all(view::Role::Button, label=msg("home_review_edit_in_chat"))[0].rect
     t.tap(ex + ew / 2.0, ey + eh / 2.0)
-    t.run_shown(300.0)
+    t.run_for(300.0)
   }
   edit()
   debug_assert(composer_value(t) == "abc", "the words left as they are (old behavior: replaced by the card's text): \{composer_value(t)}")
@@ -189,14 +189,14 @@ test "Edit in chat: the card's text staged as a tile, the words kept; × takes i
   // (its × comes out under the pointer)
   let (cx, cy, cw, ch) = t.get(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "Look into it")])).rect
   t.move_to(cx + cw / 2.0, cy + ch / 2.0)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   t.click(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "Look into it")]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.snippets_for("home").length() == 0 && !shows(t, "Look into it"), "× takes it off")
   edit()
   t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
   t.key(ui::key_enter)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Attached text from Linear:\n> Look into it\n\nabc")), "the staged text leads the words (composeMessageWithAttachedTexts)")
   debug_assert(m.snippets_for("home").length() == 0 && composer_value(t) == "", "sent with it, both gone")
   t.dispose()

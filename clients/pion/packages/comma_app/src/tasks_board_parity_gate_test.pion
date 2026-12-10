@@ -26,7 +26,7 @@ fn tbp_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit
 }
 
 fn tbp_meta(id : String) -> comma_app_state::TaskMeta {
-  comma_app_state::TaskMeta::{ id, activity: "active", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
+  comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id, activity: "active", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
 }
 
 fn tbp_paging(m : comma_app_state::AppModel, has_more : Bool, loading_more : Bool) -> Unit {
@@ -142,7 +142,7 @@ test "Tasks P1-024: a card's chips between its words and its date: its label, wh
   // (the Tasks narrowed already, by where they were asked for: the chip's narrowing takes its place)
   m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_only(comma_app_state::task_by_schedule, "not_scheduled")))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let card = tbp_card(t, "Task A")
   let y_of = fn(words : String) -> Double {
     let xs = tbp_drawn_in(t, card, words)
@@ -168,17 +168,17 @@ test "Tasks P1-024: a card's chips between its words and its date: its label, wh
   // (a press on the label's chip: the Tasks narrowed to it, the card not opened)
   let (bx, by) = match t.drawn_of("Bug") { Some(p) => p; None => (0.0, 0.0) }
   t.tap(bx + 2.0, by + 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let want = comma_app_state::task_facets_only(comma_app_state::task_by_label, "l1")
   debug_assert(m.task_facets.get() == want && fx.contains(comma_app_state::Effect::SetTaskFacets(want)), "the Tasks are narrowed to the label alone")
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "the card is not opened")
   // (only the Tasks that carry it show)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label="Task A") is Some(_) && t.query(view::Role::Button, label="Task B") is None, "only the labelled Task is left")
   // (the pull request's chip opens it, the card not opened)
   let (px, py) = match t.drawn_of(msg("coding_pr_link", args=[("number", "12")])) { Some(p) => p; None => (0.0, 0.0) }
   t.tap(px + 2.0, py + 2.0)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://github.com/example/repo/pull/12"))), "the pull request opens outside")
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "and the card stays closed")
   t.dispose()
@@ -249,24 +249,24 @@ test "Tasks P1-064: a column scrolled to its end reads the next page by itself, 
   let fx = effects_of(m)
   tbp_paging(m, true, false)
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(tbp_loads(fx) == 0, "a column that scrolls, its end far: nothing asked yet: \{tbp_loads(fx)}")
   debug_assert(t.query(view::Role::Button, label=msg("common_load_more")) is None, "no Load more button")
   let area = t.get(view::Role::ScrollArea, label=msg("tasks_done")).rect
   t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 100000.0)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(tbp_loads(fx) == 1 && m.task_paging.get().loading_more, "its end reached: the next page asked for once: \{tbp_loads(fx)}")
   debug_assert(t.query(view::Role::Status, label=msg("common_loading_more")) is Some(_), "the loading mark at the column's end")
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(tbp_loads(fx) == 1, "one request while it is read: \{tbp_loads(fx)}")
   // (the page failed: Retry at the column's end, nothing asked by itself)
   tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "network", more_failed: true }))
   tbp_paging(m, true, false)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(tbp_loads(fx) == 1, "a failed page is not asked for again unasked: \{tbp_loads(fx)}")
   debug_assert(t.query(view::Role::Button, label=msg("common_retry"), within=t.get(view::Role::ScrollArea, label=msg("tasks_done"))) is Some(_), "Retry at the column's end")
   t.click(view::Role::Button, label=msg("common_retry"), within=t.get(view::Role::ScrollArea, label=msg("tasks_done")))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(tbp_loads(fx) == 2, "Retry asks again: \{tbp_loads(fx)}")
   t.dispose()
 }
@@ -276,17 +276,17 @@ test "Tasks P1-064: a board none of whose columns scrolls pages on by itself unt
   let fx = effects_of(m)
   tbp_paging(m, true, false)
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(tbp_loads(fx) == 1, "short columns: the next page asked for without a press: \{tbp_loads(fx)}")
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(tbp_loads(fx) == 1, "one page at a time: \{tbp_loads(fx)}")
   // (a page settled, the columns still short: the next)
   tbp_paging(m, true, false)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(tbp_loads(fx) == 2, "still short: the next page: \{tbp_loads(fx)}")
   // (the list ended: no more)
   tbp_paging(m, false, false)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(tbp_loads(fx) == 2, "the list ended: nothing more asked: \{tbp_loads(fx)}")
   t.dispose()
 }
@@ -295,7 +295,7 @@ test "Tasks P1-164: no Task at all: the glyph, No tasks and what to do, Create n
   for view_ in [comma_app_state::TasksView::Board, comma_app_state::TasksView::List] {
     let m = tbp_model(view_, [])
     let t = page(m)
-    t.run_shown(300.0)
+    t.run_for(300.0)
     debug_assert(shows(t, msg("tasks_empty")) && shows(t, msg("tasks_empty_description")), "No tasks and what to do: \{tbp_said(t)}")
     let (tx, ty) = match t.drawn_of(msg("tasks_empty")) { Some(p) => p; None => (0.0, 0.0) }
     debug_assert((tx - 1440.0 * 0.5).abs() < 400.0 && ty > 300.0 && ty < 600.0, "in the page's middle: \{tx}, \{ty}")
@@ -308,12 +308,12 @@ test "Tasks P1-164: no Task at all: the glyph, No tasks and what to do, Create n
     debug_assert(glyph, "the 32 glyph over them")
     debug_assert(t.all(view::Role::Button, label=msg("tasks_create_new")).length() == 1, "Create new task once: the toolbar's is gone")
     t.click(view::Role::Button, label=msg("tasks_create_new"))
-    t.run_shown(300.0)
+    t.run_for(300.0)
     debug_assert(m.new_task.get() is Some(_), "Create new task opens New task")
     m.act(comma_app_state::AppAction::CloseNewTask)
-    t.run_shown(300.0)
+    t.run_for(300.0)
     t.click(view::Role::Button, label=msg("tasks_chat_with_comma"))
-    t.run_shown(300.0)
+    t.run_for(300.0)
     debug_assert(m.route.get() == comma_app_state::Route::Home, "Chat with Comma goes Home")
     t.dispose()
   }
@@ -323,7 +323,7 @@ test "Tasks P1-165: a status with no Task: No tasks and that none match, on the 
   for view_ in [comma_app_state::TasksView::Board, comma_app_state::TasksView::List] {
     let m = tbp_model(view_, [tbp_task("run", "Running task", comma_app_state::TaskState::InProgress)], filter=Some(comma_app_state::TaskState::Cancelled))
     let t = page(m)
-    t.run_shown(300.0)
+    t.run_for(300.0)
     debug_assert(shows(t, msg("tasks_empty")) && shows(t, msg("tasks_filter_no_matches")), "No tasks, none match: \{tbp_said(t)}")
     debug_assert(!shows(t, msg("tasks_empty_description")) && t.query(view::Role::Button, label=msg("tasks_chat_with_comma")) is None, "not the empty page's words or buttons")
     debug_assert(t.query(view::Role::Button, label=msg("tasks_create_new")) is Some(_), "the toolbar keeps New task")
@@ -336,25 +336,25 @@ test "Tasks P1-166: the first read loading: a spinner; failed: Error and Try aga
   let fx = effects_of(m)
   tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: true, error: "", more_failed: false }))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let spinner = t.get(view::Role::Status, label=msg("tasks_loading")).rect
   debug_assert((spinner.0 + spinner.2 * 0.5 - 1440.0 * 0.5).abs() < 400.0 && !shows(t, msg("tasks_empty")), "loading: the spinner in the page's middle, not No tasks: \{tbp_said(t)}")
   // (the read failed)
   tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "http_500", more_failed: false }))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Alert, label=msg("tasks_error_title")) is Some(_) && shows(t, msg("tasks_error_title")) && shows(t, msg("tasks_error_description")), "failed: Error and why: \{tbp_said(t)}")
   debug_assert(m.ui.notice.get() is None, "no notice over the error page")
   t.click(view::Role::Button, label=msg("tasks_try_again"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::RefreshHome)), "Try again reads the list again")
   // (read: its Tasks)
   tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::tasks_load_none))
   m.act(comma_app_state::AppAction::TasksLoaded([tbp_task("run", "Running task", comma_app_state::TaskState::InProgress)]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label="Running task") is Some(_), "read: the board")
   // (a later read fails: said in a notice, the board kept)
   tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "network", more_failed: false }))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   match m.ui.notice.get() {
     Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == msg("product_inbox_network_unavailable"), "the failure said: \{n.title}")
     None => debug_assert(false, "a read failed over Tasks kept is said")
@@ -367,14 +367,14 @@ test "Tasks P1-276: Ask Comma names the checked Tasks after what Home's composer
   let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("t1", "Fix login", comma_app_state::TaskState::Done), tbp_task("t2", "Ship [beta]", comma_app_state::TaskState::Done, back=1000L)])
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "hello"))))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.hold_mods(ui::mod_shift_key)
   t.click(view::Role::Button, label="Fix login")
   t.hold_mods(0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("tasks_ask_comma"))
-  t.run_shown(400.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Home, "Home")
+  t.run_for(400.0)
+  debug_assert(m.router_open(), "Floating Router opened")
   let words = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) {
     Some(f) => f.value + m.ui.draft.get().1
     None => m.ui.draft.get().1
@@ -418,14 +418,14 @@ test "Tasks P2-365: Archive leaves the Tasks still running in place and says so;
   let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("run", "Running task", comma_app_state::TaskState::InProgress), tbp_task("done", "Done task", comma_app_state::TaskState::Done, back=1000L)])
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.hold_mods(ui::mod_shift_key)
   t.click(view::Role::Button, label="Running task")
   t.click(view::Role::Button, label="Done task")
   t.hold_mods(0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("tasks_archive_selected"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("done"))) && !fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("run"))), "the finished one archived, the running one left")
   match m.ui.notice.get() {
     Some(n) => debug_assert(n.title == msg("tasks_archive_selected_skipped", args=[("count", "1"), ("reason", msg("tasks_archive_not_finished"))]), "one left in place, and why: \{n.title}")
@@ -434,14 +434,14 @@ test "Tasks P2-365: Archive leaves the Tasks still running in place and says so;
   debug_assert(t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is None, "the selection let go")
   // (the core took it: the finished Task leaves, the running one stays)
   m.act(comma_app_state::AppAction::TasksLoaded([tbp_task("run", "Running task", comma_app_state::TaskState::InProgress)]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label="Done task") is None && t.query(view::Role::Button, label="Running task") is Some(_), "Done gone, In progress kept")
   // (only running Tasks checked: blocked at half opacity, a press does nothing, the pointer is told why)
   fx.clear()
   t.hold_mods(ui::mod_shift_key)
   t.click(view::Role::Button, label="Running task")
   t.hold_mods(0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let b = t.get(view::Role::Button, label=msg("tasks_archive_selected")).rect
   let mut half = false
   for d in t.drawn() {
@@ -451,10 +451,426 @@ test "Tasks P2-365: Archive leaves the Tasks still running in place and says so;
   }
   debug_assert(half, "blocked: at half opacity")
   t.click(view::Role::Button, label=msg("tasks_archive_selected"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(fx.length() == 0 && t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is Some(_), "a press does nothing, the selection stays")
   t.move_to(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
-  t.run_shown(800.0)
+  t.run_for(800.0)
   debug_assert(t.query(view::Role::Tooltip, label=msg("tasks_archive_not_finished")) is Some(_), "under the pointer: Finish the task before archiving")
   t.dispose()
+}
+
+test "Tasks warm switch + lazy task_with_menu_live right-click and floating_router EachKept parity" {
+  let tasks = [
+    tbp_task("run", "Running task", comma_app_state::TaskState::InProgress),
+    tbp_task("done", "Done task", comma_app_state::TaskState::Done, back=1000L),
+  ]
+  let m = tbp_model(comma_app_state::TasksView::Board, tasks)
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  let open_label = msg("router_chat_open", args=[("name", "Comma")])
+  // Floating router launcher is present on Tasks, parked on Home, and restored on return to Tasks.
+  debug_assert(t.query(view::Role::Button, label=open_label) is Some(_), "floating router launcher shown on Tasks")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Checkbox, label=msg("tasks_select_task", args=[("title", "Done task")])) is Some(_), "Tasks List exposes lazy_look checkbox pre-hover")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=open_label) is None, "floating router parked on Home")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=open_label) is Some(_), "floating router restored after Home -> Tasks")
+  // Direct right-click on unhovered Done card lazily instantiates and opens Archive context menu; Running card does not.
+  let run_rect = t.get(view::Role::Button, label="Running task").rect
+  t.right_click(run_rect.0 + run_rect.2 * 0.5, run_rect.1 + run_rect.3 * 0.5)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is None, "running card opens no archive menu")
+  let done_rect = t.get(view::Role::Button, label="Done task").rect
+  t.right_click(done_rect.0 + done_rect.2 * 0.5, done_rect.1 + done_rect.3 * 0.5)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "unhovered done card opens archive menu on first right-click")
+  t.click(view::Role::MenuItem, label=msg("tasks_archive"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("done"))), "archive menu dispatches ArchiveTask")
+  t.dispose()
+}
+
+test "Flattened title_swap_node rename and lazy board_card_live progress/chips activation parity" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [
+    tbp_task("t1", "Initial title", comma_app_state::TaskState::Done),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(t.find("Initial title") is Some(_), "initial Done card renders flattened title")
+  // Transition the Done card to InProgress + rename in place + attach label metadata.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([
+    comma_app_state::LabelRow::{ id: "lbl1", name: "Urgent", color: "error", description: "", created_ms: 0L, task_count: Some(1) },
+  ]) })))
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t1"), activity: "starting", labels: ["lbl1"] },
+  ]))
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("t1", "Renamed title", comma_app_state::TaskState::InProgress),
+  ]))
+  t.run_shown(350.0)
+  debug_assert(t.find("Renamed title") is Some(_), "flattened title_swap_node updates title cleanly on in-place rename")
+  debug_assert(t.find(msg("tasks_activity_starting")) is Some(_), "lazy board_card_live progress row mounts when card becomes active")
+  debug_assert(t.find("Urgent") is Some(_), "board_card_live chips render when labels arrive")
+  // Verify same card in List view with merged wrap + lazy checkbox.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)))
+  t.run_shown(300.0)
+  debug_assert(t.find("Renamed title") is Some(_) && t.find("Urgent") is Some(_), "Tasks List row renders flattened title and chips")
+  debug_assert(t.query(view::Role::Checkbox, label=msg("tasks_select_task", args=[("title", "Renamed title")])) is Some(_), "Tasks List merged wrap keeps checkbox semantics")
+  t.dispose()
+}
+
+test "Cycle 12 parity: Tasks List lazy group fold/unfold, lazy date/select label, and settled 0-FPS idle" {
+  let m = tbp_model(comma_app_state::TasksView::List, [
+    tbp_task("t1", "Alpha task", comma_app_state::TaskState::Done),
+    tbp_task("t2", "Beta task", comma_app_state::TaskState::InProgress),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(t.find("Alpha task") is Some(_) && t.find("Beta task") is Some(_), "initial list renders both groups")
+  debug_assert(t.query(view::Role::Checkbox, label=msg("tasks_select_task", args=[("title", "Alpha task")])) is Some(_), "lazy checkbox label matches task title")
+  // Fold Done group via group header button, confirm task hides and chevron animation settles to 0 FPS.
+  let done_lbl = status_of(comma_app_state::TaskState::Done).label(locale())
+  t.click(view::Role::Button, label=done_lbl)
+  t.run_shown(300.0)
+  debug_assert(t.find("Alpha task") is None && t.find("Beta task") is Some(_), "folding Done group hides Done rows while keeping InProgress")
+  // Unfold Done group and confirm task returns.
+  t.click(view::Role::Button, label=done_lbl)
+  t.run_shown(300.0)
+  debug_assert(t.find("Alpha task") is Some(_), "unfolding Done group restores Done rows")
+  t.dispose()
+}
+
+test "Cycle 13 parity: direct status_icon_swap live transition, deferred board chips ordering, and 0-FPS settle" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [
+    tbp_task("t1", "Card status swap", comma_app_state::TaskState::Done),
+  ])
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(!t.wanted_after().is_finite(), "static Done board card settles to 0 FPS: why=\{t.wanted_why()}")
+  // Transition Done -> InProgress + attach label chip; verify chip sits cleanly above the date footer.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([
+    comma_app_state::LabelRow::{ id: "lbl-c13", name: "Perf", color: "brand", description: "", created_ms: 0L, task_count: Some(1) },
+  ]) })))
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t1"), labels: ["lbl-c13"] },
+  ]))
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("t1", "Card status swap", comma_app_state::TaskState::InProgress),
+  ]))
+  t.run_shown(300.0)
+  let chip_pos = match t.find("Perf") {
+    Some(p) => p
+    None => { debug_assert(false, "deferred board_card_live chip rendered"); return }
+  }
+  let date_pos = match t.find(task_row_date(tbp_task("t1", "Card status swap", comma_app_state::TaskState::InProgress))) {
+    Some(p) => p
+    None => { debug_assert(false, "board_card_live date footer rendered"); return }
+  }
+  debug_assert(chip_pos.1 < date_pos.1, "deferred chip renders strictly above date footer: chip_y=\{chip_pos.1} date_y=\{date_pos.1}")
+  // Transition back InProgress -> Done and confirm spinning glyph unmounts cleanly back to 0 FPS.
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("t1", "Card status swap", comma_app_state::TaskState::Done),
+  ]))
+  t.run_shown(600.0)
+  debug_assert(!t.wanted_after().is_finite(), "transitioning InProgress back to Done settles to 0 FPS: why=\{t.wanted_why()}")
+  t.dispose()
+}
+
+test "Cycle 15 parity: list_group_header flex-ratio gradient, task_list_row_live dynamic chips & menu-on-sv, and flattened board_card_live transitions" {
+  let m = tbp_model(comma_app_state::TasksView::List, [
+    tbp_task("t1", "Plain list task", comma_app_state::TaskState::Done),
+    tbp_task("t2", "Review task", comma_app_state::TaskState::NeedsReview),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  // 1. Tinted group headers (NeedsReview, Done) render and survive horizontal resize cleanly with flex-ratio overlay.
+  debug_assert(t.find("Plain list task") is Some(_) && t.find("Review task") is Some(_), "list rows rendered under tinted headers")
+  t.resize(1100.0, 900.0)
+  t.run_shown(150.0)
+  debug_assert(t.find("Plain list task") is Some(_) && t.find("Review task") is Some(_), "list rows survive horizontal resize cleanly")
+  // 2. Right-clicking directly on merged-wrap list row opens Archive menu and dispatches ArchiveTask.
+  let row_rect = t.get(view::Role::Button, label="Plain list task").rect
+  t.right_click(row_rect.0 + row_rect.2 * 0.5, row_rect.1 + row_rect.3 * 0.5)
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "task_with_menu_on opens archive menu on right-click")
+  t.key(ui::key_escape)
+  t.run_shown(150.0)
+  // 3. Dynamically attach labels to a previously chipless list row (flipping `bs.laid_nowhere(false)`), then clear them back.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([
+    comma_app_state::LabelRow::{ id: "lbl-c15", name: "C15Chip", color: "brand", description: "", created_ms: 0L, task_count: Some(1) },
+  ]) })))
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t1"), labels: ["lbl-c15"] },
+  ]))
+  t.run_shown(250.0)
+  let chip_pos = match t.find("C15Chip") { Some(p) => p; None => { debug_assert(false, "dynamic list row chip rendered"); return } }
+  let title_pos = match t.find("Plain list task") { Some(p) => p; None => { debug_assert(false, "list row title rendered"); return } }
+  debug_assert(chip_pos.0 > title_pos.0, "dynamic chip appears to the right of title: chip_x=\{chip_pos.0} title_x=\{title_pos.0}")
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([]))
+  t.run_shown(250.0)
+  debug_assert(t.find("C15Chip") is None, "cleared chip hides again cleanly")
+  // 4. Batched List -> Board switch renders flattened board_card_live and settles to 0 FPS.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_shown(400.0)
+  debug_assert(t.find("Plain list task") is Some(_) && t.find("Review task") is Some(_), "batched List -> Board renders flattened board cards")
+  debug_assert(!t.wanted_after().is_finite(), "settled Cycle 15 Tasks Board wants 0 frames: why=\{t.wanted_why()}")
+  t.dispose()
+}
+
+test "Cycle 16 parity: consolidated board_card_live rename/archivable/progress transitions and flattened tasks_list check_node" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [
+    tbp_task("t-c16", "Alpha Card", comma_app_state::TaskState::NeedsReview),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(t.find("Alpha Card") is Some(_), "initial NeedsReview board card rendered")
+  // 1. Rename triggers consolidated TitleSwap watcher cleanly.
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("t-c16", "Alpha Renamed", comma_app_state::TaskState::NeedsReview),
+  ]))
+  t.run_shown(350.0)
+  debug_assert(t.find("Alpha Renamed") is Some(_), "consolidated board_card_live updates renamed title")
+  // 2. Transition NeedsReview -> InProgress flips archivable (true -> false) and mounts deferred progress row.
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("t-c16", "Alpha Renamed", comma_app_state::TaskState::InProgress),
+  ]))
+  t.run_shown(350.0)
+  debug_assert(t.find("Alpha Renamed") is Some(_), "consolidated watcher keeps card intact on NeedsReview -> InProgress")
+  // 3. Transition InProgress -> Done flips archivable padding and hides progress row cleanly.
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("t-c16", "Alpha Renamed", comma_app_state::TaskState::Done),
+  ]))
+  t.run_shown(350.0)
+  debug_assert(t.find("Alpha Renamed") is Some(_), "consolidated watcher updates Done archivable state")
+  // 4. Switch to List view and verify flattened 16x16 check_node reveals on hover, toggles cleanly, and settles to 0 FPS.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)))
+  t.run_shown(350.0)
+  let row_r = t.get(view::Role::Button, label="Alpha Renamed").rect
+  t.move_to(row_r.0 + row_r.2 * 0.5, row_r.1 + row_r.3 * 0.5)
+  t.run_shown(200.0)
+  let cb_lbl = msg("tasks_select_task", args=[("title", "Alpha Renamed")])
+  let cr = t.get(view::Role::Checkbox, label=cb_lbl).rect
+  debug_assert((cr.2 - 16.0).abs() < 0.5 && (cr.3 - 16.0).abs() < 0.5, "flattened tasks_list check_node keeps 16x16 rect: \{cr.2}x\{cr.3}")
+  t.tap(cr.0 + cr.2 * 0.5, cr.1 + cr.3 * 0.5)
+  t.run_shown(250.0)
+  debug_assert(t.get(view::Role::Checkbox, label=cb_lbl).check == Some(view::Check::On), "flattened tasks_list check_node toggles on tap")
+  debug_assert(!t.wanted_after().is_finite(), "settled Cycle 16 Tasks List wants 0 frames: why=\{t.wanted_why()}")
+  t.dispose()
+}
+
+test "Cycle 17 parity: shared TasksStores across Board/List, combined mid_slot progress+chips, lazy drag placeholder, and direct list checkbox" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [
+    tbp_task("t-a", "Shared Store Alpha", comma_app_state::TaskState::NeedsReview),
+    tbp_task("t-b", "Shared Store Beta", comma_app_state::TaskState::NeedsReview),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  // 1. Right-click directly on sv-attached board card menu works with flattened wrapper.
+  let ar = t.get(view::Role::Button, label="Shared Store Alpha").rect
+  t.right_click(ar.0 + ar.2 * 0.5, ar.1 + ar.3 * 0.5)
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "sv-attached board card menu opens Archive item")
+  t.key(ui::key_escape)
+  t.run_shown(150.0)
+  // 2. Dynamically transition a chipless NeedsReview card to InProgress + attach label -> combined mid_slot mounts both progress & chips cleanly.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([
+    comma_app_state::LabelRow::{ id: "lbl-c17", name: "C17Tag", color: "brand", description: "", created_ms: 0L, task_count: Some(1) },
+  ]) })))
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("t-a", "Shared Store Alpha", comma_app_state::TaskState::InProgress),
+    tbp_task("t-b", "Shared Store Beta", comma_app_state::TaskState::NeedsReview),
+  ]))
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-a"), labels: ["lbl-c17"] },
+  ]))
+  t.run_shown(300.0)
+  debug_assert(t.find("C17Tag") is Some(_), "combined mid_slot mounts label chip dynamically on Board card")
+  // 3. Switch to List view sharing the same TasksStores: verify label chip + direct-on-parent 16x16 checkbox hover/check + Board switch-back.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)))
+  t.run_shown(300.0)
+  debug_assert(t.find("C17Tag") is Some(_), "List view shares TasksStores labels and renders C17Tag")
+  let br = t.get(view::Role::Button, label="Shared Store Beta").rect
+  t.move_to(br.0 + br.2 * 0.5, br.1 + br.3 * 0.5)
+  t.run_shown(200.0)
+  let cb_lbl = msg("tasks_select_task", args=[("title", "Shared Store Beta")])
+  let cb_r = t.get(view::Role::Checkbox, label=cb_lbl).rect
+  debug_assert((cb_r.2 - 16.0).abs() < 0.5 && (cb_r.3 - 16.0).abs() < 0.5, "direct-on-parent list checkbox keeps 16x16 rect: \{cb_r.2}x\{cb_r.3}")
+  t.tap(cb_r.0 + cb_r.2 * 0.5, cb_r.1 + cb_r.3 * 0.5)
+  t.run_shown(200.0)
+  debug_assert(t.get(view::Role::Checkbox, label=cb_lbl).check == Some(view::Check::On), "direct-on-parent list checkbox checks cleanly")
+  // Clear selection + return to Board and settle to 0 FPS.
+  t.key(ui::key_escape)
+  t.run_shown(150.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_shown(350.0)
+  debug_assert(t.find("Shared Store Alpha") is Some(_) && t.find("Shared Store Beta") is Some(_), "Board <-> List <-> Board roundtrip via shared TasksStores preserves all cards")
+  // Clear InProgress so spinner settles to 0 FPS.
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("t-a", "Shared Store Alpha", comma_app_state::TaskState::Done),
+    tbp_task("t-b", "Shared Store Beta", comma_app_state::TaskState::Done),
+  ]))
+  t.run_shown(400.0)
+  debug_assert(!t.wanted_after().is_finite(), "settled Cycle 17 Tasks Board wants 0 frames: why=\{t.wanted_why()}")
+  t.dispose()
+}
+
+test "Cycle 18 parity: status_icon_swap InProgress->Done spin disposal, tasks_list row recycling (scroll/rename/check/archive/late chips), and flattened board progress" {
+  // 1. 40 tasks in Tasks List (20 InProgress + 20 Done) exercise scrolls_window row recycling + direct InProgress status_icon_swap.
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<20 {
+    tasks.push(tbp_task("ip-\{i}", "Active Item \{i}", comma_app_state::TaskState::InProgress))
+  }
+  for i in 0..<20 {
+    tasks.push(tbp_task("dn-\{i}", "Finished Item \{i}", comma_app_state::TaskState::Done))
+  }
+  let m = tbp_model(comma_app_state::TasksView::List, tasks)
+  let t = page(m)
+  t.run_shown(250.0)
+  debug_assert(t.find("Active Item 0") is Some(_), "initial recycled InProgress list row rendered")
+  // Scroll down into Done section (recycling list rows across viewport) and verify checkbox + right-click archive bind current recycled id.
+  let area = t.get(view::Role::ScrollArea, label=msg("tasks_title")).rect
+  for _ in 0..<10 {
+    t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 420.0)
+    t.run_shown(16.0)
+  }
+  t.run_shown(200.0)
+  debug_assert(t.find("Finished Item 15") is Some(_), "scrolled into recycled Done list rows")
+  let dn15_r = t.get(view::Role::Button, label="Finished Item 15").rect
+  t.move_to(dn15_r.0 + dn15_r.2 * 0.5, dn15_r.1 + dn15_r.3 * 0.5)
+  t.run_shown(150.0)
+  let cb_lbl = msg("tasks_select_task", args=[("title", "Finished Item 15")])
+  let cb_r = t.get(view::Role::Checkbox, label=cb_lbl).rect
+  t.tap(cb_r.0 + cb_r.2 * 0.5, cb_r.1 + cb_r.3 * 0.5)
+  t.run_shown(150.0)
+  debug_assert(t.get(view::Role::Checkbox, label=cb_lbl).check == Some(view::Check::On), "recycled list row checkbox toggles currently bound task: area_y=\{area.1}..+\{area.3} dn15_y=\{dn15_r.1} cb=\{cb_r.0},\{cb_r.1},\{cb_r.2}x\{cb_r.3}")
+  t.key(ui::key_escape)
+  t.run_shown(100.0)
+  // Right-click on recycled Done row opens Archive menu for currently bound task.
+  t.right_click(dn15_r.0 + dn15_r.2 * 0.5, dn15_r.1 + dn15_r.3 * 0.5)
+  t.run_shown(150.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "recycled list row context menu opens Archive")
+  t.key(ui::key_escape)
+  t.run_shown(100.0)
+  // Attach late label chip to a mounted recycled row and verify it appears cleanly.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([
+    comma_app_state::LabelRow::{ id: "lbl-c18", name: "C18Late", color: "brand", description: "", created_ms: 0L, task_count: Some(1) },
+  ]) })))
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("dn-15"), labels: ["lbl-c18"] },
+  ]))
+  t.run_shown(200.0)
+  debug_assert(t.find("C18Late") is Some(_), "late label chip mounts dynamically onto previously recycled list row")
+  // 2. Transition all InProgress tasks -> Done on List and verify spin binding disposes cleanly to 0 FPS idle.
+  let done_all : Array[comma_app_state::TaskItem] = []
+  for i in 0..<20 {
+    done_all.push(tbp_task("ip-\{i}", "Completed Item \{i}", comma_app_state::TaskState::Done))
+  }
+  for i in 0..<20 {
+    done_all.push(tbp_task("dn-\{i}", "Finished Item \{i}", comma_app_state::TaskState::Done))
+  }
+  m.act(comma_app_state::AppAction::TasksLoaded(done_all))
+  t.run_shown(400.0)
+  debug_assert(!t.wanted_after().is_finite(), "List InProgress->Done disposes spin and settles to 0 FPS: why=\{t.wanted_why()}")
+  // 3. Flattened board_card_live InProgress progress row mounts live step and disposes shimmer on InProgress -> Done.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("b-ip", "Board Running", comma_app_state::TaskState::InProgress),
+  ]))
+  tbp_fed(m, comma_app_state::MoreFeed::TaskSteps([("b-ip", "Compiling Cycle 18")]))
+  t.run_shown(250.0)
+  debug_assert(t.find("Compiling Cycle 18") is Some(_), "flattened board_card_live progress row displays live step")
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    tbp_task("b-ip", "Board Running", comma_app_state::TaskState::Done),
+  ]))
+  t.run_shown(400.0)
+  debug_assert(t.find("Compiling Cycle 18") is None, "flattened board_card_live hides progress row on Done")
+  debug_assert(!t.wanted_after().is_finite(), "Board InProgress->Done disposes spin & shimmer to 0 FPS: why=\{t.wanted_why()}")
+  t.dispose()
+}
+
+test "Cycle 19 parity: tasks_board card recycling (scroll, click, context menu, same-id rename) and unclipped list rows" {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<30 {
+    tasks.push(tbp_task("dn-\{i}", "Done Card \{i}", comma_app_state::TaskState::Done))
+  }
+  let m = tbp_model(comma_app_state::TasksView::Board, tasks)
+  let t = page(m)
+  t.run_shown(250.0)
+  debug_assert(t.find("Done Card 0") is Some(_), "initial recycled Kanban card rendered")
+  let col_area = t.get(view::Role::ScrollArea, label=msg("tasks_done")).rect
+  for _ in 0..<12 {
+    t.wheel(col_area.0 + col_area.2 * 0.5, col_area.1 + col_area.3 * 0.5, 420.0)
+    t.run_shown(16.0)
+  }
+  t.run_shown(200.0)
+  debug_assert(t.find("Done Card 28") is Some(_), "scrolled into recycled Kanban Done cards")
+  // Same-id rename updates recycled Kanban card title in place.
+  let tasks2 = tasks.copy()
+  tasks2[28] = tbp_task("dn-28", "Renamed Done Card 28", comma_app_state::TaskState::Done)
+  m.act(comma_app_state::AppAction::TasksLoaded(tasks2))
+  t.run_shown(300.0)
+  debug_assert(t.find("Renamed Done Card 28") is Some(_), "same-id rename updates recycled Kanban card title")
+  let c28_r = t.get(view::Role::Button, label="Renamed Done Card 28").rect
+  t.right_click(c28_r.0 + c28_r.2 * 0.5, c28_r.1 + c28_r.3 * 0.5)
+  t.run_shown(150.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "recycled Kanban card context menu opens Archive")
+  t.key(ui::key_escape)
+  t.run_shown(100.0)
+  // Clicking a recycled Kanban card selects its currently bound task id (dn-28).
+  t.tap(c28_r.0 + c28_r.2 * 0.5, c28_r.1 + c28_r.3 * 0.5)
+  t.run_shown(200.0)
+  debug_assert(
+    match signals::untracked(fn() { m.route.get() }) {
+      comma_app_state::Route::Tasks(_, _, Some(tid)) => tid == "dn-28"
+      _ => false
+    },
+    "clicking recycled Kanban card opens exact bound task dn-28",
+  )
+  // Switch to unclipped Tasks List and verify rendering + 0 FPS idle.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)))
+  t.run_shown(300.0)
+  debug_assert(t.find("Done Card 0") is Some(_), "unclipped Tasks List renders Done Card 0")
+  debug_assert(!t.wanted_after().is_finite(), "Cycle 19 recycled Board & unclipped List settle to 0 FPS: why=\{t.wanted_why()}")
+  t.dispose()
+}
+
+test "Cycle 20 parity: lazy task_progress_text_node step swaps, direct board_card_live progress fallback to LoopStop, and lazy Home seam handle reveal" {
+  // 1. Direct active board_card_live progress swaps steps lazily, updates on locale switch, and falls back cleanly on LoopStop.
+  let m = tbp_model(comma_app_state::TasksView::Board, [
+    tbp_task("ip-c20", "Active C20 Card", comma_app_state::TaskState::InProgress),
+  ])
+  let t = page(m)
+  t.run_shown(250.0)
+  debug_assert(t.find(msg("tasks_in_progress")) is Some(_), "direct active progress renders default In progress text")
+  tbp_fed(m, comma_app_state::MoreFeed::TaskSteps([("ip-c20", "Step 1 parsing")]))
+  t.run_shown(300.0)
+  debug_assert(t.find("Step 1 parsing") is Some(_), "lazy task_progress_text_node first swap renders Step 1")
+  tbp_fed(m, comma_app_state::MoreFeed::TaskSteps([("ip-c20", "Step 2 verifying")]))
+  t.run_shown(350.0)
+  debug_assert(t.find("Step 2 verifying") is Some(_), "lazy task_progress_text_node subsequent swap renders Step 2")
+  // Transition into LoopStop metadata -> triggers fallback switch_by and renders paused label without shine.
+  let paused = comma_app_state::TaskLoop::{ state: "paused", reason: "failed", cadence: comma_app_state::LoopCadence::EveryMinutes(30), next_run_ms: 0L }
+  let paused_meta = comma_app_state::TaskMeta::{ ..tbp_meta("ip-c20"), repeats: Some(paused) }
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([paused_meta]))
+  t.run_shown(300.0)
+  debug_assert(t.find(msg("task_loop_paused_failed")) is Some(_), "board_card_live direct progress falls back to LoopStop paused label")
+  t.dispose()
+
+  // 2. Home seam handles start idle with lazy hairline/Eased visuals, reveal cleanly on hover, and settle to 0 FPS.
+  let mh = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=[])
+  let th = page(mh, w=1440.0, h=900.0)
+  th.run_shown(300.0)
+  let h_lbl = msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])
+  let hr = th.get(view::Role::Button, label=h_lbl).rect
+  th.move_to(hr.0 + hr.2 * 0.5, hr.1 + hr.3 * 0.5)
+  th.run_shown(300.0)
+  th.move_to(10.0, 10.0)
+  th.run_shown(3000.0)
+  debug_assert(!th.wanted_after().is_finite(), "Home lazy seam handles settle to 0 FPS after hover/leave: why=\{th.wanted_why()}")
+  th.dispose()
 }

@@ -277,46 +277,58 @@ defmodule SalixAnalytics.TypedUsageTest do
   end
 
   test "typed worker supports async buffered enqueue for non-billable rows" do
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
     handler = attach_reporting_telemetry()
     row = LLMCallEvent.build(common("comma", "comma:llm:async", "conversation_send", "user"))
 
-    start_supervised!(
-      {TypedSinkWorker,
-       name: :typed_usage_async_worker, sink: ClickHouseTyped, batch_size: 10, flush_ms: 10}
-    )
+    worker =
+      start_supervised!(
+        {TypedSinkWorker,
+         name: :typed_usage_async_worker, sink: ClickHouseTyped, batch_size: 10, flush_ms: 10}
+      )
 
     assert :ok = TypedSinkWorker.enqueue([row], server: :typed_usage_async_worker)
-    assert_receive {:reporting, :queue, %{depth: 1}, %{sink: "reporting"}}
-    assert_receive {:reporting, :flush, %{duration: duration}, %{outcome: "ok"}}
+    SystemsClock.advance(10)
+    _ = :sys.get_state(worker)
+    assert_received {:reporting, :queue, %{depth: 1}, %{sink: "reporting"}}
+    assert_received {:reporting, :flush, %{duration: duration}, %{outcome: "ok"}}
     assert is_integer(duration) and duration >= 0
-    assert_receive {:reporting, :queue, %{depth: 0}, %{sink: "reporting"}}
+    assert_received {:reporting, :queue, %{depth: 0}, %{sink: "reporting"}}
+    assert SalixAnalytics.MockClickHouse.count() == 1
 
-    assert eventually(fn ->
-             SalixAnalytics.MockClickHouse.count() == 1
-           end)
+    # Confirm handle_info(:flush, ...) re-armed the periodic flush timer.
+    SystemsClock.advance(10)
+    _ = :sys.get_state(worker)
+    assert_received {:reporting, :queue, %{depth: 0}, %{sink: "reporting"}}
 
     SystemsRuntime.Telemetry.detach(handler)
   end
 
   test "typed worker rejects async enqueue when the bounded buffer is full" do
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
     handler = attach_reporting_telemetry()
     row = LLMCallEvent.build(common("comma", "comma:llm:bounded", "conversation_send", "user"))
 
-    start_supervised!(
-      {TypedSinkWorker,
-       name: :typed_usage_bounded_worker,
-       sink: ClickHouseTyped,
-       batch_size: 10,
-       flush_ms: 10,
-       max_buffer: 1}
-    )
+    worker =
+      start_supervised!(
+        {TypedSinkWorker,
+         name: :typed_usage_bounded_worker,
+         sink: ClickHouseTyped,
+         batch_size: 10,
+         flush_ms: 10,
+         max_buffer: 1}
+      )
 
     assert :ok = TypedSinkWorker.enqueue([row], server: :typed_usage_bounded_worker)
 
     assert {:error, :queue_full} =
              TypedSinkWorker.enqueue([row], server: :typed_usage_bounded_worker)
 
-    assert_receive {:reporting, :queue_full, %{value: 1}, %{sink: "reporting"}}
+    SystemsClock.advance(10)
+    _ = :sys.get_state(worker)
+    assert_received {:reporting, :queue_full, %{value: 1}, %{sink: "reporting"}}
     SystemsRuntime.Telemetry.detach(handler)
   end
 
@@ -436,19 +448,5 @@ defmodule SalixAnalytics.TypedUsageTest do
       duration_ms: 10,
       started_at: ~U[2026-07-08 00:00:00Z]
     }
-  end
-
-  defp eventually(fun, retries \\ 3000) do
-    cond do
-      fun.() ->
-        true
-
-      retries == 0 ->
-        false
-
-      true ->
-        SystemsRuntime.Proc.sleep(10)
-        eventually(fun, retries - 1)
-    end
   end
 end

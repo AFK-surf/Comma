@@ -1,0 +1,29 @@
+// An avatar's read as useProfileAvatarUrl.ts keeps it: one read while one is under way, a failed read never kept as
+// its answer (asked again, read anew), and only a refusal the next read would not meet too read again on its own.
+
+test "avatar media: one read under way; a failed read is read anew when asked; another file's refusal stays" {
+  let m = AppModel::new(tasks=[])
+  let ask = fn(k : String) { m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::LoadMedia(k)))).contains(Effect::More(MoreCmd::LoadMedia(k))) }
+  let key = "team-avatar::av_1"
+  debug_assert(ask(key), "read as first asked")
+  debug_assert(!ask(key), "a second face shares the read under way")
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Media(key, MediaState::MediaRefused("network")))))
+  debug_assert(ask(key) && m.media_of(key) == Some(MediaState::MediaAsked), "the failure not kept: read anew")
+  let icon = "org-icon:ws_1:ic_1"
+  let _ = ask(icon)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Media(icon, MediaState::MediaRefused("not_found")))))
+  debug_assert(ask(icon), "an org icon's too")
+  let att = "att:m:0"
+  let _ = ask(att)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Media(att, MediaState::MediaRefused("network")))))
+  debug_assert(!ask(att) && m.media_of(att) == Some(MediaState::MediaRefused("network")), "a chat file's refusal stays")
+}
+
+test "avatar media: a transient failure is read again, a 4xx refusal never (isRetryableError)" {
+  for why in ["network", "timeout", "signed_out", "http_500", "http_401", "http_408", "http_429"] {
+    debug_assert(avatar_read_retryable(why), "transient: \{why}")
+  }
+  for why in ["not_found", "forbidden", "too_large", "org_icon_unsupported", "invalid", "unknown", "http_400", "http_403", "http_404"] {
+    debug_assert(!avatar_read_retryable(why), "permanent: \{why}")
+  }
+}

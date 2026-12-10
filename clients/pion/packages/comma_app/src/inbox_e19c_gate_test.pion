@@ -22,10 +22,10 @@ test "P1-112: collaboration invitation appears in Inbox rail and opens Invitatio
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sf)))
   let t = page(m)
   t.set_a11y(true)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Shared Launch Checklist"), "invitation row shown in Inbox rail")
   t.click(view::Role::Button, label="Shared Launch Checklist")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen(comma_app_state::inbox_collab_id("col-101")), "opens collaboration invitation route")
   debug_assert(shows(t, msg("people_invite_preview")), "shows preview notice")
   debug_assert(shows(t, msg("people_invited_by", args=[("name", "Maya Lin")])), "shows invited-by line")
@@ -33,14 +33,14 @@ test "P1-112: collaboration invitation appears in Inbox rail and opens Invitatio
   debug_assert(shows(t, msg("people_invite_scope")), "shows scope note")
   fx.clear()
   t.click(view::Role::Button, label=msg("people_join"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("col-101", "accept"))), "Join dispatches AnswerCollaboration accept")
   // Clear busy so Decline is clickable too.
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Change("answer:col-101", "failed:test"))))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   fx.clear()
   t.click(view::Role::Button, label=msg("people_decline"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("col-101", "decline"))), "Decline dispatches AnswerCollaboration decline")
 }
 
@@ -55,11 +55,11 @@ test "P2-115: Inbox rail divider resizes, clamps to half window, persists pref, 
   debug_assert(inbox_rail_width(m) == 640.0, "clamps to half the window")
   let t = page(m)
   t.set_a11y(true)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Separator, label=msg("inbox_rail_resize")).is_some(), "separator exposed with inbox_rail_resize label")
 }
 
-test "P2-202: Inbox row Loop schedule and requester badges open Tasks filtered" {
+test "P2-202: an Inbox row from a request shows its sender's face (#7028), says who and its Loop, and wears no chips" {
   let task = comma_app_state::TaskItem::{
     id: "t-loop-req",
     title: "Weekly digest from Maya",
@@ -71,6 +71,8 @@ test "P2-202: Inbox row Loop schedule and requester badges open Tasks filtered" 
   }
   let m = comma_app_state::AppModel::new(tasks=[task])
   let meta = comma_app_state::TaskMeta::{
+    requested_by_avatar: sender_avatar_key("ws_1", "rq_1", "r1"),
+    host: None,
     id: "t-loop-req",
     activity: "",
     labels: [],
@@ -89,15 +91,15 @@ test "P2-202: Inbox row Loop schedule and requester badges open Tasks filtered" 
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   let t = page(m)
   t.set_a11y(true)
-  t.run_shown(300.0)
-  t.click(view::Role::Button, label=msg("task_loop_scheduled"))
-  t.run_shown(300.0)
-  debug_assert(m.task_facets.get().chosen(comma_app_state::task_by_schedule) == Some(["scheduled"]), "Loop badge filters Tasks by schedule")
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
-  t.run_shown(300.0)
-  t.click(view::Role::Button, label="Maya Lin")
-  t.run_shown(300.0)
-  debug_assert(m.task_facets.get().chosen(comma_app_state::task_by_request) == Some(["from:u-maya"]), "Requester badge filters Tasks by from:<id>")
+  t.run_for(300.0)
+  // (InboxGroup.tsx `aria-label`: its title, who sent it, its Loop)
+  let label = "Weekly digest from Maya, " + msg("task_requests_from", args=[("name", "Maya Lin")]) + ", " + trigger_words(comma_app_state::LoopCadence::EveryMinutes(60))
+  debug_assert(t.query(view::Role::Button, label~) is Some(_), "read out as its title, sender and Loop")
+  // (the requester and Loop chips are gone: the avatar and the badge show them)
+  debug_assert(t.query(view::Role::Button, label=msg("task_loop_scheduled")) is None && t.query(view::Role::Button, label="Maya Lin") is None, "no chips")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(sender_avatar_key("ws_1", "rq_1", "r1"), comma_app_state::MediaState::MediaHere(sample_png(), "image/png")))))
+  t.run_for(300.0)
+  debug_assert(wf_picture(t, ib_rect(t, view::Role::Button, label), sender_avatar_key("ws_1", "rq_1", "r1"), 32.0), "the sender's picture, 32 across, on the row")
 }
 
 test "P2-391: Inbox list virtualizes with scrolls_window and preserves untouched row node identity on single task update" {
@@ -119,7 +121,7 @@ test "P2-391: Inbox list virtualizes with scrolls_window and preserves untouched
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   let t = page(m)
   t.set_a11y(true)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // Upper bound: out of 120 tasks in an 800px viewport, only the visible window (+ overscan) is materialized.
   let mut mounted = 0
   let mut k = 0
@@ -141,7 +143,7 @@ test "P2-391: Inbox list virtualizes with scrolls_window and preserves untouched
     }
   }
   m.act(comma_app_state::AppAction::TasksLoaded(next))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Perf task 0 updated"), "updated task reflects new title")
   let after = t.get(view::Role::Button, label="Perf task 3")
   debug_assert(after.id == before.id, "untouched row keeps stable node identity: \{before.id} -> \{after.id}")
@@ -158,9 +160,10 @@ test "P1-229 batch: single snapshot with 2 incoming requests + 1 invite join ren
   }
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(baseline)))
   let t = page(m, w=1280.0, h=800.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let mk_req = fn(id : String, sender : String, content : String) {
     comma_app_state::IncomingRequestRow::{
+      avatar: "",
       id,
       sender_id: "u-" + id,
       task: "",
@@ -184,7 +187,7 @@ test "P1-229 batch: single snapshot with 2 incoming requests + 1 invite join ren
     joined_grants: Some([("gr-b1", "u-sam", "Sam Ortiz")]),
   }
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(arrived)))
-  t.run_shown(500.0)
+  t.run_for(500.0)
   let t1 = msg("task_requests_arrived", args=[("name", "Maya Lin")])
   let t2 = msg("task_requests_arrived", args=[("name", "Bo Chen")])
   let t3 = msg("people_joined", args=[("name", "Sam Ortiz")])
@@ -196,29 +199,29 @@ test "P1-229 batch: single snapshot with 2 incoming requests + 1 invite join ren
 test "P1-229 privacy: signing out account A and signing in account B never replays A's notices, while B's new notice renders" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=800.0)
   let t = page(m, w=1280.0, h=800.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // Account A receives a notice with unique preview text, sees it, and waits for it to dismiss.
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify("Account A alert", "Secret account A preview", comma_app_state::NoticeTone::NoticeInfo)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Secret account A preview"), "account A sees its own notice")
-  t.run_shown(6000.0)
+  t.run_for(6000.0)
   debug_assert(!shows(t, "Secret account A preview"), "account A notice dismissed")
   // Sign out A (unmounts app_frame) and sign in B (remounts app_frame).
   m.act(comma_app_state::AppAction::SignedOut)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   m.account.set(comma_app_state::Account::{ name: "Bob", email: "bob@example.com", workspace: "Bob Workspace" })
   m.act(comma_app_state::AppAction::SignedIn)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(!shows(t, "Secret account A preview") && !shows(t, "Account A alert"), "account B must never see account A's dismissed notice")
   // Account B's own new notice still renders normally.
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify("Account B alert", "Fresh account B notice", comma_app_state::NoticeTone::NoticeInfo)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Fresh account B notice"), "account B's new notice renders normally")
 
   // Immediate sign-out while a persistent (stays=true) actionable toast is STILL visible on screen:
   // the login screen's very first frame must not show B's toast or its action button, nor after account C signs in.
   m.say("Persistent B alert", detail="Live persistent B preview", actions=[("task_requests_view", comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))], stays=true)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Live persistent B preview"), "persistent toast is visible before sign-out")
   m.act(comma_app_state::AppAction::SignedOut)
   t.run_for(16.0)
@@ -226,10 +229,10 @@ test "P1-229 privacy: signing out account A and signing in account B never repla
   debug_assert(t.query(view::Role::Button, label=msg("task_requests_view")).is_none(), "sign-out clears live toast action button")
   m.account.set(comma_app_state::Account::{ name: "Cara", email: "cara@example.com", workspace: "Cara Workspace" })
   m.act(comma_app_state::AppAction::SignedIn)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(!shows(t, "Live persistent B preview") && !shows(t, "Persistent B alert"), "account C never sees account B's persistent toast")
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify("Account C alert", "Fresh account C notice", comma_app_state::NoticeTone::NoticeInfo)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Fresh account C notice"), "account C's new notice renders normally")
   t.dispose()
 }

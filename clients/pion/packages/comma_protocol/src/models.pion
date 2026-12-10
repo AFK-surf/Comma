@@ -11,10 +11,23 @@ pub struct Workspace {
   pub name : String
   pub owner_user_id : Option[String]
   pub billing_account_id : Option[String]
-  // provisioning | ready | failed
+  // provisioning | ready | failed | suspended; any other the server may add reads as none (schemas.ts:39-42
+  // `.catch(undefined)`), never a list refused for it
   pub status : Option[String]
+  // its organization's status (`org_status`, schemas.ts:35: a string, else none)
+  pub org_status : Option[String]
   pub created_at : Option[Double]
   pub updated_at : Option[Double]
+}
+
+///|
+/// A workspace's status as its summary keeps it (workspaces.ts:90-92 `toWorkspaceSummary` `status`): provisioning,
+/// failed or suspended where it is not yet ready; "" for one that is ready or says none.
+pub fn workspace_summary_status(w : Workspace) -> String {
+  match w.status {
+    Some(s) if s != "ready" => s
+    _ => ""
+  }
 }
 
 pub fn decode_workspace(v : json::Json, path : String) -> Result[Workspace, DecodeError] {
@@ -25,7 +38,11 @@ pub fn decode_workspace(v : json::Json, path : String) -> Result[Workspace, Deco
     name: req_str(v, "name", path)?,
     owner_user_id: opt_str(v, "owner_user_id", path)?,
     billing_account_id: opt_str(v, "billing_account_id", path)?,
-    status: opt_enum(v, "status", path, ["provisioning", "ready", "failed"])?,
+    status: match v.get_str("status") {
+      Some(st) if st == "provisioning" || st == "ready" || st == "failed" || st == "suspended" => Some(st)
+      _ => None
+    },
+    org_status: v.get_str("org_status"),
     created_at: opt_num(v, "created_at", path)?,
     updated_at: opt_num(v, "updated_at", path)?,
   })
@@ -322,6 +339,9 @@ pub struct TaskConversation {
   pub requested_by : Option[String]
   // The sender's User id, to tell apart two senders with one name (`requested_by_id`).
   pub requested_by_id : Option[String]
+  // Their avatar, a `sender-avatar` file of the request at a revision (`requested_by_avatar`, comma/schemas.ts:419):
+  // (workspace, request, revision).
+  pub requested_by_avatar : Option[(String, String, String)]
   pub review_version : Option[Int64]
   pub parent_message_id : Option[String]
   pub created_at : Option[Double]
@@ -516,6 +536,14 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     labels: opt_str_array(v, "labels", path)?.unwrap_or([]),
     requested_by: opt_str(v, "requested_by", path)?,
     requested_by_id: opt_str(v, "requested_by_id", path)?,
+    requested_by_avatar: match v.get("requested_by_avatar") {
+      Some(a) =>
+        match (a.get_str("workspace"), a.get_str("request"), a.get_str("revision")) {
+          (Some(w), Some(q), Some(r)) if w.length() <= 256 && q.length() <= 256 && r.length() <= 256 => Some((w, q, r))
+          _ => None
+        }
+      None => None
+    },
     review_version: nullish_int(v, "review_version", path)?,
     parent_message_id: opt_str(v, "parent_message_id", path)?,
     created_at: opt_num(v, "created_at", path)?,
@@ -670,11 +698,22 @@ pub fn station_task_status(status : String, asking : Option[Bool]) -> String {
   }
 }
 
+///|
+/// Whether a station-hosted Task may be archived from its shown status (`station-tasks.ts` `stationTaskArchiveAvailability`):
+/// finished, cancelled, or waiting on its person may be archived; one still running (`active`) may not.
+pub fn station_task_archive_availability(status : String) -> (Bool, String) {
+  match status {
+    "archived" => (false, "already_archived")
+    "ready_for_review" | "escalated" | "completed" | "failed" | "cancelled" => (true, "")
+    _ => (false, "not_finished")
+  }
+}
+
 // Converts a Station-hosted Task row into a `TaskConversation` (`station-tasks.ts:248-277`).
 pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> TaskConversation {
   let updated = match row.last_activity_at {
     Some(ms) => Some(ms.to_double())
-    None => match row.created_at { Some(ms) => Some(ms.to_double()); None => None }
+    None => match row.created_at { Some(ms) => Some(ms.to_double()); None => Some(1.0) }
   }
   let created = match row.created_at {
     Some(ms) => Some(ms.to_double())
@@ -704,6 +743,7 @@ pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> 
     labels: row.labels,
     requested_by: None,
     requested_by_id: None,
+    requested_by_avatar: None,
     review_version,
     parent_message_id: None,
     created_at: created,

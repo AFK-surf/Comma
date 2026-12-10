@@ -1,0 +1,35 @@
+// A station chat's messages, as comma_core makes them (station_chat.pion), shown in a Task's thread: a person's words
+// with the quotes and attached texts written before them, and an agent's Markdown (station-conversation.test.ts:365).
+
+import "comma_protocol"
+import "comma_app_state"
+import "json"
+
+fn station_message(n : Int, actor : String, text : String) -> comma_protocol::SalixMessage {
+  let id = "station:mac-1:7:" + n.to_string()
+  comma_protocol::SalixMessage::{
+    message_id: id,
+    reply_to_message_id: None,
+    thread_root_message_id: Some(id),
+    kind: "message",
+    actor_type: actor,
+    agent_id: if actor == "agent" { Some("s_1") } else { None },
+    user_id: if actor == "user" { Some("u_1") } else { None },
+    role_label: if actor == "agent" { Some("Opus") } else { None },
+    content: [comma_protocol::ContentPart::Text(text)],
+    client_request_id: None,
+    created_at: Some(n.to_double()),
+    seq: Some(n.to_int64()),
+    raw: json::Json::obj([("n", json::Json::Int(n.to_int64())), ("text", json::Json::Str(text))]),
+  }
+}
+
+test "station thread: a person's quoted passage and a Routine's text show apart from their words; an agent's post is Markdown" {
+  let shown = preview_thread_of([
+    station_message(4, "user", "Quoted from this conversation:\n> Done\n\nAttached text from Linear:\n> COMMA-1\n\nWhy?"),
+    station_message(5, "agent", "Because"),
+  ])
+  debug_assert(shown.length() == 2, "two messages")
+  debug_assert(shown[0].parts == [comma_app_state::Part::Quote("Done"), comma_app_state::Part::AttachedText("Linear", "COMMA-1"), comma_app_state::Part::Said("Why?")], "the person's parts")
+  debug_assert(shown[1].parts == [comma_app_state::Part::Markdown("Because")], "the agent's Markdown")
+}

@@ -77,4 +77,28 @@ defmodule Comma do
       _ -> known_subsystems()
     end
   end
+
+  @doc """
+  The subsystems deployed across this cluster:
+  - Explicit `:deployed_subsystems` (from `COMMA_DEPLOYED_SUBSYSTEMS`) when set;
+  - Otherwise, when this node selects a product slice via `COMMA_SUBSYSTEMS`
+    (containing `:comma_product` or `:bridge_for_teams`), uses `enabled_subsystems()`;
+  - Otherwise (all subsystems enabled, or a headless `:salix`-only coordinator pod),
+    defaults to `known_subsystems()` so split clusters never silently skip an owner.
+  """
+  def deployed_subsystems do
+    case SystemsRuntime.fetch_env(:comma, :deployed_subsystems) do
+      {:ok, list} when is_list(list) ->
+        list
+
+      _ ->
+        enabled = enabled_subsystems()
+
+        if Enum.any?(enabled, &(&1 in [:comma_product, :bridge_for_teams])) do
+          enabled
+        else
+          known_subsystems()
+        end
+    end
+  end
 end

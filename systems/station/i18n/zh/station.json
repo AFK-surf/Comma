@@ -167,6 +167,8 @@
   "station.notice.noResult": "这一轮没有给出结果就停了，回复可继续",
   "station.notice.rateLimit": "触发额度或限流，换个账号或模型会接着做，稍后回复也可继续：{error}",
   "station.notice.stopped": "已停止当前任务",
+  "station.notice.webPage": "服务返回了一个网页（HTTP {status}）而不是接口应答，通常是网络、代理或地区限制拦下了请求",
+  "station.notice.webPageNoStatus": "服务返回了一个网页而不是接口应答，通常是网络、代理或地区限制拦下了请求",
   "station.port.mcp": "agent 的 MCP 端点",
   "station.port.taken": "{what} 的端口 {host}:{port} 已被别的程序占用（配置里指定了这个端口）。用 `lsof -nP -iTCP:{port} -sTCP:LISTEN` 看是谁，或在配置里换一个端口。",
   "station.preview.badAddress": "地址不对：{error}",

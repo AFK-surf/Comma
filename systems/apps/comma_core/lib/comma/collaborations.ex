@@ -594,7 +594,7 @@ defmodule Comma.Collaborations do
     with :ok <- full_session(session),
          {:ok, domain} <- resolve_list_domain(user, session, opts) do
       if domain == :personal, do: claim(user)
-      {:ok, list_rows(user, domain)}
+      {:ok, list_rows(user, domain, Keyword.get(opts, :status))}
     end
   end
 
@@ -774,7 +774,7 @@ defmodule Comma.Collaborations do
   defp authorize_external_emails(workspace, _emails),
     do: Workspaces.Capabilities.check(workspace["kind"], :external_collaboration)
 
-  defp list_rows(user, domain) do
+  defp list_rows(user, domain, status) do
     domain_scoped =
       from(c in TaskCollaborator,
         join: w in Workspace,
@@ -793,21 +793,35 @@ defmodule Comma.Collaborations do
         end
       end)
 
-    active_rows =
-      domain_scoped
-      |> where([c, _w], c.status == "active")
-      |> Repo.all()
-
-    invited_rows =
-      domain_scoped
-      |> where([c, _w], c.status == "invited")
-      |> Repo.all()
-      |> filter_open_invites()
-
     rows =
-      (active_rows ++ invited_rows)
-      |> Enum.sort_by(&{DateTime.to_unix(&1.inserted_at, :microsecond), &1.id}, :desc)
-      |> Enum.take(100)
+      case status do
+        "active" ->
+          domain_scoped
+          |> where([c, _w], c.status == "active")
+          |> Repo.all()
+
+        "invited" ->
+          domain_scoped
+          |> where([c, _w], c.status == "invited")
+          |> Repo.all()
+          |> filter_open_invites()
+
+        _all ->
+          active_rows =
+            domain_scoped
+            |> where([c, _w], c.status == "active")
+            |> Repo.all()
+
+          invited_rows =
+            domain_scoped
+            |> where([c, _w], c.status == "invited")
+            |> Repo.all()
+            |> filter_open_invites()
+
+          (active_rows ++ invited_rows)
+          |> Enum.sort_by(&{DateTime.to_unix(&1.inserted_at, :microsecond), &1.id}, :desc)
+          |> Enum.take(100)
+      end
 
     list_view(rows)
   end
@@ -896,11 +910,9 @@ defmodule Comma.Collaborations do
   end
 
   @doc "An invited person joins the Task."
-  def accept(user, session, id) do
+  def accept(user, session, id, opts \\ []) do
     with :ok <- full_session(session),
-         %TaskCollaborator{} = row <-
-           (is_binary(id) && Repo.get_by(TaskCollaborator, id: id, user_id: user["id"])) ||
-             {:error, :not_found},
+         {:ok, %TaskCollaborator{} = row} <- get_member_row(user, session, id, opts),
          :ok <- ensure_invite_task_open(row),
          :ok <- ensure_colleague_active(row),
          {:ok, row} <- settle(row, ~w(invited), "active") do
@@ -955,18 +967,54 @@ defmodule Comma.Collaborations do
   defp ensure_invite_task_open(_row), do: :ok
 
   @doc "An invited person declines: they never join this Task."
-  def decline(user, session, id), do: decide(user, session, id, ~w(invited), "declined")
+  def decline(user, session, id, opts \\ []),
+    do: decide(user, session, id, ~w(invited), "declined", opts)
 
   @doc "A member leaves the Task: they read and write it no more."
   def leave(user, session, id), do: decide(user, session, id, ~w(active), "left")
 
-  defp decide(user, session, id, from, to) do
+  defp decide(user, session, id, from, to, opts \\ []) do
     with :ok <- full_session(session),
-         %TaskCollaborator{} = row <-
-           (is_binary(id) && Repo.get_by(TaskCollaborator, id: id, user_id: user["id"])) ||
-             {:error, :not_found},
+         {:ok, %TaskCollaborator{} = row} <- get_member_row(user, session, id, opts),
          {:ok, row} <- settle(row, from, to) do
       {:ok, %{"id" => row.id, "status" => row.status}}
+    end
+  end
+
+  defp get_member_row(_user, _session, id, _opts) when not is_binary(id) or id == "",
+    do: {:error, :not_found}
+
+  defp get_member_row(user, session, id, opts) do
+    if Keyword.has_key?(opts, :workspace_id) or Keyword.has_key?(opts, :org_id) do
+      with {:ok, domain} <- resolve_list_domain(user, session, opts) do
+        if domain == :personal, do: claim(user)
+
+        base =
+          from(c in TaskCollaborator,
+            join: w in Workspace,
+            on: w.id == c.workspace_id and w.status == "active",
+            where: c.id == ^id and c.user_id == ^user["id"]
+          )
+
+        scoped =
+          case domain do
+            {:org, org_id} ->
+              where(base, [_c, w], w.kind == "team" and w.org_id == ^org_id)
+
+            :personal ->
+              where(base, [_c, w], w.kind != "team")
+          end
+
+        case Repo.one(scoped) do
+          %TaskCollaborator{} = row -> {:ok, row}
+          nil -> {:error, :not_found}
+        end
+      end
+    else
+      case Repo.get_by(TaskCollaborator, id: id, user_id: user["id"]) do
+        %TaskCollaborator{} = row -> {:ok, row}
+        nil -> {:error, :not_found}
+      end
     end
   end
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -109,6 +110,28 @@ export function redactCftText(value: string): string {
 
 function maybeRedact(value: string, redact: boolean): string {
   return redact ? redactCftText(value) : value;
+}
+
+/** A stable pseudonym, so redacted threads keep who-said-what without the name. */
+export function pseudonymizeCftName(name: string): string {
+  return `Person-${createHash("sha256").update(name).digest("hex").slice(0, 6)}`;
+}
+
+/**
+ * Redacts a source reference: the workspace and channel segments of
+ * `<scheme>://<workspace>/<channel>/...`, or a single-segment id
+ * (`triage-context://<entry_id>`) as a stable `ref-<hash>` pseudonym.
+ */
+export function redactCftSourceRef(ref: string): string {
+  const single = /^([a-z][a-z0-9+.-]*:\/\/)([^/]+)$/u.exec(ref);
+  if (single) {
+    const hash = createHash("sha256").update(single[2]!).digest("hex").slice(0, 8);
+    return `${single[1]}ref-${hash}`;
+  }
+  return ref.replace(
+    /^([a-z][a-z0-9+.-]*:\/\/)[^/]+\/[^/]+/u,
+    "$1T_REDACTED/C_REDACTED"
+  );
 }
 
 function normalizeActorKind(raw: string): "human" | "agent" | "bot" | "system" {
@@ -294,7 +317,9 @@ export function buildCftTriageDatasetFromSnapshot(
                 ...(row.thread_ts ? { threadTs: row.thread_ts } : {}),
                 targetRoute: "none",
                 isRecheck: row.is_recheck,
-                recheckContextRefs: row.recheck_context_refs,
+                recheckContextRefs: redact
+                  ? row.recheck_context_refs.map(redactCftSourceRef)
+                  : row.recheck_context_refs,
                 messages: row.source_messages.map((m) => ({
                   messageTs: m.message_ts,
                   actorKind: normalizeActorKind(m.actor_kind),
@@ -302,14 +327,18 @@ export function buildCftTriageDatasetFromSnapshot(
                     ? { actorId: redact ? "U_REDACTED" : m.actor_id }
                     : {}),
                   ...(m.display_name
-                    ? { displayName: maybeRedact(m.display_name, redact) }
+                    ? {
+                        displayName: redact
+                          ? pseudonymizeCftName(m.display_name)
+                          : m.display_name,
+                      }
                     : {}),
                   text: maybeRedact(m.text ?? "", redact),
-                  sourceRef: m.source_ref,
+                  sourceRef: redact ? redactCftSourceRef(m.source_ref) : m.source_ref,
                   ...(m.subtype ? { subtype: m.subtype } : {}),
                 })),
                 contextSources: row.context_sources.map((cs) => ({
-                  sourceRef: cs.source_ref,
+                  sourceRef: redact ? redactCftSourceRef(cs.source_ref) : cs.source_ref,
                   kind: cs.kind,
                   subject: maybeRedact(cs.subject ?? "", redact),
                   value: maybeRedact(cs.value ?? "", redact),

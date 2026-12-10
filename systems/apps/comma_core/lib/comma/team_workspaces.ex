@@ -788,6 +788,67 @@ defmodule Comma.TeamWorkspaces do
     )
   end
 
+  @doc """
+  Serializes Team Workspace connector credential issuance against synchronous
+  suspension (`suspend_workspace_records!/5`) via `Comma.Stations.Members.with_credential_lock/2`.
+
+  Re-reads the Team Workspace and active membership inside the per-group
+  credential lifecycle lock so a concurrent suspension either commits before
+  issuance (causing refusal) or commits after issuance (guaranteeing the minted
+  credential carries `binding_version <= suspend.binding_version` and is visible
+  to offboarding revocation).
+  """
+  def with_active_team_connector_lock(group_id, workspace_id, user_id, fun, opts \\ [])
+      when is_binary(group_id) and is_binary(workspace_id) and is_binary(user_id) and
+             is_function(fun, 1) and is_list(opts) do
+    expected_binding_version = Keyword.get(opts, :expected_binding_version, :any)
+    refuse_reason = Keyword.get(opts, :refuse_reason, :workspace_suspended)
+    session = Keyword.get(opts, :session)
+
+    Comma.Stations.Members.with_credential_lock(group_id, fn ->
+      with :ok <- verify_locked_session(user_id, session),
+           %Workspace{
+             id: ^workspace_id,
+             kind: "team",
+             status: "active",
+             salix_group_id: ^group_id
+           } = ws <- Repo.get(Workspace, workspace_id),
+           true <-
+             expected_binding_version == :any or
+               (is_integer(expected_binding_version) and
+                  ws.binding_version == expected_binding_version),
+           true <-
+             Repo.exists?(
+               from(m in WorkspaceMembership,
+                 join: u in User,
+                 on: u.id == m.user_id,
+                 where:
+                   m.workspace_id == ^workspace_id and m.user_id == ^user_id and
+                     m.status == "active" and u.status == "active" and
+                     is_nil(u.deletion_scheduled_at)
+               )
+             ) do
+        fun.(ws)
+      else
+        {:error, :unauthorized} -> {:error, :unauthorized}
+        _ -> {:error, refuse_reason}
+      end
+    end)
+  end
+
+  defp verify_locked_session(_user_id, nil), do: :ok
+
+  defp verify_locked_session(user_id, session) when is_map(session) do
+    session_id = session["id"] || session[:id]
+
+    case Comma.Accounts.Sessions.authorize_current(user_id, session_id) do
+      :ok -> :ok
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  defp verify_locked_session(_user_id, _session), do: {:error, :unauthorized}
+
   defp provision_in_comma(req) do
     now = SystemsClock.timestamp(:utc_datetime_usec)
 
@@ -816,7 +877,7 @@ defmodule Comma.TeamWorkspaces do
           Repo.rollback(:stale_binding_version)
 
         :ok ->
-          ws = upsert_team_workspace!(req, now)
+          {ws, bump_revocations} = upsert_team_workspace!(req, now)
 
           # Rebinding symmetry with T1 `upsert_member_cap`: synchronously suspend
           # any other active/provisioning team workspace under the same
@@ -858,6 +919,10 @@ defmodule Comma.TeamWorkspaces do
             collab_user_ids:
               suspended_results
               |> Enum.flat_map(&elem(&1, 1).collab_user_ids)
+              |> Enum.uniq(),
+            station_revocations:
+              (bump_revocations ++
+                 Enum.flat_map(suspended_results, &elem(&1, 1).station_revocations))
               |> Enum.uniq()
           }
 
@@ -901,6 +966,17 @@ defmodule Comma.TeamWorkspaces do
           advisory_lock_workspace_lifecycle!(ws.id)
         end
 
+        active_version_bump? =
+          ws.status != "suspended" and is_integer(ws.binding_version) and
+            is_integer(req.binding_version) and req.binding_version > ws.binding_version
+
+        if active_version_bump? and is_binary(ws.salix_group_id) do
+          # Match Comma.Stations.issue_credential/4 & suspend_workspace_records!/5
+          # lock order so concurrent issuance cannot read pre-bump state while
+          # stamping a credential past the revocation cutoff.
+          Comma.Stations.Members.lock_group_cred_lifecycle!(ws.salix_group_id)
+        end
+
         needs_convergence? =
           ws.status == "suspended" and not workspace_converged_before?(ws.id)
 
@@ -936,6 +1012,28 @@ defmodule Comma.TeamWorkspaces do
             {:error, reason} -> Repo.rollback(reason)
           end
 
+        bump_revocations =
+          if active_version_bump? do
+            suspended_at = peek_team_member_revocation_at(ws, ws.owner_user_id)
+
+            Oban.insert!(
+              Comma.Oban,
+              TeamWorkspaceSuspension.new(%{
+                "workspace_id" => ws.id,
+                "user_id" => ws.owner_user_id,
+                "binding_id" => ws.binding_id || req.binding_id,
+                "binding_version" => ws.binding_version,
+                "suspended_at" => suspended_at,
+                "guest_collaborator_ids" => [],
+                "removed_member_user_ids" => []
+              })
+            )
+
+            build_station_revocation_target(ws, ws.owner_user_id, suspended_at)
+          else
+            []
+          end
+
         if needs_convergence? do
           operation_id = convergence_operation_id(ws.id, next_lock_version)
 
@@ -968,7 +1066,18 @@ defmodule Comma.TeamWorkspaces do
         end
 
         ensure_owner_membership_active!(ws.id, req.comma_user_id, now)
-        updated
+
+        case record_group_ownership_marker(
+               updated.salix_tenant_id,
+               updated.salix_group_id,
+               "team",
+               updated.id
+             ) do
+          :ok -> :ok
+          {:error, reason} -> Repo.rollback({:group_ownership_marker_failed, reason})
+        end
+
+        {updated, bump_revocations}
 
       nil ->
         id = "wsp_" <> Base.url_encode64(SystemsRuntime.Proc.random_bytes(18), padding: false)
@@ -1040,8 +1149,24 @@ defmodule Comma.TeamWorkspaces do
           )
 
         case Repo.transaction(multi) do
-          {:ok, %{workspace: stored}} -> stored
-          {:error, _step, reason, _changes} -> Repo.rollback(reason)
+          {:ok, %{workspace: stored}} ->
+            case record_group_ownership_marker(
+                   stored.salix_tenant_id,
+                   stored.salix_group_id,
+                   "team",
+                   stored.id
+                 ) do
+              :ok ->
+                :ok
+
+              {:error, reason} ->
+                raise "group ownership marker persist failed: #{inspect(reason)}"
+            end
+
+            {stored, []}
+
+          {:error, _step, reason, _changes} ->
+            Repo.rollback(reason)
         end
     end
   end
@@ -1289,23 +1414,7 @@ defmodule Comma.TeamWorkspaces do
 
     removed_member_user_ids = if(collab_rows != [], do: [owner_user_id], else: [])
 
-    revocation_now = SystemsClock.system_time(:second)
-
-    suspended_at =
-      if is_binary(ws.salix_tenant_id) and is_binary(ws.salix_group_id) and
-           is_binary(owner_user_id) do
-        {at, _revs} =
-          SalixStore.Stations.Revocations.revoke_member_monotonic!(
-            ws.salix_tenant_id,
-            ws.salix_group_id,
-            owner_user_id,
-            revocation_now
-          )
-
-        at
-      else
-        revocation_now
-      end
+    suspended_at = peek_team_member_revocation_at(ws, owner_user_id)
 
     Oban.insert!(
       Comma.Oban,
@@ -1322,29 +1431,32 @@ defmodule Comma.TeamWorkspaces do
 
     notices = %{
       incoming_ws_ids:
-        ([ws.id | Enum.map(declined_requests, &elem(&1, 0))]
-         |> Enum.filter(&is_binary/1)
-         |> Enum.uniq()),
+        [ws.id | Enum.map(declined_requests, &elem(&1, 0))]
+        |> Enum.filter(&is_binary/1)
+        |> Enum.uniq(),
       sent_user_ids:
-        ((revoked_grantees ++ Enum.map(declined_requests, &elem(&1, 1)))
-         |> Enum.filter(&is_binary/1)
-         |> Enum.uniq()),
+        (revoked_grantees ++ Enum.map(declined_requests, &elem(&1, 1)))
+        |> Enum.filter(&is_binary/1)
+        |> Enum.uniq(),
       collab_user_ids:
-        ((removed_member_user_ids ++ hosted_collab_user_ids)
-         |> Enum.filter(&is_binary/1)
-         |> Enum.uniq())
+        (removed_member_user_ids ++ hosted_collab_user_ids)
+        |> Enum.filter(&is_binary/1)
+        |> Enum.uniq(),
+      station_revocations: build_station_revocation_target(ws, owner_user_id, suspended_at)
     }
 
     {collab_rows, notices}
   end
 
   defp empty_suspend_notices,
-    do: %{incoming_ws_ids: [], sent_user_ids: [], collab_user_ids: []}
+    do: %{incoming_ws_ids: [], sent_user_ids: [], collab_user_ids: [], station_revocations: []}
 
   defp broadcast_suspend_notices(org_id, notices) do
+    commit_station_revocations!(Map.get(notices, :station_revocations, []))
     Enum.each(notices.incoming_ws_ids, &TaskRequests.broadcast_incoming_changed/1)
     Enum.each(notices.sent_user_ids, &TaskRequests.broadcast_sent_changed(&1, org_id))
     Enum.each(notices.collab_user_ids, &Collaborations.broadcast_changed/1)
+    :ok
   end
 
   defp find_target_workspace_locked(req, wm) do
@@ -1596,6 +1708,669 @@ defmodule Comma.TeamWorkspaces do
       n when is_integer(n) and n > 0 -> n
       _ -> nil
     end
+  end
+
+  @doc """
+  Live authoritative check for Connector credentials belonging to a Group.
+  Immediately rejects Team Workspace Connector tokens (before async Oban
+  revocation completes) once the workspace is suspended, bumps `binding_version`,
+  changes tenant/group binding, or its authorizing owner is inactive/deleting.
+  """
+  @spec connector_credential_authorized?(String.t(), String.t(), map()) :: boolean()
+  def connector_credential_authorized?(tenant_id, group_id, meta)
+      when is_binary(tenant_id) and is_binary(group_id) and is_map(meta) do
+    token_bv = meta["workspace_binding_version"]
+
+    if is_nil(SystemsRuntime.Proc.whereis(repo_process())) do
+      if repo_expected?() do
+        false
+      else
+        case remote_comma_call(:connector_credential_authorized?, [tenant_id, group_id, meta]) do
+          {:ok, result} when is_boolean(result) ->
+            result
+
+          :no_peer ->
+            is_nil(token_bv) and standalone_team_group_status(tenant_id, group_id) == :no
+
+          {:error, _} ->
+            false
+        end
+      end
+    else
+      case Repo.one(from(w in Workspace, where: w.salix_group_id == ^group_id, limit: 1)) do
+        %Workspace{kind: "team"} = ws ->
+          ws.status == "active" and
+            ws.salix_tenant_id == tenant_id and
+            ws.salix_group_id == group_id and
+            workspace_id_matches?(meta["workspace_id"], ws.id) and
+            team_binding_version_matches?(token_bv, ws.binding_version) and
+            owner_active_for_team?(meta["owner_user_id"])
+
+        %Workspace{} ->
+          not is_integer(token_bv)
+
+        nil ->
+          not is_integer(token_bv)
+      end
+    end
+  rescue
+    DBConnection.OwnershipError -> not is_integer(meta["workspace_binding_version"])
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  def connector_credential_authorized?(_tenant_id, _group_id, _meta), do: false
+
+  @doc """
+  Validates and enriches Connector token `meta` at minting time for a Team
+  Workspace group:
+  - Refuses minting when the Team Workspace is suspended or inactive.
+  - Refuses minting if caller supplied a stale `workspace_binding_version` or
+    mismatched `workspace_id`.
+  - Refuses minting if `owner_user_id` is present and not an active member.
+  - Stamps `workspace_binding_version` (and `workspace_id` if absent) so the
+    resulting Connector credential is durably bound to the active binding
+    generation.
+  - Passes non-Team groups through unchanged.
+  """
+  @spec prepare_connector_mint_meta(String.t(), String.t(), map()) ::
+          {:ok, map()}
+          | {:error, :workspace_suspended | :stale_binding_version | :unauthorized | :unavailable}
+  def prepare_connector_mint_meta(tenant_id, group_id, meta)
+      when is_binary(tenant_id) and is_binary(group_id) and is_map(meta) do
+    if is_nil(SystemsRuntime.Proc.whereis(repo_process())) do
+      if repo_expected?() do
+        {:error, :unavailable}
+      else
+        case remote_comma_call(:prepare_connector_mint_meta, [tenant_id, group_id, meta]) do
+          {:ok, result} ->
+            result
+
+          :no_peer ->
+            if not is_nil(meta["workspace_binding_version"]) or
+                 standalone_team_group_status(tenant_id, group_id) != :no do
+              {:error, :unavailable}
+            else
+              {:ok, meta}
+            end
+
+          {:error, _} ->
+            {:error, :unavailable}
+        end
+      end
+    else
+      case Repo.one(from(w in Workspace, where: w.salix_group_id == ^group_id, limit: 1)) do
+        nil ->
+          {:ok, meta}
+
+        %Workspace{kind: "team"} = ws ->
+          token_bv = meta["workspace_binding_version"]
+
+          cond do
+            ws.status != "active" or ws.salix_tenant_id != tenant_id ->
+              {:error, :workspace_suspended}
+
+            not workspace_id_matches?(meta["workspace_id"], ws.id) ->
+              {:error, :unauthorized}
+
+            not owner_active_for_team?(meta["owner_user_id"]) ->
+              {:error, :unauthorized}
+
+            is_integer(token_bv) and is_integer(ws.binding_version) and
+                token_bv != ws.binding_version ->
+              {:error, :stale_binding_version}
+
+            true ->
+              enriched =
+                meta
+                |> Map.put("workspace_id", ws.id)
+                |> then(fn m ->
+                  if is_integer(ws.binding_version),
+                    do: Map.put(m, "workspace_binding_version", ws.binding_version),
+                    else: m
+                end)
+
+              {:ok, enriched}
+          end
+
+        %Workspace{} ->
+          {:ok, Map.delete(meta, "workspace_binding_version")}
+      end
+    end
+  rescue
+    DBConnection.OwnershipError -> {:ok, meta}
+    _ -> {:error, :unavailable}
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  def prepare_connector_mint_meta(_tenant_id, _group_id, _meta), do: {:error, :unauthorized}
+
+  @doc """
+  Tri-state classification of whether `(tenant_id, group_id)` belongs to a Team
+  Workspace:
+  - `:yes` — confirmed Team Workspace group
+  - `:no` — confirmed non-Team group
+  - `:unavailable` — Comma Repo is expected on this node but currently unavailable,
+    OR this is a standalone Salix node whose durable SalixStore group marker
+    identifies `(tenant_id, group_id)` as a Team Workspace (or cannot be read)
+    without a reachable `:comma_product` peer. Callers MUST fail closed and MUST
+    NOT permanently exempt a socket from live authority checks.
+  """
+  @spec team_workspace_group_status(String.t(), String.t()) :: :yes | :no | :unavailable
+  def team_workspace_group_status(tenant_id, group_id)
+      when is_binary(tenant_id) and is_binary(group_id) do
+    if is_nil(SystemsRuntime.Proc.whereis(repo_process())) do
+      if repo_expected?() do
+        :unavailable
+      else
+        case remote_comma_call(:team_workspace_group_status, [tenant_id, group_id]) do
+          {:ok, status} when status in [:yes, :no, :unavailable] -> status
+          :no_peer -> standalone_team_group_status(tenant_id, group_id)
+          {:error, _} -> :unavailable
+        end
+      end
+    else
+      if Repo.exists?(
+           from(w in Workspace,
+             where:
+               w.salix_tenant_id == ^tenant_id and w.salix_group_id == ^group_id and
+                 w.kind == "team"
+           )
+         ),
+         do: :yes,
+         else: :no
+    end
+  rescue
+    DBConnection.OwnershipError -> :no
+    _ -> :unavailable
+  catch
+    :exit, _ -> :unavailable
+  end
+
+  def team_workspace_group_status(_tenant_id, _group_id), do: :no
+
+  @doc """
+  Returns `true` if `(tenant_id, group_id)` belongs to a Team Workspace or if
+  classification is transiently unavailable (fail-closed so sockets never skip
+  live authority gating).
+  """
+  @spec team_workspace_group?(String.t(), String.t()) :: boolean()
+  def team_workspace_group?(tenant_id, group_id),
+    do: team_workspace_group_status(tenant_id, group_id) != :no
+
+  defp repo_process do
+    SystemsRuntime.get_env(:comma_core, :team_workspaces_repo_process, Repo)
+  end
+
+  # Static release role check: `:comma_product` is configured in
+  # `Comma.enabled_subsystems/0` (derived from `COMMA_SUBSYSTEMS`) rather than
+  # inferring deployment role from transient supervisor liveness. If
+  # `:comma_product` is enabled on this node and `:start_repo` is true, an
+  # absent `Comma.Repo` is always a transient outage (fail closed).
+  def repo_expected? do
+    SystemsRuntime.get_env(:comma_core, :start_repo, false) == true and
+      comma_product_enabled?()
+  end
+
+  defp comma_product_enabled? do
+    if Code.ensure_loaded?(Comma) and function_exported?(Comma, :enabled_subsystems, 0) do
+      :comma_product in apply(Comma, :enabled_subsystems, [])
+    else
+      true
+    end
+  end
+
+  @team_group_marker_prefix "team_workspace_group:"
+
+  @doc """
+  Persists the durable group ownership classification (`"team"` or `"non_team"`)
+  into `SalixStore.TenantConfigs` so standalone Salix nodes can distinguish
+  confirmed non-Team groups from Team or un-backfilled groups without writing on
+  hot authentication read paths.
+  """
+  @spec record_group_ownership_marker(String.t(), String.t(), String.t(), String.t() | nil) ::
+          :ok | {:error, term()}
+  def record_group_ownership_marker(tenant_id, group_id, kind, workspace_id \\ nil)
+
+  def record_group_ownership_marker(tenant_id, group_id, kind, workspace_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
+             kind in ["team", "non_team"] do
+    payload = %{
+      "tenant_id" => tenant_id,
+      "name" => @team_group_marker_prefix <> group_id,
+      "value" => %{
+        "kind" => kind,
+        "workspace_id" => workspace_id
+      }
+    }
+
+    put_salix_tenant_config(payload)
+  end
+
+  def record_group_ownership_marker(_tenant_id, _group_id, _kind, _workspace_id), do: :ok
+
+  defp put_salix_tenant_config(payload) do
+    cond do
+      Code.ensure_loaded?(SalixStore.TenantConfigs) and
+          not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo)) ->
+        {:ok, _} = SalixStore.TenantConfigs.put(payload)
+        :ok
+
+      peer = find_salix_store_peer() ->
+        case :erpc.call(peer, SalixStore.TenantConfigs, :put, [payload], 5_000) do
+          {:ok, _} -> :ok
+          {:error, reason} -> {:error, reason}
+          other -> {:error, other}
+        end
+
+      true ->
+        {:error, :salix_store_unavailable}
+    end
+  rescue
+    DBConnection.OwnershipError -> :ok
+    err -> {:error, err}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  defp find_salix_store_peer do
+    Enum.find(Node.list(:visible), fn node ->
+      try do
+        :erpc.call(node, Process, :whereis, [SalixStore.Repo], 1_500) != nil
+      rescue
+        _ -> false
+      catch
+        _, _ -> false
+      end
+    end)
+  end
+
+  @doc false
+  def record_team_group_marker(tenant_id, group_id, workspace_id),
+    do: record_group_ownership_marker(tenant_id, group_id, "team", workspace_id)
+
+  @backfill_default_page_size 100
+
+  @doc """
+  Idempotently backfills durable group ownership markers (`"team"` / `"non_team"`)
+  into `SalixStore.TenantConfigs` for all existing Comma workspaces (and BFT
+  projects via `Comma.Ports.CmftControl`, supporting both monolithic and split
+  deployments) so standalone Salix nodes can safely distinguish upgraded Team vs
+  Personal groups before enabling standalone cutover.
+  """
+  @spec backfill_group_ownership_markers() ::
+          {:ok, %{team: non_neg_integer(), non_team: non_neg_integer()}} | {:error, term()}
+  def backfill_group_ownership_markers do
+    with {:ok, ws_acc} <- drain_comma_workspace_marker_pages(nil, %{team: 0, non_team: 0}) do
+      backfill_bft_project_group_markers(ws_acc)
+    end
+  end
+
+  defp drain_comma_workspace_marker_pages(after_id, acc) do
+    case backfill_group_ownership_markers_page(after_id) do
+      {:ok, %{team: t, non_team: nt, next: nil}} ->
+        {:ok, %{team: acc.team + t, non_team: acc.non_team + nt}}
+
+      {:ok, %{team: t, non_team: nt, next: next_id}} ->
+        drain_comma_workspace_marker_pages(next_id, %{
+          team: acc.team + t,
+          non_team: acc.non_team + nt
+        })
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  One keyset-paginated slice of Comma workspace group ownership marker backfill
+  ordered by `workspace.id`. Designed for `SalixStore.CutoverMarkers.page/2` so
+  large deployments resume cleanly across timeouts.
+  """
+  @spec backfill_group_ownership_markers_page(String.t() | nil, keyword()) ::
+          {:ok,
+           %{
+             processed: non_neg_integer(),
+             team: non_neg_integer(),
+             non_team: non_neg_integer(),
+             next: String.t() | nil
+           }}
+          | {:error, term()}
+  def backfill_group_ownership_markers_page(after_id \\ nil, opts \\ []) do
+    salix_ready? =
+      (Code.ensure_loaded?(SalixStore.TenantConfigs) and
+         not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo))) or
+        not is_nil(find_salix_store_peer())
+
+    repo_proc = SystemsRuntime.get_env(:comma_core, :team_workspaces_repo_process, Repo)
+
+    limit =
+      opts
+      |> Keyword.get(
+        :limit,
+        SystemsRuntime.get_env(
+          :comma,
+          :group_ownership_markers_page_size,
+          @backfill_default_page_size
+        )
+      )
+      |> max(1)
+
+    cond do
+      not salix_ready? ->
+        {:error, :salix_store_unavailable}
+
+      is_nil(SystemsRuntime.Proc.whereis(repo_proc)) ->
+        {:error, :comma_repo_unavailable}
+
+      true ->
+        base =
+          from(w in Workspace,
+            where:
+              not is_nil(w.salix_tenant_id) and w.salix_tenant_id != "" and
+                not is_nil(w.salix_group_id) and w.salix_group_id != "",
+            order_by: [asc: w.id],
+            limit: ^limit,
+            select: %{
+              id: w.id,
+              kind: w.kind,
+              salix_tenant_id: w.salix_tenant_id,
+              salix_group_id: w.salix_group_id
+            }
+          )
+
+        query =
+          if is_binary(after_id) and after_id != "" do
+            from(w in base, where: w.id > ^after_id)
+          else
+            base
+          end
+
+        rows = Repo.all(query)
+
+        with {:ok, %{team: t, non_team: nt}} <-
+               Enum.reduce_while(rows, {:ok, %{team: 0, non_team: 0}}, fn row, {:ok, acc} ->
+                 kind = if row.kind == "team", do: "team", else: "non_team"
+
+                 case record_group_ownership_marker(
+                        row.salix_tenant_id,
+                        row.salix_group_id,
+                        kind,
+                        row.id
+                      ) do
+                   :ok ->
+                     key = if kind == "team", do: :team, else: :non_team
+                     {:cont, {:ok, Map.update!(acc, key, &(&1 + 1))}}
+
+                   {:error, reason} ->
+                     {:halt, {:error, reason}}
+                 end
+               end) do
+          next = if length(rows) == limit, do: List.last(rows).id, else: nil
+          {:ok, %{processed: t + nt, team: t, non_team: nt, next: next}}
+        end
+    end
+  rescue
+    DBConnection.OwnershipError -> {:ok, %{processed: 0, team: 0, non_team: 0, next: nil}}
+    err -> {:error, err}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  defp backfill_bft_project_group_markers(acc) do
+    drain_bft_project_marker_pages(nil, acc)
+  end
+
+  defp drain_bft_project_marker_pages(after_id, acc) do
+    case Comma.Ports.CmftControl.backfill_non_team_group_markers_page(after_id) do
+      {:ok, %{processed: n, next: nil}} ->
+        {:ok, Map.update!(acc, :non_team, &(&1 + n))}
+
+      {:ok, %{processed: n, next: next_id}} ->
+        drain_bft_project_marker_pages(next_id, Map.update!(acc, :non_team, &(&1 + n)))
+
+      {:error, :bft_subsystem_unavailable} ->
+        if SystemsRuntime.get_env(:comma_core, :cmft_disabled_for_standalone_test, false) == true do
+          {:ok, acc}
+        else
+          {:error, :bft_projects_backfill_unavailable}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp standalone_team_group_status(tenant_id, group_id) do
+    if Code.ensure_loaded?(SalixStore.TenantConfigs) and
+         not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo)) do
+      case SalixStore.TenantConfigs.get(tenant_id, @team_group_marker_prefix <> group_id) do
+        {:ok, %{"value" => %{"kind" => "non_team"}}} ->
+          :no
+
+        {:ok, _team_or_unknown} ->
+          :unavailable
+
+        {:error, :not_found} ->
+          # Distinguish confirmed non-Comma/BFT Salix tenants from un-backfilled
+          # Comma/BFT tenants (which MAY host pre-upgrade Team Workspaces and
+          # MUST fail closed until backfilled or answered by a :comma_product peer).
+          if tenant_can_host_team_workspace?(tenant_id), do: :unavailable, else: :no
+      end
+    else
+      :unavailable
+    end
+  rescue
+    DBConnection.OwnershipError -> :no
+    _ -> :unavailable
+  catch
+    :exit, _ -> :unavailable
+  end
+
+  defp tenant_can_host_team_workspace?(tenant_id) do
+    if Code.ensure_loaded?(SalixStore.TenantDirectory) and
+         not is_nil(SystemsRuntime.Proc.whereis(SalixStore.Repo)) do
+      case SalixStore.TenantDirectory.get(tenant_id) do
+        {:ok, %{"product" => product}} ->
+          comma_or_cft_product?(product)
+
+        {:ok, _other} ->
+          false
+
+        {:error, :not_found} ->
+          true
+      end
+    else
+      true
+    end
+  rescue
+    _ -> true
+  catch
+    :exit, _ -> true
+  end
+
+  defp comma_or_cft_product?(product) when is_binary(product) do
+    products =
+      if Code.ensure_loaded?(SalixStore.TenantDirectory) and
+           function_exported?(SalixStore.TenantDirectory, :products, 0) do
+        SalixStore.TenantDirectory.products()
+      else
+        ["comma", "cft"]
+      end
+
+    product in products or product in ["bridge_for_teams", "bft"]
+  end
+
+  defp comma_or_cft_product?(_), do: false
+
+  defp remote_comma_call(fun, args) do
+    case find_comma_product_node() do
+      nil ->
+        :no_peer
+
+      peer ->
+        try do
+          {:ok, :erpc.call(peer, __MODULE__, fun, args, 3_000)}
+        catch
+          _, reason -> {:error, reason}
+        end
+    end
+  end
+
+  defp find_comma_product_node do
+    Enum.find(Node.list(:visible), fn peer ->
+      try do
+        :erpc.call(peer, SystemsRuntime.Proc, :whereis, [Repo], 1_000) != nil
+      catch
+        _, _ -> false
+      end
+    end)
+  end
+
+  defp workspace_id_matches?(nil, _ws_id), do: true
+  defp workspace_id_matches?("", _ws_id), do: true
+  defp workspace_id_matches?(ws_id, ws_id), do: true
+  defp workspace_id_matches?(_other, _ws_id), do: false
+
+  defp team_binding_version_matches?(token_bv, ws_bv)
+       when is_integer(token_bv) and is_integer(ws_bv),
+       do: token_bv == ws_bv
+
+  # Unversioned legacy tokens are only tolerated while a Team Workspace is still
+  # on its initial active binding (v <= 1); once suspended/reactivated or bumped,
+  # unversioned tokens are rejected immediately.
+  defp team_binding_version_matches?(nil, ws_bv) when is_integer(ws_bv), do: ws_bv <= 1
+  defp team_binding_version_matches?(nil, nil), do: true
+  defp team_binding_version_matches?(_token_bv, _ws_bv), do: false
+
+  defp owner_active_for_team?(owner_id) when is_binary(owner_id) and owner_id != "" do
+    Repo.exists?(
+      from(u in Comma.Accounts.User,
+        where: u.id == ^owner_id and u.status == "active" and is_nil(u.deletion_scheduled_at)
+      )
+    )
+  end
+
+  defp owner_active_for_team?(_owner_id), do: true
+
+  @doc """
+  Flushes any committed-but-not-yet-synced Team Workspace member revocation
+  cutoff into `SalixStore.Stations.Revocations` using idempotent `revoke_at/5`
+  so `issue_credential/4` can never mint a credential before a committed binding
+  bump or suspension cutoff even if the HTTP post-commit hook or Oban worker
+  has not run yet.
+  """
+  def sync_pending_member_revocation!(
+        %Workspace{
+          id: workspace_id,
+          kind: "team",
+          salix_tenant_id: tenant_id,
+          salix_group_id: group_id
+        },
+        user_id
+      )
+      when is_binary(workspace_id) and is_binary(tenant_id) and is_binary(group_id) and
+             is_binary(user_id) do
+    case pending_member_revocation_cutoff(workspace_id, user_id) do
+      cutoff_at when is_integer(cutoff_at) ->
+        revs =
+          SalixStore.Stations.Revocations.revoke_at(
+            SalixStore.Repo,
+            [{tenant_id, group_id}],
+            "sub",
+            user_id,
+            cutoff_at
+          )
+
+        Comma.Stations.Revocations.publish(revs)
+        :ok
+
+      _ ->
+        :ok
+    end
+  rescue
+    DBConnection.OwnershipError -> :ok
+  end
+
+  def sync_pending_member_revocation!(_workspace, _user_id), do: :ok
+
+  defp pending_member_revocation_cutoff(workspace_id, user_id)
+       when is_binary(workspace_id) and is_binary(user_id) do
+    Repo.one(
+      from(j in "oban_jobs",
+        where:
+          j.worker == "Comma.Workers.TeamWorkspaceSuspension" and
+            j.state in ["available", "scheduled", "executing", "retryable"] and
+            fragment("?->>'workspace_id' = ?", j.args, ^workspace_id) and
+            fragment("?->>'user_id' = ?", j.args, ^user_id) and
+            fragment("(?->>'suspended_at') ~ '^[0-9]+$'", j.args),
+        select: max(fragment("(?->>'suspended_at')::bigint", j.args))
+      )
+    )
+  rescue
+    DBConnection.OwnershipError -> nil
+  end
+
+  defp pending_member_revocation_cutoff(_workspace_id, _user_id), do: nil
+
+  defp peek_team_member_revocation_at(ws, owner_user_id) do
+    revocation_now = SystemsClock.system_time(:second)
+
+    if is_binary(ws.salix_group_id) and is_binary(owner_user_id) do
+      salix_next =
+        SalixStore.Stations.Revocations.next_revocation_at(
+          SalixStore.Repo,
+          ws.salix_group_id,
+          "sub",
+          owner_user_id,
+          revocation_now
+        )
+
+      case pending_member_revocation_cutoff(ws.id, owner_user_id) do
+        pending_max when is_integer(pending_max) and salix_next <= pending_max ->
+          pending_max + 1
+
+        _ ->
+          salix_next
+      end
+    else
+      revocation_now
+    end
+  end
+
+  defp build_station_revocation_target(ws, owner_user_id, floor_at) do
+    if is_binary(ws.salix_tenant_id) and is_binary(ws.salix_group_id) and
+         is_binary(owner_user_id) and is_integer(floor_at) do
+      [{ws.salix_tenant_id, ws.salix_group_id, owner_user_id, floor_at}]
+    else
+      []
+    end
+  end
+
+  defp commit_station_revocations!(entries) when is_list(entries) do
+    Enum.each(entries, fn {tenant_id, group_id, owner_user_id, cutoff_at} ->
+      # Apply the exact persisted event cutoff via idempotent GREATEST(at, cutoff_at)
+      # so HTTP post-commit, Oban worker execution, and Oban retries all converge to
+      # the same cutoff and can never advance past a newly issued binding's iat.
+      revs =
+        SalixStore.Stations.Revocations.revoke_at(
+          SalixStore.Repo,
+          [{tenant_id, group_id}],
+          "sub",
+          owner_user_id,
+          cutoff_at
+        )
+
+      if revs == [] do
+        _ = SalixStore.Stations.Events.group_authority_changed(group_id)
+      else
+        _ = Comma.Stations.Revocations.publish(revs)
+      end
+    end)
+
+    :ok
   end
 
   defp convergence_operation_id(workspace_id, generation) do

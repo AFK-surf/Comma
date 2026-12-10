@@ -31,25 +31,92 @@ defmodule SalixStore.CutoverMarkers do
       Repo.query!("SELECT evidence FROM salix_cutover_markers WHERE name = $1", [name])
 
     if evidence["phase"] == "complete" do
-      {:ok, %{processed: 0, done: true}}
+      {:ok,
+       %{
+         processed: 0,
+         pending_claim: evidence["pending_claim"] || 0,
+         done: true
+       }}
     else
-      with {:ok, %{processed: processed, next: next} = result} <- step.(evidence["position"]) do
+      start_pos =
+        if evidence["phase"] == "skipped_not_deployed", do: nil, else: evidence["position"]
+
+      with {:ok, %{processed: processed, next: next} = result} <- step.(start_pos) do
+        page_pending = Map.get(result, :pending_claim, 0)
+        total_pending = (evidence["pending_claim"] || 0) + page_pending
+
+        prev_pending_ids =
+          case evidence["pending_claim_ids"] do
+            ids when is_list(ids) -> ids
+            _ -> []
+          end
+
+        page_pending_ids =
+          case Map.get(result, :pending_claim_ids) do
+            ids when is_list(ids) -> ids
+            _ -> []
+          end
+
+        merged_pending_ids =
+          (prev_pending_ids ++ page_pending_ids)
+          |> Enum.uniq()
+          |> Enum.take(100)
+
+        prev_durable = evidence["durable_cleared_total"] || 0
+
+        {effective_processed, next_durable} =
+          case Map.get(result, :durable_cleared_total) do
+            total when is_integer(total) and total >= 0 ->
+              new_durable = max(prev_durable, total)
+              {max(processed, new_durable - prev_durable), new_durable}
+
+            _ ->
+              {processed, prev_durable}
+          end
+
+        next_phase =
+          cond do
+            Map.get(result, :skipped_not_deployed) == true -> "skipped_not_deployed"
+            is_nil(next) -> "complete"
+            true -> "running"
+          end
+
+        next_evidence =
+          %{
+            "phase" => next_phase,
+            "position" => next,
+            "processed" => (evidence["processed"] || 0) + effective_processed,
+            "failed" => (evidence["failed"] || 0) + Map.get(result, :failed, 0)
+          }
+          |> then(fn map ->
+            if next_durable > 0 do
+              Map.put(map, "durable_cleared_total", next_durable)
+            else
+              map
+            end
+          end)
+          |> then(fn map ->
+            if total_pending > 0 do
+              map
+              |> Map.put("pending_claim", total_pending)
+              |> Map.put("pending_claim_ids", merged_pending_ids)
+            else
+              map
+            end
+          end)
+
         %{num_rows: recorded} =
           Repo.query!(
             "UPDATE salix_cutover_markers SET evidence = $2, completed_at = now() WHERE name = $1 AND evidence = $3",
-            [
-              name,
-              %{
-                "phase" => if(is_nil(next), do: "complete", else: "running"),
-                "position" => next,
-                "processed" => (evidence["processed"] || 0) + processed,
-                "failed" => (evidence["failed"] || 0) + Map.get(result, :failed, 0)
-              },
-              evidence
-            ]
+            [name, next_evidence, evidence]
           )
 
-        {:ok, %{processed: processed, done: recorded == 1 and is_nil(next)}}
+        {:ok,
+         %{
+           processed: processed,
+           pending_claim: page_pending,
+           done: recorded == 1 and is_nil(next)
+         }}
       end
     end
   end

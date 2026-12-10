@@ -395,7 +395,6 @@ pub fn format_web_hash(b : comma_bridge::Bridge) -> Option[String] {
           None => {
             let parts : Array[String] = []
             match view {
-              comma_app_state::TasksView::Inbox => parts.push("view=inbox")
               comma_app_state::TasksView::Feed => parts.push("view=feed")
               comma_app_state::TasksView::List => parts.push("view=list")
               comma_app_state::TasksView::Board => parts.push("view=board")
@@ -508,7 +507,6 @@ fn apply_shell_hash(b : comma_bridge::Bridge, target : ShellHash) -> Unit {
       }
     }
     ShellHash::Tasks(view, status) => {
-      b.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::SetExplicitViewParam(view is Some(_))))
       let v = signals::untracked(fn() { b.model.resolve_tasks_view(view) })
       b.act(comma_app_state::AppAction::CloseSettings)
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(v, status, None)))
@@ -668,8 +666,6 @@ pub fn WebRouter::tick(self : WebRouter, b : comma_bridge::Bridge, pathname : St
   self.follow_locate(b)
   if now_hash != self.last_hash {
     self.last_hash = now_hash
-    // (#6870: browser history / popstate navigation closes the Notifications popover)
-    b.act(comma_app_state::AppAction::NotificationsPopover(comma_app_state::NotificationsPopoverAct::Close))
     let signed_now = signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login
     match resolve_web_route(pathname, now_hash) {
       Some(path) => {

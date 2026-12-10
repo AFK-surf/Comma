@@ -1,0 +1,92 @@
+// Home's dock and daily reminders as Electron's: a person's Quick Chat makes Tasks too (createdTasksOf), so the ones
+// running show as running in the dock, a person's mention of a Task does not; a Team Workspace reads its briefing as
+// a personal one does (#6904).
+
+test "Home's dock: the Tasks a person's Quick Chat made run there; a mention of a Task is none" {
+  let t = fn(id : String, s : comma_app_state::TaskState) {
+    comma_app_state::TaskItem::{ id, title: "T " + id, state: s, assignee: "", priority: 0, updated_ms: 0L, report: "" }
+  }
+  let tasks = [
+    t("t-quick", comma_app_state::TaskState::InProgress),
+    t("t-said", comma_app_state::TaskState::InProgress),
+    t("t-mention", comma_app_state::TaskState::InProgress),
+    t("t-other", comma_app_state::TaskState::InProgress),
+    t("t-review", comma_app_state::TaskState::NeedsReview),
+  ]
+  let chat = [
+    // (a Quick Chat: the person's words and the Task card it made)
+    comma_app_state::Message::{ id: "u1", from: "", at_ms: 1L, parts: [comma_app_state::Part::Said("hello"), comma_app_state::Part::TaskCard("t-quick")] },
+    // (the Router's reply announcing a Task)
+    comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: 2L, parts: [comma_app_state::Part::TaskCard("t-said")] },
+    // (the person names a Task in a message: no Task made)
+    comma_app_state::Message::{ id: "u2", from: "", at_ms: 3L, parts: [comma_app_state::Part::TaskMention("before ", "t-mention", "")] },
+  ]
+  let ids : Array[String] = []
+  for x in home_dock_tasks(tasks, chat) {
+    ids.push(x.id)
+  }
+  debug_assert(ids == ["t-quick", "t-said", "t-review"], "the dock's Tasks: " + ids.join(","))
+  let running = comma_app_state::filter_tasks(home_dock_tasks(tasks, chat), Some(comma_app_state::TaskState::InProgress))
+  debug_assert(running.length() == 2, "2 running: \{running.length()}")
+}
+
+test "Team Workspace Home (#6904): its briefing read with no app connected shows the Daily reminders sheet, not All cleared" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.workspace_team.set(true)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w-team", state: "empty" }))
+  let t = fr_page(m)
+  debug_assert(fr_shows(t, msg("home_daily_connect_title")) && fr_shows(t, msg("home_daily_connect_body")), "the Daily reminders sheet: " + fr_words(t).join(" | "))
+  debug_assert(t.query(view::Role::Button, label=msg("home_daily_connect_action")) is Some(_), "+ Connect apps on it")
+  debug_assert(greeting_subtitle(m) == "" && !fr_shows(t, msg("recommendations_status_cleared")), "no All cleared before any briefing was made")
+  // (the apps the briefing reads: the column's footer, Manage, in a Team Workspace too)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), sources: [comma_app_state::RoutineSource::named("GitHub"), comma_app_state::RoutineSource::named("Slack")] }))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_daily_sources_manage")) is Some(_), "Manage under the apps")
+  t.dispose()
+}
+
+test "Home greeting: text-lg (18/28) on one line in the greeting rail at its preferred width (home-desk.css .comma-fp-greeting-title)" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..m.account.get(), name: "Lena Xiao", email: "lena@example.com" }))
+  let t = fr_page(m, w=1440.0, h=900.0)
+  let title = greeting_title("Lena Xiao", m.clock.get())
+  let mut found = false
+  for d in t.drawn() {
+    if d.words == title && d.alpha > 0.5 {
+      found = true
+      debug_assert(d.h <= 28.5, "one 28px line: h=" + d.h.to_string() + " w=" + d.w.to_string())
+    }
+  }
+  debug_assert(found, "the greeting is drawn whole on one line: " + fr_words(t).join(" | "))
+  t.dispose()
+}
+
+test "Home's connected apps footer: each app's mark by its app id (LinkProviderIcon), whatever its name" {
+  let probe = fn(left : String, right : String) {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let src = fn(id : String, name : String) { comma_app_state::RoutineSource::{ app_id: id, connection_id: id, app_name: name } }
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", sources: [src("gmail", left), src("outlook", right)] }))
+    let t = fr_page(m)
+    let keys : Array[String] = []
+    match t.query(view::Role::Button, label=msg("home_daily_sources_manage")) {
+      Some(n) => {
+        let (x, y, w, h) = n.rect
+        for d in t.drawn() {
+          if d.alpha > 0.1 && d.x >= x && d.y >= y && d.x < x + w && d.y < y + h {
+            match d.image {
+              Some((key, _, _)) => if !keys.contains(key) { keys.push(key) }
+              None => ()
+            }
+          }
+        }
+      }
+      None => abort("no Manage")
+    }
+    t.dispose()
+    keys
+  }
+  let brands = probe("Gmail", "Outlook")
+  debug_assert(brands.length() >= 2, "two brand marks drawn: " + brands.length().to_string())
+  let renamed = probe("Mail", "Mail")
+  debug_assert(renamed == brands, "the same two marks under one shared name: " + renamed.length().to_string() + " vs " + brands.length().to_string())
+}

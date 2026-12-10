@@ -2,7 +2,6 @@
 // each other only through the Salix transport, whose packets this test carries between them as Salix would (by
 // endpoint id), and a dropped packet is sent again by QUIC.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { loadMesh } from "../src/mesh/native.ts";
 
@@ -10,7 +9,8 @@ const ALPN = Buffer.from("test/salix-relay/1");
 
 test("two stations reach each other only through Salix, which carries their packets by endpoint id", async () => {
   const mesh = loadMesh();
-  const bind = () => mesh.bind({ secretKey: randomBytes(32), alpns: [ALPN], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0", salixRelay: true, relayOnly: true } as never);
+  let keySeq = 0;
+  const bind = () => mesh.bind({ secretKey: Buffer.alloc(32, ++keySeq), alpns: [ALPN], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0", salixRelay: true, relayOnly: true } as never);
   const [a, b] = await Promise.all([bind(), bind()]);
   const endpoints = new Map([[a.id(), a], [b.id(), b]]);
   let carried = 0;

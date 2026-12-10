@@ -36,8 +36,10 @@ pub struct PluginNotice {
   pub message : String
 }
 
-// The credential an install waits for (PluginNotices' `configure`, PluginCredentialsDialog.tsx: a secret typed); its
-// refusal (`plugin_failure_reason`) shown in the form.
+// The credential an install or a reconnect waits for (PluginNotices' `configure`, PluginCredentialsDialog.tsx: a secret
+// typed); its refusal (`plugin_failure_reason`) shown in the form. A reconnect's (`operation: "reauthorize"`,
+// plugins.ts:1040) names its connection and binding, and is sent back to `reauthorize` (pluginInstall.tsx:369); `number`
+// is the send waited on (0 none).
 #derive(Eq, Debug)
 pub struct PluginCredentialsAsk {
   pub plugin : String
@@ -45,6 +47,10 @@ pub struct PluginCredentialsAsk {
   pub installed : Bool
   pub pending : Bool
   pub error : String
+  pub reconnect : Bool
+  pub connection : String
+  pub binding : String
+  pub number : Int
 }
 
 pub struct PluginsView {
@@ -61,17 +67,16 @@ pub struct PluginsView {
   pub authorization : Option[(String, String)]
 }
 
-// (`UNLISTED`, `TEAM_UNLISTED`: plugins.ts:87-96)
-fn unlisted(id : String, kind : String) -> Bool {
-  id == "mac-apps" || (kind == "team" && (id == "stillfail" || id == "blender"))
+// (`UNLISTED`: plugins.ts)
+fn unlisted(id : String) -> Bool {
+  id == "mac-apps"
 }
 
 pub fn Core::plugins(self : Core) -> PluginsView {
   let p = self.live.plugins
-  let kind = self.workspace_kind(p.workspace)
   let rows : Array[PluginRow] = []
   for x in p.catalog {
-    if unlisted(x.id, kind) {
+    if unlisted(x.id) {
       continue
     }
     rows.push(self.plugin_row(x))
@@ -1090,13 +1095,13 @@ fn Core::reauthorize_plugin_source(
   self.cancel_plugin_source(plugin)
   self.stop_sign_in()
   self.live.plugins.away = false
-  if self.live_request("POST", comma_protocol::plugin_reauthorize_path(ws, plugin), Some(comma_protocol::plugin_reauthorize_body(connection_id, binding_id, mode~, account_id~)), LiveReq::PluginReauthorize(ws, plugin, connection_id)) {
+  if self.live_request("POST", comma_protocol::plugin_reauthorize_path(ws, plugin), Some(comma_protocol::plugin_reauthorize_body(connection_id, binding_id, mode~, account_id~)), LiveReq::PluginReauthorize(ws, plugin, connection_id, binding_id.unwrap_or(""))) {
     self.live.plugins.sources_busy.set(plugin, connection_id)
   }
   self.bump_plugins()
 }
 
-fn Core::on_plugin_reauthorized(self : Core, ws : String, plugin : String, connection : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+fn Core::on_plugin_reauthorized(self : Core, ws : String, plugin : String, connection : String, binding : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
   let p = self.live.plugins
   // (one of a workspace left since, or superseded by a newer source on the same plugin, is ignored)
   if ws != p.workspace || p.sources_busy.get(plugin) != Some(connection) {
@@ -1115,22 +1120,44 @@ fn Core::on_plugin_reauthorized(self : Core, ws : String, plugin : String, conne
   match r {
     Ok(v) =>
     match comma_protocol::decode_plugin_install(v, "$") {
-      Ok(answer) =>
-      match answer.authorization {
-        // (its page opens; the connections are read again once the sign-in is done)
-        Some(a) => self.wait_sign_in(plugin, false, connection, a, sign_in_steps)
-        None => {
-          let _ = self.live_request("GET", comma_protocol::plugin_personal_sources_path(ws, plugin), None, LiveReq::PluginPersonalSources(ws, plugin))
-          if answer.reauthorized {
-            self.plugin_notice("reauthorized", plugin, message=connection)
-          }
-        }
-      }
+      Ok(answer) => self.follow_reconnect(ws, plugin, connection, binding, answer)
       Err(_) => refused(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: None })
     }
     Err(e) => refused(e)
   }
   self.bump_plugins()
+}
+
+// What a reconnect answered (`#start`, plugins.ts:996-1080, for `reauthorize`): a scan's code to wait on, or one refused
+// before it began; the credential it asks for (Colab's code pasted back after a new sign-in: the form, as a reconnect);
+// its page to sign in at (the connections read again once the sign-in is done); or done, the connections read again
+// and, when the server says so, that it reconnected.
+fn Core::follow_reconnect(self : Core, ws : String, plugin : String, connection : String, binding : String, answer : comma_protocol::PluginInstallAnswer) -> Unit {
+  let sources_read = fn() {
+    let _ = self.live_request("GET", comma_protocol::plugin_personal_sources_path(ws, plugin), None, LiveReq::PluginPersonalSources(ws, plugin))
+  }
+  match answer.registration {
+    Some(r) =>
+      if r.state == "waiting" && r.token != "" && r.url != "" {
+        return self.wait_scan(plugin, false, connection, r, sign_in_steps)
+      } else if r.state != "waiting" {
+        self.scan_notice(plugin, r.state, r.step, message=r.error)
+        return sources_read()
+      }
+    None => ()
+  }
+  if answer.configuration is Some(_) {
+    return self.ask_credentials(plugin, answer, reconnect=true, connection~, binding~)
+  }
+  match answer.authorization {
+    Some(a) => self.wait_sign_in(plugin, false, connection, a, sign_in_steps)
+    None => {
+      sources_read()
+      if answer.reauthorized {
+        self.plugin_notice("reauthorized", plugin, message=if connection != "" { connection } else { binding })
+      }
+    }
+  }
 }
 
 // --- Switching or checking a source's account (`#prepare`, `#confirm`, `#cancelConfirmation`, plugins.ts:1615-2144) ----
@@ -1261,11 +1288,49 @@ fn Core::submit_plugin_credentials(self : Core, plugin : String, value : String)
     return
   }
   let number = self.fresh_id()
+  // (a reconnect's is sent back to `reauthorize` with its connection, binding and attempt: pluginInstall.tsx:369; the
+  // source's row waits with it, as `reauthorizing`)
+  if c.reconnect {
+    let target = if c.connection != "" { c.connection } else { c.binding }
+    if self.live_request("POST", comma_protocol::plugin_reauthorize_path(p.workspace, plugin), Some(comma_protocol::plugin_reauthorize_config_body(c.connection, c.binding, c.setup.key, value, c.setup.attempt_id)), LiveReq::PluginCredentials(p.workspace, plugin, number)) {
+      p.sources_busy.set(plugin, target)
+      p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: true, error: "", number })
+      self.bump_plugins()
+    }
+    return
+  }
   if self.live_request("POST", comma_protocol::plugin_install_path(p.workspace, plugin), Some(comma_protocol::plugin_install_config_body(c.setup.key, value, c.setup.attempt_id)), LiveReq::PluginCredentials(p.workspace, plugin, number)) {
     p.busy.set(plugin, (true, number))
-    p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: true, error: "" })
+    p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: true, error: "", number })
     self.bump_plugins()
   }
+}
+
+// A reconnect's credential answered: refused, said in the form; else the form closes and the reconnect goes on as
+// its answer says (`follow_reconnect`).
+fn Core::on_reconnect_credentials(self : Core, ws : String, plugin : String, c : PluginCredentialsAsk, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let p = self.live.plugins
+  // (its own source's wait let go; a reconnect of another source begun since keeps its own, so its answer is taken)
+  let target = if c.connection != "" { c.connection } else { c.binding }
+  if p.sources_busy.get(plugin) == Some(target) {
+    p.sources_busy.remove(plugin)
+  }
+  let refused = fn(e : comma_protocol::ApiError) {
+    p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: false, error: comma_protocol::plugin_failure_reason(e), number: 0 })
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_plugin_install(v, "$") {
+      Ok(answer) => {
+        self.keep_plugin(answer.plugin)
+        p.credentials = None
+        self.follow_reconnect(ws, plugin, c.connection, c.binding, answer)
+      }
+      Err(_) => refused(comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: None })
+    }
+    Err(e) => refused(e)
+  }
+  self.bump_plugins()
 }
 
 // Closed. A connect line's Done has the plugin's stations read again (the one it made is listed, plugins.ts:1438).
@@ -1287,13 +1352,21 @@ fn Core::close_plugin_credentials(self : Core) -> Unit {
 // or its refusal said in the form.
 fn Core::on_plugin_credentials(self : Core, ws : String, plugin : String, number : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
   let p = self.live.plugins
-  if ws != p.workspace || p.busy.get(plugin) != Some((true, number)) {
+  if ws != p.workspace {
+    return
+  }
+  match p.credentials {
+    Some(c) if c.reconnect && c.plugin == plugin && c.pending && c.number == number =>
+      return self.on_reconnect_credentials(ws, plugin, c, r)
+    _ => ()
+  }
+  if p.busy.get(plugin) != Some((true, number)) {
     return
   }
   p.busy.remove(plugin)
   let refused = fn(e : comma_protocol::ApiError) {
     match p.credentials {
-      Some(c) if c.plugin == plugin => p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: false, error: comma_protocol::plugin_failure_reason(e) })
+      Some(c) if c.plugin == plugin => p.credentials = Some(PluginCredentialsAsk::{ ..c, pending: false, error: comma_protocol::plugin_failure_reason(e), number: 0 })
       _ => ()
     }
   }
@@ -1315,11 +1388,11 @@ fn Core::on_plugin_credentials(self : Core, ws : String, plugin : String, number
 // An install answered with the credential it waits for (`configure`): a secret typed, a connect line shown to copy, or
 // a code pasted back after a sign-in (PluginCredentialsDialog.tsx). A connect line made a station of its own: the page
 // that lists them reads them again.
-fn Core::ask_credentials(self : Core, plugin : String, answer : comma_protocol::PluginInstallAnswer) -> Unit {
+fn Core::ask_credentials(self : Core, plugin : String, answer : comma_protocol::PluginInstallAnswer, reconnect~ : Bool = false, connection~ : String = "", binding~ : String = "") -> Unit {
   let p = self.live.plugins
   match answer.configuration {
     Some(setup) => {
-      p.credentials = Some(PluginCredentialsAsk::{ plugin, setup, installed: answer.plugin.installed, pending: false, error: "" })
+      p.credentials = Some(PluginCredentialsAsk::{ plugin, setup, installed: answer.plugin.installed, pending: false, error: "", reconnect, connection, binding, number: 0 })
       if p.detail_open == plugin {
         let _ = self.live_request("GET", comma_protocol::plugin_stations_path(p.workspace, plugin), None, LiveReq::PluginStations(p.workspace, plugin))
       }
@@ -1337,6 +1410,8 @@ pub struct PluginInstallView {
   pub installed : Bool
   // scan | credentials (a secret typed) | show (a connect line to copy) | oauth_code (a code pasted back)
   pub kind : String
+  // A reconnect's (`operation: "reauthorize"`): the form says Reconnect (PluginCredentialsDialog.tsx:83).
+  pub reconnect : Bool
   // The credential's setup (`kind` other than scan); its `error` the server's words.
   pub setup : Option[comma_protocol::PluginCredentialSetup]
   pub pending : Bool
@@ -1360,7 +1435,7 @@ pub fn Core::plugin_install(self : Core) -> Option[PluginInstallView] {
     match a.scan {
       Some(s) => {
         let (name, installed) = named(a.plugin)
-        return Some(PluginInstallView::{ plugin: a.plugin, name, installed, kind: "scan", setup: None, pending: false, refused: "", url: s.url, step: s.step })
+        return Some(PluginInstallView::{ plugin: a.plugin, name, installed, kind: "scan", reconnect: false, setup: None, pending: false, refused: "", url: s.url, step: s.step })
       }
       None => ()
     }
@@ -1370,7 +1445,7 @@ pub fn Core::plugin_install(self : Core) -> Option[PluginInstallView] {
     Some(c) => {
       let (name, _) = named(c.plugin)
       let kind = if c.setup.format == "" { "credentials" } else { c.setup.format }
-      Some(PluginInstallView::{ plugin: c.plugin, name, installed: c.installed, kind, setup: Some(c.setup), pending: c.pending, refused: c.error, url: "", step: "" })
+      Some(PluginInstallView::{ plugin: c.plugin, name, installed: c.installed, kind, reconnect: c.reconnect, setup: Some(c.setup), pending: c.pending, refused: c.error, url: "", step: "" })
     }
     None => None
   }

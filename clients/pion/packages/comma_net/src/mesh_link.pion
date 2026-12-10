@@ -1,0 +1,160 @@
+// The native host's side of the core's mesh (`Effect::MeshOpen`, `MeshAsk`, `MeshCancel`): one thread of the net
+// worker's owns the clients' iroh (comma_mesh, loaded from where the app carries it: `NetHost::set_mesh_lib`) and runs
+// its links to stations as one loop (`comma_mesh::MeshHub`), so a station slow to answer holds no other. It starts with
+// the first endpoint the core asks for, and says each answer to the host's inbox. Without the library every request
+// fails `unavailable`, and the core says so.
+
+import "comma_mesh"
+
+///|
+/// What the net worker hands the mesh's thread.
+pub enum MeshJob {
+  // id, key (hex, "" a new one), relays, route policy
+  Open(Int, String, ImmArray[String], String)
+  // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout (ms)
+  Ask(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int)
+  Cancel(Int)
+  // The account changed: every link let go.
+  Reset
+  Stop
+}
+
+fn hex_of(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let v = b[i].to_int()
+    sb.write_byte(digits.code_unit_at(v >> 4).to_byte())
+    sb.write_byte(digits.code_unit_at(v & 15).to_byte())
+  }
+  sb.to_string()
+}
+
+fn nibble(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else {
+    -1
+  }
+}
+
+/// `s`'s bytes when it is 2n hex digits.
+fn bytes_of_hex(s : String) -> Option[Bytes] {
+  if s.length() % 2 != 0 {
+    return None
+  }
+  let out = Bytes::new(s.length() / 2)
+  for i in 0..<out.length() {
+    let hi = nibble(s.code_unit_at(2 * i))
+    let lo = nibble(s.code_unit_at(2 * i + 1))
+    if hi < 0 || lo < 0 {
+      return None
+    }
+    out[i] = ((hi << 4) | lo).to_byte()
+  }
+  Some(out)
+}
+
+fn mesh_said(id : Int, o : comma_mesh::MeshOutcome) -> NetEvent {
+  match o {
+    comma_mesh::MeshOutcome::Answered(status, headers, body) => NetEvent::MeshDone(id, 0, status, headers.to_imm(), body.to_string(), "", "")
+    comma_mesh::MeshOutcome::Refused(code, message) => NetEvent::MeshDone(id, 1, 0, [].to_imm(), "", code, message)
+    comma_mesh::MeshOutcome::Failed(code, message) => NetEvent::MeshDone(id, 2, 0, [].to_imm(), "", code, message)
+  }
+}
+
+///|
+/// The mesh's thread: runs until `Stop` (or its inbox closes), saying each answer to `events`.
+pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent], peers~ : ImmArray[(String, ImmArray[String])] = [].to_imm()) -> Unit {
+  let loaded = lib != "" && comma_mesh::mesh_load(lib)
+  let c = comma_mesh::MeshCaller::new()
+  let mut hub : Option[comma_mesh::MeshHub] = None
+  let mut endpoint = ""
+  let mut key_hex = ""
+  let mut running = true
+  while running {
+    let busy = match hub {
+      Some(h) => h.busy()
+      None => false
+    }
+    // Idle, it waits for work; busy, it takes what came and goes on with the mesh's answers.
+    let first = if busy {
+      match jobs.try_recv() {
+        Ok(Some(j)) => Some(j)
+        Ok(None) => Some(MeshJob::Stop)
+        Err(_) => None
+      }
+    } else {
+      match jobs.recv() {
+        Some(j) => Some(j)
+        None => Some(MeshJob::Stop)
+      }
+    }
+    match first {
+      Some(job) =>
+      match job {
+        MeshJob::Stop => running = false
+        MeshJob::Open(id, key, relays, policy) =>
+        if !loaded {
+          events.send(NetEvent::MeshOpened(id, false, "", "", "unavailable: the mesh's library is not in this build"))
+        } else if endpoint != "" {
+          events.send(NetEvent::MeshOpened(id, true, endpoint, key_hex, ""))
+        } else {
+          let k = match bytes_of_hex(key) {
+            Some(b) => if b.length() == 32 { b } else { os_random(32) }
+            None => os_random(32)
+          }
+          match comma_mesh::mesh_bind(c, k, relays=relays.to_array(), route_policy=policy) {
+            Ok(e) => {
+              endpoint = e.id
+              key_hex = hex_of(k)
+              hub = Some(comma_mesh::MeshHub::new(c, e))
+              events.send(NetEvent::MeshOpened(id, true, endpoint, key_hex, ""))
+            }
+            Err(e) => events.send(NetEvent::MeshOpened(id, false, "", "", e.code + ": " + e.message))
+          }
+        }
+        MeshJob::Ask(id, link, station, relays, ips, credential, method, path, headers, body, timeout) =>
+        match hub {
+          Some(h) => {
+            let mut at = ips.to_array()
+            for p in peers {
+              if p.0 == station {
+                at = p.1.to_array()
+              }
+            }
+            h.ask(id, comma_mesh::MeshAsk::{ link, station, relays: relays.to_array(), ips: at, credential, method, path, headers: headers.to_array(), body: body.to_bytes(), timeout_ms: timeout })
+          }
+          None => events.send(mesh_said(id, comma_mesh::MeshOutcome::Failed("unavailable", "No endpoint is bound.")))
+        }
+        MeshJob::Cancel(id) =>
+        match hub {
+          Some(h) => h.cancel(id)
+          None => ()
+        }
+        MeshJob::Reset =>
+        match hub {
+          Some(h) => h.reset()
+          None => ()
+        }
+      }
+      None => ()
+    }
+    match hub {
+      Some(h) =>
+      if running {
+        for done in h.step(if h.busy() { 20 } else { 0 }) {
+          events.send(mesh_said(done.0, done.1))
+        }
+      }
+      None => ()
+    }
+  }
+  if loaded {
+    comma_mesh::mesh_close()
+  }
+}

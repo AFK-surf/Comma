@@ -51,6 +51,9 @@ defmodule Comma.Release do
         is_map(decoded) and decoded["stage"] == "stillfail_stations" ->
           stillfail_stations_page()
 
+        is_map(decoded) and decoded["stage"] == "group_ownership_markers" ->
+          group_ownership_markers_page()
+
         is_map(decoded) and decoded["stage"] == "workspace_provisioning" ->
           retry_workspace_provisioning_page(decoded["source"])
 
@@ -79,9 +82,23 @@ defmodule Comma.Release do
           if summary.next_cursor,
             do: apply(Jason, :encode!, [summary.next_cursor]) |> Base.encode64()
 
+        payload =
+          %{processed: summary.processed, next_cursor: next}
+          |> then(fn map ->
+            pending_claim = Map.get(summary, :pending_claim, 0)
+            if pending_claim > 0, do: Map.put(map, :pending_claim, pending_claim), else: map
+          end)
+          |> then(fn map ->
+            if is_nil(next) and enabled?(:bridge_for_teams, deployed_subsystems()) do
+              Map.put(map, :cmft_protocol_activation_required, true)
+            else
+              map
+            end
+          end)
+
         IO.puts(
           "COMMA_AGENT_TRANSFER_RESULT:" <>
-            apply(Jason, :encode!, [%{processed: summary.processed, next_cursor: next}])
+            apply(Jason, :encode!, [payload])
         )
 
         :ok
@@ -306,7 +323,7 @@ defmodule Comma.Release do
     if enabled?(:salix, enabled_subsystems()) and Code.ensure_loaded?(backfill) do
       case apply(backfill, :after_rollout_page, []) do
         {:ok, %{processed: processed, done: true}} ->
-          {:ok, %{processed: processed, next_cursor: %{"stage" => "workspace_provisioning"}}}
+          {:ok, %{processed: processed, next_cursor: %{"stage" => "group_ownership_markers"}}}
 
         {:ok, %{processed: processed, done: false}} ->
           {:ok, %{processed: processed, next_cursor: %{"stage" => "stillfail_stations"}}}
@@ -315,7 +332,549 @@ defmodule Comma.Release do
           {:error, {:stillfail_stations, reason}}
       end
     else
-      {:ok, %{processed: 0, next_cursor: %{"stage" => "workspace_provisioning"}}}
+      {:ok, %{processed: 0, next_cursor: %{"stage" => "group_ownership_markers"}}}
+    end
+  end
+
+  @group_ownership_markers_comma_marker "group_ownership_markers_comma_v1"
+  @group_ownership_markers_bft_marker "group_ownership_markers_bft_v1"
+
+  @doc """
+  RPC entrypoint called by `comma-release` on split owner pods when `pod/comma-0`
+  reports `:comma_product_backfill_pending` or `:bft_backfill_pending`.
+
+  Prints `COMMA_GROUP_MARKERS_LOCAL_RESULT:{...}` with `"owner": false` when this
+  pod does not run the target subsystem's Repo, or advances one bounded page in
+  `salix_cutover_markers` when this pod owns the Repo.
+  """
+  def backfill_group_ownership_markers_local_page_rpc(subsystem \\ :auto) do
+    case do_local_owner_markers_page(subsystem) do
+      {:ok, %{owner: owner, processed: processed, pending_claim: pending_claim, done: done}} ->
+        IO.puts(
+          "COMMA_GROUP_MARKERS_LOCAL_RESULT:" <>
+            apply(Jason, :encode!, [
+              %{
+                owner: owner,
+                processed: processed,
+                pending_claim: pending_claim,
+                done: done
+              }
+            ])
+        )
+
+        :ok
+
+      {:error, reason} ->
+        raise "Group ownership markers local backfill paused: #{inspect(reason)}"
+    end
+  end
+
+  defp do_local_owner_markers_page(subsystem) do
+    markers = Module.concat([SalixStore, CutoverMarkers])
+    salix_repo = Module.concat([SalixStore, Repo])
+
+    comma_repo =
+      SystemsRuntime.get_env(
+        :comma_core,
+        :team_workspaces_repo_process,
+        Module.concat([Comma, Repo])
+      )
+
+    bft_repo =
+      SystemsRuntime.get_env(
+        :comma_core,
+        :cmft_control_bft_repo,
+        Module.concat([BridgeForTeams, Repo])
+      )
+
+    if not (Code.ensure_loaded?(markers) and SystemsRuntime.Proc.whereis(salix_repo) != nil) do
+      {:error, :salix_store_unavailable}
+    else
+      case subsystem do
+        :comma_product ->
+          if SystemsRuntime.Proc.whereis(comma_repo) != nil do
+            with {:ok, summary} <- run_comma_markers_cutover_page(markers) do
+              {:ok,
+               %{
+                 owner: true,
+                 processed: summary.processed,
+                 pending_claim: Map.get(summary, :pending_claim, 0),
+                 done: summary.done
+               }}
+            end
+          else
+            {:ok, %{owner: false, processed: 0, pending_claim: 0, done: false}}
+          end
+
+        :bridge_for_teams ->
+          if SystemsRuntime.Proc.whereis(bft_repo) != nil do
+            with {:ok, summary} <- run_bft_markers_cutover_page(markers) do
+              {:ok,
+               %{
+                 owner: true,
+                 processed: summary.processed,
+                 pending_claim: Map.get(summary, :pending_claim, 0),
+                 done: summary.done
+               }}
+            end
+          else
+            {:ok, %{owner: false, processed: 0, pending_claim: 0, done: false}}
+          end
+
+        :auto ->
+          cond do
+            SystemsRuntime.Proc.whereis(comma_repo) != nil and
+                not apply(markers, :completed_cleanly?, [@group_ownership_markers_comma_marker]) ->
+              do_local_owner_markers_page(:comma_product)
+
+            SystemsRuntime.Proc.whereis(bft_repo) != nil and
+                not apply(markers, :completed_cleanly?, [@group_ownership_markers_bft_marker]) ->
+              do_local_owner_markers_page(:bridge_for_teams)
+
+            true ->
+              {:ok, %{owner: false, processed: 0, pending_claim: 0, done: true}}
+          end
+      end
+    end
+  end
+
+  @doc """
+  Runs one bounded, resumable page of local-subsystem group ownership marker /
+  CMFT generation backfill and records durable progress in `salix_cutover_markers`.
+  """
+  def backfill_group_ownership_markers_local_page(subsystem \\ :auto) do
+    markers = Module.concat([SalixStore, CutoverMarkers])
+    salix_repo = Module.concat([SalixStore, Repo])
+
+    if Code.ensure_loaded?(markers) and SystemsRuntime.Proc.whereis(salix_repo) != nil do
+      case subsystem do
+        :comma_product ->
+          run_comma_markers_cutover_page(markers)
+
+        :bridge_for_teams ->
+          run_bft_markers_cutover_page(markers)
+
+        :auto ->
+          enabled = enabled_subsystems()
+
+          cond do
+            enabled?(:comma_product, enabled) and
+                not apply(markers, :completed_cleanly?, [@group_ownership_markers_comma_marker]) ->
+              run_comma_markers_cutover_page(markers)
+
+            enabled?(:bridge_for_teams, enabled) and
+                not apply(markers, :completed_cleanly?, [@group_ownership_markers_bft_marker]) ->
+              run_bft_markers_cutover_page(markers)
+
+            true ->
+              {:ok, %{processed: 0, pending_claim: 0, done: true}}
+          end
+      end
+    else
+      {:error, :salix_store_unavailable}
+    end
+  end
+
+  # Durable, keyset-paginated group ownership markers (`team` / `non_team`) for
+  # standalone Salix credential checks, plus pre-upgrade CMFT bound-station
+  # reconciliation. Each owner (Comma and BFT) persists its own page cursor,
+  # pending_claim count/IDs, and completion record in `salix_cutover_markers`.
+  @cmft_generation_protocol_marker "cmft_generation_protocol_v1"
+
+  defp group_ownership_markers_page do
+    markers = Module.concat([SalixStore, CutoverMarkers])
+    salix_repo = Module.concat([SalixStore, Repo])
+
+    if not (Code.ensure_loaded?(markers) and SystemsRuntime.Proc.whereis(salix_repo) != nil) do
+      {:error, {:group_ownership_markers, :salix_store_unavailable}}
+    else
+      deployed = deployed_subsystems()
+
+      # Explicitly reset markers to `skipped_not_deployed` whenever a product
+      # subsystem is absent from the active deployment topology, even if a prior
+      # deployment had marked it `complete`. Re-adding the subsystem later will
+      # therefore run a fresh backfill and fresh CMFT protocol verification.
+      if not enabled?(:comma_product, deployed) do
+        apply(markers, :record, [
+          @group_ownership_markers_comma_marker,
+          %{"phase" => "skipped_not_deployed", "failed" => 0}
+        ])
+      end
+
+      if not enabled?(:bridge_for_teams, deployed) do
+        apply(markers, :record, [
+          @group_ownership_markers_bft_marker,
+          %{"phase" => "skipped_not_deployed", "failed" => 0}
+        ])
+
+        apply(markers, :record, [
+          @cmft_generation_protocol_marker,
+          %{"phase" => "skipped_not_deployed", "failed" => 0}
+        ])
+      end
+
+      comma_done? =
+        not enabled?(:comma_product, deployed) or
+          apply(markers, :completed_cleanly?, [@group_ownership_markers_comma_marker])
+
+      bft_done? =
+        not enabled?(:bridge_for_teams, deployed) or
+          apply(markers, :completed_cleanly?, [@group_ownership_markers_bft_marker])
+
+      cond do
+        not comma_done? ->
+          case run_comma_markers_cutover_page(markers) do
+            {:ok, %{processed: 0, done: true}} ->
+              advance_bft_markers_stage(markers)
+
+            {:ok, %{processed: processed, done: _} = summary} ->
+              {:ok,
+               %{
+                 processed: processed,
+                 pending_claim: Map.get(summary, :pending_claim, 0),
+                 next_cursor: %{"stage" => "group_ownership_markers"}
+               }}
+
+            {:error, reason} ->
+              {:error, {:group_ownership_markers, reason}}
+          end
+
+        not bft_done? ->
+          advance_bft_markers_stage(markers)
+
+        true ->
+          bft_ev = apply(markers, :get, [@group_ownership_markers_bft_marker]) || %{}
+
+          {:ok,
+           %{
+             processed: 0,
+             pending_claim: bft_ev["pending_claim"] || 0,
+             next_cursor: %{"stage" => "workspace_provisioning"}
+           }}
+      end
+    end
+  end
+
+  defp advance_bft_markers_stage(markers) do
+    if apply(markers, :completed_cleanly?, [@group_ownership_markers_bft_marker]) do
+      bft_ev = apply(markers, :get, [@group_ownership_markers_bft_marker]) || %{}
+
+      {:ok,
+       %{
+         processed: 0,
+         pending_claim: bft_ev["pending_claim"] || 0,
+         next_cursor: %{"stage" => "workspace_provisioning"}
+       }}
+    else
+      case run_bft_markers_cutover_page(markers) do
+        {:ok, %{processed: processed, done: true} = summary} ->
+          bft_ev = apply(markers, :get, [@group_ownership_markers_bft_marker]) || %{}
+
+          {:ok,
+           %{
+             processed: processed,
+             pending_claim:
+               max(Map.get(summary, :pending_claim, 0), bft_ev["pending_claim"] || 0),
+             next_cursor: %{"stage" => "workspace_provisioning"}
+           }}
+
+        {:ok, %{processed: processed, done: false} = summary} ->
+          {:ok,
+           %{
+             processed: processed,
+             pending_claim: Map.get(summary, :pending_claim, 0),
+             next_cursor: %{"stage" => "group_ownership_markers"}
+           }}
+
+        {:error, reason} ->
+          {:error, {:group_ownership_markers, reason}}
+      end
+    end
+  end
+
+  defp run_comma_markers_cutover_page(markers) do
+    apply(markers, :page, [
+      @group_ownership_markers_comma_marker,
+      &dispatch_comma_markers_page/1
+    ])
+  end
+
+  defp run_bft_markers_cutover_page(markers) do
+    apply(markers, :page, [
+      @group_ownership_markers_bft_marker,
+      &dispatch_bft_markers_page/1
+    ])
+  end
+
+  defp dispatch_comma_markers_page(after_id) do
+    tw = Module.concat([Comma, TeamWorkspaces])
+
+    comma_repo =
+      SystemsRuntime.get_env(
+        :comma_core,
+        :team_workspaces_repo_process,
+        Module.concat([Comma, Repo])
+      )
+
+    cond do
+      Code.ensure_loaded?(tw) and
+        function_exported?(tw, :backfill_group_ownership_markers_page, 1) and
+          SystemsRuntime.Proc.whereis(comma_repo) != nil ->
+        apply(tw, :backfill_group_ownership_markers_page, [after_id])
+
+      peer = find_comma_product_peer(comma_repo) ->
+        try do
+          :erpc.call(peer, tw, :backfill_group_ownership_markers_page, [after_id], 30_000)
+        rescue
+          err -> {:error, {:comma_product_peer_failed, err}}
+        catch
+          _, reason -> {:error, {:comma_product_peer_failed, reason}}
+        end
+
+      enabled?(:comma_product, deployed_subsystems()) ->
+        {:error, :comma_product_backfill_pending}
+
+      true ->
+        # Deployment manifest confirms :comma_product is not deployed in this cluster.
+        # Record `skipped_not_deployed` (never `complete`) so adding :comma_product later
+        # automatically runs the real backfill.
+        {:ok, %{processed: 0, next: nil, skipped_not_deployed: true}}
+    end
+  end
+
+  defp dispatch_bft_markers_page(position) do
+    cmft_mod =
+      SystemsRuntime.get_env(
+        :comma_core,
+        :cmft_control_target_mod,
+        Module.concat([BridgeForTeams, Cmft])
+      )
+
+    bft_repo =
+      SystemsRuntime.get_env(
+        :comma_core,
+        :cmft_control_bft_repo,
+        Module.concat([BridgeForTeams, Repo])
+      )
+
+    cond do
+      Code.ensure_loaded?(cmft_mod) and
+        function_exported?(cmft_mod, :backfill_bft_release_page, 1) and
+          SystemsRuntime.Proc.whereis(bft_repo) != nil ->
+        apply(cmft_mod, :backfill_bft_release_page, [position])
+
+      peer = find_bft_peer(bft_repo) ->
+        try do
+          :erpc.call(peer, cmft_mod, :backfill_bft_release_page, [position], 30_000)
+        rescue
+          err -> {:error, {:bft_peer_failed, err}}
+        catch
+          _, reason -> {:error, {:bft_peer_failed, reason}}
+        end
+
+      enabled?(:bridge_for_teams, deployed_subsystems()) ->
+        {:error, :bft_backfill_pending}
+
+      true ->
+        # Deployment manifest confirms :bridge_for_teams is not deployed in this cluster.
+        # Record `skipped_not_deployed` (never `complete`) so adding :bridge_for_teams
+        # later runs the real BFT backfill and never opens the CMFT protocol gate early.
+        {:ok, %{processed: 0, next: nil, skipped_not_deployed: true}}
+    end
+  end
+
+  @doc "Probes whether this pod supports generation-stamped CMFT station enrollment."
+  def cmft_generation_protocol_probe do
+    enabled = enabled_subsystems()
+    comma_stations = Module.concat([Comma, Stations])
+    bft_cmft = Module.concat([BridgeForTeams, Cmft])
+
+    comma_ok? =
+      not enabled?(:comma_product, enabled) or
+        (Code.ensure_loaded?(comma_stations) and
+           function_exported?(comma_stations, :cmft_generation_protocol_version, 0) and
+           apply(comma_stations, :cmft_generation_protocol_version, []) == 1)
+
+    bft_ok? =
+      not enabled?(:bridge_for_teams, enabled) or
+        (Code.ensure_loaded?(bft_cmft) and
+           function_exported?(bft_cmft, :cmft_generation_protocol_version, 0) and
+           apply(bft_cmft, :cmft_generation_protocol_version, []) == 1)
+
+    %{
+      supported: comma_ok? and bft_ok?,
+      comma_product: enabled?(:comma_product, enabled),
+      bridge_for_teams: enabled?(:bridge_for_teams, enabled),
+      deployed_subsystems: Enum.map(deployed_subsystems(), &Atom.to_string/1),
+      protocol_version: 1
+    }
+  end
+
+  @doc "Release RPC wrapper for `cmft_generation_protocol_probe/0`."
+  def cmft_generation_protocol_probe_rpc do
+    result = cmft_generation_protocol_probe()
+    IO.puts("COMMA_CMFT_PROTOCOL_PROBE:" <> apply(Jason, :encode!, [result]))
+    :ok
+  end
+
+  @doc """
+  Activates the live CMFT generation protocol readiness gate (`cmft_generation_protocol_v1`)
+  ONLY after real BFT data backfill (`group_ownership_markers_bft_v1`) is complete AND
+  every connected Comma enrollment writer supports protocol v1.
+  """
+  def activate_cmft_generation_protocol(verified_writers \\ []) when is_list(verified_writers) do
+    markers = Module.concat([SalixStore, CutoverMarkers])
+    salix_repo = Module.concat([SalixStore, Repo])
+
+    cond do
+      not (Code.ensure_loaded?(markers) and SystemsRuntime.Proc.whereis(salix_repo) != nil) ->
+        {:error, :salix_store_unavailable}
+
+      not enabled?(:bridge_for_teams, deployed_subsystems()) ->
+        apply(markers, :record, [
+          @cmft_generation_protocol_marker,
+          %{"phase" => "skipped_not_deployed", "failed" => 0}
+        ])
+
+        {:ok, :skipped_not_deployed}
+
+      not apply(markers, :completed_cleanly?, [@group_ownership_markers_bft_marker]) ->
+        {:error, :bft_backfill_incomplete}
+
+      not all_connected_comma_writers_upgraded?() ->
+        {:error, :legacy_comma_writer_connected}
+
+      true ->
+        apply(markers, :record, [
+          @cmft_generation_protocol_marker,
+          %{
+            "phase" => "complete",
+            "failed" => 0,
+            "protocol_version" => 1,
+            "verified_writers" => verified_writers
+          }
+        ])
+
+        {:ok, :activated}
+    end
+  end
+
+  @doc "Release RPC wrapper for `activate_cmft_generation_protocol/1`."
+  def activate_cmft_generation_protocol_rpc(verified_writers \\ []) do
+    case activate_cmft_generation_protocol(verified_writers) do
+      {:ok, :activated} ->
+        IO.puts(
+          "COMMA_CMFT_PROTOCOL_ACTIVATE:" <>
+            apply(Jason, :encode!, [%{activated: true, protocol_version: 1}])
+        )
+
+        :ok
+
+      {:ok, :skipped_not_deployed} ->
+        IO.puts(
+          "COMMA_CMFT_PROTOCOL_ACTIVATE:" <>
+            apply(Jason, :encode!, [%{activated: false, skipped_not_deployed: true}])
+        )
+
+        :ok
+
+      {:error, reason} ->
+        raise "CMFT generation protocol activation refused: #{inspect(reason)}"
+    end
+  end
+
+  @doc "Closes `cmft_generation_protocol_v1` (called before rollback or downgrade)."
+  def deactivate_cmft_generation_protocol do
+    markers = Module.concat([SalixStore, CutoverMarkers])
+
+    salix_repo =
+      SystemsRuntime.get_env(
+        :comma,
+        :salix_store_repo_process,
+        Module.concat([SalixStore, Repo])
+      )
+
+    if Code.ensure_loaded?(markers) and SystemsRuntime.Proc.whereis(salix_repo) != nil do
+      apply(markers, :record, [
+        @cmft_generation_protocol_marker,
+        %{"phase" => "closed", "failed" => 0}
+      ])
+
+      :ok
+    else
+      {:error, :salix_store_unavailable}
+    end
+  end
+
+  @doc "Release RPC wrapper for `deactivate_cmft_generation_protocol/0`."
+  def deactivate_cmft_generation_protocol_rpc do
+    case deactivate_cmft_generation_protocol() do
+      :ok ->
+        IO.puts(
+          "COMMA_CMFT_PROTOCOL_DEACTIVATE:" <> apply(Jason, :encode!, [%{activated: false}])
+        )
+
+        :ok
+
+      {:error, reason} ->
+        raise "CMFT generation protocol deactivation refused: #{inspect(reason)}"
+    end
+  end
+
+  defp all_connected_comma_writers_upgraded? do
+    bft_cmft = Module.concat([BridgeForTeams, Cmft])
+
+    if Code.ensure_loaded?(bft_cmft) and
+         function_exported?(bft_cmft, :all_connected_comma_writers_upgraded?, 0) do
+      apply(bft_cmft, :all_connected_comma_writers_upgraded?, [])
+    else
+      true
+    end
+  end
+
+  defp deployed_subsystems do
+    comma = Module.concat([Comma])
+
+    if Code.ensure_loaded?(comma) and function_exported?(comma, :deployed_subsystems, 0) do
+      apply(comma, :deployed_subsystems, [])
+    else
+      enabled_subsystems()
+    end
+  end
+
+  defp find_comma_product_peer(comma_repo) do
+    case SystemsRuntime.get_env(:comma, :group_ownership_markers_comma_peer_fn, nil) do
+      fun when is_function(fun, 0) ->
+        fun.()
+
+      _ ->
+        Enum.find(Node.list(:visible), fn node ->
+          try do
+            :erpc.call(node, Process, :whereis, [comma_repo], 1_500) != nil
+          rescue
+            _ -> false
+          catch
+            _, _ -> false
+          end
+        end)
+    end
+  end
+
+  defp find_bft_peer(bft_repo) do
+    case SystemsRuntime.get_env(:comma, :group_ownership_markers_bft_peer_fn, nil) do
+      fun when is_function(fun, 0) ->
+        fun.()
+
+      _ ->
+        Enum.find(Node.list(:visible), fn node ->
+          try do
+            :erpc.call(node, Process, :whereis, [bft_repo], 1_500) != nil
+          rescue
+            _ -> false
+          catch
+            _, _ -> false
+          end
+        end)
     end
   end
 

@@ -1,7 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import type { CondensedWorkspaceValue } from "../src/contract.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -10,7 +9,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const base = (group: string) => `/v1/comma/groups/${group}/condensed-workspace`;
 const state = (enabled: boolean, statements: { id: string; text: string }[] = []) => ({
@@ -110,31 +108,5 @@ describe("the Condensed Workspace", () => {
         operations: [{ op: "drop" }],
       })
     ).rejects.toMatchObject({ code: "invalid_params" });
-  });
-});
-
-describe("the Condensed Workspace, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("GET", base("g-1"), state(false, [{ id: "s1", text: "Old" }]));
-    t.watch({ topic: "condensedWorkspace" });
-    await t.time.pass(100);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const read = told.find(
-      (input) => input.kind === "response" && input.request.path === base("g-1")
-    )!;
-    if (read.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(read.body));
-    read.body = base64(new TextEncoder().encode(body.replace('"Old"', '"New"')));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

@@ -179,8 +179,9 @@ test "Wave 8A bridge: signed-out IM claim preview -> sign-in -> redeem, Public S
   debug_assert(signals::untracked(fn() { b.model.more.session_history.get() }).is_none(), "closing session history clears feed")
 }
 
-// Home's Router chat (no Task open): its pictures and audio are read as an open Task's are (P1-207).
-test "more wire: Home's chat reads its image and audio attachments into the model" {
+// Home's Router chat (no Task open): its pictures are read as an open Task's are (P1-207); its audio is a file card
+// (MessageAttachments.tsx: only pictures and mp4/webm videos show in place), never read whole.
+test "more wire: Home's chat reads its image attachments into the model, its audio not" {
   let host = comma_core::FakeHost::new(test_info())
   let sig = comma_core::CoreSignals::new(host.core)
   let ports = BridgePorts::{
@@ -224,19 +225,70 @@ test "more wire: Home's chat reads its image and audio attachments into the mode
   settle()
   let image = "/v1/comma/groups/g_1/conversations/r_1/messages/m1/attachments/1"
   let audio = "/v1/comma/groups/g_1/conversations/r_1/messages/m1/attachments/2"
-  debug_assert(host.has_request("GET", image) && host.has_request("GET", audio), "both asked without a Task open")
+  debug_assert(host.has_request("GET", image), "the picture asked without a Task open")
+  debug_assert(!host.has_request("GET", audio) && b.model.media_of("att:m1:2") is None, "the audio not read")
   debug_assert(b.model.media_of("att:m1:1") == Some(comma_app_state::MediaState::MediaAsked), "the picture said loading")
   debug_assert(host.respond_with("GET", image, 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "PNG!"), "the picture")
-  debug_assert(host.respond_with("GET", audio, 206, [("content-type", "audio/mpeg"), ("content-range", "bytes 0-2/3")], "ID3"), "the audio")
   settle()
   match b.model.media_of("att:m1:1") {
     Some(comma_app_state::MediaState::MediaHere(bytes, ty)) => debug_assert(bytes.length() == 4 && ty == "image/png", "the picture here")
     _ => debug_assert(false, "the picture here")
   }
-  match b.model.media_of("att:m1:2") {
-    Some(comma_app_state::MediaState::MediaHere(_, ty)) => debug_assert(ty == "audio/mpeg", "the audio here")
-    _ => debug_assert(false, "the audio here")
+}
+
+// An agent's 451 MB video (Cue c05_task2_detail: `Loading…` for ever): never read whole (one read of it, bounded at
+// 10 MB, can only fail), but a part at a time as its player asks (MessageInlineVideo.tsx, file-streams.ts `CORE_PART`):
+// each part asked by `Range`, told with the file's whole size, and let go of once taken.
+test "more wire: a large video attachment streams by parts as its player asks, never read whole" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  let history = "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[" +
+    "{\"type\":\"text\",\"text\":\"The video.\"}," +
+    "{\"type\":\"file\",\"file_name\":\"talk.mp4\",\"mime_type\":\"video/mp4\",\"size\":451694249}]}]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, history), "its history:" + waiting_paths(host))
+  settle()
+  settle()
+  let video = "/v1/comma/groups/g_1/conversations/r_1/messages/m1/attachments/1"
+  let key = "att:m1:1"
+  debug_assert(!host.has_request("GET", video) && b.model.media_of(key) is None, "not read whole:" + waiting_paths(host))
+  // (the player's first part)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaSpan(key, 0L, comma_app_state::media_part_max))))
+  settle()
+  let asked = host.waiting()
+  let mut range = ""
+  for r in asked {
+    if r.req.path.starts_with(video) {
+      for h in r.req.headers {
+        if h.0 == "range" {
+          range = h.1
+        }
+      }
+    }
   }
+  debug_assert(range == "bytes=0-8388607", "asked by its range: \{range}")
+  debug_assert(signals::untracked(fn() { b.model.media_spans_of(key) }).length() == 0, "nothing told while it is read")
+  debug_assert(host.respond_with("GET", video, 206, [("content-type", "video/mp4"), ("content-range", "bytes 0-3/451694249")], "ftyp"), "the part")
+  settle()
+  let told = signals::untracked(fn() { b.model.media_spans_of(key) })
+  debug_assert(told.length() == 1 && told[0].0 == 0L, "the part told: \{told.length()}")
+  match told[0].1 {
+    comma_app_state::SpanRead::SpanHere(bytes, total) => debug_assert(bytes.length() == 4 && total == 451694249L, "the part and the whole size")
+    _ => debug_assert(false, "the part read")
+  }
+  // (taken by the player: let go of in the model and the core)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForgetMediaSpan(key, 0L))))
+  settle()
+  debug_assert(signals::untracked(fn() { b.model.media_spans_of(key) }).length() == 0, "let go of")
+  match b.media_source(key) {
+    Some(src) => debug_assert(match host.core.media_span_read(src, 0L) { comma_core::MediaRead::MediaNone => true; _ => false }, "the core holds it no more")
+    None => debug_assert(false, "its source")
+  }
+  // (a part refused: said so, so the player stops)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaSpan(key, 4L, 16))))
+  settle()
+  debug_assert(host.respond("GET", video, 404, "{\"error\":\"not_found\"}"), "refused")
+  settle()
+  let refused = signals::untracked(fn() { b.model.media_spans_of(key) })
+  debug_assert(refused.length() == 1 && refused[0].0 == 4L && (match refused[0].1 { comma_app_state::SpanRead::SpanRefused(_) => true; _ => false }), "the refusal told: \{refused.length()}")
 }
 
 // (signed in over the test host with `workspaces` listed (the first the one worked in), Home's Router chat `r_1` made)
@@ -363,4 +415,37 @@ test "more wire: each workspace's kind, organization and org icon reach the acco
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(comma_app::org_icon_key("ws_t", "h1")))))
   settle()
   debug_assert(host.has_request("GET", "/v1/comma/workspaces/ws_t/org-icon?v=h1"), "the org icon asked by its revision:" + waiting_paths(host))
+  // (refused 404 with the server's own code: the status kept with it, so it is never read again (isRetryableError))
+  let key = comma_app::org_icon_key("ws_t", "h1")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_t/org-icon?v=h1", 404, "{\"error\":\"missing_icon\"}"), "answered 404")
+  settle()
+  let st = signals::untracked(fn() { b.model.media_of(key) })
+  debug_assert(st == Some(comma_app_state::MediaState::MediaRefused("http_404:missing_icon")), "refused with its status")
+  debug_assert(!comma_app_state::avatar_read_retryable("http_404:missing_icon") && comma_app_state::avatar_read_retryable("http_503:upstream_down"), "a 404 never read again, a 503 again")
+}
+
+test "more wire: an avatar refused 404 under a code of the server's own that starts http_ keeps its status, never read again" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  let k = comma_app::org_icon_key("ws_1", "h1")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(k))))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_1/org-icon?v=h1", 404, "{\"error\":\"http_upstream\"}"), "read issued")
+  settle()
+  match signals::untracked(fn() { b.model.media_of(k) }) {
+    Some(comma_app_state::MediaState::MediaRefused(why)) => debug_assert(why == "http_404:http_upstream" && !comma_app_state::avatar_read_retryable(why), "a permanent 404: " + why)
+    _ => debug_assert(false, "no refusal in the model")
+  }
+}
+
+test "more wire: an avatar refused 503 under a code of the server's own that reads http_404 stays a transient refusal" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  let k = comma_app::org_icon_key("ws_1", "h1")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(k))))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_1/org-icon?v=h1", 503, "{\"error\":\"http_404\"}"), "read issued")
+  settle()
+  match signals::untracked(fn() { b.model.media_of(k) }) {
+    Some(comma_app_state::MediaState::MediaRefused(why)) => debug_assert(why == "http_503:http_404" && comma_app_state::avatar_read_retryable(why), "a transient 503: " + why)
+    _ => debug_assert(false, "no refusal in the model")
+  }
 }

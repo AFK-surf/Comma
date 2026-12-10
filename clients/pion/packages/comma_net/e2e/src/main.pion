@@ -309,14 +309,14 @@ fn e2e_tmp_dir(world : World) -> String {
   let raw = match env_get(world, "TMPDIR") {
     Some(t) if t != "" => t
     _ =>
-      match env_get(world, "TEMP") {
+    match env_get(world, "TEMP") {
+      Some(t) if t != "" => t
+      _ =>
+      match env_get(world, "TMP") {
         Some(t) if t != "" => t
-        _ =>
-          match env_get(world, "TMP") {
-            Some(t) if t != "" => t
-            _ => "/tmp"
-          }
+        _ => "/tmp"
       }
+    }
   }
   let mut end = raw.length()
   while end > 1 && (raw.code_unit_at(end - 1) == 0x2F || raw.code_unit_at(end - 1) == 0x5C) {
@@ -886,6 +886,8 @@ pub fn main(world : World) -> Int {
     Err(e) => check(world, false, "voice call full E2E (" + e + ")", failures)
   }
   ws_checks(world, failures)
+  keep_alive_pool_checks(world, failures)
+  https_keep_alive_pool_checks(world, failures)
   io_println("tls backend: " + comma_net::tls_backend())
   if failures.length() == 0 {
     io_println("E2E PASS")
@@ -894,6 +896,219 @@ pub fn main(world : World) -> Int {
     io_println("E2E FAIL (" + failures.length().to_string() + ")")
     1
   }
+}
+
+fn keep_alive_pool_checks(world : World, failures : Array[String]) -> Unit {
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  if lfd < 0 {
+    check(world, false, "keep_alive_pool_checks: listen failed", failures)
+    return
+  }
+  let port = tcp_local_port(world, lfd)
+  let stop = AtomicInt::new(0)
+  let accepts = AtomicInt::new(0)
+  let origin = comma_net::Origin::{ scheme: "http", host: "127.0.0.1", port }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while stop.load() == 0 {
+        let c = tcp_accept(world, lfd)
+        if c < 0 {
+          break
+        }
+        if stop.load() != 0 {
+          tcp_close(world, c)
+          break
+        }
+        let acc_n = accepts.fetch_add(1) + 1
+        // Connection 1 serves 5 keep-alive requests then closes (testing reuse + stale recovery).
+        // Connection 2 serves 1 request with Connection: close (testing non-pooling).
+        // Connection 3 serves 1 final request.
+        let mut served = 0
+        while true {
+          let req = tcp_read(world, c, 8192)
+          if req.length() == 0 {
+            break
+          }
+          served = served + 1
+          let close_hdr = if acc_n == 2 { "connection: close\r\n" } else { "" }
+          let body = "{\"accept\":" + acc_n.to_string() + ",\"req\":" + served.to_string() + "}"
+          let wire = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: " + body.length().to_string() + "\r\n" + close_hdr + "\r\n" + body
+          if tcp_write(world, c, wire) < 0 {
+            break
+          }
+          if (acc_n == 1 && served >= 5) || acc_n >= 2 {
+            break
+          }
+        }
+        tcp_close(world, c)
+      }
+    })
+
+    let do_req = fn(path : String) -> (Int, String, String) {
+      let req = match comma_net::encode_request(origin, "GET", path, [], None, None, keep_alive=true) {
+        Ok(b) => b.to_string()
+        Err(e) => return (-1, "", e)
+      }
+      let mut st = 0
+      let body = StringBuilder::new()
+      let r = comma_net::exchange_pooled(world, origin, req, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+        match ev {
+          comma_net::ResponseEvent::Head(code, _) => st = code
+          comma_net::ResponseEvent::Body(b) => body.write_string(b.to_string())
+          comma_net::ResponseEvent::End => ()
+        }
+        true
+      })
+      match r {
+        Ok(_) => (st, body.to_string(), "")
+        Err(e) => (-1, "", e)
+      }
+    }
+
+    // 1. Five sequential requests must reuse the exact same TCP connection (accept == 1).
+    let mut reuse_ok = true
+    for i in 1..<6 {
+      let (st, body, err) = do_req("/ka/" + i.to_string())
+      if st != 200 || body != "{\"accept\":1,\"req\":" + i.to_string() + "}" || err != "" {
+        reuse_ok = false
+      }
+    }
+    check(world, reuse_ok && accepts.load() == 1, "HTTP/1.1 Keep-Alive reused 1 TCP connection across 5 requests (accepts=" + accepts.load().to_string() + ")", failures)
+
+    // 2. Give the server a moment to close connection 1; request 6 must recover cleanly on connection 2.
+    sleep_ms(world, 15)
+    let (st6, body6, err6) = do_req("/ka/6")
+    check(world, st6 == 200 && body6 == "{\"accept\":2,\"req\":1}" && err6 == "", "Keep-Alive recovered transparently from server-closed idle socket (" + body6 + " " + err6 + ")", failures)
+
+    // 3. Connection 2 replied with Connection: close, so request 7 must open connection 3.
+    let (st7, body7, err7) = do_req("/ka/7")
+    check(world, st7 == 200 && body7 == "{\"accept\":3,\"req\":1}" && err7 == "", "Connection: close response was not pooled (" + body7 + " " + err7 + ")", failures)
+
+    stop.store(1)
+    let wake = tcp_connect(world, "127.0.0.1", port)
+    if wake >= 0 {
+      tcp_close(world, wake)
+    }
+  })
+  tcp_close(world, lfd)
+}
+
+let TEST_HTTPS_CERT_PEM : String = "-----BEGIN CERTIFICATE-----\nMIIBnDCCAUGgAwIBAgIUeLfVBrd1+BhjjhikfKHNLFF8ALwwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwOTAwNDAwMFoYDzIxMjYxMTE1\nMDA0MDAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAShvpryfikFDviLXljepIGHslgH6twWOrONVMyfHouBEcKyIXphri//\n1+DcM4eh5mf4ZbFHRGh95tom9ilS5BQ0o28wbTAdBgNVHQ4EFgQUAtdAchsARn43\n8YcJaQqNkYq81Z4wHwYDVR0jBBgwFoAUAtdAchsARn438YcJaQqNkYq81Z4wDwYD\nVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\nzj0EAwIDSQAwRgIhAPdjaDWjqhqyFEYn8cBeDcmBV5H6d8dkIlGPW/zntef6AiEA\nl9LiDKrJ8j+3QphZJnp5gTkTF5MFapsp0ToOz4zTz2k=\n-----END CERTIFICATE-----\n"
+
+let TEST_HTTPS_KEY_PEM : String = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgFwyp5PFxCv0DoDFf\nce21GPN9Cd8FG6f1U+HpVipL42KhRANCAAShvpryfikFDviLXljepIGHslgH6twW\nOrONVMyfHouBEcKyIXphri//1+DcM4eh5mf4ZbFHRGh95tom9ilS5BQ0\n-----END PRIVATE KEY-----\n"
+
+fn https_keep_alive_pool_checks(world : World, failures : Array[String]) -> Unit {
+  let tmp = env_get(world, "TMPDIR").unwrap_or(env_get(world, "TEMP").unwrap_or("/tmp"))
+  let dir = tmp + "/comma-https-ka-" + clock_now_ms(world).to_string()
+  let _ = fs_mkdir_p(world, dir)
+  let cert_path = dir + "/cert.pem"
+  let key_path = dir + "/key.pem"
+  let _ = fs_write(world, cert_path, TEST_HTTPS_CERT_PEM)
+  let _ = fs_write(world, key_path, TEST_HTTPS_KEY_PEM)
+  let listener = match comma_tls::test_tls_listen(world, "127.0.0.1", 0, cert_path, key_path) {
+    Ok(l) => l
+    Err(e) => {
+      let _ = fs_remove(world, cert_path)
+      let _ = fs_remove(world, key_path)
+      let _ = fs_remove(world, dir)
+      if e.contains("not supported") {
+        io_println("  skip HTTPS/1.1 Keep-Alive loopback check (" + e + ")")
+        return
+      }
+      check(world, false, "https_keep_alive_pool_checks: listen failed (" + e + ")", failures)
+      return
+    }
+  }
+  let port = listener.port
+  let stop = AtomicInt::new(0)
+  let accepts = AtomicInt::new(0)
+  let origin = comma_net::Origin::{ scheme: "https", host: "127.0.0.1", port }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while stop.load() == 0 {
+        let c = match comma_tls::test_tls_accept(world, listener) {
+          Ok(conn) => conn
+          Err(_) => break
+        }
+        if stop.load() != 0 {
+          comma_tls::test_tls_close(world, c)
+          break
+        }
+        let acc_n = accepts.fetch_add(1) + 1
+        // Connection 1 serves 5 keep-alive requests then closes (testing TLS reuse + stale recovery).
+        // Connection 2 serves 1 request with Connection: close (testing non-pooling).
+        // Connection 3 serves 1 final request.
+        let mut served = 0
+        while true {
+          let req = comma_tls::test_tls_read(world, c)
+          if req.length() == 0 {
+            break
+          }
+          served = served + 1
+          let close_hdr = if acc_n == 2 { "connection: close\r\n" } else { "" }
+          let body = "{\"accept\":" + acc_n.to_string() + ",\"req\":" + served.to_string() + "}"
+          let wire = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: " + body.length().to_string() + "\r\n" + close_hdr + "\r\n" + body
+          if comma_tls::test_tls_write(world, c, wire.to_bytes()).is_err() {
+            break
+          }
+          if (acc_n == 1 && served >= 5) || acc_n >= 2 {
+            break
+          }
+        }
+        comma_tls::test_tls_close(world, c)
+      }
+    })
+
+    let do_req = fn(path : String) -> (Int, String, String) {
+      let req = match comma_net::encode_request(origin, "GET", path, [], None, None, keep_alive=true) {
+        Ok(b) => b.to_string()
+        Err(e) => return (-1, "", e)
+      }
+      let mut st = 0
+      let body = StringBuilder::new()
+      let r = comma_net::exchange_pooled_insecure_for_test(world, origin, req, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+        match ev {
+          comma_net::ResponseEvent::Head(code, _) => st = code
+          comma_net::ResponseEvent::Body(b) => body.write_string(b.to_string())
+          comma_net::ResponseEvent::End => ()
+        }
+        true
+      })
+      match r {
+        Ok(_) => (st, body.to_string(), "")
+        Err(e) => (-1, "", e)
+      }
+    }
+
+    // 1. Five sequential HTTPS GETs must reuse the exact same TLS connection (accepts == 1).
+    let mut reuse_ok = true
+    for i in 1..<6 {
+      let (st, body, err) = do_req("/https-ka/" + i.to_string())
+      if st != 200 || body != "{\"accept\":1,\"req\":" + i.to_string() + "}" || err != "" {
+        reuse_ok = false
+      }
+    }
+    check(world, reuse_ok && accepts.load() == 1, "HTTPS/1.1 Keep-Alive reused 1 TLS connection across 5 requests (accepts=" + accepts.load().to_string() + ")", failures)
+
+    // 2. Give the server a moment to close connection 1; request 6 must recover cleanly on connection 2.
+    sleep_ms(world, 15)
+    let (st6, body6, err6) = do_req("/https-ka/6")
+    check(world, st6 == 200 && body6 == "{\"accept\":2,\"req\":1}" && err6 == "", "HTTPS Keep-Alive recovered transparently from server-closed idle TLS socket (" + body6 + " " + err6 + ")", failures)
+
+    // 3. Connection 2 replied with Connection: close, so request 7 must open connection 3.
+    let (st7, body7, err7) = do_req("/https-ka/7")
+    check(world, st7 == 200 && body7 == "{\"accept\":3,\"req\":1}" && err7 == "", "HTTPS Connection: close response was not pooled (" + body7 + " " + err7 + ")", failures)
+
+    stop.store(1)
+    let wake = tcp_connect(world, "127.0.0.1", port)
+    if wake >= 0 {
+      tcp_close(world, wake)
+    }
+  })
+  comma_tls::test_tls_listener_close(world, listener)
+  let _ = fs_remove(world, cert_path)
+  let _ = fs_remove(world, key_path)
+  let _ = fs_remove(world, dir)
 }
 
 fn ws_e2e_frame(fin : Bool, opcode : Int, payload : String) -> Bytes {
@@ -939,10 +1154,10 @@ fn ws_checks(w : World, failures : Array[String]) -> Unit {
       let _ = tcp_write(w, c, resp)
       // Send two back-to-back messages in one coalesced burst + a fragmented text frame interleaved with Ping + Pong!
       let burst = ws_e2e_frame(true, 1, "msg-one")
-        .concat(ws_e2e_frame(true, 1, "msg-two"))
-        .concat(ws_e2e_frame(false, 1, "frag-"))
-        .concat(ws_e2e_frame(true, 9, "ping"))
-        .concat(ws_e2e_frame(true, 0, "done"))
+      .concat(ws_e2e_frame(true, 1, "msg-two"))
+      .concat(ws_e2e_frame(false, 1, "frag-"))
+      .concat(ws_e2e_frame(true, 9, "ping"))
+      .concat(ws_e2e_frame(true, 0, "done"))
       let _ = tcp_write(w, c, burst.to_string())
       // Read client's masked frames (text + pong + ping) and reply with Pong so client's recv_until_pong drains everything.
       let client_bytes = tcp_read(w, c, 4096)

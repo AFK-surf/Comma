@@ -1,0 +1,1584 @@
+// Desktop local Drive host (`SynchHost`): owns a background `ui::Worker` thread for Synchronicity
+// control-plane commands and local filesystem space operations (zero blocking IO on the render thread).
+// Bridges `Bridge::on_local_drive`, `Bridge::on_local_drive_upload`, and `Bridge::on_local_drive_drop_paths`
+// to `AppModel` signals (`DriveLocalSpacesLoaded`, `DriveLocalUpdated`, `TransferSaid`, `Notify`).
+
+import "base64"
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+
+///|
+/// Commands sent from the render thread to the Synchronicity background worker (all `Send`).
+pub enum SynchCmd {
+  Configure(String, String, String) // (data_dir, local_root, synch_bin)
+  Refresh
+  UploadBytes(String, ImmArray[String], ImmArray[(Int, String, String)]) // (space, folder, [(tid, name, base64)])
+  ImportPaths(String, ImmArray[String], ImmArray[String]) // (space, folder, source_paths)
+  NewFile(String, ImmArray[String], String, String)
+  NewFolder(String, ImmArray[String], String)
+  Rename(String, String)
+  Move(ImmArray[String], ImmArray[String])
+  Delete(ImmArray[String])
+  KeepOffline(ImmArray[String], Bool)
+  SetSpacesSynced(ImmArray[(String, Bool)])
+  KeepVersion(String, String)
+  LoadFileVersions(String)
+  RetrySync
+  AddSpace
+  RenameSpace(String, String)
+  RemoveSpace(String)
+  SetView(String, String)
+  Restart
+}
+
+///|
+/// Events emitted from the Synchronicity worker back to the render thread (all `Send`).
+pub enum SynchEv {
+  Snapshot(String) // JSON-encoded local Drive snapshot (spaces, files, local state)
+  TransferResult(Int, Bool, String) // (transfer_id, ok, path_or_reason)
+  Notice(Bool, String) // (ok, message)
+  SpaceSynced(String, String, Bool, String) // (space id, its name, synced now, its root here: "" one it replicates)
+  SpaceRenamed(String, String) // (the name it had, the name it has)
+  SpaceRemoved(String) // (its name)
+}
+
+///|
+/// Worker-local mutable state (lives exclusively on the Synchronicity worker thread).
+pub struct SynchWorkerState {
+  mut data_dir : String
+  mut local_root : String
+  mut default_want_root : String
+  default_legacy_roots : Array[String]
+  mut synch_bin : String
+  mut node_status : String // "ready" | "starting" | "unavailable" | "error"
+  mut node_reason : String
+  mut own_origin : String
+  mut origin : String
+  mut policy : String
+  mut history_seq : Int
+  mut next_space_seq : Int
+  mut write_seq : Int
+  spaces : Array[(String, String, String, Bool)] // (id, label, path, synced)
+  listed_files : Array[(String, Array[comma_app_state::DriveFile])]
+  devices : Array[comma_app_state::DriveDevice]
+  file_versions : Array[(String, Array[comma_app_state::DriveFileVersion])]
+  pins : Array[String]
+  history : Array[comma_app_state::DriveSyncHistoryEntry]
+  failed_stages : Array[(String, String, String)] // (history_entry_id, stage, adopt_select)
+  staged : StagedImports
+}
+
+pub fn SynchWorkerState::new() -> SynchWorkerState {
+  SynchWorkerState::{
+    data_dir: "",
+    local_root: "",
+    default_want_root: "",
+    default_legacy_roots: [],
+    synch_bin: "",
+    node_status: "unavailable",
+    node_reason: "",
+    own_origin: "",
+    origin: "",
+    policy: "newest",
+    history_seq: 0,
+    next_space_seq: 1,
+    write_seq: 0,
+    spaces: [],
+    listed_files: [],
+    devices: [],
+    file_versions: [],
+    pins: [],
+    history: [],
+    failed_stages: [],
+    staged: StagedImports::new(),
+  }
+}
+
+fn SynchWorkerState::space_root(self : SynchWorkerState, space_id : String) -> Option[String] {
+  for s in self.spaces {
+    if s.0 == space_id && s.2 != "" {
+      return Some(s.2)
+    }
+  }
+  None
+}
+
+fn SynchWorkerState::parse_file_id(file_id : String) -> Option[(String, String)] {
+  if !file_id.starts_with("synch:") {
+    return None
+  }
+  let rest = file_id.slice(6, file_id.length())
+  let colon = rest.index_of(":")
+  if colon <= 0 {
+    return None
+  }
+  Some((rest.slice(0, colon), rest.slice(colon + 1, rest.length())))
+}
+
+///|
+/// Builds the `synch v0.1.20` `ls` target argument (`<origin>:<space>` when viewing a specific peer, else `<space>`).
+fn SynchWorkerState::ls_target_arg(self : SynchWorkerState, space_id : String) -> String {
+  if self.origin != "" && self.origin != self.own_origin {
+    self.origin + ":" + space_id
+  } else {
+    space_id
+  }
+}
+
+fn SynchWorkerState::fail_info_of(self : SynchWorkerState, entry_id : String) -> (String, String) {
+  for tup in self.failed_stages {
+    if tup.0 == entry_id {
+      return (tup.1, tup.2)
+    }
+  }
+  ("", "")
+}
+
+fn SynchWorkerState::listed_files_for(self : SynchWorkerState, space_id : String) -> Option[Array[comma_app_state::DriveFile]] {
+  for pair in self.listed_files {
+    if pair.0 == space_id {
+      return Some(pair.1)
+    }
+  }
+  None
+}
+
+fn SynchWorkerState::set_file_versions(self : SynchWorkerState, file_id : String, vers : Array[comma_app_state::DriveFileVersion]) -> Unit {
+  let next : Array[(String, Array[comma_app_state::DriveFileVersion])] = []
+  for pair in self.file_versions {
+    if pair.0 != file_id {
+      next.push(pair)
+    }
+  }
+  if vers.length() >= 2 {
+    next.push((file_id, vers))
+  }
+  self.file_versions.clear()
+  for pair in next {
+    self.file_versions.push(pair)
+  }
+}
+
+fn SynchWorkerState::versions_count_of(self : SynchWorkerState, file_id : String) -> Int {
+  for pair in self.file_versions {
+    if pair.0 == file_id && pair.1.length() > 1 {
+      return pair.1.length()
+    }
+  }
+  1
+}
+
+fn SynchWorkerState::record_history(
+  self : SynchWorkerState,
+  w : World,
+  name : String,
+  folder : Bool,
+  ok : Bool,
+  upload : Bool,
+  op : String,
+  size : Option[Int64],
+  file_id : String,
+  fail_stage~ : String = "",
+  fail_select~ : String = "",
+) -> Unit {
+  self.history_seq = self.history_seq + 1
+  let entry_id = "sh-" + self.history_seq.to_string()
+  if !ok && fail_stage != "" {
+    self.failed_stages.push((entry_id, fail_stage, fail_select))
+  }
+  let entry = comma_app_state::DriveSyncHistoryEntry::{
+    id: entry_id,
+    name,
+    folder,
+    status: if ok { comma_app_state::DriveSyncStatus::SyncSuccess } else { comma_app_state::DriveSyncStatus::SyncFailed },
+    direction: if upload { comma_app_state::DriveSyncDirection::SyncUpload } else { comma_app_state::DriveSyncDirection::SyncDownload },
+    operation: if op == "added" {
+      comma_app_state::DriveSyncOperation::SyncAdded
+    } else if op == "removed" {
+      comma_app_state::DriveSyncOperation::SyncRemoved
+    } else {
+      comma_app_state::DriveSyncOperation::SyncUpdated
+    },
+    size,
+    at_ms: clock_now_ms(w),
+    file_id,
+    resolved: false,
+  }
+  let next : Array[comma_app_state::DriveSyncHistoryEntry] = [entry]
+  for old in self.history {
+    if next.length() < comma_app_state::drive_sync_history_max {
+      next.push(old)
+    }
+  }
+  self.history.clear()
+  for e in next {
+    self.history.push(e)
+  }
+}
+
+///|
+/// Runs one authenticated control-plane command through the `synch` CLI boundary.
+/// Strictly fail-closed: verifies 32-byte `control.token` + local control endpoint and fails if
+/// `synch` is missing or the daemon returns a non-zero exit code.
+fn SynchWorkerState::control_run(self : SynchWorkerState, w : World, cli_args : Array[String]) -> Result[String, String] {
+  match verify_synch_control_transport(w, self.data_dir, desktop_os()) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  synch_cli_exec(w, self.synch_bin, self.data_dir, cli_args)
+}
+
+fn SynchWorkerState::persist_settings(self : SynchWorkerState, w : World) -> Unit {
+  if self.data_dir == "" {
+    return
+  }
+  let settings : Array[SpaceLocalSetting] = []
+  for s in self.spaces {
+    settings.push(SpaceLocalSetting::{
+      space_id: s.0,
+      auto_adopt: Some(s.3),
+      label: Some(s.1),
+      root_path: Some(s.2),
+    })
+  }
+  let _ = save_drive_settings_data(w, self.data_dir, DriveSettingsData::{
+    next_space_seq: self.next_space_seq,
+    spaces: settings,
+  })
+}
+
+fn SynchWorkerState::set_default_space_root(self : SynchWorkerState, root : String) -> Unit {
+  self.local_root = root
+  for i in 0..<self.spaces.length() {
+    let s = self.spaces[i]
+    if s.0 == SYNCH_DEFAULT_SPACE {
+      self.spaces[i] = (s.0, s.1, root, s.3)
+    }
+  }
+}
+
+///|
+/// Ensures the default `comma-drive` source is registered with the live daemon
+/// (1:1 Electron `synchronicity/index.ts` `#ensureDefaultSource`):
+/// - Preserves any already-published non-filesystem source (e.g. `api`) without ever calling `source rm`/`source add`.
+/// - Reuses an already-published non-legacy filesystem path so UI listing and local drop stay on the same directory.
+/// - Only removes & migrates when the published source is a known legacy filesystem path, or registers when missing.
+fn SynchWorkerState::ensure_default_source(self : SynchWorkerState, w : World) -> Result[Unit, String] {
+  let os = desktop_os()
+  let sources = match self.control_run(w, ["source", "ls"]) {
+    Ok(out) => out
+    Err(e) => {
+      self.node_status = "error"
+      self.node_reason = "source ls failed: " + e
+      return Err(self.node_reason)
+    }
+  }
+  let mut legacy_published_path = ""
+  match parse_published_source(sources, SYNCH_DEFAULT_SPACE) {
+    PublishedSource::NonFilesystem(_) => {
+      // Non-filesystem source (e.g. `api`): NEVER run `source rm` / `source add`.
+      // Keep the source & its published records intact; clear local root so local disk drops fail closed.
+      self.set_default_space_root("")
+      return Ok(())
+    }
+    PublishedSource::Filesystem(pub_path) => {
+      let mut is_legacy = false
+      for legacy in self.default_legacy_roots {
+        if same_source_path(pub_path, legacy, os) {
+          is_legacy = true
+          break
+        }
+      }
+      if !is_legacy {
+        self.set_default_space_root(pub_path)
+        return Ok(())
+      }
+      legacy_published_path = pub_path
+    }
+    PublishedSource::Missing => ()
+  }
+  let want = if self.default_want_root != "" { self.default_want_root } else { self.local_root }
+  let root = prepare_default_root(w, want, self.default_legacy_roots)
+  let needs_repoint = legacy_published_path == "" || !same_source_path(legacy_published_path, root, os)
+  if needs_repoint {
+    if legacy_published_path != "" {
+      match self.control_run(w, ["source", "rm", SYNCH_DEFAULT_SPACE]) {
+        Ok(_) => ()
+        Err(e) => {
+          self.node_status = "error"
+          self.node_reason = "source rm failed: " + e
+          return Err(self.node_reason)
+        }
+      }
+    }
+    match self.control_run(w, ["source", "add", SYNCH_DEFAULT_SPACE, root]) {
+      Ok(_) => ()
+      Err(e) => {
+        self.node_status = "error"
+        self.node_reason = "source add failed: " + e
+        return Err(self.node_reason)
+      }
+    }
+    match self.control_run(w, ["source", "scan", SYNCH_DEFAULT_SPACE]) {
+      Ok(_) => ()
+      Err(e) => {
+        self.node_status = "error"
+        self.node_reason = "source scan failed: " + e
+        return Err(self.node_reason)
+      }
+    }
+  }
+  self.set_default_space_root(root)
+  Ok(())
+}
+
+///|
+/// Refreshes daemon status, node identity, trusted peers (devices), operator pins, and per-file
+/// multi-device versions from the live Synchronicity daemon. Strictly fail-closed on errors.
+fn SynchWorkerState::refresh_from_daemon(self : SynchWorkerState, w : World, ensure_default~ : Bool = false) -> Result[Unit, String] {
+  if self.synch_bin == "" || !fs_exists(w, self.synch_bin) || fs_is_dir(w, self.synch_bin) {
+    self.node_status = "unavailable"
+    self.node_reason = "synch binary not found"
+    self.devices.clear()
+    self.file_versions.clear()
+    return Err(self.node_reason)
+  }
+  match self.control_run(w, ["daemon", "status"]) {
+    Err(e) => {
+      self.node_status = "error"
+      self.node_reason = e
+      return Err(e)
+    }
+    Ok(out) => {
+      match synch_status_of(true, out) {
+        SynchStatus::SynchRunning(_) => ()
+        SynchStatus::SynchStopped(msg) => {
+          self.node_status = "error"
+          self.node_reason = if msg != "" { msg } else { "synch daemon is not running" }
+          return Err(self.node_reason)
+        }
+        SynchStatus::SynchUnavailable(msg) => {
+          self.node_status = "unavailable"
+          self.node_reason = if msg != "" { msg } else { "synch daemon is unavailable" }
+          return Err(self.node_reason)
+        }
+      }
+    }
+  }
+  // Query node identity (`synch id`)
+  match self.control_run(w, ["id"]) {
+    Ok(out) => {
+      let (orig, _, waiting_on) = parse_synch_id(out)
+      if waiting_on != "" {
+        self.node_status = "starting"
+        self.node_reason = "Waiting for " + waiting_on + " to name this device."
+        return Ok(())
+      }
+      if orig != "" {
+        self.own_origin = orig
+        if self.origin == "" {
+          self.origin = orig
+        }
+      }
+    }
+    Err(e) => {
+      self.node_status = "error"
+      self.node_reason = e
+      return Err(e)
+    }
+  }
+  // On Configure / Restart, ensure the default `comma-drive` source is published (or reuse custom path)
+  // before listing spaces, matching Electron `synchronicity/index.ts` `#ensureDefaultSource`.
+  if ensure_default {
+    match self.ensure_default_source(w) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  // Query trusted peer origins (`synch peer ls`) to populate real multi-device list
+  self.devices.clear()
+  if self.own_origin != "" {
+    self.devices.push(comma_app_state::DriveDevice::{
+      id: self.own_origin,
+      label: self.own_origin,
+      current: true,
+    })
+  }
+  match self.control_run(w, ["peer", "ls"]) {
+    Ok(out) => {
+      for peer in parse_synch_peer_origins(out) {
+        if peer != "" && peer != self.own_origin {
+          let mut seen = false
+          for d in self.devices {
+            if d.id == peer {
+              seen = true
+            }
+          }
+          if !seen {
+            self.devices.push(comma_app_state::DriveDevice::{
+              id: peer,
+              label: peer,
+              current: false,
+            })
+          }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  // Query operator pins (`synch pin ls`)
+  match self.control_run(w, ["pin", "ls"]) {
+    Ok(out) => {
+      self.pins.clear()
+      for p in parse_synch_pins(out) {
+        self.pins.push(p)
+      }
+    }
+    Err(_) => ()
+  }
+  // O(1) batch listing per space using exact `synch v0.1.20` syntax:
+  // - Unified view (`newest`/`strict`): `synch ls --all <space>` (bijective version-line counting per `render.rs:115-125`).
+  // - Single-origin view: `synch ls <origin>:<space>` (`mark: None`, never strips literal `  ⑂<N>`).
+  // Strictly fail-closed: any non-zero `synch ls` exit sets `NodeError` and returns `Err`.
+  // Single-file version details are fetched lazily on demand via `SynchCmd::LoadFileVersions`.
+  let is_origin_view = self.origin != "" && self.origin != self.own_origin
+  let strict_view = self.policy == "strict" && !is_origin_view
+  let next_listed : Array[(String, Array[comma_app_state::DriveFile])] = []
+  for s in self.spaces {
+    let (sid, _, root, _) = s
+    let target = self.ls_target_arg(sid)
+    let ls_args : Array[String] = if is_origin_view { ["ls", target] } else { ["ls", "--all", target] }
+    match self.control_run(w, ls_args) {
+      Ok(out) => {
+        let parsed = if is_origin_view { parse_synch_ls_origin(out) } else { parse_synch_ls_all(out) }
+        let filtered : Array[SynchLsEntry] = []
+        for e in parsed {
+          if !strict_view || e.versions <= 1 {
+            filtered.push(e)
+          }
+        }
+        next_listed.push((sid, project_synch_ls_files(w, sid, root, filtered)))
+      }
+      Err(e) => {
+        self.node_status = "error"
+        self.node_reason = "ls failed for " + target + ": " + e
+        return Err(self.node_reason)
+      }
+    }
+  }
+  self.listed_files.clear()
+  for pair in next_listed {
+    self.listed_files.push(pair)
+  }
+  self.node_status = "ready"
+  self.node_reason = ""
+  Ok(())
+}
+
+fn SynchWorkerState::encode_snapshot(self : SynchWorkerState, w : World) -> String {
+  let sp_json : Array[json::Json] = []
+  let files_json : Array[json::Json] = []
+  let space_paths_json : Array[json::Json] = []
+  let mut any_synced = false
+  for s in self.spaces {
+    let (sid, label, root, synced) = s
+    if synced {
+      any_synced = true
+    }
+    sp_json.push(comma_protocol::jobj([
+      ("id", comma_protocol::jstr(sid)),
+      ("name", comma_protocol::jstr(label)),
+      ("remote", json::Json::Bool(false)),
+      ("synced", json::Json::Bool(synced)),
+      ("writable", json::Json::Bool(root != "")),
+    ]))
+    space_paths_json.push(comma_protocol::jobj([
+      ("id", comma_protocol::jstr(sid)),
+      ("path", comma_protocol::jstr(root)),
+    ]))
+    let space_files = match self.listed_files_for(sid) {
+      Some(xs) => xs
+      None => if root != "" { scan_local_space_files(w, sid, root) } else { [] }
+    }
+    for f in space_files {
+      let path_arr : Array[json::Json] = []
+      for seg in f.path {
+        path_arr.push(comma_protocol::jstr(seg))
+      }
+      let cached_vc = self.versions_count_of(f.id)
+      let vcount = if cached_vc > f.versions { cached_vc } else { f.versions }
+      files_json.push(comma_protocol::jobj([
+        ("id", comma_protocol::jstr(f.id)),
+        ("space", comma_protocol::jstr(f.space)),
+        ("path", json::Json::Array(path_arr)),
+        ("name", comma_protocol::jstr(f.name)),
+        ("folder", json::Json::Bool(f.folder)),
+        ("size", json::Json::Int(f.size)),
+        ("modified_ms", json::Json::Int(f.modified_ms)),
+        ("versions", json::Json::Int(vcount.to_int64())),
+        ("body", comma_protocol::jstr(f.body)),
+      ]))
+    }
+  }
+  let devices_json : Array[json::Json] = []
+  for d in self.devices {
+    devices_json.push(comma_protocol::jobj([
+      ("id", comma_protocol::jstr(d.id)),
+      ("label", comma_protocol::jstr(d.label)),
+      ("current", json::Json::Bool(d.current)),
+    ]))
+  }
+  let file_versions_json : Array[json::Json] = []
+  for fv in self.file_versions {
+    let v_arr : Array[json::Json] = []
+    for ver in fv.1 {
+      v_arr.push(comma_protocol::jobj([
+        ("id", comma_protocol::jstr(ver.id)),
+        ("device_id", comma_protocol::jstr(ver.device_id)),
+        ("size", json::Json::Int(ver.size)),
+        ("modified_ms", json::Json::Int(ver.modified_ms)),
+        ("deleted", json::Json::Bool(ver.deleted)),
+        ("root", comma_protocol::jstr(ver.root)),
+        ("seq", json::Json::Int(ver.seq)),
+      ]))
+    }
+    file_versions_json.push(comma_protocol::jobj([
+      ("file_id", comma_protocol::jstr(fv.0)),
+      ("versions", json::Json::Array(v_arr)),
+    ]))
+  }
+  let pins_json : Array[json::Json] = []
+  for p in self.pins {
+    pins_json.push(comma_protocol::jstr(p))
+  }
+  let hist_json : Array[json::Json] = []
+  for h in self.history {
+    let fields : Array[(String, json::Json)] = [
+      ("id", comma_protocol::jstr(h.id)),
+      ("name", comma_protocol::jstr(h.name)),
+      ("folder", json::Json::Bool(h.folder)),
+      ("ok", json::Json::Bool(h.status == comma_app_state::DriveSyncStatus::SyncSuccess)),
+      ("upload", json::Json::Bool(h.direction == comma_app_state::DriveSyncDirection::SyncUpload)),
+      ("op", comma_protocol::jstr(match h.operation { comma_app_state::DriveSyncOperation::SyncAdded => "added"; comma_app_state::DriveSyncOperation::SyncRemoved => "removed"; _ => "updated" })),
+      ("at_ms", json::Json::Int(h.at_ms)),
+      ("file_id", comma_protocol::jstr(h.file_id)),
+      ("resolved", json::Json::Bool(h.resolved)),
+    ]
+    match h.size {
+      Some(sz) => fields.push(("size", json::Json::Int(sz)))
+      None => ()
+    }
+    hist_json.push(comma_protocol::jobj(fields))
+  }
+  comma_protocol::encode(comma_protocol::jobj([
+    ("status", comma_protocol::jstr(self.node_status)),
+    ("reason", comma_protocol::jstr(self.node_reason)),
+    ("local_sync_enabled", json::Json::Bool(any_synced)),
+    ("local_sync_root", comma_protocol::jstr(self.local_root)),
+    ("default_space", comma_protocol::jstr(SYNCH_DEFAULT_SPACE)),
+    ("origin", comma_protocol::jstr(self.origin)),
+    ("policy", comma_protocol::jstr(self.policy)),
+    ("devices", json::Json::Array(devices_json)),
+    ("file_versions", json::Json::Array(file_versions_json)),
+    ("spaces", json::Json::Array(sp_json)),
+    ("space_paths", json::Json::Array(space_paths_json)),
+    ("files", json::Json::Array(files_json)),
+    ("pins", json::Json::Array(pins_json)),
+    ("history", json::Json::Array(hist_json)),
+  ]))
+}
+
+fn pick_native_folder(w : World) -> Option[String] {
+  let override_dir = env_get(w, "COMMA_SYNCH_PICK_FOLDER").unwrap_or("")
+  if override_dir != "" {
+    return Some(override_dir)
+  }
+  let os = desktop_os()
+  let out = match os {
+    DesktopOs::MacOS => proc_exec_capture(w, ["/usr/bin/osascript", "-e", "POSIX path of (choose folder)"])
+    DesktopOs::Linux => proc_exec_capture(w, ["/bin/sh", "-c", "command -v zenity >/dev/null 2>&1 && zenity --file-selection --directory || (command -v kdialog >/dev/null 2>&1 && kdialog --getexistingdirectory)"])
+    DesktopOs::Windows => proc_exec_capture(w, ["powershell", "-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }"])
+  }
+  match out {
+    Ok(s) => {
+      let trimmed = s.trim(" \t\r\n").to_string()
+      if trimmed == "" { None } else { Some(trimmed) }
+    }
+    Err(_) => None
+  }
+}
+
+fn parse_local_space_seq(space_id : String) -> Int {
+  if !space_id.starts_with("local-") {
+    return 0
+  }
+  space_id.slice(6, space_id.length()).to_int().unwrap_or(0)
+}
+
+///|
+/// Background worker step for all Synchronicity local Drive operations.
+pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit : (SynchEv) -> Unit) -> Unit {
+  let os = desktop_os()
+  match cmd {
+    SynchCmd::Configure(data_dir, local_root, synch_bin) => {
+      st.data_dir = data_dir
+      st.synch_bin = synch_bin
+      let home = env_get(w, "HOME").unwrap_or(env_get(w, "USERPROFILE").unwrap_or("."))
+      let (def_root, legacy) = default_local_roots(home, os)
+      let want_root = if local_root != "" { local_root } else { def_root }
+      st.default_want_root = want_root
+      st.default_legacy_roots.clear()
+      if local_root == "" {
+        for lg in legacy {
+          st.default_legacy_roots.push(lg)
+        }
+      }
+      st.local_root = want_root
+      let saved_data = load_drive_settings_data(w, data_dir)
+      let mut def_label = "Comma Drive"
+      let mut def_synced = true
+      let mut max_seq = if saved_data.next_space_seq >= 1 { saved_data.next_space_seq } else { 1 }
+      let custom_spaces : Array[(String, String, String, Bool)] = []
+      for s in saved_data.spaces {
+        let seq = parse_local_space_seq(s.space_id)
+        if seq + 1 > max_seq {
+          max_seq = seq + 1
+        }
+        if s.space_id == SYNCH_DEFAULT_SPACE {
+          match s.label { Some(l) if l != "" => def_label = l; _ => () }
+          match s.auto_adopt { Some(b) => def_synced = b; None => () }
+        } else {
+          match s.root_path {
+            Some(rp) if rp != "" => {
+              let _ = fs_mkdir_p(w, rp)
+              let lbl = match s.label {
+                Some(l) if l != "" => l
+                _ => {
+                  let base = path_basename(rp)
+                  if base != "" { base } else { s.space_id }
+                }
+              }
+              custom_spaces.push((s.space_id, lbl, rp, s.auto_adopt.unwrap_or(true)))
+            }
+            _ => ()
+          }
+        }
+      }
+      st.next_space_seq = max_seq
+      st.spaces.clear()
+      st.spaces.push((SYNCH_DEFAULT_SPACE, def_label, st.local_root, def_synced))
+      for cs in custom_spaces {
+        st.spaces.push(cs)
+      }
+      let _ = st.refresh_from_daemon(w, ensure_default=true)
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::Refresh => {
+      match st.control_run(w, ["source", "scan"]) {
+        Ok(_) => {
+          match st.refresh_from_daemon(w) {
+            Ok(_) => ()
+            Err(e) => emit(SynchEv::Notice(false, "Refresh failed: " + e))
+          }
+        }
+        Err(e) => {
+          st.node_status = "error"
+          st.node_reason = e
+          emit(SynchEv::Notice(false, "Refresh failed: " + e))
+        }
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::Restart => {
+      if st.synch_bin == "" || !fs_exists(w, st.synch_bin) || fs_is_dir(w, st.synch_bin) {
+        st.node_status = "unavailable"
+        st.node_reason = "synch binary not found"
+        emit(SynchEv::Notice(false, "Restart failed: " + st.node_reason))
+        emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+        return
+      }
+      // Stop running daemon (ignoring "no daemon is running"), then start it fresh.
+      let _ = synch_cli_exec(w, st.synch_bin, st.data_dir, ["daemon", "stop"])
+      match synch_cli_exec(w, st.synch_bin, st.data_dir, ["daemon", "start"]) {
+        Err(e) => {
+          st.node_status = "error"
+          st.node_reason = "daemon start failed: " + e
+          emit(SynchEv::Notice(false, "Restart failed: " + e))
+        }
+        Ok(_) => {
+          match st.refresh_from_daemon(w, ensure_default=true) {
+            Ok(_) => emit(SynchEv::Notice(true, "Synchronicity daemon restarted"))
+            Err(e) => emit(SynchEv::Notice(false, "Restart failed: " + e))
+          }
+        }
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::UploadBytes(space, folder, items) => {
+      let root = match st.space_root(space) {
+        Some(r) => r
+        None => {
+          for it in items.to_array() {
+            emit(SynchEv::TransferResult(it.0, false, "Local space is unavailable"))
+          }
+          return
+        }
+      }
+      match st.control_run(w, ["daemon", "status"]) {
+        Err(e) => {
+          st.node_status = "error"
+          st.node_reason = e
+          for it in items.to_array() {
+            st.record_history(w, it.1, false, false, true, "added", None, "synch:" + space + ":" + it.1)
+            emit(SynchEv::TransferResult(it.0, false, "Daemon unavailable: " + e))
+          }
+          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+          return
+        }
+        Ok(_) => ()
+      }
+      let folder_arr = folder.to_array()
+      let mut uploaded = 0
+      for it in items.to_array() {
+        let (tid, name, b64) = it
+        match base64::decode(b64) {
+          Err(_) => emit(SynchEv::TransferResult(tid, false, "Invalid file payload"))
+          Ok(raw) => {
+            st.write_seq = st.write_seq + 1
+            match write_bytes_exclusive_unique(w, root, folder_arr, name, raw, os, st.write_seq) {
+              Err(reason) => {
+                st.record_history(w, name, false, false, true, "added", Some(raw.length().to_int64()), "synch:" + space + ":" + name, fail_stage="write_failed")
+                emit(SynchEv::TransferResult(tid, false, reason))
+              }
+              Ok((dest, rel, final_name)) =>
+                match st.control_run(w, ["source", "scan", space]) {
+                  Ok(_) => {
+                    uploaded = uploaded + 1
+                    st.record_history(w, final_name, false, true, true, "added", Some(raw.length().to_int64()), "synch:" + space + ":" + rel)
+                    emit(SynchEv::TransferResult(tid, true, dest))
+                  }
+                  Err(e) => {
+                    st.record_history(w, final_name, false, false, true, "added", Some(raw.length().to_int64()), "synch:" + space + ":" + rel, fail_stage="scan_failed")
+                    emit(SynchEv::TransferResult(tid, false, "Sync scan failed: " + e))
+                  }
+                }
+            }
+          }
+        }
+      }
+      if uploaded > 0 {
+        let _ = st.refresh_from_daemon(w)
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::ImportPaths(space, folder, paths) => {
+      let root = match st.space_root(space) {
+        Some(r) => r
+        None => {
+          emit(SynchEv::Notice(false, "Local space is unavailable"))
+          return
+        }
+      }
+      match st.control_run(w, ["daemon", "status"]) {
+        Err(e) => {
+          st.node_status = "error"
+          st.node_reason = e
+          emit(SynchEv::Notice(false, "Import failed: daemon unavailable (" + e + ")"))
+          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+          return
+        }
+        Ok(_) => ()
+      }
+      let folder_arr = folder.to_array()
+      let refs : Array[String] = []
+      let written : Array[(String, Int64, String)] = []
+      for src in paths.to_array() {
+        match st.staged.stage(w, src, os) {
+          None => emit(SynchEv::Notice(false, "Could not stage dropped file: " + src))
+          Some(staged) => {
+            refs.push(staged.ref_id)
+            match st.staged.path(staged.ref_id) {
+              Some(abs_src) =>
+                match fs_read_bytes(w, abs_src) {
+                  Err(_) => emit(SynchEv::Notice(false, "Could not read dropped file " + staged.name))
+                  Ok(raw) => {
+                    st.write_seq = st.write_seq + 1
+                    match write_bytes_exclusive_unique(w, root, folder_arr, staged.name, raw, os, st.write_seq) {
+                      Err(reason) => {
+                        st.record_history(w, staged.name, false, false, true, "added", Some(staged.size), "synch:" + space + ":" + staged.name, fail_stage="write_failed")
+                        emit(SynchEv::Notice(false, reason))
+                      }
+                      Ok((_, rel, final_name)) =>
+                        written.push((final_name, staged.size, "synch:" + space + ":" + rel))
+                    }
+                  }
+                }
+              None => ()
+            }
+          }
+        }
+      }
+      st.staged.release(refs)
+      if written.length() > 0 {
+        // Only record SyncSuccess history AFTER daemon `source scan` confirms; record `scan_failed` on scan error for retry.
+        match st.control_run(w, ["source", "scan", space]) {
+          Ok(_) => {
+            for item in written {
+              st.record_history(w, item.0, false, true, true, "added", Some(item.1), item.2)
+            }
+            let _ = st.refresh_from_daemon(w)
+          }
+          Err(e) => {
+            for item in written {
+              st.record_history(w, item.0, false, false, true, "added", Some(item.1), item.2, fail_stage="scan_failed")
+            }
+            emit(SynchEv::Notice(false, "Source scan failed after import: " + e))
+          }
+        }
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::NewFile(space, folder, name, content) => {
+      match st.control_run(w, ["daemon", "status"]) {
+        Err(e) => {
+          emit(SynchEv::Notice(false, "Could not create file: daemon unavailable (" + e + ")"))
+          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+          return
+        }
+        Ok(_) => ()
+      }
+      match st.space_root(space) {
+        Some(root) =>
+          match resolve_safe_local_dest(w, root, folder.to_array(), name, os, avoid_overwrite=true) {
+            Ok((dest, rel, final_name)) =>
+              if fs_write(w, dest, content) is Ok(_) {
+                match st.control_run(w, ["source", "scan", space]) {
+                  Ok(_) => {
+                    st.record_history(w, final_name, false, true, true, "added", Some(content.to_bytes().length().to_int64()), "synch:" + space + ":" + rel)
+                    let _ = st.refresh_from_daemon(w)
+                  }
+                  Err(e) => {
+                    st.record_history(w, final_name, false, false, true, "added", Some(content.to_bytes().length().to_int64()), "synch:" + space + ":" + rel)
+                    emit(SynchEv::Notice(false, "Source scan failed: " + e))
+                  }
+                }
+              } else {
+                emit(SynchEv::Notice(false, "Could not create file " + name))
+              }
+            Err(reason) => emit(SynchEv::Notice(false, reason))
+          }
+        None => emit(SynchEv::Notice(false, "Local space is unavailable"))
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::NewFolder(space, folder, name) => {
+      match st.control_run(w, ["daemon", "status"]) {
+        Err(e) => {
+          emit(SynchEv::Notice(false, "Could not create folder: daemon unavailable (" + e + ")"))
+          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+          return
+        }
+        Ok(_) => ()
+      }
+      match st.space_root(space) {
+        Some(root) =>
+          match resolve_safe_local_dest(w, root, folder.to_array(), name, os, avoid_overwrite=false) {
+            Ok((dest, rel, final_name)) =>
+              if fs_mkdir_p(w, dest) {
+                match st.control_run(w, ["source", "scan", space]) {
+                  Ok(_) => {
+                    st.record_history(w, final_name, true, true, true, "added", None, "synch:" + space + ":" + rel)
+                    let _ = st.refresh_from_daemon(w)
+                  }
+                  Err(e) => emit(SynchEv::Notice(false, "Source scan failed: " + e))
+                }
+              } else {
+                emit(SynchEv::Notice(false, "Could not create folder " + name))
+              }
+            Err(reason) => emit(SynchEv::Notice(false, reason))
+          }
+        None => emit(SynchEv::Notice(false, "Local space is unavailable"))
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::Rename(file_id, new_name) => {
+      match st.control_run(w, ["daemon", "status"]) {
+        Err(e) => {
+          emit(SynchEv::Notice(false, "Rename failed: daemon unavailable (" + e + ")"))
+          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+          return
+        }
+        Ok(_) => ()
+      }
+      match SynchWorkerState::parse_file_id(file_id) {
+        Some((space, old_rel)) =>
+          match st.space_root(space) {
+            Some(root) =>
+              match verify_existing_local_path(w, root, old_rel, os) {
+                Err(reason) => emit(SynchEv::Notice(false, reason))
+                Ok(from_abs) => {
+                  let parts : Array[String] = []
+                  for p in old_rel.split("/") {
+                    parts.push(p)
+                  }
+                  let folder : Array[String] = []
+                  for i in 0..<(parts.length() - 1) {
+                    folder.push(parts[i])
+                  }
+                  match resolve_safe_local_dest(w, root, folder, new_name, os, avoid_overwrite=true) {
+                    Ok((to_abs, new_rel, final_name)) =>
+                      if fs_rename(w, from_abs, to_abs) {
+                        match st.control_run(w, ["source", "scan", space]) {
+                          Ok(_) => {
+                            st.record_history(w, final_name, fs_is_dir(w, to_abs), true, true, "updated", None, "synch:" + space + ":" + new_rel)
+                            let _ = st.refresh_from_daemon(w)
+                          }
+                          Err(e) => emit(SynchEv::Notice(false, "Source scan failed: " + e))
+                        }
+                      } else {
+                        emit(SynchEv::Notice(false, "Could not rename to " + final_name))
+                      }
+                    Err(reason) => emit(SynchEv::Notice(false, reason))
+                  }
+                }
+              }
+            None => ()
+          }
+        None => ()
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::Move(file_ids, target_folder) => {
+      match st.control_run(w, ["daemon", "status"]) {
+        Err(e) => {
+          emit(SynchEv::Notice(false, "Move failed: daemon unavailable (" + e + ")"))
+          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+          return
+        }
+        Ok(_) => ()
+      }
+      let dst_folder = target_folder.to_array()
+      for fid in file_ids.to_array() {
+        match SynchWorkerState::parse_file_id(fid) {
+          Some((space, old_rel)) =>
+            match st.space_root(space) {
+              Some(root) =>
+                match verify_existing_local_path(w, root, old_rel, os) {
+                  Err(reason) => emit(SynchEv::Notice(false, reason))
+                  Ok(from_abs) => {
+                    let name = path_basename(old_rel)
+                    match resolve_safe_local_dest(w, root, dst_folder, name, os, avoid_overwrite=true) {
+                      Ok((to_abs, new_rel, final_name)) if new_rel != old_rel =>
+                        if fs_rename(w, from_abs, to_abs) {
+                          match st.control_run(w, ["source", "scan", space]) {
+                            Ok(_) => st.record_history(w, final_name, fs_is_dir(w, to_abs), true, true, "updated", None, "synch:" + space + ":" + new_rel)
+                            Err(e) => emit(SynchEv::Notice(false, "Source scan failed: " + e))
+                          }
+                        }
+                      Ok(_) => ()
+                      Err(reason) => emit(SynchEv::Notice(false, reason))
+                    }
+                  }
+                }
+              None => ()
+            }
+          None => ()
+        }
+      }
+      let _ = st.refresh_from_daemon(w, ensure_default=true)
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::Delete(file_ids) => {
+      match st.control_run(w, ["daemon", "status"]) {
+        Err(e) => {
+          emit(SynchEv::Notice(false, "Delete failed: daemon unavailable (" + e + ")"))
+          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+          return
+        }
+        Ok(_) => ()
+      }
+      for fid in file_ids.to_array() {
+        match SynchWorkerState::parse_file_id(fid) {
+          Some((space, rel)) =>
+            match st.space_root(space) {
+              Some(root) =>
+                match verify_existing_local_path(w, root, rel, os) {
+                  Err(reason) => emit(SynchEv::Notice(false, reason))
+                  Ok(abs) => {
+                    let was_dir = fs_is_dir(w, abs)
+                    let failed : Array[String] = []
+                    let removed = remove_tree(w, abs, failed)
+                    match st.control_run(w, ["source", "scan", space]) {
+                      Ok(_) =>
+                        if removed > 0 {
+                          st.record_history(w, path_basename(rel), was_dir, true, true, "removed", None, fid)
+                        }
+                      Err(e) => emit(SynchEv::Notice(false, "Delete sync failed: " + e))
+                    }
+                  }
+                }
+              None => ()
+            }
+          None => ()
+        }
+      }
+      let _ = st.refresh_from_daemon(w, ensure_default=true)
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::KeepOffline(file_ids, keep) => {
+      for fid in file_ids.to_array() {
+        match SynchWorkerState::parse_file_id(fid) {
+          Some((space, rel)) => {
+            let target = space + "/" + rel
+            let cli = if keep { ["pin", "add", target] } else { ["pin", "rm", target] }
+            match st.control_run(w, cli) {
+              Ok(_) =>
+                if keep {
+                  if !st.pins.contains(target) {
+                    st.pins.push(target)
+                  }
+                } else {
+                  let next : Array[String] = []
+                  for p in st.pins {
+                    if p != target { next.push(p) }
+                  }
+                  st.pins.clear()
+                  for p in next { st.pins.push(p) }
+                }
+              Err(e) => emit(SynchEv::Notice(false, "Keep offline failed: " + e))
+            }
+          }
+          None => ()
+        }
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::SetSpacesSynced(changes) => {
+      let mut any_changed = false
+      for ch in changes.to_array() {
+        let (sid, on) = ch
+        let cli = ["source", if on { "resume" } else { "pause" }, sid]
+        match st.control_run(w, cli) {
+          Ok(_) => {
+            for i in 0..<st.spaces.length() {
+              if st.spaces[i].0 == sid {
+                let cur = st.spaces[i]
+                st.spaces[i] = (cur.0, cur.1, cur.2, on)
+                any_changed = true
+                if changes.length() == 1 {
+                  emit(SynchEv::SpaceSynced(cur.0, cur.1, on, cur.2))
+                }
+              }
+            }
+          }
+          Err(e) => {
+            st.node_status = "error"
+            st.node_reason = e
+            emit(SynchEv::Notice(false, "Local sync toggle failed: " + e))
+          }
+        }
+      }
+      if any_changed {
+        st.persist_settings(w)
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::KeepVersion(file_id, version_id) => {
+      match SynchWorkerState::parse_file_id(file_id) {
+        Some((space, rel)) => {
+          let ref_str = space + "/" + rel
+          // Real `synch v0.1.20` syntax: `synch adopt path [OPTIONS] <REFERENCE>`
+          match st.control_run(w, ["adopt", "path", "--select", "origin=" + version_id, ref_str]) {
+            Ok(_) => {
+              st.set_file_versions(file_id, [])
+              st.record_history(w, path_basename(rel), false, true, false, "updated", None, file_id)
+              let _ = st.refresh_from_daemon(w)
+            }
+            Err(e) => {
+              st.record_history(w, path_basename(rel), false, false, false, "updated", None, file_id, fail_stage="adopt_failed", fail_select="origin=" + version_id)
+              emit(SynchEv::Notice(false, "Could not keep version: " + e))
+            }
+          }
+        }
+        None => ()
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::LoadFileVersions(file_id) => {
+      match SynchWorkerState::parse_file_id(file_id) {
+        Some((space, rel)) => {
+          match st.control_run(w, ["status", space + "/" + rel]) {
+            Ok(out) => {
+              let parsed = parse_synch_versions(out)
+              let vers : Array[comma_app_state::DriveFileVersion] = []
+              for pv in parsed {
+                let dev_id = if pv.attestors.length() > 0 { pv.attestors[0] } else { pv.root }
+                vers.push(comma_app_state::DriveFileVersion::{
+                  id: dev_id,
+                  device_id: dev_id,
+                  size: pv.size,
+                  modified_ms: pv.seq,
+                  deleted: pv.kind == "tombstone",
+                  root: pv.root,
+                  seq: pv.seq,
+                })
+              }
+              st.set_file_versions(file_id, vers)
+              emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+            }
+            Err(e) => emit(SynchEv::Notice(false, "Could not load file versions: " + e))
+          }
+        }
+        None => ()
+      }
+    }
+    SynchCmd::RetrySync => {
+      let mut any_ok = false
+      for i in 0..<st.history.length() {
+        let e = st.history[i]
+        if e.status == comma_app_state::DriveSyncStatus::SyncFailed && !e.resolved {
+          let (stage, adopt_sel) = st.fail_info_of(e.id)
+          // A file that failed to write to disk was never created: never fabricate success via `source scan`.
+          if stage == "write_failed" {
+            emit(SynchEv::Notice(false, "Cannot retry " + e.name + ": file was not written to local Drive; drop or select it again"))
+            continue
+          }
+          match SynchWorkerState::parse_file_id(e.file_id) {
+            Some((space, rel)) => {
+              let ref_str = space + "/" + rel
+              let cli : Array[String] = if stage == "scan_failed" || (stage == "" && e.direction == comma_app_state::DriveSyncDirection::SyncUpload) {
+                ["source", "scan", space]
+              } else {
+                // `adopt_failed` MUST replay the user's exact original `origin=<version_id>` selection (never silently rewrite to `newest`).
+                if adopt_sel == "" {
+                  emit(SynchEv::Notice(false, "Cannot retry " + e.name + ": original version selection is missing; pick a version again"))
+                  continue
+                }
+                ["adopt", "path", "--select", adopt_sel, ref_str]
+              }
+              match st.control_run(w, cli) {
+                Ok(_) => {
+                  if stage == "adopt_failed" {
+                    st.set_file_versions(e.file_id, [])
+                  }
+                  st.history[i] = comma_app_state::DriveSyncHistoryEntry::{ ..e, resolved: true }
+                  any_ok = true
+                }
+                Err(err) => {
+                  emit(SynchEv::Notice(false, "Retry failed for " + e.name + ": " + err))
+                }
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      if any_ok {
+        let _ = st.refresh_from_daemon(w)
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::AddSpace => {
+      match pick_native_folder(w) {
+        Some(dir) => {
+          let label = path_basename(dir)
+          let id = "local-" + st.next_space_seq.to_string()
+          match st.control_run(w, ["source", "add", id, dir]) {
+            Ok(_) => {
+              st.next_space_seq = st.next_space_seq + 1
+              st.spaces.push((id, if label != "" { label } else { id }, dir, true))
+              st.persist_settings(w)
+              let _ = st.refresh_from_daemon(w)
+              emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+            }
+            Err(e) => {
+              emit(SynchEv::Notice(false, "Could not add local folder: " + e))
+              emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    SynchCmd::RenameSpace(space_id, new_label) => {
+      for i in 0..<st.spaces.length() {
+        if st.spaces[i].0 == space_id {
+          let cur = st.spaces[i]
+          st.spaces[i] = (cur.0, new_label, cur.2, cur.3)
+          emit(SynchEv::SpaceRenamed(cur.1, new_label))
+        }
+      }
+      st.persist_settings(w)
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+    SynchCmd::RemoveSpace(space_id) => {
+      if space_id == SYNCH_DEFAULT_SPACE {
+        return
+      }
+      match st.control_run(w, ["source", "rm", space_id]) {
+        Ok(_) => {
+          let keep : Array[(String, String, String, Bool)] = []
+          for s in st.spaces {
+            if s.0 != space_id { keep.push(s) } else { emit(SynchEv::SpaceRemoved(s.1)) }
+          }
+          st.spaces.clear()
+          for s in keep { st.spaces.push(s) }
+          st.persist_settings(w)
+          let _ = st.refresh_from_daemon(w)
+          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+        }
+        Err(e) => {
+          emit(SynchEv::Notice(false, "Could not remove local folder: " + e))
+          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+        }
+      }
+    }
+    SynchCmd::SetView(origin, policy) => {
+      st.origin = origin
+      st.policy = policy
+      match st.refresh_from_daemon(w) {
+        Ok(_) => ()
+        Err(e) => emit(SynchEv::Notice(false, e))
+      }
+      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+    }
+  }
+}
+
+///|
+/// Render-thread controller for `SynchHost`.
+pub struct SynchHost {
+  bridge : comma_bridge::Bridge
+  worker : ui::Worker[SynchCmd, SynchEv]
+  mut local_root : String
+}
+
+///|
+/// Installs `SynchHost` onto `bridge` and binds its worker channel to the render thread.
+pub fn install_synch_host(
+  bridge : comma_bridge::Bridge,
+  worker : ui::Worker[SynchCmd, SynchEv],
+  data_dir : String,
+  local_root : String,
+  synch_bin : String,
+) -> SynchHost {
+  let host = SynchHost::{ bridge, worker, local_root }
+  worker.bind(fn(ev : SynchEv) { host.on_event(ev) })
+  bridge.on_local_drive(fn(fx : comma_app_state::SurfaceFx) -> Bool {
+    match fx {
+      comma_app_state::SurfaceFx::LocalDriveSync(changes) => {
+        worker.send(SynchCmd::SetSpacesSynced(changes.to_imm()))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveOpenRoot => {
+        if host.local_root != "" {
+          let _ = hostapi::reveal_file(host.local_root)
+          true
+        } else {
+          false
+        }
+      }
+      comma_app_state::SurfaceFx::LocalDriveRetrySync => {
+        worker.send(SynchCmd::RetrySync)
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveKeepVersion(fid, vid) => {
+        worker.send(SynchCmd::KeepVersion(fid, vid))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveLoadVersions(fid) => {
+        worker.send(SynchCmd::LoadFileVersions(fid))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveKeepOffline(fids, keep) => {
+        worker.send(SynchCmd::KeepOffline(fids.to_imm(), keep))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveNewFile(sp, folder, name, content) => {
+        worker.send(SynchCmd::NewFile(sp, folder.to_imm(), name, content))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveNewFolder(sp, folder, name) => {
+        worker.send(SynchCmd::NewFolder(sp, folder.to_imm(), name))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveRename(fid, name) => {
+        worker.send(SynchCmd::Rename(fid, name))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveMove(fids, folder) => {
+        worker.send(SynchCmd::Move(fids.to_imm(), folder.to_imm()))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveDelete(fids) => {
+        worker.send(SynchCmd::Delete(fids.to_imm()))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveAddSpace => {
+        worker.send(SynchCmd::AddSpace)
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveRenameSpace(sp, label) => {
+        worker.send(SynchCmd::RenameSpace(sp, label))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveRemoveSpace(sp) => {
+        worker.send(SynchCmd::RemoveSpace(sp))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveSetView(origin, policy) => {
+        worker.send(SynchCmd::SetView(origin, policy.wire()))
+        true
+      }
+      comma_app_state::SurfaceFx::LocalDriveRestart => {
+        worker.send(SynchCmd::Restart)
+        true
+      }
+      _ => false
+    }
+  })
+  bridge.on_local_drive_upload(fn(space : String, folder : Array[String], items : Array[(Int, String, Bytes)]) -> Bool {
+    let encoded : Array[(Int, String, String)] = []
+    for it in items {
+      encoded.push((it.0, it.1, base64::encode(it.2)))
+    }
+    worker.send(SynchCmd::UploadBytes(space, folder.to_imm(), encoded.to_imm()))
+    true
+  })
+  bridge.on_local_drive_drop_paths(fn(space : String, folder : Array[String], paths : Array[String]) -> Bool {
+    worker.send(SynchCmd::ImportPaths(space, folder.to_imm(), paths.to_imm()))
+    true
+  })
+  worker.send(SynchCmd::Configure(data_dir, local_root, synch_bin))
+  host
+}
+
+fn SynchHost::on_event(self : SynchHost, ev : SynchEv) -> Unit {
+  match ev {
+    SynchEv::TransferResult(tid, ok, detail) => {
+      let stage = if ok { comma_app_state::TransferStage::Moved(detail) } else { comma_app_state::TransferStage::Refused(detail) }
+      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, stage)))
+    }
+    SynchEv::Notice(ok, msg_text) =>
+      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg_text, "", if ok { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed })))
+    SynchEv::Snapshot(raw) => self.apply_snapshot(raw)
+    // (DriveRoute.tsx `onSpaceSyncedChange`: the space named; turned on, where a space it replicates is copied to (its
+    // checkout under `driveSpacesRoot`), turned off, that what is here stays)
+    SynchEv::SpaceSynced(id, name, on, root) => {
+      let detail = if !on {
+        comma_app::msg("drive_sync_space_off_description")
+      } else if root == "" {
+        comma_app::msg("drive_sync_space_on_replica_description", args=[("path", drive_spaces_root(self.local_root) + "/" + id)])
+      } else {
+        ""
+      }
+      self.bridge.model.say("", said=if on { "drive_sync_space_on_title" } else { "drive_sync_space_off_title" }, said_args=[("name", name)], detail~, key="comma-drive-space-sync-" + id)
+    }
+    // (DriveRoute.tsx `submitFolderName`)
+    SynchEv::SpaceRenamed(from, to) =>
+      self.bridge.model.say("", said="drive_folder_renamed_title", detail=comma_app::msg("drive_space_renamed_description", args=[("from", from), ("to", to)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-folder-renamed")
+    // (DriveRoute.tsx `confirmStopSharing`)
+    SynchEv::SpaceRemoved(name) =>
+      self.bridge.model.say("", said="drive_stop_sharing_done_title", detail=comma_app::msg("drive_stop_sharing_done_description", args=[("name", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-stop-sharing")
+  }
+}
+
+///|
+/// Where the spaces this device replicates are checked out: beside the local Drive folder, in `Comma Spaces`
+/// (node-files.ts `driveSpacesRoot`).
+pub fn drive_spaces_root(local_root : String) -> String {
+  let mut cut = local_root.length()
+  let mut i = local_root.length() - 1
+  while i >= 0 {
+    let c = local_root.code_unit_at(i)
+    if c == 0x2F || c == 0x5C {
+      cut = i
+      break
+    }
+    i = i - 1
+  }
+  // (`/[/\\][^/\\]+$/`: the last segment goes only where one follows its separator)
+  let base = if cut < local_root.length() - 1 { local_root.view(0, cut).to_string() } else { local_root }
+  base + "/Comma Spaces"
+}
+
+fn SynchHost::apply_snapshot(self : SynchHost, raw : String) -> Unit {
+  let v = match json::parse(raw) {
+    Ok(x) => x
+    Err(_) => return
+  }
+  let local_root = v.get_str("local_sync_root").unwrap_or("")
+  self.local_root = local_root
+  let local_spaces : Array[comma_app_state::DriveSpace] = []
+  match v.get("spaces") {
+    Some(json::Json::Array(arr)) => {
+      for it in arr {
+        local_spaces.push(comma_app_state::DriveSpace::{
+          id: it.get_str("id").unwrap_or(""),
+          name: it.get_str("name").unwrap_or(""),
+          remote: false,
+          synced: it.get_bool("synced").unwrap_or(false),
+          writable: it.get_bool("writable").unwrap_or(true),
+        })
+      }
+    }
+    _ => ()
+  }
+  let local_files : Array[comma_app_state::DriveFile] = []
+  match v.get("files") {
+    Some(json::Json::Array(arr)) => {
+      for it in arr {
+        let segs : Array[String] = []
+        match it.get("path") {
+          Some(json::Json::Array(ps)) => {
+            for p in ps {
+              match p { json::Json::Str(s) => segs.push(s); _ => () }
+            }
+          }
+          _ => ()
+        }
+        let name = it.get_str("name").unwrap_or("")
+        let folder = it.get_bool("folder").unwrap_or(false)
+        local_files.push(comma_app_state::DriveFile::{
+          id: it.get_str("id").unwrap_or(""),
+          space: it.get_str("space").unwrap_or(""),
+          path: segs,
+          name,
+          folder,
+          size: it.get_i64("size").unwrap_or(0L),
+          modified_ms: it.get_i64("modified_ms").unwrap_or(0L),
+          versions: it.get_i64("versions").unwrap_or(1L).to_int(),
+          kind: if folder { comma_app_state::FileKind::KindOther } else { comma_app_state::kind_of_name(name) },
+          body: it.get_str("body").unwrap_or(""),
+        })
+      }
+    }
+    _ => ()
+  }
+  let devices : Array[comma_app_state::DriveDevice] = []
+  match v.get("devices") {
+    Some(json::Json::Array(arr)) => {
+      for it in arr {
+        let id = it.get_str("id").unwrap_or("")
+        if id != "" {
+          devices.push(comma_app_state::DriveDevice::{
+            id,
+            label: it.get_str("label").unwrap_or(id),
+            current: it.get_bool("current").unwrap_or(false),
+          })
+        }
+      }
+    }
+    _ => ()
+  }
+  let file_versions : Array[(String, Array[comma_app_state::DriveFileVersion])] = []
+  match v.get("file_versions") {
+    Some(json::Json::Array(arr)) => {
+      for it in arr {
+        let fid = it.get_str("file_id").unwrap_or("")
+        if fid == "" {
+          continue
+        }
+        let vers : Array[comma_app_state::DriveFileVersion] = []
+        match it.get("versions") {
+          Some(json::Json::Array(vs)) => {
+            for ver in vs {
+              vers.push(comma_app_state::DriveFileVersion::{
+                id: ver.get_str("id").unwrap_or(""),
+                device_id: ver.get_str("device_id").unwrap_or(""),
+                size: ver.get_i64("size").unwrap_or(0L),
+                modified_ms: ver.get_i64("modified_ms").unwrap_or(0L),
+                deleted: ver.get_bool("deleted").unwrap_or(false),
+                root: ver.get_str("root").unwrap_or(""),
+                seq: ver.get_i64("seq").unwrap_or(0L),
+              })
+            }
+          }
+          _ => ()
+        }
+        if vers.length() > 0 {
+          file_versions.push((fid, vers))
+        }
+      }
+    }
+    _ => ()
+  }
+  let pins : Array[String] = []
+  match v.get("pins") {
+    Some(json::Json::Array(arr)) => {
+      for p in arr {
+        match p { json::Json::Str(s) => pins.push(s); _ => () }
+      }
+    }
+    _ => ()
+  }
+  let history : Array[comma_app_state::DriveSyncHistoryEntry] = []
+  match v.get("history") {
+    Some(json::Json::Array(arr)) => {
+      for it in arr {
+        let op_str = it.get_str("op").unwrap_or("updated")
+        history.push(comma_app_state::DriveSyncHistoryEntry::{
+          id: it.get_str("id").unwrap_or(""),
+          name: it.get_str("name").unwrap_or(""),
+          folder: it.get_bool("folder").unwrap_or(false),
+          status: if it.get_bool("ok").unwrap_or(true) { comma_app_state::DriveSyncStatus::SyncSuccess } else { comma_app_state::DriveSyncStatus::SyncFailed },
+          direction: if it.get_bool("upload").unwrap_or(true) { comma_app_state::DriveSyncDirection::SyncUpload } else { comma_app_state::DriveSyncDirection::SyncDownload },
+          operation: if op_str == "added" { comma_app_state::DriveSyncOperation::SyncAdded } else if op_str == "removed" { comma_app_state::DriveSyncOperation::SyncRemoved } else { comma_app_state::DriveSyncOperation::SyncUpdated },
+          size: it.get_i64("size"),
+          at_ms: it.get_i64("at_ms").unwrap_or(0L),
+          file_id: it.get_str("file_id").unwrap_or(""),
+          resolved: it.get_bool("resolved").unwrap_or(false),
+        })
+      }
+    }
+    _ => ()
+  }
+  let space_paths : Array[(String, String)] = []
+  match v.get("space_paths") {
+    Some(json::Json::Array(arr)) => {
+      for it in arr {
+        space_paths.push((it.get_str("id").unwrap_or(""), it.get_str("path").unwrap_or("")))
+      }
+    }
+    _ => ()
+  }
+  let status_str = v.get_str("status").unwrap_or("unavailable")
+  let reason_str = v.get_str("reason").unwrap_or("")
+  let node = if status_str == "ready" {
+    comma_app_state::DriveNodeStatus::NodeReady
+  } else if status_str == "starting" {
+    comma_app_state::DriveNodeStatus::NodeStarting
+  } else if status_str == "error" {
+    comma_app_state::DriveNodeStatus::NodeError(reason_str)
+  } else {
+    comma_app_state::DriveNodeStatus::NodeUnavailable(reason_str)
+  }
+  let origin = v.get_str("origin").unwrap_or("")
+  let policy = if v.get_str("policy").unwrap_or("newest") == "strict" {
+    comma_app_state::DriveVersionPolicy::PolicyStrict
+  } else {
+    comma_app_state::DriveVersionPolicy::PolicyNewest
+  }
+  let next_local = comma_app_state::DriveLocalState::{
+    node,
+    local_sync_enabled: v.get_bool("local_sync_enabled").unwrap_or(false),
+    local_sync_root: local_root,
+    default_space: v.get_str("default_space").unwrap_or(SYNCH_DEFAULT_SPACE),
+    origin_device_id: origin,
+    version_policy: policy,
+    devices,
+    pins,
+    file_versions,
+    sync_history: history,
+    space_paths,
+  }
+  // Merge local spaces & files by space id so loaded remote spaces/files are never cleared.
+  self.bridge.act(comma_app_state::AppAction::DriveLocalSpacesLoaded(local_spaces, local_files))
+  self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(next_local)))
+}

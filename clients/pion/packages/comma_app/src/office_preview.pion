@@ -989,7 +989,7 @@ fn grid_node(parent : view::View, rows : Array[Array[String]], heads~ : Bool = f
             }
           }, at_once=true)
         })
-      }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+      }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
     })
   })
 }
@@ -1062,7 +1062,7 @@ pub fn office_node(parent : view::View, doc : OfficeDoc) -> Unit {
             }
             let _ = lane.scrolls_window(view::Scroll::list(), fn() { keys }, fn(row : view::View, i : Int) -> Unit {
               word_block_node(row, blocks[i])
-            }, est=comma_tokens::space_4xl, gap=comma_tokens::space_md, at_once=true, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+            }, est=comma_tokens::space_4xl, gap=comma_tokens::space_md, at_once=true, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
           })
         }
       }

@@ -287,18 +287,27 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
 
   const restAttentionCount = Math.max(0, attentionCount - 1);
   const formattedAttentionCount = formatNumber(attentionCount, locale);
-  const formattedActiveCount = formatNumber(activeCount, locale);
-  const activeOnlyLoops = inProgressTasks.length === 0 && loopTasks.length > 0;
   const hasBothActiveGroups = inProgressTasks.length > 0 && loopTasks.length > 0;
-  const activePillLabel = activeOnlyLoops
-    ? messages.chat_dock_active_loops_count({
-        count: activeCount,
-        formattedCount: formattedActiveCount,
-      })
-    : messages.chat_dock_active_count({
-        count: activeCount,
-        formattedCount: formattedActiveCount,
-      });
+  // In-progress Tasks and Loops are counted apart: a Loop waiting for its next
+  // run is not something in progress.
+  const activePillLabels = [
+    ...(inProgressTasks.length > 0
+      ? [
+          messages.chat_dock_active_count({
+            count: inProgressTasks.length,
+            formattedCount: formatNumber(inProgressTasks.length, locale),
+          }),
+        ]
+      : []),
+    ...(loopTasks.length > 0
+      ? [
+          messages.chat_dock_active_loops_count({
+            count: loopTasks.length,
+            formattedCount: formatNumber(loopTasks.length, locale),
+          }),
+        ]
+      : []),
+  ];
 
   const activePillIcon = hasLiveRunning ? (
     <LoaderIcon
@@ -403,9 +412,7 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
 
       {effectivePopover === "active" ? (
         <section
-          aria-label={messages.chat_dock_active_title({
-            formattedCount: formattedActiveCount,
-          })}
+          aria-label={messages.chat_dock_active_title()}
           className="comma-chat-dock-popover"
           data-testid="chat-dock-active-popover"
           id={popoverId}
@@ -413,11 +420,7 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
         >
           <div className="comma-chat-dock-popover-head">
             <div className="comma-chat-dock-popover-title">
-              <span>
-                {messages.chat_dock_active_title({
-                  formattedCount: formattedActiveCount,
-                })}
-              </span>
+              <span>{messages.chat_dock_active_title()}</span>
             </div>
             <AriaButton
               aria-label={messages.chat_dock_close()}
@@ -605,7 +608,11 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
             <span aria-hidden className="comma-chat-dock-pill-icon">
               {activePillIcon}
             </span>
-            <span className="comma-chat-dock-tabular">{activePillLabel}</span>
+            <span className="comma-chat-dock-pill-labels comma-chat-dock-tabular">
+              {activePillLabels.map((label) => (
+                <span key={label}>{label}</span>
+              ))}
+            </span>
             <ChevronTopSmallIcon aria-hidden className="comma-chat-dock-chevron" />
           </AriaButton>
         ) : null}

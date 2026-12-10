@@ -71,31 +71,61 @@ test "P2-364: Core subscribes with ?with=station_tasks, preserves host semantics
     None => debug_assert(false, "station_task_host must return host info for station task")
   }
 
-  h.cmd(CoreCmd::SetComposer("station:mac-mini-1:42", "hello local station"))
-  h.cmd(CoreCmd::Send("station:mac-mini-1:42"))
-  debug_assert(no_salix_station_requests(h), "Send on station task must not hit Salix /conversations/station%3A...")
-  let mut failed_crid = ""
+  // The chat is its station's, over the mesh: who the account is to its stations, then the endpoint, then a credential.
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"]}"), "OpenTask reads stations/me")
+  debug_assert(h.mesh_opens.length() == 1 && h.mesh_opens[0].2 == ["https://relay.example.com"], "the endpoint is bound with the control plane's relays")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "abababababababababababababababababababababababababababababababab")))
+  debug_assert(h.store.get("stations.endpointKey") == Some("abababababababababababababababababababababababababababababababab"), "the endpoint's key is kept")
+  match h.find("POST", "/v1/comma/workspaces/ws_1/station-credential") {
+    Some(r) => debug_assert(r.req.body == Some("{\"device\":\"ep_1\"}"), "the credential is asked for this endpoint")
+    None => debug_assert(false, "a credential is asked")
+  }
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "credential answered")
+  debug_assert(h.mesh_asks.length() == 1 && h.mesh_asks[0].1.path == "/threads/42" && h.mesh_asks[0].1.credential == "cred_1", "the chat's summary is asked of its station")
+  debug_assert(h.mesh_asks[0].1.link == "mac-mini-1@ws_1" && h.mesh_asks[0].1.relays == ["https://relay.example.com"], "on the station's own link, at the first relay")
+  h.mesh_done(h.mesh_asks[0].0, MeshResult::MeshAnswered(200, [], "{\"id\":42,\"last\":2}".to_bytes()))
+  debug_assert(h.mesh_asks.length() == 1 && h.mesh_asks[0].1.path == "/threads/42/entries?limit=50", "then its latest page")
+  h.mesh_done(h.mesh_asks[0].0, MeshResult::MeshAnswered(200, [], "{\"last\":2,\"entries\":[{\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"Build it\",\"at\":100},{\"n\":2,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"claude\",\"text\":\"On it\",\"at\":110}]}".to_bytes()))
   match h.core.chat_view("station:mac-mini-1:42") {
     Some(cv) => {
-      for row in cv.rows {
-        match row {
-          ChatRow::Outgoing(ps) =>
-            match ps.status {
-              SendStatus::Failed(why) => {
-                debug_assert(why == "station_mesh_unavailable", "send fails cleanly with station_mesh_unavailable")
-                failed_crid = ps.client_request_id
-              }
-              _ => debug_assert(false, "send on station task must fail with station_mesh_unavailable")
-            }
-          _ => ()
-        }
+      debug_assert(!cv.loading && cv.rows.length() == 2, "the station's two messages are the chat")
+      match cv.rows[1] {
+        ChatRow::Message(m) => debug_assert(m.actor_type == "agent" && m.seq == Some(2L), "the agent's answer second")
+        _ => debug_assert(false, "a message")
       }
-      debug_assert(failed_crid != "", "one failed outgoing send recorded")
     }
     None => debug_assert(false, "chat_view present for opened station task")
   }
-  h.cmd(CoreCmd::RetrySend("station:mac-mini-1:42", failed_crid))
-  debug_assert(no_salix_station_requests(h), "RetrySend on station task must also not hit Salix")
+
+  h.cmd(CoreCmd::SetComposer("station:mac-mini-1:42", "hello local station"))
+  h.cmd(CoreCmd::Send("station:mac-mini-1:42"))
+  debug_assert(no_salix_station_requests(h), "Send on station task must not hit Salix /conversations/station%3A...")
+  let sent = h.mesh_asks[h.mesh_asks.length() - 1]
+  debug_assert(sent.1.method == "POST" && sent.1.path == "/threads/42/messages" && sent.1.body == Some("{\"text\":\"hello local station\"}"), "the message goes to the station's chat")
+  let mut once = ""
+  for hv in sent.1.headers {
+    if hv.0 == "idempotency-key" {
+      once = hv.1
+    }
+  }
+  debug_assert(once != "", "sent once, by its client request id")
+  h.mesh_done(sent.0, MeshResult::MeshAnswered(200, [], "{\"n\":3}".to_bytes()))
+  let since = h.mesh_asks[h.mesh_asks.length() - 1]
+  debug_assert(since.1.path == "/threads/42/entries?after=2", "what came since is read")
+  h.mesh_done(since.0, MeshResult::MeshAnswered(200, [], "{\"last\":3,\"entries\":[{\"n\":3,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"hello local station\",\"at\":120}]}".to_bytes()))
+  match h.core.chat_view("station:mac-mini-1:42") {
+    Some(cv) => {
+      let mut outgoing = 0
+      for row in cv.rows {
+        match row {
+          ChatRow::Outgoing(_) => outgoing = outgoing + 1
+          _ => ()
+        }
+      }
+      debug_assert(cv.rows.length() == 3 && outgoing == 0, "the sent message is the chat's third, its pending copy gone")
+    }
+    None => debug_assert(false, "chat_view present")
+  }
 
   // SSE station_tasks_invalidated when idle triggers re-fetch of station-tasks.
   debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events?with=station_tasks", "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "idle invalidation pushed")
@@ -189,4 +219,19 @@ test "P2-364: station-tasks ws_gen isolates late A->B success/error and A->B->A 
     if t.id == "station:mac-a:9" { saw_ancient = true }
   }
   debug_assert(saw_fresh && !saw_ancient, "A->B->A ws_gen prevents stale A response from overwriting fresh A data")
+}
+
+test "P2-364: moving or accepting a Task its station hosts never asks Comma's server for its id" {
+  let h = signed_in_host()
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/station-tasks", 200, STATION_TASKS_JSON), "station-tasks read")
+  h.cmd(CoreCmd::SetTaskRun("station:mac-mini-1:42", comma_protocol::TaskRunChoice::{ place: "salix", device_id: "", model_kind: "catalog", model: "opus", provider: "anthropic", effort: "" }))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", "station:mac-mini-1:43", 5L)))
+  debug_assert(no_salix_station_requests(h), "no Salix route for a station id")
+  let mut said = ""
+  for x in h.core.task_feed().accepts {
+    if x.0 == "station:mac-mini-1:43" {
+      said = x.1
+    }
+  }
+  debug_assert(said == "unavailable", "accept says it is unavailable here: " + said)
 }

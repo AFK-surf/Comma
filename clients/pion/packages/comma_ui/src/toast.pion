@@ -36,6 +36,8 @@ pub struct ToastSaid {
   avatar : String
   file_name : String
   progress : Option[Double]
+  // (a file transfer's card (file_transfer_toast.pion), its owner keeping it: None any other toast)
+  transfer : Option[TransferSaid]
 }
 
 ///|
@@ -49,7 +51,7 @@ pub fn toast_said(
   file_name~ : String = "",
   progress? : Double,
 ) -> ToastSaid {
-  ToastSaid::{ id, title, description, intent, avatar, file_name, progress }
+  ToastSaid::{ id, title, description, intent, avatar, file_name, progress, transfer: None }
 }
 
 ///|
@@ -62,12 +64,14 @@ pub struct Toaster {
   // shown under it again takes its place).
   acts : Map[Int, Array[(String, () -> Unit)]]
   keys : Map[String, Int]
+  // A file transfer's buttons, close and hold, its owner's (`Toaster::transfer`).
+  transfers : Map[Int, (Array[TransferAction], () -> Unit, (Bool) -> Unit)]
 }
 
 ///|
 /// A toaster, none showing.
 pub fn Toaster::new() -> Toaster {
-  Toaster::{ shown: signals::signal([]), next: signals::ref_new(0), stays: Map::new(), acts: Map::new(), keys: Map::new() }
+  Toaster::{ shown: signals::signal([]), next: signals::ref_new(0), stays: Map::new(), acts: Map::new(), keys: Map::new(), transfers: Map::new() }
 }
 
 ///|
@@ -122,7 +126,7 @@ pub fn Toaster::show(
     self.keys.set(key, id)
   }
   let now = signals::untracked(fn() { self.shown.get() }).copy()
-  now.push(ToastSaid::{ id, title, description, intent, avatar, file_name, progress })
+  now.push(ToastSaid::{ id, title, description, intent, avatar, file_name, progress, transfer: None })
   self.shown.set(now)
 }
 
@@ -141,10 +145,47 @@ fn Toaster::retold(self : Toaster, key : String, title : String, description : S
   }
   let out : Array[ToastSaid] = []
   for t in signals::untracked(fn() { self.shown.get() }) {
-    out.push(if t.id == id { ToastSaid::{ id, title, description, intent, avatar, file_name, progress } } else { t })
+    out.push(if t.id == id { ToastSaid::{ id, title, description, intent, avatar, file_name, progress, transfer: None } } else { t })
   }
   self.shown.set(out)
   true
+}
+
+///|
+/// A file transfer's toast under `key` (`toast.fileTransfer`): shown until its owner takes it away (`dismiss_key`),
+/// said again in place as it changes (never gone and come again); `actions` its buttons (pressing one leaves the card
+/// to its owner), `close` its close button's, `hold` told while the pointer or focus is on it.
+pub fn Toaster::transfer(self : Toaster, key : String, said : TransferSaid, actions~ : Array[TransferAction] = [], close~ : () -> Unit = fn() { () }, hold~ : (Bool) -> Unit = fn(_h : Bool) { () }) -> Unit {
+  match self.keys.get(key) {
+    Some(id) if self.transfers.contains(id) => {
+      self.transfers.set(id, (actions, close, hold))
+      let out : Array[ToastSaid] = []
+      for t in signals::untracked(fn() { self.shown.get() }) {
+        out.push(if t.id == id { { ..t, title: said.title, description: said.description, transfer: Some(said) } } else { t })
+      }
+      self.shown.set(out)
+      return
+    }
+    Some(before) => self.dismiss(before)
+    None => ()
+  }
+  let id = self.next.v
+  self.next.v = id + 1
+  self.stays.set(id, toast_stays_on)
+  self.keys.set(key, id)
+  self.transfers.set(id, (actions, close, hold))
+  let now = signals::untracked(fn() { self.shown.get() }).copy()
+  now.push(ToastSaid::{ id, title: said.title, description: said.description, intent: Intent::Info, avatar: "", file_name: "", progress: None, transfer: Some(said) })
+  self.shown.set(now)
+}
+
+///|
+/// The toast showing under `key` gone, if one is.
+pub fn Toaster::dismiss_key(self : Toaster, key : String) -> Unit {
+  match self.keys.get(key) {
+    Some(id) => self.dismiss(id)
+    None => ()
+  }
 }
 
 ///|
@@ -152,6 +193,7 @@ fn Toaster::retold(self : Toaster, key : String, title : String, description : S
 pub fn Toaster::dismiss(self : Toaster, id : Int) -> Unit {
   let _ = self.stays.remove(id)
   let _ = self.acts.remove(id)
+  let _ = self.transfers.remove(id)
   let gone : Array[String] = []
   for k in self.keys.keys() {
     if self.keys.get(k) == Some(id) {
@@ -176,6 +218,7 @@ pub fn Toaster::dismiss_all(self : Toaster) -> Unit {
   for t in signals::untracked(fn() { self.shown.get() }) {
     let _ = self.stays.remove(t.id)
     let _ = self.acts.remove(t.id)
+    let _ = self.transfers.remove(t.id)
   }
   self.keys.clear()
   self.shown.set([])
@@ -281,6 +324,24 @@ pub fn intent_look(intent : Intent) -> (comma_icons::Icon, Int64) {
 
 fn toast_card(card : view::View, s : headless::ToastItem[ToastSaid], toaster : Toaster) -> Unit {
   let id = signals::untracked(fn() { s.toast() }).id
+  match toaster.transfers.get(id) {
+    Some(_) => {
+      let parts = fn() { toaster.transfers.get(id).unwrap_or(([], fn() { () }, fn(_h : Bool) { () })) }
+      file_transfer_look(
+        card,
+        fn() { s.toast().transfer.unwrap_or(TransferSaid::{ status: "offer", title: "", description: "", files: [], progress: None, closable: false }) },
+        fn() {
+          s.toast() |> ignore
+          parts().0
+        },
+        fn() { (parts().1)() },
+        fn(on : Bool) { (parts().2)(on) },
+        fn(x : view::View) { s.holds_focus(x) },
+      )
+      return
+    }
+    None => ()
+  }
   let acts = toaster.acts.get(id).unwrap_or([])
   toast_look(card, fn() { s.toast() }, fn() { s.close() }, fn(x : view::View) { s.holds_focus(x) }, actions=acts)
 }

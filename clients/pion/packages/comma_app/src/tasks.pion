@@ -34,10 +34,10 @@ fn toolbar_badge(parent : view::View, icon : String, label : String, press : () 
   plain_button(parent, fn() { label }, press, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.fg_button) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.fg_button) }, radius=comma_tokens::radius_full, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
     let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { comma_ui::colors().markdown_icon_primary })
-  })
+  }, hover_ground=false)
 }
 
 // (the task-row type: `text-sm leading-5 tracking-[-0.14px]`)
@@ -47,25 +47,20 @@ fn row_role() -> comma_tokens::TypeRole {
 
 // (TitleSwap (TitleSwap.tsx): when a card or row's title renames in place for the same Task, the new title enters
 // with a smooth fade + 2px upward glide over `ms_state_swap_enter` without ever stacking two visible texts)
-fn title_swap_node(parent : view::View, title : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_medium, wrap~ : Bool = false, max_lines~ : Int = 0) -> Unit {
-  let first = signals::ref_new(true)
-  parent.switch_by(title, fn(v : view::View, text : String) -> Unit {
-    if first.v {
-      first.v = false
-    } else {
-      let e = comma_ui::Eased::new(0.0)
-      e.go(v, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_smooth_out)
-      let _ = v.alpha(view::Live::By(fn() { e.shown(v) })).offset(view::Live::By(fn() { (0.0, 2.0 * (1.0 - e.shown(v))) }))
-    }
-    let _ = words_node(v, fn() { text }, role, ink, weight~, wrap~, max_lines~)
-  })
+fn title_swap_node(parent : view::View, title : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_medium, wrap~ : Bool = false, max_lines~ : Int = 0) -> view::View {
+  let w = words_node(parent, title, role, ink, weight~, wrap~, max_lines~)
+  parent.reacts(title, fn(_next : String) -> Unit {
+    let e = comma_ui::Eased::new(0.0)
+    e.go(w, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_smooth_out)
+    let _ = w.alpha(view::Live::By(fn() { e.shown(w) })).offset(view::Live::By(fn() { (0.0, 2.0 * (1.0 - e.shown(w))) }))
+  }, at_start=false)
+  w
 }
 
-// (status icon cross-fade: keeps the 18x18 slot stable; when the Task's glyph key changes on an already-mounted card or
-// row, the new glyph fades in over `ms_icon_swap` on `ease_smooth_out`; initial mount is at rest)
+// (status icon cross-fade: keeps the 18x18 slot stable without an eager Display::Contents `switch_by`; initial mount
+// attaches the glyph directly inside `slot` at rest, and only replaces + fades in over `ms_icon_swap` on status change)
 fn status_icon_swap(slot : view::View, state : () -> comma_app_state::TaskState, stop : () -> Option[(String, Bool)], standing : () -> Option[Standing], step : () -> String, spins : Bool) -> Unit {
-  let first = signals::ref_new(true)
-  slot.switch_by(fn() {
+  let read_key = fn() -> (comma_app_state::TaskState, Int, Int) {
     let st = state()
     match (stop(), standing()) {
       (Some((_, failed)), _) => (st, if failed { 2 } else { 1 }, 0)
@@ -79,40 +74,119 @@ fn status_icon_swap(slot : view::View, state : () -> comma_app_state::TaskState,
       }
       (None, None) => (st, 0, 0)
     }
-  }, fn(v : view::View, k : (comma_app_state::TaskState, Int, Int)) -> Unit {
-    if first.v {
-      first.v = false
-    } else {
-      let e = comma_ui::Eased::new(0.0)
-      e.go(v, 1.0, comma_tokens::ms_icon_swap, comma_tokens::ease_smooth_out)
-      let _ = v.alpha(view::Live::By(fn() { e.shown(v) }))
-    }
+  }
+  let mount_glyph = fn(target : view::View, k : (comma_app_state::TaskState, Int, Int), spin_on_target : Bool, animate : Bool) -> view::View {
     let spins_now = spins && ((k.1 == 0 && k.0 == comma_app_state::TaskState::InProgress) || (k.1 == 3 && k.2 == 10))
-    if spins_now {
-      comma_ui::task_status_spin(v)
+    if spins_now && spin_on_target {
+      comma_ui::task_status_spin(target)
     }
-    match k.1 {
-      1 => { let _ = comma_ui::loop_glyph_node(v, comma_ui::LoopGlyph::LoopPaused, 18.0) }
-      2 => { let _ = comma_ui::loop_glyph_node(v, comma_ui::LoopGlyph::LoopFailed, 18.0) }
+    let glyph = match k.1 {
+      1 => comma_ui::loop_glyph_node(target, comma_ui::LoopGlyph::LoopPaused, 18.0)
+      2 => comma_ui::loop_glyph_node(target, comma_ui::LoopGlyph::LoopFailed, 18.0)
       3 =>
         if k.2 == 10 {
-          let _ = status_glyph_node(v, comma_app_state::TaskState::InProgress, 18.0, spins=false)
+          status_glyph_node(target, comma_app_state::TaskState::InProgress, 18.0, spins=false)
         } else {
           let g = match k.2 {
             1 => comma_ui::LoopGlyph::LoopScheduled
             2 => comma_ui::LoopGlyph::LoopWatching
             _ => comma_ui::LoopGlyph::LoopOther
           }
-          let _ = comma_ui::loop_glyph_node(v, g, 18.0)
+          comma_ui::loop_glyph_node(target, g, 18.0)
         }
-      _ => { let _ = status_glyph_node(v, k.0, 18.0, spins=false) }
+      _ => status_glyph_node(target, k.0, 18.0, spins=false)
     }
-  })
+    if spins_now && !spin_on_target {
+      comma_ui::task_status_spin(glyph)
+    }
+    if animate {
+      let e = comma_ui::Eased::new(0.0)
+      e.go(if spin_on_target { target } else { glyph }, 1.0, comma_tokens::ms_icon_swap, comma_tokens::ease_smooth_out)
+      let anim_node = if spin_on_target { target } else { glyph }
+      let _ = anim_node.alpha(view::Live::By(fn() { e.shown(anim_node) }))
+    }
+    glyph
+  }
+  let init_k = signals::untracked(read_key)
+  // Mount the initial status glyph directly on `slot` for ALL states (including spinning `InProgress`) to avoid an
+  // eager `Display::Contents` `slot.switch_by` slot on every active card and list row; on the first real state/glyph
+  // transition, explicitly clear `.turn(Live::Is(0.0))` before hiding `init_glyph` so any spin clock binding disposes
+  // immediately and `InProgress -> Done` settles to 0 FPS idle.
+  let init_glyph = mount_glyph(slot, init_k, false, false)
+  let swapped = signals::ref_new(false)
+  slot.reacts(read_key, fn(_k : (comma_app_state::TaskState, Int, Int)) -> Unit {
+    if !swapped.v {
+      swapped.v = true
+      let _ = init_glyph.turn(view::Live::Is(0.0)).hides(view::Live::Is(true)).laid_nowhere(view::Live::Is(true))
+      slot.switch_by(read_key, fn(v : view::View, k : (comma_app_state::TaskState, Int, Int)) -> Unit {
+        let _ = mount_glyph(v, k, true, true)
+      })
+    }
+  }, at_start=false)
 }
 
 // (live board card for stable-key reuse inside `tasks_board`: keeps its root View node identity when the Task's title,
 // status, meta, or progress updates; animates status icon cross-fade, TitleSwap rename, and progress row slide-up.
 // Every per-task signal comes from a `View::keyed_by` map so fan-out stays O(1).)
+// Defer per-card / per-row hover `Eased` animation allocation until the first time the surface is hovered or focused,
+// avoiding an eager `Eased` struct and clock-hook registration on every unhovered task card or list row.
+fn lazy_task_hover(v : view::View) -> () -> Double {
+  let eased : signals::Ref[Option[comma_ui::Eased]] = signals::ref_new(None)
+  let last_on = signals::ref_new(false)
+  let is_lit = fn() { comma_ui::lit(v, fn() { true }) }
+  fn() -> Double {
+    let on = is_lit()
+    match eased.v {
+      Some(e) => {
+        if last_on.v != on {
+          last_on.v = on
+          e.go(v, if on { 1.0 } else { 0.0 }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        }
+        e.shown(v)
+      }
+      None =>
+        if on {
+          last_on.v = true
+          let e = comma_ui::Eased::new(0.0)
+          e.go(v, 1.0, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+          eased.v = Some(e)
+          e.shown(v)
+        } else {
+          0.0
+        }
+    }
+  }
+}
+
+// Lazily mount the checked brand-wash overlay (`bg-utility-brand-50/30`, `/45` hovered) on the first time a card or
+// list row is checked, avoiding an always-present full-bleed `over(true)` overlay View on every unchecked card/row.
+fn lazy_checked_wash(surface : view::View, checked : () -> Bool, hover_t : () -> Double) -> Unit {
+  let mounted = signals::ref_new(false)
+  let mount = fn() -> Unit {
+    if !mounted.v {
+      mounted.v = true
+      let _ = surface.box(fn(w : view::View) -> Unit {
+        let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() {
+          if checked() {
+            comma_ui::alpha(comma_ui::colors().utility_brand_50, 0.3 + 0.15 * hover_t())
+          } else {
+            0L
+          }
+        }))
+      })
+    }
+  }
+  if signals::untracked(checked) {
+    mount()
+  } else {
+    surface.reacts(checked, fn(on : Bool) -> Unit {
+      if on {
+        mount()
+      }
+    }, at_start=false)
+  }
+}
+
 fn board_card_live(
   parent : view::View,
   f : Frame,
@@ -125,6 +199,8 @@ fn board_card_live(
   open : () -> Unit,
   checked~ : () -> Bool = fn() { false },
   spins~ : Bool = false,
+  title_look? : view::WordsLook,
+  date_look? : view::WordsLook,
 ) -> view::View {
   let read_stop = fn() { loop_stop(read_item().state, read_meta()) }
   let read_standing = fn() {
@@ -133,44 +209,65 @@ fn board_card_live(
     if loop_stop(st, meta) is Some(_) { None } else { loop_standing(st, meta) }
   }
   plain_button(parent, fn() { read_item().title }, open, fn(card : view::View) {
-    let hand = comma_ui::eased_by(card, fn() { comma_ui::lit(card, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let hover_t = lazy_task_hover(card)
     let _ = card.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md))
-    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_quaternary_hover, hand.shown(card), c.todo_kanban_bg_card_primary) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-    let _ = card.box(fn(body : view::View) -> Unit {
-      let _ = body.gap(view::Live::Is(comma_tokens::space_xs))
-      let _ = body.box(fn(r : view::View) -> Unit {
-        let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
-        let _ = r.box(fn(slot : view::View) -> Unit {
-          let _ = slot.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).shrink(view::Live::Is(0.0))
-          status_icon_swap(slot, fn() { read_item().state }, read_stop, read_standing, step, spins)
-        })
-        let _ = r.box(fn(ti : view::View) -> Unit {
-          let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-          .padding(view::Live::By(fn() {
-            if archivable(read_item()) {
-              (0.0, 0.0, comma_tokens::space_xl + comma_tokens::space_xxs + comma_tokens::space_xs, 0.0)
-            } else {
-              (0.0, 0.0, 0.0, 0.0)
-            }
-          }))
-          title_swap_node(ti, fn() { read_item().title }, row_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
-        })
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() {
+      let t = hover_t()
+      let c = comma_ui::colors()
+      if t <= 0.0 { c.todo_kanban_bg_card_primary } else { comma_ui::mix(c.bg_quaternary_hover, t, c.todo_kanban_bg_card_primary) }
+    }, radius=comma_tokens::radius_xl, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let init_item = signals::untracked(read_item)
+    let init_arch = archivable(init_item)
+    let init_active = active_bucket(init_item.state)
+    let has_chips = fn() { read_meta() is Some(_) || read_labels().length() > 0 }
+    let init_chips = signals::untracked(has_chips)
+    let prev_id = signals::ref_new(init_item.id)
+    let prev_title = signals::ref_new(init_item.title)
+    let prev_arch = signals::ref_new(init_arch)
+    let mut title_view : Option[view::View] = None
+    let _ = card.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = r.box(fn(slot : view::View) -> Unit {
+        let _ = slot.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+        status_icon_swap(slot, fn() { read_item().state }, read_stop, read_standing, step, spins)
       })
-      // (progress row slide-up fade-in when becoming active; at rest on initial mount)
-      let prog_first = signals::ref_new(true)
-      body.show(fn() { active_bucket(read_item().state) }, fn(r : view::View) -> Unit {
-        let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
-        if prog_first.v {
-          prog_first.v = false
-        } else {
-          let e = comma_ui::Eased::new(0.0)
-          e.go(r, 1.0, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-          let _ = r.alpha(view::Live::By(fn() { e.shown(r) })).offset(view::Live::By(fn() { (0.0, 4.0 * (1.0 - e.shown(r))) }))
-        }
-        let _ = gap_node(r, w=18.0)
-        let _ = r.box(fn(line : view::View) -> Unit {
-          let _ = line.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs)))
-          line.switch_by(fn() { (read_item().state, read_meta(), read_loc()) }, fn(lv : view::View, _k : (comma_app_state::TaskState, Option[comma_app_state::TaskMeta], comma_i18n::Locale)) -> Unit {
+      let ti = match title_look {
+        Some(lk) => r.box(fn(w : view::View) -> Unit { let _ = w.words(view::Live::By(fn() { read_item().title }), look=lk).ink(view::Live::By(fn() { comma_ui::colors().text_primary })) })
+        None => words_node(r, fn() { read_item().title }, row_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      }
+      let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      .padding(view::Live::Is(if init_arch {
+        (0.0, 0.0, comma_tokens::space_xl + comma_tokens::space_xxs + comma_tokens::space_xs, 0.0)
+      } else {
+        (0.0, 0.0, 0.0, 0.0)
+      }))
+      title_view = Some(ti)
+    })
+    // (progress row slide-up fade-in when becoming active + taskCardBadges: combine deferred placeholders into a single
+    // `mid_slot` on inactive chipless cards so ~95% of cards allocate 1 placeholder box and 0 extra watches while
+    // preserving exact `[title_row, progress?, chips?, date]` child order when either activates dynamically)
+    let prog_mounted = signals::ref_new(false)
+    let mount_prog = fn(host : view::View, initial : Bool) -> Unit {
+      if !prog_mounted.v {
+        prog_mounted.v = true
+        let prog_first = signals::ref_new(initial)
+        let _ = host.laid_nowhere(view::Live::Is(false))
+        // Keep `host.show(active_bucket)` for steady collapse/exit sizing and shimmer disposal while eliminating
+        // `gap_node(18px)` and the redundant `line` wrapper box on active cards.
+        host.show(fn() { active_bucket(read_item().state) }, fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true))
+          .min_width(view::Live::Is(Some(0.0)))
+          .margin(view::Live::Is((0.0, -(comma_tokens::space_md - comma_tokens::space_xs), 0.0, 0.0)))
+          .padding(view::Live::Is((18.0 + comma_tokens::space_md, comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs)))
+          if prog_first.v {
+            prog_first.v = false
+          } else {
+            let e = comma_ui::Eased::new(0.0)
+            e.go(r, 1.0, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = r.alpha(view::Live::By(fn() { e.shown(r) })).offset(view::Live::By(fn() { (0.0, 4.0 * (1.0 - e.shown(r))) }))
+          }
+          r.switch_by(fn() { (read_item().state, read_meta(), read_loc()) }, fn(lv : view::View, _k : (comma_app_state::TaskState, Option[comma_app_state::TaskMeta], comma_i18n::Locale)) -> Unit {
+            let _ = lv.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let t = signals::untracked(read_item)
             let meta = signals::untracked(read_meta)
             let stop = loop_stop(t.state, meta)
@@ -178,29 +275,152 @@ fn board_card_live(
             progress_line(lv, t, meta, stop, standing, step)
           })
         })
-      })
-    })
-    // (taskCardBadges: `flex flex-wrap items-center gap-xs`, rebuilt only when this card's meta/labels/locale change)
-    card.switch_by(fn() { (read_meta(), read_labels(), read_loc()) }, fn(slot : view::View, k : (Option[comma_app_state::TaskMeta], Array[comma_app_state::LabelRow], comma_i18n::Locale)) -> Unit {
-      match task_chips(f, k.0, k.1) {
-        Some(make) => {
-          let _ = slot.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-          make(slot)
-        }
-        None => ()
       }
-    })
-    let _ = words_node(card, fn() {
+    }
+    let chips_mounted = signals::ref_new(false)
+    let mount_chips = fn(host : view::View) -> Unit {
+      if !chips_mounted.v {
+        chips_mounted.v = true
+        let _ = host.laid_nowhere(view::Live::Is(false))
+        host.switch_by(fn() -> Option[(Option[comma_app_state::TaskMeta], Array[comma_app_state::LabelRow], comma_i18n::Locale)] {
+          let meta = read_meta()
+          let labels = read_labels()
+          if meta is None && labels.length() == 0 {
+            None
+          } else {
+            Some((meta, labels, read_loc()))
+          }
+        }, fn(slot : view::View, k : Option[(Option[comma_app_state::TaskMeta], Array[comma_app_state::LabelRow], comma_i18n::Locale)]) -> Unit {
+          match k {
+            Some((meta, labels, _)) =>
+              match task_chips(f, meta, labels) {
+                Some(make) => {
+                  let _ = slot.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+                  make(slot)
+                }
+                None => ()
+              }
+            None => ()
+          }
+        })
+      }
+    }
+    let mut mid_slot_opt : Option[view::View] = None
+    let mid_prog_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let mid_chips_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let mut prog_slot_opt : Option[view::View] = None
+    let mut chips_slot_opt : Option[view::View] = None
+    if !init_active && !init_chips {
+      mid_slot_opt = Some(card.box(fn(s : view::View) -> Unit { let _ = s.laid_nowhere(view::Live::Is(true)) }))
+    } else {
+      if init_active {
+        mount_prog(card, true)
+      } else {
+        prog_slot_opt = Some(card.box(fn(s : view::View) -> Unit { let _ = s.laid_nowhere(view::Live::Is(true)) }))
+      }
+      if init_chips {
+        mount_chips(card)
+      } else {
+        chips_slot_opt = Some(card.box(fn(s : view::View) -> Unit { let _ = s.laid_nowhere(view::Live::Is(true)) }))
+      }
+    }
+    // Consolidate TitleSwap rename animation (same-id guarded so recycled cards suppress spurious animations on
+    // rebind), archivable action-room padding, lazy progress-row mounting, and lazy chips mounting into one watcher.
+    card.reacts(fn() {
+      let t = read_item()
+      (t.id, t.title, archivable(t), active_bucket(t.state), has_chips())
+    }, fn(next : (String, String, Bool, Bool, Bool)) -> Unit {
+      let (next_id, next_title, next_arch, next_active, next_chips) = next
+      if next_id == prev_id.v && next_title != prev_title.v {
+        match title_view {
+          Some(ti) => {
+            let e = comma_ui::Eased::new(0.0)
+            e.go(ti, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_smooth_out)
+            let _ = ti.alpha(view::Live::By(fn() { e.shown(ti) })).offset(view::Live::By(fn() { (0.0, 2.0 * (1.0 - e.shown(ti))) }))
+          }
+          None => ()
+        }
+      }
+      prev_id.v = next_id
+      prev_title.v = next_title
+      if next_arch != prev_arch.v {
+        prev_arch.v = next_arch
+        match title_view {
+          Some(ti) => {
+            let _ = ti.padding(view::Live::Is(if next_arch {
+              (0.0, 0.0, comma_tokens::space_xl + comma_tokens::space_xxs + comma_tokens::space_xs, 0.0)
+            } else {
+              (0.0, 0.0, 0.0, 0.0)
+            }))
+          }
+          None => ()
+        }
+      }
+      match mid_slot_opt {
+        Some(mid) => {
+          let show_mid = next_active || next_chips
+          let _ = mid.laid_nowhere(view::Live::Is(!show_mid))
+          if show_mid {
+            let _ = mid.gap(view::Live::Is(comma_tokens::space_md))
+            let ph = match mid_prog_ref.v {
+              Some(v) => v
+              None => {
+                let p = mid.box(fn(s : view::View) -> Unit { let _ = s.laid_nowhere(view::Live::Is(true)) })
+                let c = mid.box(fn(s : view::View) -> Unit { let _ = s.laid_nowhere(view::Live::Is(true)) })
+                mid_prog_ref.v = Some(p)
+                mid_chips_ref.v = Some(c)
+                p
+              }
+            }
+            let _ = ph.laid_nowhere(view::Live::Is(!next_active))
+            if next_active {
+              mount_prog(ph, false)
+            }
+            match mid_chips_ref.v {
+              Some(ch) => {
+                let _ = ch.laid_nowhere(view::Live::Is(!next_chips))
+                if next_chips {
+                  mount_chips(ch)
+                }
+              }
+              None => ()
+            }
+          }
+        }
+        None => {
+          match prog_slot_opt {
+            Some(prog_slot) => {
+              let _ = prog_slot.laid_nowhere(view::Live::Is(!next_active))
+              if next_active {
+                mount_prog(prog_slot, false)
+              }
+            }
+            None => ()
+          }
+          match chips_slot_opt {
+            Some(chips_slot) => {
+              let _ = chips_slot.laid_nowhere(view::Live::Is(!next_chips))
+              if next_chips {
+                mount_chips(chips_slot)
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }, at_start=false)
+    let read_foot = fn() {
       match read_standing() {
         Some(x) if x.next_run != "" => x.next_run
         _ => read_date()
       }
-    }, row_role(), fn() { comma_ui::colors().text_quaternary })
-    // (taskCardChecked: a thin brand wash over the whole card, `bg-utility-brand-50/30`, `/45` under the pointer)
-    let _ = card.box(fn(w : view::View) -> Unit {
-      let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { if checked() { comma_ui::alpha(comma_ui::colors().utility_brand_50, 0.3 + 0.15 * hand.shown(card)) } else { 0L } }))
-    })
-  })
+    }
+    match date_look {
+      Some(lk) => { let _ = card.box(fn(w : view::View) -> Unit { let _ = w.words(view::Live::By(read_foot), look=lk).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary })) }) }
+      None => { let _ = words_node(card, read_foot, row_role(), fn() { comma_ui::colors().text_quaternary }) }
+    }
+    lazy_checked_wash(card, checked, hover_t)
+  }, hover_ground=false)
 }
 
 ///|
@@ -222,7 +442,7 @@ pub fn board_card(parent : view::View, t : comma_app_state::TaskItem, open : () 
       None => ()
     }
     let _ = card.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md))
-    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); if lifted { c.todo_kanban_bg_card_primary } else { comma_ui::mix(c.bg_quaternary_hover, hand.shown(card), c.todo_kanban_bg_card_primary) } }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); if lifted { c.todo_kanban_bg_card_primary } else { comma_ui::mix(c.bg_quaternary_hover, hand.shown(card), c.todo_kanban_bg_card_primary) } }, radius=comma_tokens::radius_xl, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     let _ = card.box(fn(body : view::View) -> Unit {
       let _ = body.gap(view::Live::Is(comma_tokens::space_xs))
       let _ = body.box(fn(r : view::View) -> Unit {
@@ -286,25 +506,69 @@ fn archivable(t : comma_app_state::TaskItem) -> Bool {
   t.state != comma_app_state::TaskState::InProgress
 }
 
-// (live wrapper for task_with_menu: keeps node identity when `archivable` changes; mounts ContextMenu only while archivable)
-fn task_with_menu_live(parent : view::View, f : Frame, id : String, can_archive : () -> Bool, list : Bool, body : (view::View) -> view::View) -> view::View {
+// (attach lazy task archive context menu and More button directly onto an existing `wrap` box hosting `target`;
+// `read_id` reads the current task id so recycled `scrolls_window` rows always archive the currently bound task;
+// `right_pad` adds any horizontal padding `wrap` itself carries around `target` when `wrap` is a `scrolls_window` slot)
+fn task_with_menu_on_dyn(wrap : view::View, target : view::View, f : Frame, read_id : () -> String, can_archive : () -> Bool, list : Bool, dragged~ : () -> Bool = fn() { false }, right_pad~ : Double = 0.0) -> Unit {
   let m = f.model
-  parent.box(fn(wrap : view::View) -> Unit {
-    let target = body(wrap)
-    wrap.show(can_archive, fn(arch : view::View) -> Unit {
-      let _ = arch.over(view::Live::Is(true)).points(view::Live::Is(false))
-      let cm = comma_ui::ContextMenu::new()
-      let _ = comma_ui::context_menu_on(target, cm)
-      let top = if list { 0.0 } else { comma_tokens::space_md }
-      let right = if list { comma_tokens::space_lg } else { comma_tokens::space_lg - comma_tokens::space_xxs }
-      let menu_w = comma_ui::tw(44.0)
-      arch.show(fn() { cm.is_open() || wrap.pointed_in() || wrap.focus_within() || ui::pointing() == ui::Pointing::Finger }, fn(o : view::View) -> Unit {
-        let _ = o.points(view::Live::Is(true))
+  let top = if list { 0.0 } else { comma_tokens::space_md }
+  let right = (if list { comma_tokens::space_lg } else { comma_tokens::space_lg - comma_tokens::space_xxs }) + right_pad
+  let menu_w = comma_ui::tw(44.0)
+  let cm_ref : signals::Ref[Option[comma_ui::ContextMenu]] = signals::ref_new(None)
+  let ensure_cm = fn() -> comma_ui::ContextMenu {
+    match cm_ref.v {
+      Some(cm) => cm
+      None => {
+        let cm = comma_ui::ContextMenu::new()
+        cm_ref.v = Some(cm)
+        comma_ui::context_menu_node(f.layer, wrap, cm, fn() {
+          [comma_ui::context_row(comma_ui::menu_item(msg("tasks_archive"), fn() {
+            let tid = read_id()
+            if tid != "" {
+              m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(tid))))
+            }
+          }, icon=ic("ArchiveIcon")))]
+        }, label=msg("tasks_archive"), min_width=menu_w)
+        wrap.reacts(can_archive, fn(ok : Bool) -> Unit {
+          if !ok && signals::untracked(fn() { cm.is_open() }) {
+            cm.close()
+          }
+        }, at_start=false)
+        cm
+      }
+    }
+  }
+  let _ = target.on_menu(fn(ev : view::Menu) {
+    if signals::untracked(can_archive) {
+      ensure_cm().open_at(ev.x, ev.y)
+    }
+  })
+  let _ = target.on_key(fn(k : view::Key) -> Bool {
+    if signals::untracked(can_archive) && ((k.code == ui::key_code_f10 && k.mods == ui::mod_shift_key) || (k.code == ui::key_code_context_menu && k.mods == 0)) {
+      let (_, h) = target.laid_size()
+      ensure_cm().open_at(0.0, h)
+      true
+    } else {
+      false
+    }
+  })
+  let btn_mounted = signals::ref_new(false)
+  let want_btn = fn() { can_archive() && !dragged() && (wrap.pointed_in() || wrap.focus_within() || ui::pointing() == ui::Pointing::Finger) }
+  let mount_btn = fn() -> Unit {
+    if !btn_mounted.v {
+      btn_mounted.v = true
+      let cm = ensure_cm()
+      let show_btn = fn() { can_archive() && !dragged() && (cm.is_open() || wrap.pointed_in() || wrap.focus_within() || ui::pointing() == ui::Pointing::Finger) }
+      let _ = wrap.box(fn(o : view::View) -> Unit {
         if list {
           let _ = o.over(view::Live::Is(true), edges=(None, Some(0.0), Some(right), Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle))
         } else {
           let _ = o.over(view::Live::Is(true), edges=(None, Some(top), Some(right), None))
         }
+        let _ = o
+        .alpha(view::Live::By(fn() { if show_btn() { 1.0 } else { 0.0 } }))
+        .points(view::Live::By(show_btn))
+        .hides(view::Live::By(fn() { !show_btn() }))
         let _ = plain_button(o, fn() { msg("tasks_archive") }, fn() {
           if signals::untracked(fn() { cm.is_open() }) {
             cm.close()
@@ -319,10 +583,35 @@ fn task_with_menu_live(parent : view::View, f : Frame, id : String, can_archive 
           let _ = comma_ui::icon_node(b, ic("MoreHorizontalIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().sidebar_icon_primary })
         })
       })
-      comma_ui::context_menu_node(f.layer, wrap, cm, fn() {
-        [comma_ui::context_row(comma_ui::menu_item(msg("tasks_archive"), fn() { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id)))) }, icon=ic("ArchiveIcon")))]
-      }, label=msg("tasks_archive"), min_width=menu_w)
-    })
+    }
+  }
+  if signals::untracked(want_btn) {
+    mount_btn()
+  } else {
+    wrap.reacts(want_btn, fn(want : Bool) -> Unit {
+      if want {
+        mount_btn()
+      } else if !signals::untracked(can_archive) {
+        match cm_ref.v {
+          Some(cm) => if signals::untracked(fn() { cm.is_open() }) { cm.close() }
+          None => ()
+        }
+      }
+    }, at_start=false)
+  }
+}
+
+fn task_with_menu_on(wrap : view::View, target : view::View, f : Frame, id : String, can_archive : () -> Bool, list : Bool, dragged~ : () -> Bool = fn() { false }, right_pad~ : Double = 0.0) -> Unit {
+  task_with_menu_on_dyn(wrap, target, f, fn() { id }, can_archive, list, dragged~, right_pad~)
+}
+
+// (live wrapper for task_with_menu: keeps node identity when `archivable` changes; lazily instantiates ContextMenu,
+// context_menu_node, and the More button on first right-click / hover / focus-within / touch with zero Display::Contents
+// `show` slots on unhovered cards or rows)
+fn task_with_menu_live(parent : view::View, f : Frame, id : String, can_archive : () -> Bool, list : Bool, body : (view::View) -> view::View, dragged~ : () -> Bool = fn() { false }) -> view::View {
+  parent.box(fn(wrap : view::View) -> Unit {
+    let target = body(wrap)
+    task_with_menu_on(wrap, target, f, id, can_archive, list, dragged~)
   })
 }
 
@@ -449,16 +738,23 @@ pub fn tasks_narrowed(m : comma_app_state::AppModel) -> Bool {
   task_filter(m) is Some(_) || m.task_facets.get().narrows()
 }
 
-///|
-/// The Tasks the page shows: the list as the filter lets it through at `now_ms` (TasksRoute.tsx visibleTasks).
-pub fn tasks_shown(m : comma_app_state::AppModel, now_ms : Int64) -> Array[comma_app_state::TaskItem] {
+fn tasks_shown_for_filter(m : comma_app_state::AppModel, filter : Option[comma_app_state::TaskState], now_ms : Int64) -> Array[comma_app_state::TaskItem] {
   let choice = m.task_facets.get()
-  let link = status_link(m)
+  let link = match filter {
+    Some(s) => Some([s.id()])
+    None => None
+  }
   // (nothing narrowing: the list as it is, what the Tasks say not read)
   if !choice.narrows() && link is None {
     return m.tasks.get()
   }
   comma_app_state::tasks_let_through(m.tasks.get(), m.more.task_meta.get(), known_labels(m), choice, now_ms, status=link)
+}
+
+///|
+/// The Tasks the page shows: the list as the filter lets it through at `now_ms` (TasksRoute.tsx visibleTasks).
+pub fn tasks_shown(m : comma_app_state::AppModel, now_ms : Int64) -> Array[comma_app_state::TaskItem] {
+  tasks_shown_for_filter(m, task_filter(m), now_ms)
 }
 
 ///|
@@ -647,7 +943,8 @@ fn task_filter_sections(m : comma_app_state::AppModel) -> Array[TaskFilterSectio
     let k = comma_app_state::task_request_key(x)
     if k != comma_app_state::task_not_request && !option_ids(people).contains(k) {
       let who = if x.requested_by == "" { msg("task_requests_unknown_person") } else { x.requested_by }
-      people.push(TaskFilterOption::{ id: k, label: who, count: of(by_request, k), lead: Some(fn(v : view::View) { let _ = comma_ui::avatar_node(v, fn() { who }, size=comma_ui::AvatarSize::AvatarXs) }), group: msg("tasks_filter_from_request") })
+      let face = x.requested_by_avatar
+      people.push(TaskFilterOption::{ id: k, label: who, count: of(by_request, k), lead: Some(fn(v : view::View) { let _ = keyed_face(v, m, fn() { who }, fn() { face }) }), group: msg("tasks_filter_from_request") })
     }
   }
   if people.length() > 0 || now.chosen(comma_app_state::task_by_request) is Some(_) {
@@ -840,7 +1137,7 @@ fn task_filter_panel(sp : view::View, sub : headless::Submenu, read : () -> Task
             })
           }
         })
-      }, label=first.label)
+      }, label=first.label, by_hand=true)
     })
   })
 }
@@ -848,7 +1145,7 @@ fn task_filter_panel(sp : view::View, sub : headless::Submenu, read : () -> Task
 // (a row of the filter that opens a submenu (filterSubmenuItem: `h-8`, its glyph, a chevron at its end), its panel at
 // its end level with its top (`offset={0} placement="left top"` flipped where there is no room), after the submenu's
 // wait; `panel` fills it)
-fn task_filter_row(p : view::View, f : Frame, menu : headless::Menu, subs : Array[signals::Signal[Bool]], label : String, icon : String, width : Double, panel : (view::View, headless::Submenu, () -> Double) -> Unit, words~ : () -> Double = fn() { 1.0 }) -> Unit {
+fn task_filter_row(p : view::View, f : Frame, menu : headless::Menu, subs : Array[signals::Signal[Bool]], kept : Array[view::View], label : String, icon : String, width : Double, panel : (view::View, headless::Submenu, () -> Double) -> Unit, words~ : () -> Double = fn() { 1.0 }) -> Unit {
   let sub_open : signals::Signal[Bool] = signals::signal(false)
   subs.push(sub_open)
   let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { comma_ui::cause(fn() { sub_open.set(v) }) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
@@ -859,6 +1156,7 @@ fn task_filter_row(p : view::View, f : Frame, menu : headless::Menu, subs : Arra
     })
     let sh = f.layer.holder(trigger)
     sh.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(sp : view::View) -> Unit {
+      kept.push(sp)
       let se = comma_ui::opening(sp, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
       let _ = sp.beside(trigger.id(), side=view::Side::Left, along=view::Along::Start, offset=0.0)
       let _ = sp.width(view::Live::Is(Some(width)))
@@ -886,7 +1184,7 @@ fn tasks_filter_menu(acts : view::View, f : Frame, now : () -> Int64, filtered :
     // (its look made again only as the filter starts or stops narrowing: one reader of it)
     b.switch_by(filtered, fn(v : view::View, on : Bool) -> Unit {
       let _ = v.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-      comma_ui::face(v, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); if on { c.bg_tertiary } else { comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.fg_button) } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+      comma_ui::face(v, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); if on { c.bg_tertiary } else { comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.fg_button) } }, radius=comma_tokens::radius_full, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
       let _ = comma_ui::icon_node(v, ic("Filter2Icon"), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); if on { c.fg_brand_primary } else { c.markdown_icon_primary } })
       if on {
         let _ = v.box(fn(dot : view::View) -> Unit {
@@ -899,7 +1197,7 @@ fn tasks_filter_menu(acts : view::View, f : Frame, now : () -> Int64, filtered :
         })
       }
     })
-  })
+  }, hover_ground=false)
   let h = f.layer.holder(fb)
   // (its panels close with it, however it closes)
   let subs : Array[signals::Signal[Bool]] = []
@@ -911,8 +1209,13 @@ fn tasks_filter_menu(acts : view::View, f : Frame, now : () -> Int64, filtered :
     }
   }, at_start=false)
   comma_ui::escape_closes(h, fn() { open.get() }, close)
-  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
+  // (non-modal (`isNonModal` + useDismissableNonModalPopover): a press outside its trigger, its menu and the panels it
+  // opened closes it and goes on to what it landed on, so the View button beside it opens its panel in the same click)
+  let kept : Array[view::View] = []
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside_through(c, close, fn() { let ks = [fb]; for k in kept { ks.push(k) }; ks }) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+    kept.clear()
+    kept.push(p)
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = p.beside(fb.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs)
     let _ = p.width(view::Live::Is(Some(comma_tokens::task_workspace_filter_menu_width))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
@@ -932,18 +1235,18 @@ fn tasks_filter_menu(acts : view::View, f : Frame, now : () -> Int64, filtered :
           }
           x
         }
-        task_filter_row(p, f, menu, subs, x.label, x.icon, if id == comma_app_state::task_by_status { comma_ui::tw(56.0) } else { comma_ui::tw(64.0) }, fn(sp : view::View, sub : headless::Submenu, pw : () -> Double) { task_filter_panel(sp, sub, sec, pw) }, words~)
+        task_filter_row(p, f, menu, subs, kept, x.label, x.icon, if id == comma_app_state::task_by_status { comma_ui::tw(56.0) } else { comma_ui::tw(64.0) }, fn(sp : view::View, sub : headless::Submenu, pw : () -> Double) { task_filter_panel(sp, sub, sec, pw) }, words~)
       }
       // (Dates: its two dates' windows beside it, under their headings)
-      task_filter_row(p, f, menu, subs, msg("tasks_filter_dates"), "CalendarIcon", comma_ui::tw(64.0), fn(sp : view::View, sub : headless::Submenu, pw : () -> Double) { task_filter_panel(sp, sub, fn() { task_dates_section(m, now()) }, pw) }, words~)
+      task_filter_row(p, f, menu, subs, kept, msg("tasks_filter_dates"), "CalendarIcon", comma_ui::tw(64.0), fn(sp : view::View, sub : headless::Submenu, pw : () -> Double) { task_filter_panel(sp, sub, fn() { task_dates_section(m, now()) }, pw) }, words~)
     })
   })
 }
 
-// (TaskViewPicker: the view button, its label the view it would turn to; its panel under it at its end (`w-72
-// rounded-xl bg-popup-secondary p-sm shadow-xs ring-1 ring-primary`), four tiles `grid-cols-4 gap-sm` (MenuItem
+// (TaskViewPicker: the view button, its label the view it would turn to; its panel under it at its end (`w-56
+// rounded-xl bg-popup-secondary p-sm shadow-xs ring-1 ring-primary`), three tiles `grid-cols-3 gap-sm` (MenuItem
 // tile: `min-h-7xl flex-col items-center justify-center rounded-sm bg-fg-button-secondary px-md py-sm text-sm
-// font-medium shadow-xs ring-1 ring-primary`, the chosen one `bg-fg-button-active`): Split, Board, List, Feed)
+// font-medium shadow-xs ring-1 ring-primary`, the chosen one `bg-fg-button-active`): Board, List, Feed)
 fn view_picker(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
@@ -951,15 +1254,21 @@ fn view_picker(parent : view::View, f : Frame) -> Unit {
   let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
   let h = f.layer.holder(t)
   comma_ui::escape_closes(h, fn() { open.get() }, close)
-  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
+  // (non-modal as the Filter's (TaskViewPicker `isNonModal` + useDismissableNonModalPopover): a press outside closes it
+  // and goes on to what it landed on)
+  let panel : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside_through(c, close, fn() { match panel.v { Some(p) => [t, p]; None => [t] } }) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+    panel.v = Some(p)
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = p.beside(t.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs)
-    let _ = p.width(view::Live::Is(Some(comma_ui::tw(72.0)))).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+    let _ = p.width(view::Live::Is(Some(comma_ui::tw(56.0)))).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
     .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("tasks_view")))))
     comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-    let _ = p.on_press(fn() { () }).alpha(view::Live::By(fn() { let s = e.shown(p); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } })).scale(view::Live::By(fn() { comma_tokens::motion_scale_menu_enter + (1.0 - comma_tokens::motion_scale_menu_enter) * e.shown(p) }))
-    for v in [(comma_app_state::TasksView::Inbox, "PanelLeftIcon", "tasks_inbox"), (comma_app_state::TasksView::Board, "LayoutColumnIcon", "tasks_board"), (comma_app_state::TasksView::List, "BarsThreeIcon", "tasks_list"), (comma_app_state::TasksView::Feed, "ListBulletsIcon", "tasks_feed")] {
+    // (its ground whole before its tiles show, as the Filter's menu does: opened by the click that closed that menu,
+    // it never lays its words over the menu's as they leave)
+    let _ = p.on_press(fn() { () }).alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(p)) })).scale(view::Live::By(fn() { comma_tokens::motion_scale_menu_enter + (1.0 - comma_tokens::motion_scale_menu_enter) * e.shown(p) }))
+    for v in [(comma_app_state::TasksView::Board, "LayoutColumnIcon", "tasks_board"), (comma_app_state::TasksView::List, "BarsThreeIcon", "tasks_list"), (comma_app_state::TasksView::Feed, "ListBulletsIcon", "tasks_feed")] {
       let (view_, icon, name) = v
       let _ = plain_button(p, fn() { msg(name) }, fn() {
         m.act(comma_app_state::AppAction::SetTasksView(view_))
@@ -967,6 +1276,7 @@ fn view_picker(parent : view::View, f : Frame) -> Unit {
       }, fn(b : view::View) {
         // (a tile not chosen goes `bg-quaternary` under the pointer (MenuItem's `active`); pressed, the tactile scale)
         let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        let _ = b.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
         let _ = b.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(comma_tokens::space_7xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
         comma_ui::face(b, fn() { comma_tokens::radius_sm }, fn() { let c = comma_ui::colors(); if signals_view(m) == view_ { c.fg_button_active } else { comma_ui::mix(c.bg_quaternary, hand.shown(b), c.fg_button_secondary) } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
         comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
@@ -997,9 +1307,14 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
   // (the Tasks on show (TasksRoute.tsx visibleTasks) and whether the filter narrows, worked out once per change of the
   // Tasks, what they say or the filter, every part of the page reading the one result. The Dates windows end when the
   // list was last read, so a shown list holds still between reads (TasksRoute.tsx `now`): the clock read then)
+  // Memoize the route's status filter (`?status=`) and narrowed flag so switching `Board <-> List` or returning from
+  // `TaskDetail` with the same filter never invalidates `read_seen` or toolbar pills.
+  let route_filter = signals::computed(fn(_) { task_filter(m) })
+  let narrowed = signals::computed(fn(_) { route_filter.get() is Some(_) || m.task_facets.get().narrows() })
   let read_seen = fn() -> (Array[comma_app_state::TaskItem], Bool) {
+    let filter = route_filter.get()
     let at = if m.task_facets.get().dates.length() > 0 { signals::untracked(fn() { m.clock.get() }) } else { 0L }
-    (tasks_shown(m, at), tasks_narrowed(m))
+    (tasks_shown_for_filter(m, filter, at), narrowed.get())
   }
   let seen : signals::Signal[(Array[comma_app_state::TaskItem], Bool)] = signals::signal(signals::untracked(read_seen))
   let shown = fn() -> Array[comma_app_state::TaskItem] { seen.get().0 }
@@ -1017,20 +1332,17 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
   }
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
-    // Isolate `seen` behind a single effect so route transitions away from Tasks never fan out through
-    // board/list `scrolls_window` and `keyed_by` subscribers.
+    // Isolate `seen` behind a single effect gated on `active()` and skip `seen.set` when the visible list & narrowed
+    // flag are unchanged, so warm route switches back into Tasks or between Board <-> List emit zero downstream
+    // invalidations across `cols`, `list_keys`, and all `keyed_by` stores.
     page.reacts(fn() {
-      if active() {
-        match m.route.get() {
-          comma_app_state::Route::Tasks(_, _, None) => Some(read_seen())
-          _ => None
-        }
-      } else {
-        None
-      }
+      if active() { Some(read_seen()) } else { None }
     }, fn(next : Option[(Array[comma_app_state::TaskItem], Bool)]) -> Unit {
       match next {
-        Some(v) => seen.set(v)
+        Some(v) =>
+          if seen.untracked() != v {
+            seen.set(v)
+          }
         None =>
           if picked.untracked().length() > 0 {
             picked.set([])
@@ -1055,9 +1367,10 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
     })
     // (a read that failed while Tasks are on show is said in a notice, the board kept: TASKS_SYNC_ERROR_TOAST_ID)
     page.reacts(fn() {
-      match m.route.get() {
-        comma_app_state::Route::Tasks(_, _, None) => if m.tasks.get().length() > 0 { m.more.tasks_load.get().error } else { "" }
-        _ => ""
+      if active() {
+        if m.tasks.get().length() > 0 { m.more.tasks_load.get().error } else { "" }
+      } else {
+        ""
       }
     }, fn(code : String) -> Unit {
       if code != "" {
@@ -1071,9 +1384,9 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
       // (made anew as the filter starts or stops narrowing: other words, another pill)
       let _ = bar.box(fn(slot : view::View) -> Unit {
         let _ = slot.shrink(view::Live::Is(0.0))
-        slot.switch_by(fn() { tasks_narrowed(m) }, fn(label : view::View, on : Bool) -> Unit {
+        slot.switch_by(fn() { narrowed.get() }, fn(label : view::View, on : Bool) -> Unit {
           let _ = label.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs)))
-          comma_ui::face(label, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+          comma_ui::face(label, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_tertiary }, radius=comma_tokens::radius_full, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
           let _ = words_node(label, fn() { if on { msg("tasks_filtered") } else { msg("tasks_all") } }, row_role(), fn() { comma_ui::colors().text_primary })
         })
       })
@@ -1087,51 +1400,41 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
         view_picker(acts, f)
       })
       // (New task: a secondary-gray sm button `h-auto gap-xs py-xs pr-lg pl-sm text-xs`, PlusSmall 16 in quaternary;
-      // `hover:bg-secondary hover:text-primary`. In Split view, clicking clears selection and focuses the inline
-      // composer instead of opening a modal (E04); non-Split views open the modal as before.)
+      // `hover:bg-secondary hover:text-primary`.)
       bar.show(fn() {
         let v = signals_view(m)
-        v == comma_app_state::TasksView::Inbox || v == comma_app_state::TasksView::Feed || m.tasks.get().length() > 0 || m.more.tasks_load.get().loading || m.more.tasks_load.get().error != ""
+        v == comma_app_state::TasksView::Feed || m.tasks.get().length() > 0 || m.more.tasks_load.get().loading || m.more.tasks_load.get().error != ""
       }, fn(slot : view::View) -> Unit {
         let _ = slot.shrink(view::Live::Is(0.0))
         let _ = plain_button(slot, fn() { msg("tasks_create_new") }, fn() {
-          if signals::untracked(fn() { signals_view(m) }) == comma_app_state::TasksView::Inbox {
-            m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::NewTaskFocus))
-          } else {
-            m.act(comma_app_state::AppAction::OpenNewTask)
-          }
+          m.act(comma_app_state::AppAction::OpenNewTask)
         }, fn(b : view::View) {
-          let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+          let hover_t = lazy_task_hover(b)
           let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_sm + comma_ui::tw(0.5), comma_tokens::space_xs, comma_tokens::space_lg + comma_ui::tw(0.5), comma_tokens::space_xs)))
-          comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hand.shown(b), c.button_secondary_bg) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, insets=fn() { comma_ui::surface_insets(comma_ui::Surface::Flat, false, comma_ui::is_dark()) })
+          comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hover_t(), c.button_secondary_bg) }, radius=comma_tokens::radius_md, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, insets=fn() { comma_ui::surface_insets(comma_ui::Surface::Flat, false, comma_ui::is_dark()) })
           let _ = comma_ui::icon_node(b, ic("PlusIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
-          let _ = words_node(b, fn() { msg("tasks_create_new") }, comma_ui::with_line(comma_tokens::type_mini, comma_tokens::type_small.line), fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.button_secondary_fg) }, weight=comma_tokens::weight_medium)
-        })
-      })
-      // (Split view toolbar bottom hairline: TaskWorkspace.tsx:959)
-      bar.show(fn() { signals_view(m) == comma_app_state::TasksView::Inbox }, fn(rule : view::View) -> Unit {
-        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+          let _ = words_node(b, fn() { msg("tasks_create_new") }, comma_ui::with_line(comma_tokens::type_mini, comma_tokens::type_small.line), fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hover_t(), c.button_secondary_fg) }, weight=comma_tokens::weight_medium)
+        }, hover_ground=false)
       })
     })
     // (the Always-On sandbox, while it runs: TaskWorkspace's `notice` above the Tasks)
     let _ = page.box(fn(n : view::View) -> Unit { keepalive_notice(n, f) })
     let _ = page.box(fn(content : view::View) -> Unit {
       let _ = content.fill()
-      // Lazily mount and retain visited Board / Inbox(Split) / List / Feed subtrees behind `laid_nowhere` + `quiet_cycles`
-      // so switching between Tasks views avoids tearing down and rebuilding 100+ cards/rows, and ignore `m.tasks_view`
-      // changes while `tasks_page` itself is hidden.
+      // Lazily mount and retain visited Board / List subtrees via nested `View::each(..., keeps=...)`
+      // (`keeps_holds=fn(_) { true }`) so switching between Tasks views preserves flex layout caches and rests inactive
+      // bindings while `tasks_page` itself coordinates cleanly with `route_page`'s outer parking pool.
       let read_mode = fn() -> (PageState, Int) {
         let view_ = signals_view(m)
-        let st = if view_ == comma_app_state::TasksView::Feed || view_ == comma_app_state::TasksView::Inbox {
+        let st = if view_ == comma_app_state::TasksView::Feed {
           PageState::PageTasks
         } else {
           state()
         }
         let vid = match view_ {
-          comma_app_state::TasksView::Inbox => 0
-          comma_app_state::TasksView::Board => 1
-          comma_app_state::TasksView::List => 2
-          comma_app_state::TasksView::Feed => 3
+          comma_app_state::TasksView::Board => 0
+          comma_app_state::TasksView::List => 1
+          comma_app_state::TasksView::Feed => 2
         }
         (st, vid)
       }
@@ -1140,14 +1443,18 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
         PageState::PageTasks => None
         other => Some(other)
       })
-      let view_mounted : Array[signals::Signal[Bool]] = []
-      let view_active : Array[signals::Signal[Bool]] = []
-      for i in 0..<4 {
-        let on = init_st == PageState::PageTasks && i == init_vid
-        view_mounted.push(signals::signal(on))
-        view_active.push(signals::signal(on))
+      let init_active_vid = if init_st == PageState::PageTasks { init_vid } else { -1 }
+      let init_retained = if init_active_vid >= 0 && init_active_vid < 2 { init_active_vid } else { -1 }
+      let active_retained : signals::Signal[Int] = signals::signal(init_retained)
+      let visited_views : Array[Int] = []
+      if init_retained >= 0 {
+        visited_views.push(init_retained)
       }
-      let prev_vid = [if init_st == PageState::PageTasks { init_vid } else { -1 }]
+      let view_active : Array[signals::Signal[Bool]] = []
+      for i in 0..<3 {
+        view_active.push(signals::signal(i == init_active_vid))
+      }
+      let prev_vid = [init_active_vid]
       content.reacts(fn() {
         if active() { Some(read_mode()) } else { None }
       }, fn(next : Option[(PageState, Int)]) -> Unit {
@@ -1158,23 +1465,29 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
               PageState::PageTasks => None
               other => Some(other)
             }
-            if non_task_state.untracked() != want_non_task {
-              non_task_state.set(want_non_task)
-            }
-            let next_vid = if st == PageState::PageTasks { vid } else { -1 }
-            let pv = prev_vid[0]
-            if pv != next_vid {
-              if pv >= 0 && pv < 4 {
-                view_active[pv].set(false)
+            signals::batch(fn() {
+              if non_task_state.untracked() != want_non_task {
+                non_task_state.set(want_non_task)
               }
-              if next_vid >= 0 && next_vid < 4 {
-                if !view_mounted[next_vid].untracked() {
-                  view_mounted[next_vid].set(true)
+              let next_vid = if st == PageState::PageTasks { vid } else { -1 }
+              let pv = prev_vid[0]
+              if pv != next_vid {
+                if pv >= 0 && pv < 3 {
+                  view_active[pv].set(false)
                 }
-                view_active[next_vid].set(true)
+                if next_vid >= 0 && next_vid < 3 {
+                  if next_vid < 2 && !visited_views.contains(next_vid) {
+                    visited_views.push(next_vid)
+                  }
+                  view_active[next_vid].set(true)
+                }
+                prev_vid[0] = next_vid
+                let next_ret = if next_vid >= 0 && next_vid < 2 { next_vid } else { -1 }
+                if active_retained.untracked() != next_ret {
+                  active_retained.set(next_ret)
+                }
               }
-              prev_vid[0] = next_vid
-            }
+            })
           }
         }
       }, at_start=false)
@@ -1188,23 +1501,62 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
           Some(PageState::PageTasks) => ()
         }
       })
-      let retain_view = fn(idx : Int, build : (view::View) -> Unit) -> Unit {
-        let vm = view_mounted[idx]
-        let va = view_active[idx]
-        content.show(fn() { vm.get() }, fn(v : view::View) -> Unit {
-          f.layer.scope_surface(v, fn() { active() && va.get() })
-          let _ = v
-            .fill()
-            .laid_nowhere(view::Live::By(fn() { !va.get() }))
-            .quiet_cycles(view::Live::By(fn() { !va.get() }))
-          build(v)
-        })
+      // Shared per-Task keyed stores and base column grouping hoisted once on `content` so Board and List never
+      // allocate duplicate 200-task KeyedList maps or recompute `board_columns(shown())` independently.
+      let shared_item_by = content.keyed_by(fn() {
+        let loc = locale()
+        let src = shown()
+        let out : Array[(String, comma_app_state::TaskItem, comma_i18n::Locale)] = Array::with_capacity(src.length())
+        for t in src {
+          out.push((t.id, t, loc))
+        }
+        out
+      }, fn(x : (String, comma_app_state::TaskItem, comma_i18n::Locale)) { x.0 })
+      let shared_meta_by = content.keyed_by(fn() { m.more.task_meta.get() }, fn(x : comma_app_state::TaskMeta) { x.id })
+      let shared_picked_by = content.keyed_by(fn() { picked.get() }, fn(id : String) { id })
+      let shared_labels_by = content.keyed_by(fn() { all_chip_labels(m, shown()) }, fn(x : (String, Array[comma_app_state::LabelRow])) { x.0 })
+      let shared_base_cols = signals::computed(fn(_last : Option[Array[(comma_app_state::TaskState, Array[comma_app_state::TaskItem])]]) {
+        comma_app_state::board_columns(shown())
+      })
+      let stores = TasksStores::{
+        item_by: shared_item_by,
+        meta_by: shared_meta_by,
+        picked_by: shared_picked_by,
+        labels_by: shared_labels_by,
+        base_cols: shared_base_cols,
       }
-      retain_view(0, fn(v : view::View) { tasks_split(v, f, shown, picked, state) })
-      retain_view(1, fn(v : view::View) { tasks_board(v, f, shown, picked) })
-      retain_view(2, fn(v : view::View) { tasks_list(v, f, shown, picked) })
+      content.each(
+        fn() {
+          let a = active_retained.get()
+          if a >= 0 && a < 2 { [a] } else { [] }
+        },
+        fn(id : Int) { id },
+        fn(v : view::View, id_sig : signals::Signal[Int]) -> Unit {
+          let idx = signals::untracked(fn() { id_sig.get() })
+          let va = view_active[idx]
+          f.layer.scope_surface(v, fn() { active() && va.get() })
+          let _ = v.fill()
+          match idx {
+            0 => tasks_board(v, f, stores, picked)
+            1 => tasks_list(v, f, stores, picked)
+            _ => ()
+          }
+        },
+        at_once=true,
+        keeps=fn() {
+          let a = active_retained.get()
+          let kept : Array[Int] = []
+          for k in visited_views {
+            if k != a {
+              kept.push(k)
+            }
+          }
+          kept
+        },
+        keeps_holds=fn(_) { true },
+      )
       // Feed owns a live server feed subscription (`MoreCmd::FeedHide` on leave), so it unmounts when inactive.
-      let feed_on = view_active[3]
+      let feed_on = view_active[2]
       content.show(fn() { active() && feed_on.get() }, fn(v : view::View) -> Unit {
         let _ = v.fill()
         tasks_feed(v, f)
@@ -1251,8 +1603,17 @@ pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
   })
 }
 
+// Shared keyed stores hoisted in `tasks_page` and shared across Board and List views.
+struct TasksStores {
+  item_by : signals::KeyedList[String, (String, comma_app_state::TaskItem, comma_i18n::Locale)]
+  meta_by : signals::KeyedList[String, comma_app_state::TaskMeta]
+  picked_by : signals::KeyedList[String, String]
+  labels_by : signals::KeyedList[String, (String, Array[comma_app_state::LabelRow])]
+  base_cols : signals::Computed[Array[(comma_app_state::TaskState, Array[comma_app_state::TaskItem])]]
+}
+
 // (the board: TaskBoard.tsx, its columns and their cards)
-fn tasks_board(board : view::View, f : Frame, shown : () -> Array[comma_app_state::TaskItem], picked : signals::Signal[Array[String]]) -> Unit {
+fn tasks_board(board : view::View, f : Frame, stores : TasksStores, picked : signals::Signal[Array[String]]) -> Unit {
   let m = f.model
   // Load canonical per-group board order (`GET /v1/comma/groups/{group}/task-order`) when Board opens.
   if signals::untracked(fn() { m.more.task_orders.get().length() == 0 }) {
@@ -1266,8 +1627,12 @@ fn tasks_board(board : view::View, f : Frame, shown : () -> Array[comma_app_stat
   // to)
   let cols = signals::computed(fn(_last : Option[Array[(comma_app_state::TaskState, Array[comma_app_state::TaskItem])]]) {
     let orders = m.more.task_orders.get()
-    let out : Array[(comma_app_state::TaskState, Array[comma_app_state::TaskItem])] = []
-    for col in comma_app_state::board_columns(shown()) {
+    let base = stores.base_cols.get()
+    if orders.length() == 0 {
+      return base
+    }
+    let out : Array[(comma_app_state::TaskState, Array[comma_app_state::TaskItem])] = Array::with_capacity(base.length())
+    for col in base {
       let (state, raw_tasks) = col
       let bucket = task_order_bucket(state)
       let mut saved : Array[String] = []
@@ -1288,19 +1653,11 @@ fn tasks_board(board : view::View, f : Frame, shown : () -> Array[comma_app_stat
     states
   }, fn(bv : view::View, states : Array[comma_app_state::TaskState]) -> Unit {
     let _ = bv.fill()
-    // Per-Task keyed stores on the board so every card subscribes only to its own key (O(1) fan-out, never >= 64).
-    let item_by = bv.keyed_by(fn() {
-      let loc = locale()
-      let out : Array[(String, comma_app_state::TaskItem, String, comma_i18n::Locale)] = []
-      for t in shown() {
-        out.push((t.id, t, task_row_date(t), loc))
-      }
-      out
-    }, fn(x : (String, comma_app_state::TaskItem, String, comma_i18n::Locale)) { x.0 })
-    let meta_by = bv.keyed_by(fn() { m.more.task_meta.get() }, fn(x : comma_app_state::TaskMeta) { x.id })
+    let item_by = stores.item_by
+    let meta_by = stores.meta_by
     let step_by = bv.keyed_by(fn() { m.more.task_steps.get() }, fn(x : (String, String)) { x.0 })
-    let picked_by = bv.keyed_by(fn() { picked.get() }, fn(id : String) { id })
-    let labels_by = bv.keyed_by(fn() { all_chip_labels(m, shown()) }, fn(x : (String, Array[comma_app_state::LabelRow])) { x.0 })
+    let picked_by = stores.picked_by
+    let labels_by = stores.labels_by
     // (each column's scroll viewport and scroll state, for the page's end)
     let ports : Array[(view::View, view::Scroll)] = []
     // Horizontal scroll across Kanban columns (`TaskBoard.tsx`): narrow windows scroll smoothly to reveal all columns.
@@ -1309,15 +1666,16 @@ fn tasks_board(board : view::View, f : Frame, shown : () -> Array[comma_app_stat
       for state in states {
         let bucket = task_order_bucket(state)
         let col_keys = signals::computed(fn(_last : Option[Array[String]]) {
-          let keys : Array[String] = []
           for col in cols.get() {
             if col.0 == state {
+              let keys : Array[String] = Array::with_capacity(col.1.length())
               for t in col.1 {
                 keys.push(t.id)
               }
+              return keys
             }
           }
-          keys
+          []
         })
         let _ = row.box(fn(c : view::View) -> Unit {
           let _ = c.width(view::Live::Is(Some(task_board_column_width))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_md)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().todo_kanban_bg_column_primary }))
@@ -1334,24 +1692,45 @@ fn tasks_board(board : view::View, f : Frame, shown : () -> Array[comma_app_stat
           // (body: virtualized via `scrolls_window` with stable Task id keys + smooth make-room displacement and vertical drag-to-reorder)
           let _ = c.box(fn(holder : view::View) -> Unit {
             let _ = holder.fill().says(view::Live::By(fn() { Some(view::said(view::Role::ScrollArea, label=status_of(state).label(locale()))) }))
-            let dragging : signals::Signal[Option[(String, Int, Int, Double, Double)]] = signals::signal(None)
-            let is_dragged = holder.selected(fn() {
-              match dragging.get() {
-                Some((who, _, _, _, _)) => Some(who)
-                None => None
-              }
-            })
+            let drag_card : signals::Signal[Option[String]] = signals::signal(None)
+            let drag_slot : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
+            let drag_delta : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
+            let is_dragged = holder.selected(fn() { drag_card.get() })
             let card_views : Map[String, view::View] = Map::new()
             let scroll = view::Scroll::list()
             ports.push((holder, scroll))
-            let _ = holder.scrolls_window(scroll, fn() { col_keys.get() }, fn(sv : view::View, id : String) -> Unit {
+            let board_title_look = comma_ui::words_in(row_role(), weight=comma_tokens::weight_medium, wrap=true)
+            let board_date_look = comma_ui::words_in(row_role())
+            let reused_board_kind = fn(id : String) -> Option[Int] {
+              let item = match signals::untracked(fn() { item_by.get(id) }) {
+                Some(x) => x.1
+                None => return None
+              }
+              if signals::untracked(fn() { meta_by.get(id) is Some(_) }) {
+                return None
+              }
+              if signals::untracked(fn() { match labels_by.get(id) { Some(x) => x.1.length() > 0; None => false } }) {
+                return None
+              }
+              Some(match item.state {
+                comma_app_state::TaskState::InProgress => 1
+                comma_app_state::TaskState::NeedsReview => 2
+                comma_app_state::TaskState::Done => 3
+                comma_app_state::TaskState::Cancelled => 4
+                comma_app_state::TaskState::Loops => 5
+              })
+            }
+            let make_reused_board_card = fn(sv : view::View, read_id : () -> String) -> Unit {
               let _ = sv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
-              let seed = match signals::untracked(fn() { item_by.get(id) }) {
+              let read_id_untracked = fn() -> String { signals::untracked(read_id) }
+              let init_id = signals::untracked(read_id)
+              let seed = match signals::untracked(fn() { item_by.get(init_id) }) {
                 Some(x) => x
                 None => return
               }
               let last_entry = signals::ref_new(seed)
-              let read_entry = fn() -> (String, comma_app_state::TaskItem, String, comma_i18n::Locale) {
+              let read_entry = fn() -> (String, comma_app_state::TaskItem, comma_i18n::Locale) {
+                let id = read_id()
                 match item_by.get(id) {
                   Some(x) => {
                     last_entry.v = x
@@ -1361,41 +1740,144 @@ fn tasks_board(board : view::View, f : Frame, shown : () -> Array[comma_app_stat
                 }
               }
               let read_item = fn() { read_entry().1 }
-              let read_date = fn() { read_entry().2 }
-              let read_loc = fn() { read_entry().3 }
+              let read_loc = fn() { read_entry().2 }
+              let read_date = fn() { let _ = read_loc(); task_row_date(read_item()) }
+              let read_meta = fn() { meta_by.get(read_id()) }
+              let read_labels = fn() { match labels_by.get(read_id()) { Some(x) => x.1; None => [] } }
+              let read_step = fn() { match step_by.get(read_id()) { Some(x) => x.1; None => "" } }
+              let card = board_card_live(sv, f, read_item, read_date, read_loc, read_meta, read_labels, read_step, fn() {
+                let tid = read_id_untracked()
+                if tid == "" {
+                  return
+                }
+                let now = signals::untracked(fn() { picked.get() })
+                if (ui::mods_held() & ui::mod_shift_key) != 0 || now.length() > 0 {
+                  comma_ui::cause(fn() { picked.set(toggled(now, tid)) })
+                } else {
+                  m.act(comma_app_state::AppAction::SelectTask(Some(tid)))
+                }
+              }, checked=fn() { picked_by.get(read_id()) is Some(_) }, spins=true, title_look=board_title_look, date_look=board_date_look)
+              task_with_menu_on_dyn(sv, card, f, read_id_untracked, fn() { archivable(read_item()) }, false, dragged=fn() { is_dragged(read_id()) }, right_pad=comma_tokens::space_lg)
+              let drag_ph : signals::Ref[Option[view::View]] = signals::ref_new(None)
+              let apply_dragged = fn(on : Bool) -> Unit {
+                if on {
+                  let _ = card.alpha(view::Live::Is(0.0))
+                  match drag_ph.v {
+                    Some(ph) => { let _ = ph.hides(view::Live::Is(false)) }
+                    None => {
+                      let ph = sv.box(fn(p : view::View) -> Unit {
+                        let _ = p.over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some(0.0), Some(comma_tokens::space_lg), Some(0.0)))
+                        .points(view::Live::Is(false))
+                        .radius(view::Live::Is(comma_tokens::radius_xl))
+                        .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+                      })
+                      drag_ph.v = Some(ph)
+                    }
+                  }
+                } else {
+                  let _ = card.alpha(view::Live::Is(1.0))
+                  match drag_ph.v {
+                    Some(ph) => { let _ = ph.hides(view::Live::Is(true)) }
+                    None => ()
+                  }
+                }
+              }
+              if signals::untracked(fn() { is_dragged(init_id) }) {
+                apply_dragged(true)
+              }
+              sv.reacts(fn() { is_dragged(read_id()) }, apply_dragged, at_start=false)
+              let prev_card_id = signals::ref_new("")
+              let detach_card = fn() -> Unit {
+                let pk = prev_card_id.v
+                if pk != "" {
+                  match card_views.get(pk) {
+                    Some(v) if physical_equal(v, card) => card_views.remove(pk)
+                    _ => ()
+                  }
+                  prev_card_id.v = ""
+                }
+              }
+              let sync_card = fn(next_id : String) -> Unit {
+                detach_card()
+                if next_id != "" {
+                  card_views.set(next_id, card)
+                  prev_card_id.v = next_id
+                }
+              }
+              sv.reacts(read_id, sync_card)
+              let _ = sv.owns(detach_card)
+            }
+            let _ = holder.scrolls_window(scroll, fn() { col_keys.get() }, fn(sv : view::View, id : String) -> Unit {
+              let _ = sv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+              let seed = match signals::untracked(fn() { item_by.get(id) }) {
+                Some(x) => x
+                None => return
+              }
+              let last_entry = signals::ref_new(seed)
+              let read_entry = fn() -> (String, comma_app_state::TaskItem, comma_i18n::Locale) {
+                match item_by.get(id) {
+                  Some(x) => {
+                    last_entry.v = x
+                    x
+                  }
+                  None => last_entry.v
+                }
+              }
+              let read_item = fn() { read_entry().1 }
+              let read_loc = fn() { read_entry().2 }
+              let read_date = fn() { let _ = read_loc(); task_row_date(read_item()) }
               let read_meta = fn() { meta_by.get(id) }
               let read_labels = fn() { match labels_by.get(id) { Some(x) => x.1; None => [] } }
               let read_step = fn() { match step_by.get(id) { Some(x) => x.1; None => "" } }
-              let slot = sv.box(fn(cv : view::View) -> Unit {
-                let _ = cv.radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() {
-                  if is_dragged(id) { comma_ui::colors().bg_quaternary } else { 0L }
-                }))
-                let _ = cv.box(fn(inner : view::View) -> Unit {
-                  let _ = inner.alpha(view::Live::By(fn() { if is_dragged(id) { 0.0 } else { 1.0 } }))
-                  let _ = task_with_menu_live(inner, f, id, fn() { archivable(read_item()) }, false, fn(w : view::View) {
-                    board_card_live(w, f, read_item, read_date, read_loc, read_meta, read_labels, read_step, fn() {
-                      let now = signals::untracked(fn() { picked.get() })
-                      if (ui::mods_held() & ui::mod_shift_key) != 0 || now.length() > 0 {
-                        comma_ui::cause(fn() { picked.set(toggled(now, id)) })
-                      } else {
-                        m.act(comma_app_state::AppAction::SelectTask(Some(id)))
-                      }
-                    }, checked=fn() { picked_by.get(id) is Some(_) }, spins=true)
-                  })
-                })
-              })
-              card_views.set(id, slot)
+              let card = board_card_live(sv, f, read_item, read_date, read_loc, read_meta, read_labels, read_step, fn() {
+                let now = signals::untracked(fn() { picked.get() })
+                if (ui::mods_held() & ui::mod_shift_key) != 0 || now.length() > 0 {
+                  comma_ui::cause(fn() { picked.set(toggled(now, id)) })
+                } else {
+                  m.act(comma_app_state::AppAction::SelectTask(Some(id)))
+                }
+              }, checked=fn() { picked_by.get(id) is Some(_) }, spins=true, title_look=board_title_look, date_look=board_date_look)
+              task_with_menu_on(sv, card, f, id, fn() { archivable(read_item()) }, false, dragged=fn() { is_dragged(id) }, right_pad=comma_tokens::space_lg)
+              let drag_ph : signals::Ref[Option[view::View]] = signals::ref_new(None)
+              let apply_dragged = fn(on : Bool) -> Unit {
+                if on {
+                  let _ = card.alpha(view::Live::Is(0.0))
+                  match drag_ph.v {
+                    Some(ph) => { let _ = ph.hides(view::Live::Is(false)) }
+                    None => {
+                      let ph = sv.box(fn(p : view::View) -> Unit {
+                        let _ = p.over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some(0.0), Some(comma_tokens::space_lg), Some(0.0)))
+                        .points(view::Live::Is(false))
+                        .radius(view::Live::Is(comma_tokens::radius_xl))
+                        .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+                      })
+                      drag_ph.v = Some(ph)
+                    }
+                  }
+                } else {
+                  let _ = card.alpha(view::Live::Is(1.0))
+                  match drag_ph.v {
+                    Some(ph) => { let _ = ph.hides(view::Live::Is(true)) }
+                    None => ()
+                  }
+                }
+              }
+              if signals::untracked(fn() { is_dragged(id) }) {
+                apply_dragged(true)
+              }
+              sv.reacts(fn() { is_dragged(id) }, apply_dragged, at_start=false)
+              card_views.set(id, card)
               let _ = sv.owns(fn() { card_views.remove(id) })
-            }, est=112.0, gap=comma_tokens::space_lg, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), comes=fn(_) { true }, goes=fn(_) { true }, leaves_room=fn(_) { true }, reorders=fn(_) { true }, foot=fn(fv : view::View) -> Unit {
+            }, est=112.0, gap=comma_tokens::space_lg, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true, comes=fn(_) { true }, goes=fn(_) { true }, leaves_room=fn(_) { true }, reorders=fn(_) { true }, reused=reused_board_kind, make_reused=make_reused_board_card, foot=fn(fv : view::View) -> Unit {
               let _ = fv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, comma_tokens::space_lg)))
               page_end_window(fv, holder, scroll, m, true)
             })
-            board_drag_lifted(holder, f, card_views, dragging, fn(id : String) -> Option[comma_app_state::TaskItem] {
+            board_drag_lifted(holder, f, card_views, drag_card, drag_delta, fn(id : String) -> Option[comma_app_state::TaskItem] {
               match signals::untracked(fn() { item_by.get(id) }) { Some(x) => Some(x.1); None => None }
             })
             board_column_drag(holder, card_views, fn() {
               signals::untracked(fn() { col_keys.get() })
-            }, dragging, fn(next_ids : Array[String]) {
+            }, drag_card, drag_slot, drag_delta, fn(next_ids : Array[String]) {
               m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetTaskOrder(bucket, next_ids))))
             })
           })
@@ -1406,6 +1888,9 @@ fn tasks_board(board : view::View, f : Frame, shown : () -> Array[comma_app_stat
     // page fails; one page asked for at a time)
     bv.reacts(fn() {
       let p = m.task_paging.get()
+      if !p.has_more || p.loading_more || m.more.tasks_load.get().more_failed {
+        return false
+      }
       let mut known = ports.length() > 0
       let mut scrolls = false
       for port in ports {
@@ -1414,7 +1899,7 @@ fn tasks_board(board : view::View, f : Frame, shown : () -> Array[comma_app_stat
           None => known = false
         }
       }
-      p.has_more && !p.loading_more && !m.more.tasks_load.get().more_failed && known && !scrolls
+      known && !scrolls
     }, fn(short : Bool) -> Unit {
       if short {
         m.act(comma_app_state::AppAction::LoadMoreTasks)
@@ -1443,39 +1928,56 @@ fn group_accent(state : comma_app_state::TaskState) -> Option[(comma_tokens::Col
 fn list_group_header(parent : view::View, state : comma_app_state::TaskState, count : () -> Int, folded : signals::Signal[Array[String]]) -> Unit {
   let id = state.id()
   let _ = plain_button(parent, fn() { status_of(state).label(locale()) }, fn() { comma_ui::cause(fn() { folded.set(toggled(signals::untracked(fn() { folded.get() }), id)) }) }, fn(b : view::View) {
-    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_md)).clips(view::Live::Is(true))
     match group_accent(state) {
       Some(tint) => {
         let _ = b.ground(view::Live::By(fn() { comma_ui::colors().todo_list_bg_group_fade }))
-        let _ = b.box(fn(g : view::View) -> Unit {
-          let _ = g.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).points(view::Live::Is(false))
-          .width(view::Live::By(fn() { match b.laid_size_told() { Some((w, _)) => Some(w * 0.2782); None => Some(0.0) } }))
-          comma_ui::face(g, fn() { 0.0 }, fn() { 0L }, gradient=fn() { let c = comma_ui::colors(); Some(paint::linear_gradient(from=comma_ui::mix(c.todo_list_bg_group_fade, 8.01 / 35.83, tint(c)), to=c.todo_list_bg_group_fade, angle=90.0)) })
+        // Flex-ratio overlay (27.82% tinted gradient + 72.18% empty spacer) resolves exact 27.82% width in a single
+        // layout pass with zero `laid_size_told()` subscription or two-pass resize invalidation loop.
+        let _ = b.box(fn(g_row : view::View) -> Unit {
+          let _ = g_row.over(view::Live::Is(true)).row(view::Live::Is(true)).points(view::Live::Is(false))
+          let _ = g_row.box(fn(g : view::View) -> Unit {
+            let _ = g.grow(view::Live::Is(0.2782)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+            comma_ui::face(g, fn() { 0.0 }, fn() { 0L }, radius=0.0, gradient=fn() { let c = comma_ui::colors(); Some(paint::linear_gradient(from=comma_ui::mix(c.todo_list_bg_group_fade, 8.01 / 35.83, tint(c)), to=c.todo_list_bg_group_fade, angle=90.0)) })
+          })
+          let _ = g_row.box(fn(sp : view::View) -> Unit {
+            let _ = sp.grow(view::Live::Is(0.7218)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+          })
         })
       }
       None => { let _ = b.ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })) }
     }
-    // (under the pointer the band takes the hover's wash, no press scale)
-    let _ = b.box(fn(w : view::View) -> Unit {
-      let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary_hover, hand.shown(b)) }))
-    })
-    // (taskListGroupChevron `transition-transform`, `rotate-180` while folded: turned over state-change)
+    // (TaskListGroup.tsx's Collapsible.Trigger has no hover or press look (`data-no-press-feedback`): the band keeps its
+    // ground under the pointer and while focused, its chevron, glyph, name and count always over it)
+    // (taskListGroupChevron `transition-transform`, `rotate-180` while folded: turned over state-change; lazy Eased)
     let _ = b.box(fn(ch : view::View) -> Unit {
-      let turn = comma_ui::eased_by(ch, fn() { folded.get().contains(id) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
       let _ = ch.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-      .turn(view::Live::By(fn() { 3.141592653589793 * turn.shown(ch) }))
+      let init_folded = signals::untracked(fn() { folded.get().contains(id) })
+      if init_folded {
+        let _ = ch.turn(view::Live::Is(3.141592653589793))
+      }
+      let turn_eased : signals::Ref[Option[comma_ui::Eased]] = signals::ref_new(None)
+      ch.reacts(fn() { folded.get().contains(id) }, fn(now_folded : Bool) -> Unit {
+        let e = match turn_eased.v {
+          Some(existing) => existing
+          None => {
+            let fresh = comma_ui::Eased::new(if now_folded { 0.0 } else { 1.0 })
+            turn_eased.v = Some(fresh)
+            let _ = ch.turn(view::Live::By(fn() { 3.141592653589793 * fresh.shown(ch) }))
+            fresh
+          }
+        }
+        e.go(ch, if now_folded { 1.0 } else { 0.0 }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      }, at_start=false)
       let _ = comma_ui::icon_node(ch, ic("ChevronTriangleDownSmallIcon"), 18.0, fn() { comma_ui::colors().text_quaternary })
     })
     let _ = status_glyph_node(b, state, 18.0)
-    let _ = b.box(fn(w : view::View) -> Unit {
-      let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      let _ = words_node(w, fn() { status_of(state).label(locale()) }, row_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-    })
+    let _ = words_node(b, fn() { status_of(state).label(locale()) }, row_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    .shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     let _ = b.box(fn(n : view::View) -> Unit {
       let _ = n.shrink(view::Live::Is(0.0)).words_runs(view::Live::By(fn() { [text_mono("\{count()}")] }), look=comma_ui::words_in(row_role())).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
     })
-  })
+  }, hover_ground=false)
 }
 
 fn task_state_from_id(id : String) -> comma_app_state::TaskState {
@@ -1490,7 +1992,7 @@ fn task_state_from_id(id : String) -> comma_app_state::TaskState {
 // (the list (TaskWorkspace.tsx's ScrollArea `bg-main-panel-bg`, `flex min-h-full flex-col gap-xs p-md`): virtualized
 // via `scrolls_window` with stable keys (`grp:<status>` and `task:<id>`) so a single Task update keeps every other
 // row's node identity intact and bounds mounted nodes to the viewport)
-fn tasks_list(list : view::View, f : Frame, shown : () -> Array[comma_app_state::TaskItem], picked : signals::Signal[Array[String]]) -> Unit {
+fn tasks_list(list : view::View, f : Frame, stores : TasksStores, picked : signals::Signal[Array[String]]) -> Unit {
   let m = f.model
   let scroll = view::Scroll::list()
   let folded : signals::Signal[Array[String]] = signals::signal([])
@@ -1504,29 +2006,30 @@ fn tasks_list(list : view::View, f : Frame, shown : () -> Array[comma_app_state:
     let foot = if rest < 0.0 { 0.0 } else if rest > comma_tokens::space_3xl { comma_tokens::space_3xl } else { rest }
     (0.0, top, 0.0, foot)
   }))
-  // Per-row keyed stores so each row subscribes only to its own key (O(1) fan-out, never >= 64).
-  let item_by = list.keyed_by(fn() {
-    let loc = locale()
-    let out : Array[(String, comma_app_state::TaskItem, String, String, comma_i18n::Locale)] = []
-    for t in shown() {
-      out.push((t.id, t, task_row_date(t), msg("tasks_select_task", args=[("title", t.title)]), loc))
-    }
-    out
-  }, fn(x : (String, comma_app_state::TaskItem, String, String, comma_i18n::Locale)) { x.0 })
-  let meta_by = list.keyed_by(fn() { m.more.task_meta.get() }, fn(x : comma_app_state::TaskMeta) { x.id })
-  let picked_by = list.keyed_by(fn() { picked.get() }, fn(id : String) { id })
-  let labels_by = list.keyed_by(fn() { all_chip_labels(m, shown()) }, fn(x : (String, Array[comma_app_state::LabelRow])) { x.0 })
+  let item_by = stores.item_by
+  let meta_by = stores.meta_by
+  let picked_by = stores.picked_by
+  let labels_by = stores.labels_by
+  let grouped = stores.base_cols
   let count_by = list.keyed_by(fn() {
-    let out : Array[(String, Int)] = []
-    for col in comma_app_state::board_columns(shown()) {
+    let cols = grouped.get()
+    let out : Array[(String, Int)] = Array::with_capacity(cols.length())
+    for col in cols {
       out.push((col.0.id(), col.1.length()))
     }
     out
   }, fn(x : (String, Int)) { x.0 })
   let list_keys = signals::computed(fn(_last : Option[Array[String]]) {
-    let keys : Array[String] = []
+    let gs = grouped.get()
     let collapsed = folded.get()
-    for col in comma_app_state::board_columns(shown()) {
+    let mut cap = gs.length()
+    for col in gs {
+      if !collapsed.contains(col.0.id()) {
+        cap += col.1.length()
+      }
+    }
+    let keys : Array[String] = Array::with_capacity(cap)
+    for col in gs {
       let (state, rows) = col
       let sid = state.id()
       keys.push("grp:" + sid)
@@ -1538,6 +2041,65 @@ fn tasks_list(list : view::View, f : Frame, shown : () -> Array[comma_app_state:
     }
     keys
   })
+  let list_date_look = comma_ui::words_in(row_role())
+  let list_title_look = comma_ui::words_in(row_role(), weight=comma_tokens::weight_medium, max_lines=1)
+  // Recycle chipless `task:` rows (5 kinds keyed by TaskState) across `scrolls_window` scroll/resize passes so
+  // scrolling or resizing a 200-task List reuses mounted row View trees without tearing down & rebuilding them.
+  let reused_list_kind = fn(key : String) -> Option[Int] {
+    if !key.starts_with("task:") {
+      return None
+    }
+    let id = key.slice(5, key.length()).to_string()
+    let item = match signals::untracked(fn() { item_by.get(id) }) {
+      Some(x) => x.1
+      None => return None
+    }
+    if signals::untracked(fn() { meta_by.get(id) is Some(_) }) {
+      return None
+    }
+    if signals::untracked(fn() { match labels_by.get(id) { Some(x) => x.1.length() > 0; None => false } }) {
+      return None
+    }
+    Some(match item.state {
+      comma_app_state::TaskState::InProgress => 1
+      comma_app_state::TaskState::NeedsReview => 2
+      comma_app_state::TaskState::Done => 3
+      comma_app_state::TaskState::Cancelled => 4
+      comma_app_state::TaskState::Loops => 5
+    })
+  }
+  let make_reused_list_row = fn(sv : view::View, read_key : () -> String) -> Unit {
+    let _ = sv.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+    let read_id = fn() -> String {
+      let k = read_key()
+      if k.starts_with("task:") { k.slice(5, k.length()).to_string() } else { "" }
+    }
+    let read_id_untracked = fn() -> String { signals::untracked(read_id) }
+    let init_id = signals::untracked(read_id)
+    let seed = match signals::untracked(fn() { item_by.get(init_id) }) {
+      Some(x) => x
+      None => return
+    }
+    let last_entry = signals::ref_new(seed)
+    let read_entry = fn() -> (String, comma_app_state::TaskItem, comma_i18n::Locale) {
+      let id = read_id()
+      match item_by.get(id) {
+        Some(x) => {
+          last_entry.v = x
+          x
+        }
+        None => last_entry.v
+      }
+    }
+    let read_item = fn() { read_entry().1 }
+    let read_loc = fn() { read_entry().2 }
+    let read_date = fn() { let _ = read_loc(); task_row_date(read_item()) }
+    let read_select = fn() { let _ = read_loc(); msg("tasks_select_task", args=[("title", read_item().title)]) }
+    let read_meta = fn() { meta_by.get(read_id()) }
+    let read_labels = fn() { match labels_by.get(read_id()) { Some(x) => x.1; None => [] } }
+    let row = task_list_row_live_dyn(sv, f, read_id_untracked, read_item, read_date, read_select, read_loc, read_meta, read_labels, fn() { picked_by.get(read_id()) is Some(_) }, picked, left_pad=comma_tokens::space_md, title_look=list_title_look, date_look=list_date_look)
+    task_with_menu_on_dyn(sv, row, f, read_id_untracked, fn() { archivable(read_item()) }, true, right_pad=comma_tokens::space_md)
+  }
   let _ = list.scrolls_window(scroll, fn() { list_keys.get() }, fn(sv : view::View, key : String) -> Unit {
     if key.starts_with("grp:") {
       let sid = key.slice(4, key.length()).to_string()
@@ -1552,7 +2114,7 @@ fn tasks_list(list : view::View, f : Frame, shown : () -> Array[comma_app_state:
         None => return
       }
       let last_entry = signals::ref_new(seed)
-      let read_entry = fn() -> (String, comma_app_state::TaskItem, String, String, comma_i18n::Locale) {
+      let read_entry = fn() -> (String, comma_app_state::TaskItem, comma_i18n::Locale) {
         match item_by.get(id) {
           Some(x) => {
             last_entry.v = x
@@ -1562,16 +2124,15 @@ fn tasks_list(list : view::View, f : Frame, shown : () -> Array[comma_app_state:
         }
       }
       let read_item = fn() { read_entry().1 }
-      let read_date = fn() { read_entry().2 }
-      let read_select = fn() { read_entry().3 }
-      let read_loc = fn() { read_entry().4 }
+      let read_loc = fn() { read_entry().2 }
+      let read_date = fn() { let _ = read_loc(); task_row_date(read_item()) }
+      let read_select = fn() { let _ = read_loc(); msg("tasks_select_task", args=[("title", read_item().title)]) }
       let read_meta = fn() { meta_by.get(id) }
       let read_labels = fn() { match labels_by.get(id) { Some(x) => x.1; None => [] } }
-      let _ = task_with_menu_live(sv, f, id, fn() { archivable(read_item()) }, true, fn(w : view::View) {
-        task_list_row_live(w, f, id, read_item, read_date, read_select, read_loc, read_meta, read_labels, fn() { picked_by.get(id) is Some(_) }, picked)
-      })
+      let row = task_list_row_live(sv, f, id, read_item, read_date, read_select, read_loc, read_meta, read_labels, fn() { picked_by.get(id) is Some(_) }, picked, left_pad=comma_tokens::space_md, title_look=list_title_look, date_look=list_date_look)
+      task_with_menu_on(sv, row, f, id, fn() { archivable(read_item()) }, true, right_pad=comma_tokens::space_md)
     }
-  }, est=48.0, gap=comma_tokens::space_xxs, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), comes=fn(_) { true }, goes=fn(_) { true }, leaves_room=fn(_) { true }, reorders=fn(_) { true }, head=fn(hv : view::View) -> Unit {
+  }, est=48.0, gap=comma_tokens::space_xxs, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true, comes=fn(_) { true }, goes=fn(_) { true }, leaves_room=fn(_) { true }, reorders=fn(_) { true }, reused=reused_list_kind, make_reused=make_reused_list_row, head=fn(hv : view::View) -> Unit {
     let _ = hv.height(view::Live::Is(Some(comma_tokens::space_sm)))
   }, foot=fn(fv : view::View) -> Unit {
     let _ = fv.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
@@ -1579,8 +2140,13 @@ fn tasks_list(list : view::View, f : Frame, shown : () -> Array[comma_app_state:
   })
 }
 
-// (live row of the list: keeps node identity across Task updates, animates status icon cross-fade and TitleSwap rename)
-fn task_list_row_live(parent : view::View, f : Frame, id : String, read_item : () -> comma_app_state::TaskItem, read_date : () -> String, read_select : () -> String, read_loc : () -> comma_i18n::Locale, read_meta : () -> Option[comma_app_state::TaskMeta], read_labels : () -> Array[comma_app_state::LabelRow], checked : () -> Bool, picked : signals::Signal[Array[String]]) -> view::View {
+// (live row of the list: keeps node identity across Task updates and supports dynamic `read_id` for `scrolls_window`
+// recycling; consolidates TitleSwap rename & lazy chips mounting into a single per-row watcher)
+fn task_list_row_live(parent : view::View, f : Frame, id : String, read_item : () -> comma_app_state::TaskItem, read_date : () -> String, read_select : () -> String, read_loc : () -> comma_i18n::Locale, read_meta : () -> Option[comma_app_state::TaskMeta], read_labels : () -> Array[comma_app_state::LabelRow], checked : () -> Bool, picked : signals::Signal[Array[String]], left_pad~ : Double = 0.0, title_look? : view::WordsLook, date_look? : view::WordsLook) -> view::View {
+  task_list_row_live_dyn(parent, f, fn() { id }, read_item, read_date, read_select, read_loc, read_meta, read_labels, checked, picked, left_pad~, title_look?=title_look, date_look?=date_look)
+}
+
+fn task_list_row_live_dyn(parent : view::View, f : Frame, read_id_untracked : () -> String, read_item : () -> comma_app_state::TaskItem, read_date : () -> String, read_select : () -> String, read_loc : () -> comma_i18n::Locale, read_meta : () -> Option[comma_app_state::TaskMeta], read_labels : () -> Array[comma_app_state::LabelRow], checked : () -> Bool, picked : signals::Signal[Array[String]], left_pad~ : Double = 0.0, title_look? : view::WordsLook, date_look? : view::WordsLook) -> view::View {
   let m = f.model
   let read_stop = fn() { loop_stop(read_item().state, read_meta()) }
   let read_standing = fn() {
@@ -1588,33 +2154,52 @@ fn task_list_row_live(parent : view::View, f : Frame, id : String, read_item : (
     let meta = read_meta()
     if loop_stop(st, meta) is Some(_) { None } else { loop_standing(st, meta) }
   }
-  let toggle = fn() { comma_ui::cause(fn() { picked.set(toggled(signals::untracked(fn() { picked.get() }), id)) }) }
-  parent.box(fn(wrap : view::View) -> Unit {
-    let row = plain_button(wrap, fn() { read_item().title }, fn() {
-      if (ui::mods_held() & ui::mod_shift_key) != 0 || signals::untracked(fn() { picked.get() }).length() > 0 {
-        toggle()
-      } else {
-        m.act(comma_app_state::AppAction::SelectTask(Some(id)))
+  let toggle = fn() {
+    let tid = read_id_untracked()
+    if tid != "" {
+      comma_ui::cause(fn() { picked.set(toggled(signals::untracked(fn() { picked.get() }), tid)) })
+    }
+  }
+  let row = plain_button(parent, fn() { read_item().title }, fn() {
+    if (ui::mods_held() & ui::mod_shift_key) != 0 || signals::untracked(fn() { picked.get() }).length() > 0 {
+      toggle()
+    } else {
+      let tid = read_id_untracked()
+      if tid != "" {
+        m.act(comma_app_state::AppAction::SelectTask(Some(tid)))
       }
-    }, fn(v : view::View) {
-      let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-      let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
-      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg + comma_tokens::space_2xl + comma_tokens::space_md, comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_xl)).clips(view::Live::Is(true))
-      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(v)) }))
-      let _ = v.box(fn(main : view::View) -> Unit {
-        let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-        .padding(view::Live::Is((18.0 + comma_tokens::space_md + comma_tokens::space_xl + comma_tokens::space_md, 0.0, 0.0, 0.0)))
-        let _ = main.box(fn(slot : view::View) -> Unit {
-          let _ = slot.shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(20.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          status_icon_swap(slot, fn() { read_item().state }, read_stop, read_standing, fn() { "" }, true)
-        })
-        let _ = main.box(fn(ti : view::View) -> Unit {
-          let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-          title_swap_node(ti, fn() { read_item().title }, row_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-        })
-      })
-      let _ = v.box(fn(bs : view::View) -> Unit {
-        let _ = bs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+    }
+  }, fn(v : view::View) {
+    let hover_t = lazy_task_hover(v)
+    // Omit redundant `.clips(true)` on list rows: `lazy_checked_wash` carries its own `radius_xl` and the single-line
+    // title truncates via `max_lines=1`, saving 16 rounded-rect clip stack push/pops every frame in Tasks List.
+    let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+    .padding(view::Live::Is((comma_tokens::space_lg + 18.0 + comma_tokens::space_md + comma_tokens::space_xl + comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_lg + comma_tokens::space_2xl + comma_tokens::space_md, comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_xl))
+    .ground(view::Live::By(fn() {
+      let t = hover_t()
+      if t <= 0.0 { 0L } else { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, t) }
+    }))
+    let _ = v.box(fn(slot : view::View) -> Unit {
+      let _ = slot.shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(20.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      .margin(view::Live::Is((0.0, 0.0, comma_tokens::space_md - comma_tokens::space_lg, 0.0)))
+      status_icon_swap(slot, fn() { read_item().state }, read_stop, read_standing, fn() { "" }, true)
+    })
+    let init_item = signals::untracked(read_item)
+    let prev_id = signals::ref_new(init_item.id)
+    let prev_title = signals::ref_new(init_item.title)
+    let ti = match title_look {
+      Some(lk) => v.box(fn(w : view::View) -> Unit { let _ = w.words(view::Live::By(fn() { read_item().title }), look=lk).ink(view::Live::By(fn() { comma_ui::colors().text_primary })) })
+      None => words_node(v, fn() { read_item().title }, row_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    }
+    let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let chips_mounted = signals::ref_new(false)
+    let has_chips = fn() { read_meta() is Some(_) || read_labels().length() > 0 }
+    let bs = v.box(fn(_bs : view::View) -> Unit { () })
+    let mount_chips = fn() -> Unit {
+      if !chips_mounted.v {
+        chips_mounted.v = true
+        let _ = bs.laid_nowhere(view::Live::Is(false))
+        .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
         bs.switch_by(fn() { (read_meta(), read_labels(), read_loc()) }, fn(slot : view::View, k : (Option[comma_app_state::TaskMeta], Array[comma_app_state::LabelRow], comma_i18n::Locale)) -> Unit {
           match task_chips(f, k.0, k.1) {
             Some(make) => {
@@ -1624,20 +2209,50 @@ fn task_list_row_live(parent : view::View, f : Frame, id : String, read_item : (
             None => ()
           }
         })
-      })
-      let _ = v.box(fn(d : view::View) -> Unit {
-        let _ = d.shrink(view::Live::Is(0.0)).words(view::Live::By(read_date), look=comma_ui::words_in(row_role())).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
-      })
-      let _ = v.box(fn(w : view::View) -> Unit {
-        let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { if checked() { comma_ui::alpha(comma_ui::colors().utility_brand_50, 0.3 + 0.15 * hand.shown(v)) } else { 0L } }))
-      })
+      }
+    }
+    if signals::untracked(has_chips) {
+      mount_chips()
+    } else {
+      let _ = bs.laid_nowhere(view::Live::Is(true))
+    }
+    // Single consolidated per-row watcher handles both same-id TitleSwap rename animation (suppressing spurious
+    // animations when a recycled row binds a different task id) and dynamic chip slot mounting/hiding.
+    v.reacts(fn() {
+      let t = read_item()
+      (t.id, t.title, has_chips())
+    }, fn(next : (String, String, Bool)) -> Unit {
+      let (next_id, next_title, next_chips) = next
+      if next_id == prev_id.v && next_title != prev_title.v {
+        let e = comma_ui::Eased::new(0.0)
+        e.go(ti, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_smooth_out)
+        let _ = ti.alpha(view::Live::By(fn() { e.shown(ti) })).offset(view::Live::By(fn() { (0.0, 2.0 * (1.0 - e.shown(ti))) }))
+      }
+      prev_id.v = next_id
+      prev_title.v = next_title
+      let _ = bs.laid_nowhere(view::Live::Is(!next_chips))
+      if next_chips {
+        mount_chips()
+      }
+    }, at_start=false)
+    let d_look = match date_look {
+      Some(lk) => lk
+      None => comma_ui::words_in(row_role())
+    }
+    let _ = v.box(fn(d : view::View) -> Unit {
+      let _ = d.shrink(view::Live::Is(0.0)).words(view::Live::By(read_date), look=d_look).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
     })
-    let _ = wrap.box(fn(o : view::View) -> Unit {
-      let _ = o.over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg + 18.0 + comma_tokens::space_md), Some(0.0), None, Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle))
-      let cb = comma_ui::check_node(o, checked, fn(_on : Bool) { toggle() }, read_select)
-      let _ = cb.alpha(view::Live::By(fn() { if checked() || row.pointed_in() || o.pointed_in() || cb.focus_shown() { 1.0 } else { 0.0 } }))
-    })
-  })
+    lazy_checked_wash(v, checked, hover_t)
+  }, hover_ground=false)
+  let cb_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let cb = comma_ui::check_node(parent, checked, fn(_on : Bool) { toggle() }, read_select, lazy_look=Some(fn() {
+    row.pointed_in() || match cb_ref.v { Some(cv) => cv.pointed(); None => false }
+  }))
+  cb_ref.v = Some(cb)
+  let _ = cb
+  .over(view::Live::Is(true), edges=(Some(left_pad + comma_tokens::space_lg + 18.0 + comma_tokens::space_md), Some((comma_ui::tw(11.0) - comma_ui::tw(4.0)) * 0.5), None, None))
+  .alpha(view::Live::By(fn() { if checked() || row.pointed_in() || cb.pointed() || cb.focus_shown() { 1.0 } else { 0.0 } }))
+  row
 }
 
 // (a group's rows as a fold's content (`fold_look`, the Collapse content's look), at rest where the group is open as the
@@ -2099,8 +2714,7 @@ fn run_vendor(r : comma_app_state::TaskRunView) -> String {
 // (WorkerModelMark.tsx:23 + chat-task-activity.css:87: circular disc `size-4` with `main_panel_item_bg`,
 // `0.5px border_primary`, inner glyph at 85% of the content box (`side - 2 * 0.5px`, matching CSS border-box);
 // built-in/comma renders `comma_product_mark` in `palette_gray_true_500` `#737373`, non-comma renders `model_vendor_icon_node`)
-fn model_mark(g : view::View, vendor : String) -> Unit {
-  let side = comma_tokens::space_xl
+fn model_mark(g : view::View, vendor : String, side~ : Double = comma_tokens::space_xl) -> Unit {
   let inner = (side - comma_tokens::border_width_0_5 * 2.0) * 0.85
   let _ = g.box(fn(disc : view::View) -> Unit {
     let _ = disc.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
@@ -2171,13 +2785,15 @@ fn properties_section(p : view::View, f : Frame, id : String) -> Unit {
 
 // (TaskRequestPersonSection: who asked for the Task, by face and name)
 fn request_section(p : view::View, m : comma_app_state::AppModel, id : String) -> Unit {
-  p.switch_by(fn() { match meta_of(m, id) { Some(x) => if x.origin == "task_request" { x.requested_by } else { "" }; None => "" } }, fn(v : view::View, who : String) -> Unit {
+  p.switch_by(fn() { match meta_of(m, id) { Some(x) => if x.origin == "task_request" { (x.requested_by, x.requested_by_avatar) } else { ("", "") }; None => ("", "") } }, fn(v : view::View, k : (String, String)) -> Unit {
+    let (who, face) = k
     if who == "" {
       return
     }
     panel_section(v, fn() { msg("task_panel_request") }, fn(sec : view::View) {
       let key = match signals::untracked(fn() { meta_of(m, id) }) { Some(x) => comma_app_state::task_request_key(x); None => "" }
-      let _ = panel_pill(sec, fn(g : view::View) { let _ = comma_ui::avatar_node(g, fn() { who }, size=comma_ui::AvatarSize::AvatarXs) }, fn() { who }, press=fn() { open_tasks_filtered(m, comma_app_state::task_by_request, key) })
+      // (their avatar, a `sender-avatar` file of the request; their initials without one)
+      let _ = panel_pill(sec, fn(g : view::View) { let _ = keyed_face(g, m, fn() { who }, fn() { face }) }, fn() { who }, press=fn() { open_tasks_filtered(m, comma_app_state::task_by_request, key) })
     })
   })
 }
@@ -2292,33 +2908,49 @@ fn workers_section(p : view::View, m : comma_app_state::AppModel, id : String) -
   })
 }
 
-// (Environment: where the Task runs (Comma's cloud, the Cloud VM, a computer by name, a sandbox), then its model, which
-// opens the switch to another (TaskRunDialog))
+// (Environment (TaskDetailsPanel.tsx's `run ?` section): shown once the Task's run is known (the status snapshot the
+// open Task's participant feed sends, or its answer). Where it runs: a sandbox's row, else a pill: a station by the
+// still.fail mark where the Task runs on one of a Monoid workspace (`runs_on.kind === "stillfail"`) or the Macbook,
+// else (Comma's cloud, a Cloud VM) the cloud; its words cut to one line. Then, with at most one Worker session, the
+// model by its maker's mark (WorkerModelMark: Comma's own while no maker is said), which opens the switch to another
+// (TaskRunDialog) where the Task can be switched (ConversationView.tsx `canSwitchRun`: not a coding Task's sandbox,
+// not several sessions), else its model alone where one is named)
 fn environment_section(p : view::View, f : Frame, id : String, switching : signals::Signal[Bool]) -> Unit {
   let m = f.model
   let box_of = fn() { match m.coding_task(id) { Some(c) => c.sandbox; None => None } }
-  p.switch_by(fn() { (match detail_of(m, id) { Some(d) => d.run; None => None }, box_of(), locale()) }, fn(v : view::View, k : (Option[comma_app_state::TaskRunView], Option[comma_app_state::SandboxView], comma_i18n::Locale)) -> Unit {
+  let sessions = fn() { match detail_of(m, id) { Some(d) => d.workers.length(); None => 0 } }
+  let stillfail = fn() { match meta_of(m, id) { Some(x) => x.runs_on is Some(_); None => false } }
+  p.switch_by(fn() { (match detail_of(m, id) { Some(d) => d.run; None => None }, box_of(), sessions(), stillfail(), locale()) }, fn(v : view::View, k : (Option[comma_app_state::TaskRunView], Option[comma_app_state::SandboxView], Int, Bool, comma_i18n::Locale)) -> Unit {
     let r = match k.0 { Some(r) => r; None => return }
+    let (_, sandbox, workers, on_stillfail, _) = k
     panel_section(v, fn() { msg("task_panel_environment") }, fn(sec : view::View) {
-      match k.1 {
+      match sandbox {
         Some(s) => sandbox_row(sec, s)
         None => {
-          let place_icon = match r.place { "station" => "MacbookIcon"; "sandbox" => "CodeIcon"; _ => "CloudIcon" }
-          let _ = panel_pill(sec, fn(g : view::View) { pill_glyph(g, place_icon) }, fn() { run_place_words(r) })
+          let lead = fn(g : view::View) {
+            if r.place == "station" && on_stillfail {
+              origin_mark(g, "monoid")
+            } else {
+              pill_glyph(g, match r.place { "station" => "MacbookIcon"; "sandbox" => "CodeIcon"; _ => "CloudIcon" })
+            }
+          }
+          let _ = panel_pill(sec, lead, fn() { run_place_words(r) })
         }
       }
       let model = run_model_words(r)
       let shown = if model != "" { model } else { msg("task_run_default_model") }
-      let can_switch = r.place != "sandbox" || r.repo == ""
-      if can_switch {
-        let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, run_vendor(r)) }, fn() { shown }, press=fn() {
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
-          comma_ui::cause(fn() { switching.set(true) })
-        }, label=shown + " · " + msg("task_run_switch"))
-      } else if model != "" {
-        let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, run_vendor(r)) }, fn() { model })
+      let can_switch = !(r.place == "sandbox" && r.repo != "") && workers <= 1
+      if workers <= 1 {
+        if can_switch {
+          let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { shown }, press=fn() {
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
+            comma_ui::cause(fn() { switching.set(true) })
+          }, label=shown + " · " + msg("task_run_switch"))
+        } else if model != "" {
+          let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { model })
+        }
       }
-      match k.1 {
+      match sandbox {
         Some(s) => sandbox_rows(sec, f, id, s)
         None => ()
       }
@@ -2349,7 +2981,7 @@ fn loop_section(p : view::View, m : comma_app_state::AppModel, id : String) -> U
       if l.state == "pending" {
         let _ = panel_pill(sec, fn(g : view::View) { pill_glyph(g, "CircleDashedIcon") }, fn() { msg("task_loop_pending") })
       } else if l.state == "paused" {
-        let (words, failed) = match loop_stop(comma_app_state::TaskState::InProgress, Some(comma_app_state::TaskMeta::{ id, activity: "", labels: [], origin: "", pull: None, repeats: Some(l), together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" })) {
+        let (words, failed) = match loop_stop(comma_app_state::TaskState::InProgress, Some(comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id, activity: "", labels: [], origin: "", pull: None, repeats: Some(l), together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" })) {
           Some(x) => x
           None => (msg("task_loop_paused"), false)
         }
@@ -2363,32 +2995,264 @@ fn loop_section(p : view::View, m : comma_app_state::AppModel, id : String) -> U
   })
 }
 
-// (TaskActivitySection: the Task's milestones under what each followed (its brief: Created; a later word: its first
-// line), each step its tick and title, `text-sm text-secondary`)
-fn activity_section(p : view::View, m : comma_app_state::AppModel, id : String) -> Unit {
-  p.switch_by(fn() { (match detail_of(m, id) { Some(d) => d.activity; None => [] }, locale()) }, fn(v : view::View, k : (Array[comma_app_state::TaskActivityRow], comma_i18n::Locale)) -> Unit {
-    let groups = k.0
-    if groups.length() == 0 {
+// (TaskActivitySection.tsx GROUP_FOLD and ENTRY_FOLD: more than `above` items fold all but their first `head` and last
+// `tail`; how many are hidden, or none where they do not fold)
+fn activity_fold(n : Int, above : Int, head : Int, tail : Int) -> Int {
+  if n <= above { 0 } else { n - head - tail }
+}
+
+// (`.comma-task-activity-group:not(:last-child)::before` and `.comma-task-activity-item:not(:last-child)::after`: the
+// hairline from under a row's glyph to over the next one, `inset-block: calc(xs + text-xs--line-height) calc(-1 * xs)`,
+// `inset-inline-start: calc(md - border-width-default / 2)`, `border-inline-start: default solid border-primary`, under
+// the rows (`z-index: 0`, made first))
+fn activity_hairline(li : view::View) -> Unit {
+  let _ = li.box(fn(h : view::View) -> Unit {
+    let _ = h.over(view::Live::Is(true), edges=(Some(comma_tokens::space_md - comma_tokens::border_width_default / 2.0), Some(comma_tokens::space_xs + comma_tokens::type_mini.line), None, Some(-comma_tokens::space_xs))).width(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+  })
+}
+
+// (`.comma-task-activity-row`: `flex w-fit max-w-[calc(100%+md)] items-start gap-md -ms-md px-md py-xs rounded-md
+// text-xs text-secondary`, hung its padding outside the column so its glyph lines up with what is above it; a row that
+// acts (`button.comma-task-activity-row`) fills `bg-quaternary-hover` at once under the pointer and pressed (it opts out
+// of the press scale); `.comma-task-activity-icon`: `w-xl h-[text-xs--line-height]` centred, its glyph `size-xl`
+// `text-fg-quaternary` (`[data-done]`: `text-fg-success-primary`))
+fn activity_row(parent : view::View, glyph : comma_icons::Icon, body : (view::View) -> Unit, done~ : Bool = false, press? : () -> Unit, label~ : String = "") -> Unit {
+  let _ = parent.box(fn(fit : view::View) -> Unit {
+    let _ = fit.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_md, 0.0, 0.0, 0.0)))
+    let look = fn(r : view::View, acts : Bool) {
+      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      if acts {
+        let _ = r.ground(view::Live::By(fn() { if comma_ui::lit(r, fn() { true }) { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
+      }
+      let _ = r.box(fn(g : view::View) -> Unit {
+        let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::type_mini.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = comma_ui::icon_node(g, glyph, comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if done { c.fg_success_primary } else { c.fg_quaternary } })
+      })
+      let _ = r.box(fn(t : view::View) -> Unit {
+        let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        body(t)
+      })
+    }
+    match press {
+      Some(go) => { let _ = plain_button(fit, fn() { label }, go, fn(b : view::View) { look(b, true) }, hover_ground=false) }
+      None => { let _ = fit.box(fn(r : view::View) -> Unit { look(r, false) }) }
+    }
+  })
+}
+
+// (`.comma-task-activity-time`'s run: `text-quaternary tabular-nums`)
+fn activity_time_run(words : String) -> text::Run {
+  text::Run::{ ..text::plain(words), color: comma_ui::colors().text_quaternary, tabular: Some(true) }
+}
+
+// (a milestone's words: its title, then its time after `ms-sm` (`.comma-task-activity-time`, `nowrap`), flowing on as
+// inline text wraps (`.comma-task-activity-text`: `overflow-wrap: anywhere`); the time's `margin-inline-start` is the
+// room before a ground of its own (a ground's room travels with its run and keeps it whole, as an inline box with its
+// margin does), the ground clear)
+fn activity_entry_words(t : view::View, title : String, time : String) -> Unit {
+  let _ = t.words_runs(view::Live::By(fn() {
+    let runs = [text::plain(title)]
+    if time != "" {
+      let size = comma_tokens::type_mini.size
+      runs.push(text::Run::{ ..activity_time_run(time), bg: activity_clear_ground, ground: Some(text::Ground::{ room: comma_tokens::space_sm / size, height: 0.0, corner: 0.0, after: 0.0 }) })
+    }
+    runs
+  }), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+}
+
+// (a ground that draws nothing: white at no opacity, RRGGBBAA; a ground of no colour has no room)
+let activity_clear_ground : Int64 = 0xFFFFFF00L
+
+// (`.comma-task-activity-text[data-kind="request"]`: `flex items-baseline min-w-0`, its title `text-primary`, one line
+// cut with an ellipsis, its time after `ms-sm`, `shrink-0 nowrap`)
+fn activity_request_words(t : view::View, title : String, time : String) -> Unit {
+  let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).min_width(view::Live::Is(Some(0.0)))
+  let _ = t.box(fn(w : view::View) -> Unit {
+    let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = words_node(w, fn() { title }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, max_lines=1)
+  })
+  if time != "" {
+    let _ = t.box(fn(w : view::View) -> Unit {
+      let _ = w.shrink(view::Live::Is(0.0)).margin(view::Live::Is((comma_tokens::space_sm, 0.0, 0.0, 0.0))).words_runs(view::Live::By(fn() { [activity_time_run(time)] }), look=comma_ui::words_in(comma_tokens::type_mini))
+    })
+  }
+}
+
+// (a fold row (`[data-fold]`): the dots glyph and its words `text-tertiary`, pressed to show what it stands for)
+fn activity_fold_row(parent : view::View, words : String, press : () -> Unit, steps~ : String = "") -> Unit {
+  activity_row(parent, comma_icons::outlined_dot_grid_1x_3_horizontal, fn(t : view::View) {
+    let _ = t.words_runs(view::Live::By(fn() {
+      let runs = [text::plain(words)]
+      if steps != "" {
+        runs.push(text::Run::{ ..activity_time_run(steps), bg: activity_clear_ground, ground: Some(text::Ground::{ room: comma_tokens::space_sm / comma_tokens::type_mini.size, height: 0.0, corner: 0.0, after: 0.0 }) })
+      }
+      runs
+    }), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+  }, press=fn() { comma_ui::cause(press) }, label=words)
+}
+
+// (TaskActivitySection: the Task's milestones as a timeline, after Linear's activity log: each request (the Task's
+// creation, a person's later word) on one hairline through the requests, its time after it, the milestones reached
+// after it nested below on their own hairline, each its solid tick, title and time. A request pressed shows or hides
+// its milestones. A row names the day only where it differs from the row above (the first: where it is not today).
+// More than 4 groups keep the first and the last 2, a row standing for the rest; more than 8 milestones in one keep
+// their first 2 and last 3 likewise. While the Task is in progress and its Agent works, the last request ends with
+// a live row)
+fn activity_section(p : view::View, m : comma_app_state::AppModel, id : String, gives_way~ : () -> Unit = fn() { () }) -> Unit {
+  let all_groups = signals::signal(false)
+  let open_groups : signals::Signal[Array[String]] = signals::signal([])
+  let collapsed : signals::Signal[Array[String]] = signals::signal([])
+  let working = fn() {
+    let in_progress = match comma_app_state::find_task(m.tasks.get(), id) {
+      Some(t) => t.state == comma_app_state::TaskState::InProgress || t.state == comma_app_state::TaskState::Loops
+      None => false
+    }
+    in_progress && (match m.more.participant_status.get() { Some(ps) => ps.thread == id && ps.state == "active"; None => false })
+  }
+  // (the Activity reads the Task's whole history; the thread holds only its latest messages: while the server has
+  // older ones, they are read for it (ConversationView.tsx `taskHasEarlier`, `readEarlierActivity`))
+  let read_earlier = fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskActivity(id)))) }
+  let _ = p.reacts(fn() { match chat_live_of(m, id) { Some(l) => l.older; None => false } }, fn(older : Bool) {
+    if older {
+      read_earlier()
+    }
+  })
+  p.switch_by(fn() { (match detail_of(m, id) { Some(d) => (d.activity, d.activity_earlier); None => ([], "") }, working(), locale(), all_groups.get(), open_groups.get(), collapsed.get()) }, fn(v : view::View, k : ((Array[comma_app_state::TaskActivityRow], String), Bool, comma_i18n::Locale, Bool, Array[String], Array[String])) -> Unit {
+    let (read, live_now, loc, all, opened, shut) = k
+    let (groups, earlier) = read
+    if groups.length() == 0 && earlier == "" {
       return
     }
-    panel_section(v, fn() { msg("task_panel_activity") }, fn(sec : view::View) {
-      for g in groups {
-        let _ = sec.box(fn(gv : view::View) -> Unit {
-          let _ = gv.gap(view::Live::Is(comma_tokens::space_xs))
-          let head = match g.request { "brief" => msg("task_activity_created"); "follow_up" => g.text; _ => "" }
-          if head != "" {
-            let _ = words_node(gv, fn() { head }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, max_lines=1)
-          }
-          for e in g.entries {
-            let title = e.0
-            let _ = gv.box(fn(r : view::View) -> Unit {
-              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs))
-              let _ = comma_ui::icon_node(r, ic("CircleCheckIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
-              let _ = words_node(r, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
-            })
-          }
-        })
+    let zh = loc == comma_i18n::Locale::ZhCn
+    let now = signals::untracked(fn() { m.clock.get() })
+    // (rows are made top to bottom, so each knows the day the row above named)
+    let shown_day : signals::Ref[Int64] = signals::ref_new(-1L)
+    let when = fn(at : Int64) -> String {
+      if at <= 0L {
+        return ""
       }
+      let date = if shown_day.v < 0L { !comma_app_state::same_local_day(at, now) } else { !comma_app_state::same_local_day(at, shown_day.v) }
+      shown_day.v = at
+      comma_app_state::task_time_label(at, zh, date)
+    }
+    panel_section(v, fn() { msg("task_panel_activity") }, fn(sec : view::View) {
+      let _ = sec.box(fn(list : view::View) -> Unit {
+        let entry_item = fn(parent : view::View, e : (String, Int64, String), last : Bool) {
+          let _ = parent.box(fn(li : view::View) -> Unit {
+            if !last {
+              activity_hairline(li)
+            }
+            let time = when(e.1)
+            let body = fn(t : view::View) { activity_entry_words(t, e.0, time) }
+            // (a milestone with its message pressed shows that message in the Task's thread (`onRevealStep`))
+            if e.2 != "" {
+              let message = e.2
+              activity_row(li, comma_icons::filled_circle_check, body, done=true, press=fn() {
+                gives_way()
+                m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep(id, message)))
+              }, label=e.0)
+            } else {
+              activity_row(li, comma_icons::filled_circle_check, body, done=true)
+            }
+          })
+        }
+        let group_item = fn(g : comma_app_state::TaskActivityRow, index : Int, last_group : Bool, last_li : Bool) {
+          let key = if g.request == "" { "group:\{index}" } else { "\{g.request}:\{index}" }
+          let live = last_group && live_now
+          let collapsible = g.entries.length() > 0 || live
+          let is_collapsed = collapsible && shut.contains(key)
+          let _ = list.box(fn(li : view::View) -> Unit {
+            if !last_li {
+              activity_hairline(li)
+            }
+            // (the request row comes first, so it names the day before its milestones)
+            if g.request != "" {
+              let title = match g.request { "brief" => msg("task_activity_created"); "run" => msg("task_activity_run"); _ => g.text }
+              let glyph = match g.request { "brief" => comma_icons::outlined_circle_plus; "run" => ic("InfinityIcon"); _ => ic("ChatBubbleIcon") }
+              let time = when(g.at_ms)
+              let body = fn(t : view::View) { activity_request_words(t, title, time) }
+              if collapsible {
+                activity_row(li, glyph, body, press=fn() { comma_ui::cause(fn() { collapsed.set(toggled(signals::untracked(fn() { collapsed.get() }), key)) }) }, label=title)
+              } else {
+                activity_row(li, glyph, body)
+              }
+            }
+            if is_collapsed {
+              return
+            }
+            // (`.comma-task-activity-entries`: nested `ps-[calc(xl+md)]`)
+            let _ = li.box(fn(ol : view::View) -> Unit {
+              let _ = ol.padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_md, 0.0, 0.0, 0.0)))
+              let n = g.entries.length()
+              let hidden = if opened.contains(key) { 0 } else { activity_fold(n, 8, 2, 3) }
+              let rows = n + (if hidden > 0 { 1 - hidden } else { 0 }) + (if live { 1 } else { 0 })
+              let mut at = 0
+              for i, e in g.entries {
+                if hidden > 0 && i >= 2 && i < n - 3 {
+                  if i == 2 {
+                    let words = browser_import_plural("task_activity_more_steps", hidden)
+                    let _ = ol.box(fn(fli : view::View) -> Unit {
+                      activity_hairline(fli)
+                      activity_fold_row(fli, words, fn() { let next = signals::untracked(fn() { open_groups.get() }).copy(); next.push(key); open_groups.set(next) })
+                    })
+                    at = at + 1
+                  }
+                  continue
+                }
+                at = at + 1
+                entry_item(ol, e, at == rows)
+              }
+              if live {
+                // (`[data-live]`: the loader glyph and Working… `text-tertiary`)
+                let _ = ol.box(fn(lli : view::View) -> Unit {
+                  activity_row(lli, ic("LoaderIcon"), fn(t : view::View) {
+                    let _ = words_node(t, fn() { msg("task_activity_working") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                  })
+                })
+              }
+            })
+          })
+        }
+        // (while the Task's earlier history is not read, the first row says so: it reads (`LoaderIcon`, "Reading
+        // earlier activity…"), or a fold row reads it when pressed (TaskActivitySection.tsx `earlierRow`))
+        if earlier == "reading" {
+          let _ = list.box(fn(li : view::View) -> Unit {
+            if groups.length() > 0 {
+              activity_hairline(li)
+            }
+            activity_row(li, ic("LoaderIcon"), fn(t : view::View) {
+              let _ = words_node(t, fn() { msg("task_activity_reading_earlier") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+            })
+          })
+        } else if earlier == "unread" {
+          let _ = list.box(fn(li : view::View) -> Unit {
+            if groups.length() > 0 {
+              activity_hairline(li)
+            }
+            activity_fold_row(li, msg("task_activity_read_earlier"), read_earlier)
+          })
+        }
+        let n = groups.length()
+        let hidden = if all { 0 } else { activity_fold(n, 4, 1, 2) }
+        for i, g in groups {
+          if hidden > 0 && i >= 1 && i < n - 2 {
+            if i == 1 {
+              let mut steps = 0
+              for j in 1..<(n - 2) {
+                steps = steps + groups[j].entries.length()
+              }
+              let words = browser_import_plural("task_activity_earlier_groups", hidden)
+              let steps_words = browser_import_plural("task_activity_steps", steps)
+              let _ = list.box(fn(fli : view::View) -> Unit {
+                activity_hairline(fli)
+                activity_fold_row(fli, words, fn() { all_groups.set(true) }, steps=steps_words)
+              })
+            }
+            continue
+          }
+          group_item(g, i, i == n - 1, i == n - 1)
+        }
+      })
     })
   })
 }
@@ -2396,7 +3260,7 @@ fn activity_section(p : view::View, m : comma_app_state::AppModel, id : String) 
 ///|
 /// A Task's details in `p` (TaskDetailsPanel.tsx, `.comma-task-panel-inner`: its sections `gap-4xl` apart): Properties,
 /// Request, Label, Files, its Worker sessions, Environment, its Loop and Activity, each where the Task has it.
-pub fn task_details_sections(p : view::View, f : Frame, id : String, switching : signals::Signal[Bool]) -> Unit {
+pub fn task_details_sections(p : view::View, f : Frame, id : String, switching : signals::Signal[Bool], gives_way~ : () -> Unit = fn() { () }) -> Unit {
   let m = f.model
   let _ = p.says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("task_panel_region")))))
   // (the Task read: what it runs on, and where the account stands in one together)
@@ -2412,7 +3276,7 @@ pub fn task_details_sections(p : view::View, f : Frame, id : String, switching :
   environment_section(p, f, id, switching)
   loop_section(p, m, id)
   coding_changes_section(p, f, id)
-  activity_section(p, m, id)
+  activity_section(p, m, id, gives_way~)
 }
 
 // (TaskRunDialog: Run on another model: where it runs now, then the model to run it on, each under where it runs; Switch
@@ -2581,13 +3445,16 @@ fn task_details_toggle_in(head : view::View, f : Frame, id : String, wide : () -
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = p.beside(t.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs)
-    let _ = p.width(view::Live::Is(Some(comma_tokens::width_xxs))).max_height(view::Live::Is(Some(comma_tokens::width_md))).clips(view::Live::Is(true))
+    // (the surface is not cut to itself, so its `shadow-lg` lies around it as the menu surface's does; its column
+    // scrolls, cut to itself, inside: `.comma-task-panel { overflow: hidden }` within the popover, not on it)
+    let _ = p.width(view::Live::Is(Some(comma_tokens::width_xxs))).max_height(view::Live::Is(Some(comma_tokens::width_md)))
     .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("task_panel_toggle")))))
     comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
     let _ = p.on_press(fn() { () }).alpha(view::Live::By(fn() { let s = e.shown(p); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } })).scale(view::Live::By(fn() { comma_tokens::motion_scale_menu_enter + (1.0 - comma_tokens::motion_scale_menu_enter) * e.shown(p) }))
     let _ = comma_ui::scroll_area_node(p, fn(inner : view::View) {
       let _ = inner.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
-      task_details_sections(inner, f, id, switching)
+      // (the popover covers the transcript, so it gives way to a milestone's message (TaskDetailsPopover.tsx))
+      task_details_sections(inner, f, id, switching, gives_way=close)
     }, label=msg("task_panel_region"))
   })
 }
@@ -2926,44 +3793,55 @@ fn board_drag_lifted(
   body : view::View,
   f : Frame,
   card_views : Map[String, view::View],
-  dragging : signals::Signal[Option[(String, Int, Int, Double, Double)]],
+  drag_card : signals::Signal[Option[String]],
+  drag_delta : signals::Signal[(Double, Double)],
   task_of : (String) -> Option[comma_app_state::TaskItem],
 ) -> Unit {
   let m = f.model
-  let lifted = signals::computed(fn(_last : Option[Option[String]]) -> Option[String] {
-    match dragging.get() {
-      Some((who, _, _, _, _)) => Some(who)
-      None => None
+  let holder_mounted : signals::Ref[Bool] = signals::ref_new(false)
+  let ensure_holder = fn() {
+    if holder_mounted.v {
+      return
     }
-  })
-  let h = f.layer.holder(body)
-  let _ = h.points(view::Live::Is(false))
-  h.switch_by(fn() { lifted.get() }, fn(gv : view::View, k : Option[String]) -> Unit {
-    let id = match k {
-      Some(id) => id
-      None => return
-    }
-    let slot = match card_views.get(id) {
-      Some(sv) if sv.alive() => sv
-      _ => return
-    }
-    let t = match task_of(id) {
-      Some(t) => t
-      None => return
-    }
-    // (where its slot is laid out as the drag starts: the card drawn from there by the hand's travel)
-    let (x, y, w, _) = slot.rect()
-    let _ = gv.over_at(view::Live::By(fn() {
-      match dragging.get() {
-        Some((_, _, _, dx, dy)) => (Some(x + board_drag_lean(dx)), Some(y + dy), None, None)
-        None => (Some(x), Some(y), None, None)
-      }
-    })).width(view::Live::Is(Some(w))).points(view::Live::Is(false))
-    comma_ui::face(gv, fn() { comma_tokens::radius_xl }, fn() { 0L }, shadow=fn() {
-      comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg)
+    holder_mounted.v = true
+    signals::untracked(fn() {
+      let h = f.layer.holder(body)
+      let _ = h.points(view::Live::Is(false))
+      h.switch_by(fn() { drag_card.get() }, fn(gv : view::View, k : Option[String]) -> Unit {
+        let id = match k {
+          Some(id) => id
+          None => return
+        }
+        let slot = match card_views.get(id) {
+          Some(sv) if sv.alive() => sv
+          _ => return
+        }
+        let t = match task_of(id) {
+          Some(t) => t
+          None => return
+        }
+        // (where its slot is laid out as the drag starts: static origin + transform-only offset for zero layout invalidation per pixel)
+        let (x, y, w, _) = slot.rect()
+        let _ = gv
+        .over_at(view::Live::Is((Some(x), Some(y), None, None)))
+        .offset(view::Live::By(fn() {
+          let (dx, dy) = drag_delta.get()
+          (board_drag_lean(dx), dy)
+        }))
+        .width(view::Live::Is(Some(w)))
+        .points(view::Live::Is(false))
+        comma_ui::face(gv, fn() { comma_tokens::radius_xl }, fn() { 0L }, shadow=fn() {
+          comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg)
+        })
+        let meta = meta_of(m, id)
+        let _ = board_card(gv, t, fn() { () }, spins=true, action_room=archivable(t), meta?=meta, step=fn() { step_of(m, id) }, chips?=task_chips(f, meta, chip_labels(m, id)), lifted=true)
+      })
     })
-    let meta = meta_of(m, id)
-    let _ = board_card(gv, t, fn() { () }, spins=true, action_room=archivable(t), meta?=meta, step=fn() { step_of(m, id) }, chips?=task_chips(f, meta, chip_labels(m, id)), lifted=true)
+  }
+  body.reacts(fn() { drag_card.get() is Some(_) }, fn(on : Bool) {
+    if on {
+      ensure_holder()
+    }
   })
 }
 
@@ -2983,14 +3861,18 @@ fn board_column_drag(
   body : view::View,
   card_views : Map[String, view::View],
   ids_now : () -> Array[String],
-  dragging : signals::Signal[Option[(String, Int, Int, Double, Double)]],
+  drag_card : signals::Signal[Option[String]],
+  drag_slot : signals::Signal[Option[(Int, Int)]],
+  drag_delta : signals::Signal[(Double, Double)],
   commit : (Array[String]) -> Unit,
 ) -> Unit {
   // (where the hold went down, in the window: the card is carried from there by the hand's whole travel, the slop
   // passed before the column takes it over included, so it stays under the hand)
   let went_down = [0.0, 0.0]
   let start_xy = [0.0, 0.0]
+  let body_top_y = [0.0]
   let from_idx = [-1]
+  let last_to = [-1]
   let ids : Array[String] = []
   // Only actually mounted & measured rows `(global_idx, cy, ch)` with `ch > 0.0` participate in hit-testing,
   // so unmounted virtualized rows in `scrolls_window` never get synthetic `(0.0, 0.0)` midpoints.
@@ -3016,11 +3898,20 @@ fn board_column_drag(
     }
     best
   }
+  let clear_drag = fn() {
+    from_idx[0] = -1
+    last_to[0] = -1
+    drag_card.set(None)
+    drag_slot.set(None)
+    drag_delta.set((0.0, 0.0))
+  }
   let _ = body.on_drag(fn(d : view::Drag) {
     match d.kind {
       view::DragIs::Down => {
         measured.clear()
         ids.clear()
+        let (_bx, by, _bw, _bh) = body.rect()
+        body_top_y[0] = by
         for i, id in ids_now() {
           ids.push(id)
           match card_views.get(id) {
@@ -3049,20 +3940,27 @@ fn board_column_drag(
         }
         from_idx[0] = if ids.length() > 1 && hit >= 0 { hit } else { -1 }
         if from_idx[0] >= 0 && hit < ids.length() {
-          dragging.set(Some((ids[hit], hit, target_for(d.wy), d.wx - origin_x, d.wy - origin_y)))
+          let to = target_for(d.wy)
+          last_to[0] = to
+          drag_delta.set((d.wx - origin_x, d.wy - origin_y))
+          drag_slot.set(Some((hit, to)))
+          drag_card.set(Some(ids[hit]))
         }
       }
       view::DragIs::Moved => {
         let f = from_idx[0]
         if f >= 0 && f < ids.length() {
           let to = target_for(d.wy)
-          dragging.set(Some((ids[f], f, to, d.wx - start_xy[0], d.wy - start_xy[1])))
+          if to != last_to[0] {
+            last_to[0] = to
+            drag_slot.set(Some((f, to)))
+          }
+          drag_delta.set((d.wx - start_xy[0], d.wy - start_xy[1]))
         }
       }
       view::DragIs::Up => {
         let f = from_idx[0]
-        from_idx[0] = -1
-        dragging.set(None)
+        clear_drag()
         if f >= 0 && f < ids.length() {
           let to = target_for(d.wy)
           if to != f && to >= 0 && to < ids.length() {
@@ -3089,29 +3987,30 @@ fn board_column_drag(
           }
         }
       }
-      view::DragIs::Off => {
-        from_idx[0] = -1
-        dragging.set(None)
-      }
+      view::DragIs::Off => clear_drag()
     }
   })
-  // 2px brand drop indicator drawn at the target slot while dragging.
+  // 2px brand drop indicator drawn at the target slot while dragging (updates only when target slot changes).
   let _ = body.box(fn(ind : view::View) -> Unit {
+    let show_ind = fn() -> Bool {
+      match drag_slot.get() {
+        Some((from, to)) => from != to && to >= 0
+        None => false
+      }
+    }
     let _ = ind
+    .laid_nowhere(view::Live::By(fn() { !show_ind() }))
     .over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some(0.0), Some(comma_tokens::space_lg), None))
     .height(view::Live::Is(Some(2.0)))
     .radius(view::Live::Is(1.0))
     .points(view::Live::Is(false))
     .ground(view::Live::By(fn() {
-      match dragging.get() {
-        Some((_, from, to, _, _)) if from != to => comma_ui::colors().bg_brand_solid
-        _ => 0L
-      }
+      if show_ind() { comma_ui::colors().bg_brand_solid } else { 0L }
     }))
     .offset(view::Live::By(fn() {
-      match dragging.get() {
-        Some((_, from, to, _, _)) if from != to && to >= 0 => {
-          let (_bx, by, _bw, _bh) = body.rect()
+      match drag_slot.get() {
+        Some((from, to)) if from != to && to >= 0 => {
+          let by = body_top_y[0]
           for s in measured {
             if s.0 == to {
               let y = if to > from { s.1 + s.2 - by + comma_tokens::space_sm * 0.5 } else { s.1 - by - comma_tokens::space_sm * 0.5 }
@@ -3395,12 +4294,8 @@ fn chip_labels(m : comma_app_state::AppModel, id : String) -> Array[comma_app_st
 fn all_chip_labels(m : comma_app_state::AppModel, tasks : Array[comma_app_state::TaskItem]) -> Array[(String, Array[comma_app_state::LabelRow])] {
   let out : Array[(String, Array[comma_app_state::LabelRow])] = []
   let known = match m.settings_feed.get().labels {
-    Some(rows) => rows
-    None => return out
-  }
-  let label_by : Map[String, comma_app_state::LabelRow] = Map::new()
-  for row in known {
-    label_by.set(row.id, row)
+    Some(rows) if rows.length() > 0 => rows
+    _ => return out
   }
   let meta_labels_by : Map[String, Array[String]] = Map::new()
   for x in m.more.task_meta.get() {
@@ -3408,20 +4303,29 @@ fn all_chip_labels(m : comma_app_state::AppModel, tasks : Array[comma_app_state:
       meta_labels_by.set(x.id, x.labels)
     }
   }
+  if meta_labels_by.length() == 0 {
+    return out
+  }
+  let label_by : Map[String, comma_app_state::LabelRow] = Map::new()
+  for row in known {
+    label_by.set(row.id, row)
+  }
   for t in tasks {
-    let resolved : Array[comma_app_state::LabelRow] = []
     match meta_labels_by.get(t.id) {
       Some(ids) => {
+        let resolved : Array[comma_app_state::LabelRow] = []
         for l in ids {
           match label_by.get(l) {
             Some(row) => resolved.push(row)
             None => ()
           }
         }
+        if resolved.length() > 0 {
+          out.push((t.id, resolved))
+        }
       }
       None => ()
     }
-    out.push((t.id, resolved))
   }
   out
 }
@@ -3475,10 +4379,31 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
   let m = f.model
   let x = meta?
   let origin = if ["slack", "telegram", "feishu", "lark", "wechat", "signal", "linear", "monoid", "comma", "task_request"].contains(x.origin) { x.origin } else { "" }
+  let narrow = fn(section : String, key : String) { open_tasks_filtered(m, section, key) }
+  // (a Task a station hosts says where it runs before its labels and pull request, and nothing else
+  // (useTaskBadges.tsx `renderTaskBadges`: TaskHostChip, then TaskBadgeChips with no origin))
+  match x.host {
+    Some(h) =>
+      return Some(fn(bs : view::View) -> Unit {
+        task_host_chip(bs, h)
+        for l in labels {
+          let id = l.id
+          let _ = chip_node(bs, fn(c : view::View) {
+            let _ = c.box(fn(d : view::View) -> Unit {
+              let _ = d.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(label_dot_color(l.color)))
+            })
+          }, l.name, press=fn() { narrow(comma_app_state::task_by_label, id) })
+        }
+        match x.pull {
+          Some(pr) => pull_chip(bs, m, pr)
+          None => ()
+        }
+      })
+    None => ()
+  }
   if labels.length() == 0 && x.pull is None && origin == "" && x.repeats is None && x.together.length() == 0 && x.runs_on is None {
     return None
   }
-  let narrow = fn(section : String, key : String) { open_tasks_filtered(m, section, key) }
   Some(fn(bs : view::View) -> Unit {
     match x.repeats {
       Some(l) => {
@@ -3502,16 +4427,7 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
       }, l.name, press=fn() { narrow(comma_app_state::task_by_label, id) })
     }
     match x.pull {
-      Some(pr) => {
-        // (`.comma-task-pull-request-chip`: its state's mark, tinted by state as the Task panel's card is)
-        let (icon, ink) = match pr.state {
-          "merged" => ("MergedIcon", fn() { comma_tokens::palette_purple_500 })
-          "closed" => ("PullRequestClosedIcon", fn() { comma_ui::colors().fg_error_primary })
-          "draft" => ("PullRequestIcon", fn() { comma_ui::colors().text_tertiary })
-          _ => ("PullRequestIcon", fn() { comma_ui::colors().fg_success_primary })
-        }
-        let _ = chip_node(bs, fn(c : view::View) { let _ = comma_ui::icon_node(c, ic(icon), comma_tokens::space_xl, ink, label=msg("recommendations_pr_state_" + pr.state)) }, msg("coding_pr_link", args=[("number", "\{pr.number}")]), press=fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(pr.url))) }, lead_pad=comma_tokens::space_sm)
-      }
+      Some(pr) => pull_chip(bs, m, pr)
       None => ()
     }
     let monoid = x.runs_on is Some(_)
@@ -3570,7 +4486,7 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
             .margin(view::Live::Is((if idx == 0 { 0.0 } else { -comma_tokens::space_xs }, 0.0, 0.0, 0.0)))
             .radius(view::Live::Is(comma_tokens::radius_full))
             .ring(view::Live::By(fn() { (comma_tokens::space_xxs, 0.0, comma_ui::colors().todo_kanban_bg_card_primary) }))
-            let _ = comma_ui::avatar_node(av, fn() { resolve_face(id_) }, size=comma_ui::AvatarSize::Avatar2xs)
+            let _ = keyed_face(av, m, fn() { resolve_face(id_) }, fn() { people_avatar_of(m, id_) }, size=comma_ui::AvatarSize::Avatar2xs)
           })
         }
         if together_total > 3 {
@@ -3618,7 +4534,7 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
               let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
               let _ = row.box(fn(av : view::View) -> Unit {
                 let _ = av.shrink(view::Live::Is(0.0)).alpha(view::Live::Is(if waiting { 0.5 } else { 1.0 }))
-                let _ = comma_ui::avatar_node(av, fn() { resolve_face(id_) }, size=comma_ui::AvatarSize::AvatarSm)
+                let _ = keyed_face(av, m, fn() { resolve_face(id_) }, fn() { people_avatar_of(m, id_) }, size=comma_ui::AvatarSize::AvatarSm)
               })
               let _ = row.box(fn(nm : view::View) -> Unit {
                 let _ = nm.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -3634,7 +4550,7 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
     } else if origin == "task_request" && x.requested_by != "" {
       // (TaskRequestChip: who sent it, by face and name)
       let key = comma_app_state::task_request_key(x)
-      let _ = chip_node(bs, fn(c : view::View) { let _ = comma_ui::avatar_node(c, fn() { x.requested_by }, size=comma_ui::AvatarSize::AvatarXs) }, x.requested_by, press=fn() { narrow(comma_app_state::task_by_request, key) }, lead_pad=comma_tokens::space_xs)
+      let _ = chip_node(bs, fn(c : view::View) { let _ = keyed_face(c, m, fn() { x.requested_by }, fn() { x.requested_by_avatar }) }, x.requested_by, press=fn() { narrow(comma_app_state::task_by_request, key) }, lead_pad=comma_tokens::space_xs)
     } else if origin != "" && !(monoid && (origin == "comma" || origin == "monoid")) {
       let _ = chip_node(bs, fn(c : view::View) { origin_mark(c, origin) }, origin_words(origin), press=fn() { narrow(comma_app_state::task_by_platform, origin) }, lead_pad=comma_tokens::space_sm)
     }
@@ -3643,6 +4559,99 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
       None => ()
     }
   })
+}
+
+// (a pull request's chip (`.comma-task-pull-request-chip`): its state's mark, tinted by state as the Task panel's card
+// is; pressed, its page)
+fn pull_chip(bs : view::View, m : comma_app_state::AppModel, pr : comma_app_state::TaskPull) -> Unit {
+  let (icon, ink) = match pr.state {
+    "merged" => ("MergedIcon", fn() { comma_tokens::palette_purple_500 })
+    "closed" => ("PullRequestClosedIcon", fn() { comma_ui::colors().fg_error_primary })
+    "draft" => ("PullRequestIcon", fn() { comma_ui::colors().text_tertiary })
+    _ => ("PullRequestIcon", fn() { comma_ui::colors().fg_success_primary })
+  }
+  let _ = chip_node(bs, fn(c : view::View) { let _ = comma_ui::icon_node(c, ic(icon), comma_tokens::space_xl, ink, label=msg("recommendations_pr_state_" + pr.state)) }, msg("coding_pr_link", args=[("number", "\{pr.number}")]), press=fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(pr.url))) }, lead_pad=comma_tokens::space_sm)
+}
+
+///|
+/// What the host chip says of where a station's Task runs (taskChips.tsx `taskHostChipText`): a known machine goes
+/// inside "On …", with the model after it; an unknown one reads "On a computer", the model after it, never as the place;
+/// "· Offline" where this device knows its machine is offline.
+pub fn task_host_words(machine : String, online : Option[Bool], model : String) -> String {
+  let where_ = if machine != "" {
+    msg("station_task_on", args=[("where", if model != "" { machine + " · " + model } else { machine })])
+  } else if model != "" {
+    msg("station_task_hosted") + " · " + model
+  } else {
+    msg("station_task_hosted")
+  }
+  if online == Some(false) { where_ + " · " + msg("station_task_offline") } else { where_ }
+}
+
+// (TaskHostChip: the laptop's mark and where it runs (`.comma-task-platform-chip`: `px-md` but `ps-sm`, its glyph
+// 16 across in the chip's `text-primary`), the machine as this device knows the station (useWorkspaceTasks.ts
+// `toTaskHost`: its name and whether it is online; none known, neither); not pressable)
+fn task_host_chip(bs : view::View, h : comma_app_state::TaskHost) -> Unit {
+  let (_, stations, _) = nt_machines()
+  let mut machine = ""
+  let mut online : Option[Bool] = None
+  for s in stations {
+    if s.id == h.station {
+      machine = s.name
+      online = Some(s.online)
+      break
+    }
+  }
+  let _ = chip_node(bs, fn(c : view::View) { let _ = comma_ui::icon_node(c, ic("MacbookIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary }) }, task_host_words(machine, online, h.model), lead_pad=comma_tokens::space_sm)
+}
+
+///|
+/// The chips of a Task a message outputs (MessageTaskCards.tsx `TaskBadgeChips` with no `onOpen`): its Loop's trigger,
+/// its labels, the platform it was asked from (a Monoid station's Comma or Monoid origin left to the station's chip)
+/// and the station it runs on; none of them opens anything. None when it carries none (or is not known yet).
+pub fn message_task_chips(m : comma_app_state::AppModel, id : String) -> Option[(view::View) -> Unit] {
+  let x = meta_of(m, id)?
+  let labels = chip_labels(m, id)
+  let origin = if ["slack", "telegram", "feishu", "lark", "wechat", "signal", "linear", "monoid", "comma", "task_request"].contains(x.origin) { x.origin } else { "" }
+  let monoid = x.runs_on is Some(_)
+  let shows_origin = origin != "" && !(monoid && (origin == "comma" || origin == "monoid"))
+  if labels.length() == 0 && !shows_origin && x.repeats is None && !monoid {
+    return None
+  }
+  Some(fn(bs : view::View) -> Unit {
+    match x.repeats {
+      Some(l) => {
+        let icon = match comma_app_state::loop_trigger(l.cadence) {
+          "scheduled" => "CalendarIcon"
+          "event_triggered" => "EyeIcon"
+          _ => "InfinityIcon"
+        }
+        let _ = chip_node(bs, fn(c : view::View) { let _ = comma_ui::icon_node(c, ic(icon), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary }) }, trigger_words(l.cadence), lead_pad=comma_tokens::space_sm)
+      }
+      None => ()
+    }
+    for l in labels {
+      let _ = chip_node(bs, fn(c : view::View) {
+        let _ = c.box(fn(d : view::View) -> Unit {
+          let _ = d.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(label_dot_color(l.color)))
+        })
+      }, l.name)
+    }
+    if shows_origin {
+      let _ = chip_node(bs, fn(c : view::View) { origin_mark(c, origin) }, origin_words(origin), lead_pad=comma_tokens::space_sm)
+    }
+    match x.runs_on {
+      Some(workspace) => { let _ = chip_node(bs, fn(c : view::View) { origin_mark(c, "monoid") }, if workspace != "" { workspace } else { origin_words("monoid") }, lead_pad=comma_tokens::space_sm) }
+      None => ()
+    }
+  })
+}
+
+///|
+/// What a message's Task card shows beyond the Task itself, read as one: its meta and its labels (the card made again
+/// only as they change).
+pub fn message_task_facts(m : comma_app_state::AppModel, id : String) -> (Option[comma_app_state::TaskMeta], Array[comma_app_state::LabelRow]) {
+  (meta_of(m, id), chip_labels(m, id))
 }
 
 // --- The page's own states and its end (TaskWorkspace.tsx, ScrollAreaLoadMore.tsx) --------------------------------------
@@ -4074,6 +5083,10 @@ fn feed_header_button(parent : view::View, icon : String, label : () -> String, 
 // were drilled into, the last on top for Escape)
 struct FeedDeck {
   visible : signals::Signal[Array[comma_app_state::TaskState]]
+  // (the columns shown (effectiveColumns) and whether the Tasks filter narrows (TaskWorkspace's `isFiltered`): no
+  // Manage columns and no Hide column while it does)
+  cols : signals::Computed[Array[comma_app_state::TaskState]]
+  filtered : signals::Computed[Bool]
   drills : signals::Signal[Array[(comma_app_state::TaskState, String, String)]]
   expanded : signals::Signal[Array[String]]
   pending : signals::Signal[Int]
@@ -4143,8 +5156,25 @@ fn feed_open_full(m : comma_app_state::AppModel, e : comma_app_state::FeedEntry)
 /// Read while shown (`FeedShow`), the newest time kept as seen as it leaves (`FeedHide`).
 pub fn tasks_feed(v : view::View, f : Frame) -> Unit {
   let m = f.model
+  let data = fn() { m.more.task_feed.get() }
+  // (the entries the Tasks filter lets through (TasksRoute.tsx visibleFeedEntries, TaskWorkspace.tsx
+  // filteredFeedEntries); the Dates windows end when the list was last read, as the Tasks' own do)
+  let filtered = signals::computed(fn(_last : Option[Bool]) { tasks_narrowed(m) })
+  let shown = signals::computed(fn(_last : Option[Array[comma_app_state::FeedEntry]]) {
+    let all = data().entries
+    if !filtered.get() {
+      return all
+    }
+    let choice = m.task_facets.get()
+    let at = if choice.dates.length() > 0 { signals::untracked(fn() { m.clock.get() }) } else { 0L }
+    comma_app_state::feed_entries_let_through(all, m.tasks.get(), m.more.task_meta.get(), known_labels(m), choice, at, status=status_link(m))
+  })
+  let allowed = signals::computed(fn(_last : Option[Option[Array[comma_app_state::TaskState]]]) { comma_app_state::feed_columns_allowed(m.task_facets.get(), status=status_link(m)) })
+  let visible = signals::signal(comma_app_state::feed_default_columns())
   let deck = FeedDeck::{
-    visible: signals::signal(comma_app_state::feed_default_columns()),
+    visible,
+    cols: signals::computed(fn(_last : Option[Array[comma_app_state::TaskState]]) { comma_app_state::feed_effective_columns(visible.get(), allowed.get(), filtered.get(), shown.get()) }),
+    filtered,
     drills: signals::signal([]),
     expanded: signals::signal([]),
     pending: signals::signal(0),
@@ -4153,8 +5183,7 @@ pub fn tasks_feed(v : view::View, f : Frame) -> Unit {
   }
   let _ = v.at_moment(0.0, fn() { feed_act(m, comma_app_state::MoreCmd::FeedShow(false)) })
   let _ = v.on_leaving(fn() { feed_act(m, comma_app_state::MoreCmd::FeedHide) })
-  let data = fn() { m.more.task_feed.get() }
-  let sorted = signals::computed(fn(_last : Option[Array[comma_app_state::FeedEntry]]) { feed_sorted(data().entries) })
+  let sorted = signals::computed(fn(_last : Option[Array[comma_app_state::FeedEntry]]) { feed_sorted(shown.get()) })
   // (an accept or a reply refused: said in a notice (useTaskFeed.ts toast.error))
   let told : signals::Ref[Array[(String, String)]] = signals::ref_new([])
   v.reacts(fn() { (data().accepts, data().replies) }, fn(k : (Array[(String, String)], Array[(String, String)])) -> Unit {
@@ -4205,14 +5234,30 @@ pub fn tasks_feed(v : view::View, f : Frame) -> Unit {
   })
   let _ = v.box(fn(sec : view::View) -> Unit {
     let _ = sec.fill().ground(view::Live::By(fn() { comma_ui::colors().todo_kanban_bg_column_primary })).says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=msg("task_feed_region"))) }))
-    // (0 the error, 1 loading, 2 empty, 3 the deck, 4 the narrow column)
+    // (0 the error, 1 loading, 2 empty, 3 the deck, 4 the narrow column, 5 the filter lets none through
+    // (TaskWorkspace.tsx showFeedFilterEmptyState: read, not failed, narrowing, and no entry or no column let through))
     sec.switch_by(fn() {
       let d = data()
+      let xs = shown.get()
       let narrow = match sec.laid_size_told() { Some((w, _)) => w > 0.0 && w < 768.0; None => false }
-      if d.error != "" && d.entries.length() == 0 { 0 } else if !d.loaded && d.entries.length() == 0 { 1 } else if d.entries.length() == 0 { 2 } else if narrow { 4 } else { 3 }
+      let none_allowed = match allowed.get() { Some(a) => a.length() == 0; None => false }
+      if filtered.get() && d.loaded && d.error == "" && (xs.length() == 0 || none_allowed) {
+        5
+      } else if d.error != "" && xs.length() == 0 {
+        0
+      } else if !d.loaded && xs.length() == 0 {
+        1
+      } else if xs.length() == 0 && !filtered.get() {
+        2
+      } else if narrow {
+        4
+      } else {
+        3
+      }
     }, fn(body : view::View, kind : Int) -> Unit {
       let _ = body.fill()
       match kind {
+        5 => feed_filter_empty(body)
         0 => feed_failed(body, m)
         1 => feed_skeleton(body)
         2 =>
@@ -4239,6 +5284,13 @@ pub fn tasks_feed(v : view::View, f : Frame) -> Unit {
         let _ = words_node(b, words, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
       })
     })
+  })
+}
+
+// (TaskWorkspaceFilterEmptyState over the Feed: No tasks and that the filter matches none, `gap-md`)
+fn feed_filter_empty(parent : view::View) -> Unit {
+  centered_state(parent, comma_tokens::space_md, fn(col : view::View) {
+    state_words(col, "ListChecksIcon", fn() { comma_ui::colors().markdown_icon_primary }, fn() { msg("tasks_empty") }, fn() { msg("tasks_filter_no_matches") })
   })
 }
 
@@ -4326,17 +5378,22 @@ fn feed_deck(parent : view::View, f : Frame, deck : FeedDeck, sorted : signals::
   let entries = fn() { sorted.get() }
   let _ = comma_ui::scroll_area_x_node(parent, fn(row : view::View) {
     let width = fn() { match parent.laid_size_told() { Some((w, _)) => w; None => 0.0 } }
-    let col_w = fn() { feed_column_width(width(), deck.visible.get().length(), true) }
+    // (Manage columns after the columns while the filter does not narrow: `manageColumns = !filterActive`)
+    let manage = fn() { !deck.filtered.get() }
+    let col_w = fn() { feed_column_width(width(), deck.cols.get().length(), manage()) }
     let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(None)).gap(view::Live::Is(comma_tokens::space_xl))
     .padding(view::Live::By(fn() {
-      let n = deck.visible.get().length()
-      let used = n.to_double() * col_w() + n.to_double() * comma_tokens::space_xl + comma_ui::tw(7.0) + 2.0 * comma_tokens::space_2xl
+      let n = deck.cols.get().length()
+      // (deckMinWidth: the columns, the size-7 button where shown and the `gap-xl` between them all, `px-2xl`)
+      let items = n + (if manage() { 1 } else { 0 })
+      let used = n.to_double() * col_w() + (if items > 1 { (items - 1).to_double() * comma_tokens::space_xl } else { 0.0 }) + (if manage() { comma_ui::tw(7.0) } else { 0.0 }) + 2.0 * comma_tokens::space_2xl
       let lead = if width() > used { (width() - used) * 0.5 } else { 0.0 }
       (comma_tokens::space_2xl + lead, comma_tokens::space_lg, comma_tokens::space_2xl + lead, comma_tokens::space_2xl)
     }))
     .height(view::Live::By(fn() { match parent.laid_size_told() { Some((_, h)) => Some(h); None => None } }))
     // (the deck made again as its columns change, at once as React renders it: no column slides in or out)
-    row.switch_by(fn() { deck.visible.get() }, fn(rv : view::View, shown : Array[comma_app_state::TaskState]) -> Unit {
+    row.switch_by(fn() { (deck.cols.get(), manage()) }, fn(rv : view::View, made : (Array[comma_app_state::TaskState], Bool)) -> Unit {
+      let (shown, with_manage) = made
       let _ = rv.row(view::Live::Is(true)).lines_up(view::Live::Is(None)).gap(view::Live::Is(comma_tokens::space_xl)).grow(view::Live::Is(1.0))
       for s in shown {
         let _ = rv.box(fn(cv : view::View) -> Unit {
@@ -4347,6 +5404,9 @@ fn feed_deck(parent : view::View, f : Frame, deck : FeedDeck, sorted : signals::
         })
       }
       // (Manage columns, centred on the cards under a header's room)
+      if !with_manage {
+        return
+      }
       let _ = rv.box(fn(mc : view::View) -> Unit {
         let _ = mc.shrink(view::Live::Is(0.0))
         let _ = gap_node(mc, h=comma_ui::tw(7.0) + comma_tokens::space_md)
@@ -4453,7 +5513,8 @@ fn feed_column(cv : view::View, f : Frame, deck : FeedDeck, s : comma_app_state:
         })
         let _ = spring_node(hv)
         // (`…`: Mark caught up while it has unread entries, Hide column while more than one shows)
-        let can_hide = fn() { hideable && deck.visible.get().length() > 1 }
+        // (`canHide = !filterActive && effectiveColumns.length > 1`)
+        let can_hide = fn() { hideable && !deck.filtered.get() && deck.cols.get().length() > 1 }
         hv.show(fn() { can_hide() || unread_in() }, fn(slot : view::View) -> Unit {
           let _ = slot.shrink(view::Live::Is(0.0))
           let open = signals::signal(false)
@@ -4585,13 +5646,19 @@ fn feed_page_end(content : view::View, port : view::View, scroll : view::Scroll,
 // one `border-secondary bg-todo-kanban-bg-card-primary shadow-xs`, the rest `text-tertiary`) over the one chosen)
 fn feed_narrow(parent : view::View, f : Frame, deck : FeedDeck, sorted : signals::Computed[Array[comma_app_state::FeedEntry]]) -> Unit {
   let entries = fn() { sorted.get() }
-  let chosen : signals::Signal[comma_app_state::TaskState] = signals::signal(signals::untracked(fn() { let xs = deck.visible.get(); if xs.length() > 0 { xs[0] } else { comma_app_state::TaskState::NeedsReview } }))
+  let chosen : signals::Signal[comma_app_state::TaskState] = signals::signal(signals::untracked(fn() { let xs = deck.cols.get(); if xs.length() > 0 { xs[0] } else { comma_app_state::TaskState::NeedsReview } }))
+  // (the chosen tab back to the first column shown once it is no longer among them)
+  parent.reacts(fn() { deck.cols.get() }, fn(xs : Array[comma_app_state::TaskState]) -> Unit {
+    if xs.length() > 0 && !xs.contains(signals::untracked(fn() { chosen.get() })) {
+      chosen.set(xs[0])
+    }
+  }, at_start=false)
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.fill()
     let _ = col.box(fn(tabs : view::View) -> Unit {
       let _ = tabs.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).shrink(view::Live::Is(0.0))
       .says(view::Live::By(fn() { Some(view::said(view::Role::TabList, label=msg("task_feed_region"))) }))
-      tabs.each(fn() { deck.visible.get() }, fn(s : comma_app_state::TaskState) { s.id() }, fn(tv : view::View, item : signals::Signal[comma_app_state::TaskState]) -> Unit {
+      tabs.each(fn() { deck.cols.get() }, fn(s : comma_app_state::TaskState) { s.id() }, fn(tv : view::View, item : signals::Signal[comma_app_state::TaskState]) -> Unit {
         let s = signals::untracked(fn() { item.get() })
         let _ = plain_button(tv, fn() { feed_column_label(s) }, fn() { comma_ui::cause(fn() { chosen.set(s) }) }, fn(b : view::View) {
           let on = fn() { chosen.get() == s }
@@ -4853,7 +5920,7 @@ fn feed_media_strip(parent : view::View, e : comma_app_state::FeedEntry) -> Unit
         for x in e.media {
           cell(row, x, false)
         }
-      }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+      }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
       // (the hand's drag moves the strip, never the page nor the entry under it)
       let from = signals::ref_new(0.0)
       let _ = strip.claims(fn(dx : Double, dy : Double) { dx.abs() > comma_tokens::space_xs && dx.abs() > dy.abs() }, from=fn(_x : Double, _y : Double) { true })
@@ -4916,7 +5983,11 @@ fn feed_attachments(parent : view::View, f : Frame, e : comma_app_state::FeedEnt
       let c = chip(row, file.name, fn() { select(e.outcome_message_id) }, fn(b : view::View) {
         let _ = b.max_width(view::Live::Is(Some(comma_ui::tw(60.0))))
         let _ = file_type_icon_node(b, file.name, mime=file.mime_type, size=comma_ui::tw(4.0))
-        let _ = words_node(b, fn() { file.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+        // (`<span className="min-w-0 truncate">`: the name gives way inside `max-w-60` and ends in an ellipsis)
+        let _ = b.box(fn(w : view::View) -> Unit {
+          let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(w, fn() { file.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+        })
       })
       comma_ui::hover_card_node(f.layer, c, fn(card : view::View) {
         let _ = card.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))

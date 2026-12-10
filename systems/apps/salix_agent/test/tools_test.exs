@@ -316,8 +316,8 @@ defmodule SalixAgent.ToolsTest do
     assert r.events == []
     assert %{"copied" => true, "size" => 23} = Jason.decode!(r.content)
 
-    assert_receive {:write_stream, ^agent, %{device_id: "device-test", environment_id: "laptop"},
-                    "/tmp/a.txt", "hello world\nsecond line"}
+    assert_received {:write_stream, ^agent, %{device_id: "device-test", environment_id: "laptop"},
+                     "/tmp/a.txt", "hello world\nsecond line"}
   end
 
   test "Copy streams a remote source into VFS as a committed write event", %{
@@ -351,8 +351,8 @@ defmodule SalixAgent.ToolsTest do
     commit_workspace!(agent, "copy-remote-to-vfs", [ev])
     assert {:ok, <<0, 1, 2, 3>>} = AgentWorkspace.read(agent, "/src/report.bin")
 
-    assert_receive {:read_stream, ^agent, %{device_id: "device-test", environment_id: "laptop"},
-                    "/tmp/report.bin"}
+    assert_received {:read_stream, ^agent, %{device_id: "device-test", environment_id: "laptop"},
+                     "/tmp/report.bin"}
   end
 
   test "read_file vision_query preserves the configured auxiliary model", %{

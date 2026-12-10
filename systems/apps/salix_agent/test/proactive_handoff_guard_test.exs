@@ -163,4 +163,142 @@ defmodule SalixAgent.ProactiveHandoffGuardTest do
 
     refute refused?(done, session(close_advice, []))
   end
+
+  test "guards outcome=blocked with reply (Question Card) and enforces per-key multi-handoff coverage" do
+    handoff_k1 =
+      Map.merge(@handoff, %{
+        "conversation_id" => "home-1",
+        "proactive_handoff_key" => "k1",
+        "proactive_handoff_generation" => 1
+      })
+
+    handoff_k2 =
+      Map.merge(@handoff, %{
+        "source_message_id" => "handoff-2",
+        "conversation_id" => "home-1",
+        "proactive_handoff_key" => "k2",
+        "proactive_handoff_generation" => 1
+      })
+
+    question_card_blocked =
+      end_turn(%{
+        "outcome" => "blocked",
+        "reason" => "waiting for user choice",
+        "reply" => %{
+          "tool" => "im_api.internal.send_message",
+          "params" => %{
+            "connect_id" => "internal",
+            "conversation_id" => "home-1",
+            "content" => [%{"type" => "question", "question" => "Proceed?"}]
+          }
+        }
+      })
+
+    question_card_other_conv =
+      end_turn(%{
+        "outcome" => "blocked",
+        "reason" => "waiting for user choice",
+        "reply" => %{
+          "tool" => "im_api.internal.send_message",
+          "params" => %{
+            "connect_id" => "internal",
+            "conversation_id" => "other-conv",
+            "content" => [%{"type" => "question", "question" => "Proceed?"}]
+          }
+        }
+      })
+
+    # A single-handoff Question Card blocked-with-reply targeting another conversation is refused;
+    # targeting Home itself is eligible for atomic single-turn commit_before_terminal_reply!
+    assert refused?(question_card_other_conv, session(handoff_k1))
+
+    # When proactive_adapter is absent, even a Home blocked-with-reply is refused.
+    prev_adapter = SystemsRuntime.get_env(:salix_agent, :proactive_adapter)
+    SystemsRuntime.delete_env(:salix_agent, :proactive_adapter)
+
+    try do
+      assert refused?(question_card_blocked, session(handoff_k1))
+    after
+      if is_nil(prev_adapter),
+        do: SystemsRuntime.delete_env(:salix_agent, :proactive_adapter),
+        else: SystemsRuntime.put_env(:salix_agent, :proactive_adapter, prev_adapter)
+    end
+
+    # When proactive_adapter is configured, single-handoff Home blocked-with-reply is admitted
+    # AND commit_before_terminal_reply! atomically commits proactive.act(notify) for outcome=blocked.
+    defmodule FakeProactiveAdapter do
+      def act(args, _ctx) do
+        send(self(), {:implicit_notify_committed, args})
+        {:ok, %{"ok" => true}}
+      end
+    end
+
+    SystemsRuntime.put_env(:salix_agent, :proactive_adapter, FakeProactiveAdapter)
+
+    try do
+      refute refused?(question_card_blocked, session(handoff_k1))
+
+      assert :ok =
+               ProactiveHandoffGuard.commit_before_terminal_reply!(
+                 "im_api.internal.send_message",
+                 %{"connect_id" => "internal", "conversation_id" => "home-1"},
+                 %{
+                   proactive_implicit_notify: %{
+                     key: "k1",
+                     generation: 1,
+                     conversation_id: "home-1"
+                   },
+                   terminal_decision_outcome: "blocked",
+                   terminal_reply_binding: %{"kind" => "internal_system"},
+                   tool_call_id: "tc-blocked-1"
+                 }
+               )
+
+      assert_received {:implicit_notify_committed,
+                       %{"action" => "notify", "key" => "k1", "generation" => 1}}
+    after
+      if is_nil(prev_adapter),
+        do: SystemsRuntime.delete_env(:salix_agent, :proactive_adapter),
+        else: SystemsRuntime.put_env(:salix_agent, :proactive_adapter, prev_adapter)
+    end
+
+    # Multi-handoff activation: recording only k1 must STILL refuse until k2 is also recorded.
+    u1 = %{id: 1, role: "user", source_message_id: "handoff-1", trusted_origin: handoff_k1}
+    u2 = %{id: 2, role: "user", source_message_id: "handoff-2", trusted_origin: handoff_k2}
+
+    act_k1 =
+      assistant(3, %{
+        "id" => "a1",
+        "name" => "call",
+        "args" => %{"tool" => "proactive.act", "params" => %{"action" => "notify", "key" => "k1"}}
+      })
+
+    act_k2 =
+      assistant(4, %{
+        "id" => "a2",
+        "name" => "call",
+        "args" => %{"tool" => "proactive.act", "params" => %{"action" => "quiet", "key" => "k2"}}
+      })
+
+    multi_base =
+      InternalSession.open(%{
+        InternalSession.export(InternalSession.new("agent", @session_id))
+        | messages: [u1, u2, act_k1],
+          next_message_id: 4
+      })
+
+    done = end_turn(%{"outcome" => "done", "no_reply" => true})
+    assert refused?(done, multi_base)
+    assert refused?(question_card_blocked, multi_base)
+
+    multi_both =
+      InternalSession.open(%{
+        InternalSession.export(InternalSession.new("agent", @session_id))
+        | messages: [u1, u2, act_k1, act_k2],
+          next_message_id: 5
+      })
+
+    refute refused?(done, multi_both)
+    refute refused?(question_card_blocked, multi_both)
+  end
 end

@@ -1,6 +1,7 @@
 // The desktop's part of the pages' asks for the core's remaining capabilities (comma_app_state more_state.pion's host
-// commands, handed on by the bridge through `Bridge::on_shell`): a Drive file in a window of its own or shown in the
-// system's file manager (saved to Downloads first, shown once its transfer lands; a refused one shows nothing), the
+// commands, handed on by the bridge through `Bridge::on_shell`): a Drive file in a window of its own, shown in the
+// system's file manager or handed to an application the system lists for it (open_with.pion; saved to Downloads first,
+// shown or opened once its transfer lands; a refused one shows nothing), the
 // Chat Sidebar browser's page as a picture attached to the message it was asked for (given up after `GRAB_FRAMES_MAX`
 // frames, or where the person moved to another Task or workspace meanwhile), a site's microphone or camera answered
 // where the page asked, the app reset to its end, and the meeting recorder on the desktop's microphone: each meeting a
@@ -37,9 +38,13 @@ pub struct MoreHost {
   open_window : (String) -> Bool
   grab : () -> Option[Bytes]
   reveal : (String) -> Bool
+  open_app : (String, String) -> Bool
   browser_pages : () -> Array[BrowserMeetingPage]
   // The Drive files to show once saved: the file, the transfers there were when it was asked, the frames waited.
   reveals : Array[(String, Int, Int)]
+  // The Drive files to hand to an application once saved: the file, the application, the transfer of its own save,
+  // the frames waited.
+  opens : Array[(String, String, Int, Int)]
   // The browser's picture asked: the thread and workspace it is for, the frames waited.
   mut grab_for : Option[(String, String, Int)]
   mut grabs : Int
@@ -85,8 +90,9 @@ pub struct MoreHost {
 
 ///|
 /// The host's side for `bridge` (`grab` the browser's picture, `reveal` a path in the file manager, `open_window` a
-/// Drive file in a window of its own, `browser_pages` open Chat Sidebar tabs for Google Meet presence).
-pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : AudioHost, open_window~ : (String) -> Bool = fn(_id : String) { false }, grab~ : () -> Option[Bytes] = grab_browser, reveal~ : (String) -> Bool = hostapi::reveal_file, browser_pages~ : () -> Array[BrowserMeetingPage] = browser_meeting_pages) -> MoreHost {
+/// Drive file in a window of its own, `open_app` a saved file handed to an application, `browser_pages` open Chat Sidebar
+/// tabs for Google Meet presence).
+pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : AudioHost, open_window~ : (String) -> Bool = fn(_id : String) { false }, grab~ : () -> Option[Bytes] = grab_browser, reveal~ : (String) -> Bool = hostapi::reveal_file, open_app~ : (String, String) -> Bool = system_open_with, browser_pages~ : () -> Array[BrowserMeetingPage] = browser_meeting_pages) -> MoreHost {
   MoreHost::{
     bridge,
     desk,
@@ -94,8 +100,10 @@ pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : A
     open_window,
     grab,
     reveal,
+    open_app,
     browser_pages,
     reveals: [],
+    opens: [],
     grab_for: None,
     grabs: 0,
     meeting: false,
@@ -537,7 +545,7 @@ fn MoreHost::follow(self : MoreHost) -> Unit {
 /// Whether the host looks each frame (a picture, a reveal, a stopped meeting's file); a meeting under way does not count,
 /// nor its Task's sync: the lane's answers wake the window themselves and `Shell::follow_meetings` reads them then.
 pub fn MoreHost::waits(self : MoreHost) -> Bool {
-  self.grab_for != None || self.reveals.length() > 0 || self.stopping
+  self.grab_for != None || self.reveals.length() > 0 || self.opens.length() > 0 || self.stopping
 }
 
 ///|
@@ -546,6 +554,7 @@ pub fn MoreHost::tick(self : MoreHost) -> Unit {
   self.check_session_isolation()
   self.tick_grab()
   self.tick_reveals()
+  self.tick_opens()
   self.tick_meeting()
   if self.waits() {
     hostapi::request_frame()
@@ -620,6 +629,65 @@ fn MoreHost::tick_reveals(self : MoreHost) -> Unit {
   self.reveals.clear()
   for r in left {
     self.reveals.push(r)
+  }
+}
+
+///|
+/// The Drive file `file` handed to application `app` (Open in, FilePreviewPanel.tsx's FileActionsMenu): saved to
+/// Downloads first, handed to the application once its transfer lands (DownloadsService.openDownload: only while the
+/// system still lists the application for the saved file); a failure said (`ui_file_open_failed`).
+pub fn MoreHost::open_with(self : MoreHost, file : String, app : String) -> Unit {
+  // (each open waits on its own save's transfer, never another's of the same file: fileOpenActions.ts's receipt)
+  let before = self.last_transfer()
+  self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(file)))
+  let tid = self.last_transfer()
+  if tid == before {
+    self.open_failed()
+    return
+  }
+  self.opens.push((file, app, tid, 0))
+  self.follow()
+}
+
+fn MoreHost::open_failed(self : MoreHost) -> Unit {
+  self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("ui_file_open_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+}
+
+fn MoreHost::tick_opens(self : MoreHost) -> Unit {
+  if self.opens.length() == 0 {
+    return
+  }
+  let ts = signals::untracked(fn() { self.bridge.model.ui.transfers.get() })
+  let left : Array[(String, String, Int, Int)] = []
+  for o in self.opens {
+    let (file, app, tid, frames) = o
+    let mut done = false
+    for t in ts {
+      if t.id == tid && t.file == file && t.way == comma_app_state::TransferWay::Download {
+        match t.stage {
+          comma_app_state::TransferStage::Moved(path) => {
+            done = true
+            if path == "" || !(self.open_app)(path, app) {
+              self.open_failed()
+            }
+          }
+          // (refused: nothing saved; the transfer says why)
+          comma_app_state::TransferStage::Refused(_) => done = true
+          comma_app_state::TransferStage::Moving => ()
+        }
+      }
+    }
+    if !done {
+      if frames + 1 >= REVEAL_FRAMES_MAX {
+        self.open_failed()
+      } else {
+        left.push((file, app, tid, frames + 1))
+      }
+    }
+  }
+  self.opens.clear()
+  for o in left {
+    self.opens.push(o)
   }
 }
 
@@ -1074,14 +1142,21 @@ fn MoreHost::tick_meeting(self : MoreHost) -> Unit {
 
 let more_hosts : Array[MoreHost] = []
 
+// (this shell's host side, made once: Drive's Open in lists the system's applications from then on)
+fn Shell::more_host(self : Shell) -> MoreHost {
+  if more_hosts.length() == 0 {
+    let sh = self
+    let h = MoreHost::new(self.bridge, open_window=fn(id : String) { sh.open_document_window(id) })
+    more_hosts.push(h)
+    comma_app::set_open_with(Some(open_with_port(fn(file : String, app : String) { h.open_with(file, app) })))
+  }
+  more_hosts[0]
+}
+
 ///|
 /// A page's ask of the desktop host, through this shell's host side (made once, its desk and microphone the shell's).
 pub fn Shell::more_effect(self : Shell, c : comma_app_state::MoreCmd) -> Unit {
-  if more_hosts.length() == 0 {
-    let sh = self
-    more_hosts.push(MoreHost::new(self.bridge, open_window=fn(id : String) { sh.open_document_window(id) }))
-  }
-  let h = more_hosts[0]
+  let h = self.more_host()
   h.desk = self.desk
   h.audio = self.audio
   h.effect(c)
@@ -1090,11 +1165,7 @@ pub fn Shell::more_effect(self : Shell, c : comma_app_state::MoreCmd) -> Unit {
 ///|
 /// Starts a manual meeting recording through the live `MoreHost` (used by the custom tray menu's Record Meeting row).
 pub fn Shell::start_manual_meeting(self : Shell) -> Unit {
-  if more_hosts.length() == 0 {
-    let sh = self
-    more_hosts.push(MoreHost::new(self.bridge, open_window=fn(id : String) { sh.open_document_window(id) }))
-  }
-  let h = more_hosts[0]
+  let h = self.more_host()
   h.desk = self.desk
   h.audio = self.audio
   h.start_manual()
@@ -1104,11 +1175,7 @@ pub fn Shell::start_manual_meeting(self : Shell) -> Unit {
 /// The meeting lane followed from the window's start (its frames' changes, the recovery at each sign-in), not only once
 /// a page asks something of the host.
 pub fn Shell::follow_meetings(self : Shell) -> Unit {
-  if more_hosts.length() == 0 {
-    let sh = self
-    more_hosts.push(MoreHost::new(self.bridge, open_window=fn(id : String) { sh.open_document_window(id) }))
-  }
-  let h = more_hosts[0]
+  let h = self.more_host()
   h.desk = self.desk
   h.audio = self.audio
   let _ = ui::on_before_frame(fn() {

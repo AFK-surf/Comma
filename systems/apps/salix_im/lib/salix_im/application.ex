@@ -71,7 +71,7 @@ defmodule SalixIM.Application do
       conversation_owner_supervisor()
     ] ++
       conversation_recovery_children() ++
-      station_task_watch_recovery_children() ++
+      task_watch_recovery_children() ++
       private_chat_status_children() ++
       lark_suite_progress_card_children() ++
       slack_router_status_children() ++
@@ -107,14 +107,14 @@ defmodule SalixIM.Application do
     end
   end
 
-  # Starts the owners of active station Tasks after a node start, so their
-  # watches are armed again. Needs the control database the station rows are
-  # in; the test configuration turns it off and calls `sweep/1` itself.
-  defp station_task_watch_recovery_children do
-    enabled? = SystemsRuntime.get_env(:salix_im, :station_task_watch_recovery, true) != false
+  # Starts the owners of active Tasks after a node start, so their watches
+  # are armed again. Needs the control database the Tasks are in; the test
+  # configuration turns it off and calls `sweep/1` itself.
+  defp task_watch_recovery_children do
+    enabled? = SystemsRuntime.get_env(:salix_im, :task_watch_recovery, true) != false
     repo? = SystemsRuntime.get_env(:salix_store, :start_repo, false)
 
-    if enabled? and repo?, do: [SalixIM.StationTaskWatchRecovery], else: []
+    if enabled? and repo?, do: [SalixIM.TaskWatchRecovery], else: []
   end
 
   defp slack_triage_clickhouse_patrol_children do

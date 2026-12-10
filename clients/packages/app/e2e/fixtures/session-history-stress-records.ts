@@ -132,7 +132,7 @@ export function sessionStressRecords(
 }
 
 /** One running tool, as the live stream reports it after every loaded page. */
-export function sessionStressLiveRecord(now = Date.now()): SessionHistoryRecord {
+export function sessionStressLiveRecord(now = 1_788_564_963_000): SessionHistoryRecord {
   return {
     id: "stress-live",
     kind: "tool",

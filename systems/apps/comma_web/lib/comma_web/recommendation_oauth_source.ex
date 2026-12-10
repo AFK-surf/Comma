@@ -1381,7 +1381,10 @@ defmodule CommaWeb.RecommendationOAuthSource do
   # Slack refusing the grant itself, or a 401 from a provider, marks the
   # connection for reauthorization so Plugins asks the member to reconnect.
   # A 401 is left to the next refresh for a connection that can refresh.
-  @refused_codes ~w(token_revoked invalid_auth account_inactive)
+  @refused_codes ~w(
+    token_revoked invalid_auth account_inactive not_authed token_expired
+    99991663 99991668 99991677
+  )
 
   defp request(provider, {token, connection_id}, spec) do
     result = request(provider, token, spec)
@@ -1540,7 +1543,12 @@ defmodule CommaWeb.RecommendationOAuthSource do
   defp normalize("github_graphql", %{"errors" => [_ | _]}),
     do: {:error, :oauth_provider_query_failed}
 
-  defp normalize("linear", %{"errors" => [_ | _]}), do: {:error, :oauth_provider_query_failed}
+  defp normalize("linear", %{"errors" => [_ | _] = errors}) do
+    if Enum.any?(errors, &linear_auth_error?/1),
+      do: {:error, {:oauth_provider_http, 401}},
+      else: {:error, :oauth_provider_query_failed}
+  end
+
   defp normalize("linear", %{"data" => data}) when is_map(data), do: {:ok, data}
 
   defp normalize("notion_page", %{"object" => "page", "id" => id} = body)
@@ -1559,6 +1567,15 @@ defmodule CommaWeb.RecommendationOAuthSource do
     do: {:error, {:member_provider_error, to_string(code)}}
 
   defp normalize(_, _), do: {:error, :invalid_provider_response}
+
+  defp linear_auth_error?(%{"extensions" => %{"code" => "AUTHENTICATION_ERROR"}}), do: true
+
+  defp linear_auth_error?(%{"message" => msg}) when is_binary(msg) do
+    down = String.downcase(msg)
+    String.contains?(down, "authentication") or String.contains?(down, "unauthorized")
+  end
+
+  defp linear_auth_error?(_), do: false
 
   defp rate_limited_headers?(headers) do
     remaining = header_values(headers, "x-ratelimit-remaining")

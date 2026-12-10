@@ -15,18 +15,30 @@ test "suggestions: a chip sends its words; Tab fills the composer; either hides 
   let m = fu_model()
   let _ = m.dispatch(AppAction::Navigate(Route::Chat("t1")))
   let _ = m.dispatch(AppAction::SuggestionsLoaded("t1", "t1 m1", [sug("a"), sug("b")]))
-  debug_assert(m.suggestions.get().length() == 2 && m.suggestions_for.get() == "t1", "shown")
-  debug_assert(m.dispatch(AppAction::ChooseSuggestion("b")) == [Effect::SendMessage("t1", "P b")], "chip sends")
-  debug_assert(m.suggestions.get().length() == 0, "hidden once chosen")
+  debug_assert(m.suggestions_of("t1").length() == 2 && m.suggestions_of("home").length() == 0, "shown under its own thread")
+  debug_assert(m.dispatch(AppAction::ChooseSuggestion("t1", "b")) == [Effect::SendMessage("t1", "P b")], "chip sends")
+  debug_assert(m.suggestions_of("t1").length() == 0, "hidden once chosen")
   let _ = m.dispatch(AppAction::SuggestionsLoaded("t1", "t1 m1", [sug("a"), sug("b")]))
-  debug_assert(m.suggestions.get().length() == 0, "the same turn stays hidden")
+  debug_assert(m.suggestions_of("t1").length() == 0, "the same turn stays hidden")
   let _ = m.dispatch(AppAction::SuggestionsLoaded("t1", "t1 m2", [sug("c")]))
-  debug_assert(m.suggestions.get() == [sug("c")], "the next turn shows")
-  debug_assert(m.dispatch(AppAction::AcceptSuggestion("")) == [], "accepting sends nothing")
+  debug_assert(m.suggestions_of("t1") == [sug("c")], "the next turn shows")
+  debug_assert(m.dispatch(AppAction::AcceptSuggestion("t1", "")) == [], "accepting sends nothing")
   let (n, thread, words) = m.composer_fill.get()
   debug_assert(n == 1 && thread == "t1" && words == "P c", "the first one's words in the composer")
-  debug_assert(m.suggestions.get().length() == 0, "accepted: hidden")
-  debug_assert(m.dispatch(AppAction::ChooseSuggestion("zzz")) == [], "an unknown chip does nothing")
+  debug_assert(m.suggestions_of("t1").length() == 0, "accepted: hidden")
+  debug_assert(m.dispatch(AppAction::ChooseSuggestion("t1", "zzz")) == [], "an unknown chip does nothing")
+}
+
+test "suggestions: Home's Router chat and the open Task each keep their own; choosing one leaves the other's" {
+  let m = fu_model()
+  let _ = m.dispatch(AppAction::Navigate(Route::Chat("t1")))
+  let _ = m.dispatch(AppAction::SuggestionsLoaded("home", "r m9", [sug("h1"), sug("h2")]))
+  let _ = m.dispatch(AppAction::SuggestionsLoaded("t1", "t1 m1", [sug("a")]))
+  debug_assert(m.suggestions_of("home") == [sug("h1"), sug("h2")] && m.suggestions_of("t1") == [sug("a")], "both shown at once")
+  debug_assert(m.dispatch(AppAction::ChooseSuggestion("home", "h2")) == [Effect::SendMessage("home", "P h2")], "Home's chip sends to Home")
+  debug_assert(m.suggestions_of("home").length() == 0 && m.suggestions_of("t1") == [sug("a")], "only Home's turn hidden")
+  let _ = m.dispatch(AppAction::SuggestionsLoaded("t1", "", []))
+  debug_assert(m.suggestions_of("t1").length() == 0, "a thread no longer shown has none")
 }
 
 test "reply target: the next send of its thread goes as the reply, once; another thread's send is plain" {

@@ -4,6 +4,7 @@ import { closeElectronWindow, quitElectronApp } from "./electron-operations";
 import { closeElectronTestApp } from "./close-electron-test-app";
 import type { AppPreferences } from "@comma/native-bridge";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,6 +15,7 @@ import {
 } from "../src/test-support/electron-native-window";
 import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
 import { startSessionProjectionStub } from "../../../e2e/helpers/session-fixture";
+import { waitForFile } from "./e2e-wait-helpers";
 
 const electronAppDir = resolve(process.cwd(), "apps/electron");
 const electronMain = resolve(electronAppDir, ".vite/build/main.js");
@@ -79,7 +81,8 @@ test.describe("app preferences lifecycle", () => {
       });
 
       try {
-        await expect.poll(() => fileExists(blockedMarkerFilePath)).toBe(true);
+        await waitForFile(blockedMarkerFilePath);
+        expect(await fileExists(blockedMarkerFilePath)).toBe(true);
         expect(
           await app.evaluate(({ BrowserWindow }) =>
             BrowserWindow.getAllWindows().map((window) => window.webContents.getURL())
@@ -129,10 +132,11 @@ test.describe("app preferences lifecycle", () => {
 
     try {
       const mainWindow = await openAppSettings(enabledApp);
-      await expect
-        .poll(() => readRendererPreferences(mainWindow))
-        .toMatchObject({ showInMenuBar: true });
-      await expect.poll(() => fileExists(openMainBlockedMarkerFilePath)).toBe(true);
+      expect(
+        await waitForRendererPreferences(mainWindow, { showInMenuBar: true })
+      ).toMatchObject({ showInMenuBar: true });
+      await waitForFile(openMainBlockedMarkerFilePath);
+      expect(await fileExists(openMainBlockedMarkerFilePath)).toBe(true);
 
       expect(await closeElectronWindow(enabledApp, await onlyWindow(enabledApp))).toBe(
         "closed"
@@ -146,9 +150,9 @@ test.describe("app preferences lifecycle", () => {
 
       await writeFile(openMainReleaseFilePath, "open\n", "utf8");
       const replacement = await openAppSettings(enabledApp);
-      await expect
-        .poll(() => readRendererPreferences(replacement))
-        .toMatchObject({ showInMenuBar: true });
+      expect(
+        await waitForRendererPreferences(replacement, { showInMenuBar: true })
+      ).toMatchObject({ showInMenuBar: true });
 
       expect(await closeElectronWindow(enabledApp, await onlyWindow(enabledApp))).toBe(
         "closed"
@@ -213,9 +217,9 @@ test.describe("app preferences lifecycle", () => {
       await expect(
         relaunched.getByRole("heading", { level: 1, name: "General" })
       ).toBeVisible();
-      await expect
-        .poll(() => readRendererPreferences(relaunched))
-        .toMatchObject({ showInMenuBar: true });
+      expect(
+        await waitForRendererPreferences(relaunched, { showInMenuBar: true })
+      ).toMatchObject({ showInMenuBar: true });
     } finally {
       try {
         if (secondInstanceProcess && secondInstanceCompletion) {
@@ -317,7 +321,8 @@ test.describe("app preferences lifecycle", () => {
         const initialRevision = (await readRendererPreferences(mainWindow)).revision;
 
         await activateSwitch(mainWindow.getByRole("switch", { name: "Show in dock" }));
-        await expect.poll(() => fileExists(dockBlockedMarkerFilePath)).toBe(true);
+        await waitForFile(dockBlockedMarkerFilePath);
+        expect(await fileExists(dockBlockedMarkerFilePath)).toBe(true);
 
         await activateSwitch(
           secondWindow.getByRole("switch", { name: "Show in menu bar" })
@@ -326,22 +331,31 @@ test.describe("app preferences lifecycle", () => {
           secondWindow.getByRole("switch", { name: "Show in menu bar" })
         ).toBeDisabled();
         expect(await fileExists(menuHiddenMarkerFilePath)).toBe(false);
-        await expect
-          .poll(() => readRendererPreferences(secondWindow))
-          .toMatchObject({ showInDock: true, showInMenuBar: true });
+        expect(
+          await waitForRendererPreferences(secondWindow, {
+            showInDock: true,
+            showInMenuBar: true,
+          })
+        ).toMatchObject({ showInDock: true, showInMenuBar: true });
 
         await writeFile(dockReleaseFilePath, "release\n", "utf8");
-        await expect.poll(() => fileExists(menuHiddenMarkerFilePath)).toBe(true);
-        await expect.poll(() => fileExists(updateAckBlockedMarkerFilePath)).toBe(true);
+        await waitForFile(menuHiddenMarkerFilePath);
+        expect(await fileExists(menuHiddenMarkerFilePath)).toBe(true);
+        await waitForFile(updateAckBlockedMarkerFilePath);
+        expect(await fileExists(updateAckBlockedMarkerFilePath)).toBe(true);
 
         for (const window of [mainWindow, secondWindow]) {
-          await expect
-            .poll(() => readRendererPreferences(window))
-            .toMatchObject({
+          expect(
+            await waitForRendererPreferences(window, {
               revision: initialRevision + 2,
               showInDock: false,
               showInMenuBar: false,
-            });
+            })
+          ).toMatchObject({
+            revision: initialRevision + 2,
+            showInDock: false,
+            showInMenuBar: false,
+          });
         }
 
         // Only the older Dock acknowledgement is delayed. The newer Menu Bar
@@ -368,13 +382,17 @@ test.describe("app preferences lifecycle", () => {
           await expect(
             window.getByRole("switch", { name: "Show in menu bar" })
           ).not.toBeChecked();
-          await expect
-            .poll(() => readRendererPreferences(window))
-            .toMatchObject({
+          expect(
+            await waitForRendererPreferences(window, {
               revision: initialRevision + 2,
               showInDock: false,
               showInMenuBar: false,
-            });
+            })
+          ).toMatchObject({
+            revision: initialRevision + 2,
+            showInDock: false,
+            showInMenuBar: false,
+          });
         }
 
         expect(
@@ -393,6 +411,7 @@ test.describe("app preferences lifecycle", () => {
             ).commaNative?.self?.windowId
         );
         expect(secondWindowId).toMatch(/^win_dynamic_/);
+        const secondWindowClosed = secondWindow.waitForEvent("close");
         await mainWindow.evaluate(
           (windowId) =>
             (
@@ -406,7 +425,8 @@ test.describe("app preferences lifecycle", () => {
             ).commaNative.windows.close({ windowId }),
           secondWindowId!
         );
-        await expect.poll(() => secondWindow.isClosed()).toBe(true);
+        await secondWindowClosed;
+        expect(secondWindow.isClosed()).toBe(true);
       } finally {
         await writeFile(dockReleaseFilePath, "release\n", "utf8").catch(() => {});
         await writeFile(updateAckReleaseFilePath, "release\n", "utf8").catch(() => {});
@@ -426,13 +446,17 @@ test.describe("app preferences lifecycle", () => {
         await expect(
           mainWindow.getByRole("switch", { name: "Show in menu bar" })
         ).not.toBeChecked();
-        await expect
-          .poll(() => readRendererPreferences(mainWindow))
-          .toMatchObject({
+        expect(
+          await waitForRendererPreferences(mainWindow, {
             revision: 0,
             showInDock: false,
             showInMenuBar: false,
-          });
+          })
+        ).toMatchObject({
+          revision: 0,
+          showInDock: false,
+          showInMenuBar: false,
+        });
       } finally {
         await closeElectronTestApp(restarted);
       }
@@ -485,11 +509,13 @@ test.describe("app preferences lifecycle", () => {
         const dockToggle = mainWindow.getByRole("switch", { name: "Show in dock" });
         await expect(dockToggle).toBeChecked();
         await activateSwitch(dockToggle);
-        await expect.poll(() => fileExists(dockBlockedMarkerFilePath)).toBe(true);
+        await waitForFile(dockBlockedMarkerFilePath);
+        expect(await fileExists(dockBlockedMarkerFilePath)).toBe(true);
 
         const closed = app.waitForEvent("close");
         await quitElectronApp(app);
-        await expect.poll(() => fileExists(drainStartedMarkerFilePath)).toBe(true);
+        await waitForFile(drainStartedMarkerFilePath);
+        expect(await fileExists(drainStartedMarkerFilePath)).toBe(true);
 
         expect(app.process().exitCode).toBeNull();
         expect(JSON.parse(await readFile(preferencesFilePath, "utf8"))).toMatchObject({
@@ -515,9 +541,12 @@ test.describe("app preferences lifecycle", () => {
           await expect(
             restartedWindow.getByRole("switch", { name: "Show in dock" })
           ).not.toBeChecked();
-          await expect
-            .poll(() => readRendererPreferences(restartedWindow))
-            .toMatchObject({ revision: 0, showInDock: false });
+          expect(
+            await waitForRendererPreferences(restartedWindow, {
+              revision: 0,
+              showInDock: false,
+            })
+          ).toMatchObject({ revision: 0, showInDock: false });
         } finally {
           await closeElectronTestApp(restarted);
         }
@@ -594,6 +623,51 @@ function readRendererPreferences(page: Awaited<ReturnType<typeof openAppSettings
         };
       }
     ).commaNative.appPreferences.state.get()
+  );
+}
+
+function waitForRendererPreferences(
+  page: Awaited<ReturnType<typeof openAppSettings>>,
+  expected: Partial<Pick<AppPreferences, "revision" | "showInDock" | "showInMenuBar">>
+) {
+  return page.evaluate(
+    (target) =>
+      new Promise<AppPreferences>((done) => {
+        const bridge = (
+          window as unknown as {
+            commaNative: {
+              appPreferences: {
+                state: {
+                  subscribe(listener: (snapshot: AppPreferences) => void): () => void;
+                };
+              };
+            };
+          }
+        ).commaNative.appPreferences.state;
+        let settled = false;
+        const stop = bridge.subscribe((snapshot) => {
+          if (settled) return;
+          if (target.revision !== undefined && snapshot.revision !== target.revision) {
+            return;
+          }
+          if (
+            target.showInDock !== undefined &&
+            snapshot.showInDock !== target.showInDock
+          ) {
+            return;
+          }
+          if (
+            target.showInMenuBar !== undefined &&
+            snapshot.showInMenuBar !== target.showInMenuBar
+          ) {
+            return;
+          }
+          settled = true;
+          queueMicrotask(() => stop());
+          done(snapshot);
+        });
+      }),
+    expected
   );
 }
 
@@ -686,12 +760,20 @@ function childHasStopped(child: ReturnType<typeof spawn>) {
 }
 
 async function waitForChildStop(child: ReturnType<typeof spawn>, timeoutMs: number) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (childHasStopped(child)) return true;
-    await delay(50);
+  if (childHasStopped(child)) return true;
+  const controller = new AbortController();
+  const exited = once(child, "exit", { signal: controller.signal }).then(
+    () => true,
+    () => childHasStopped(child)
+  );
+  const timedOut = delay(timeoutMs, false, { signal: controller.signal }).catch(
+    () => false
+  );
+  try {
+    return await Promise.race([exited, timedOut]);
+  } finally {
+    controller.abort();
   }
-  return childHasStopped(child);
 }
 
 function settlesWithin(promise: Promise<unknown>, timeoutMs: number) {

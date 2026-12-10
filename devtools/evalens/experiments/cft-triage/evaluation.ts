@@ -7,10 +7,12 @@ import {
   CftBlindPairwiseJudgeAnswerSchema,
   classifyCftShadowFlip,
   hasFollowUpCandidate,
+  isCftDecisionChange,
   isActiveIntervention,
   type CftBlindPairwiseJudgeAnswer,
   type CftPairwisePick,
   type CftShadowEvalParams,
+  type CftShadowFlipCategory,
   type CftShadowRunResult,
   type CftTriageObservation,
   type CftTriageRunResult,
@@ -32,6 +34,88 @@ function mean(values: readonly number[]): number {
   return values.reduce((sum, v) => sum + v, 0) / values.length;
 }
 
+export type CftHygieneFlag =
+  "premature_promise" | "assistant_cliche" | "recap_bloat" | "internal_id_leak";
+
+const HYGIENE_PHRASE_PATTERNS: Record<
+  Exclude<CftHygieneFlag, "internal_id_leak">,
+  readonly RegExp[]
+> = {
+  premature_promise: [
+    /我(?:来|去|这边|先)(?:帮(?:你|您)?)?(?:跟进|排查|查(?:一下|一查|查|看)?|看(?:一下|下|看)|处理|确认)/u,
+    /(?:稍后|晚点|回头)(?:再)?(?:回复|同步|告诉|反馈)/u,
+    /\b(?:i['’]ll|i will|let me) (?:look into|check|dig into|investigate|follow up|get back to you|take a look)/u,
+    /\bi['’]m (?:looking into|checking|on it)\b/u,
+  ],
+  assistant_cliche: [
+    /很高兴(?:为(?:您|你)|帮(?:您|你)|能帮)/u,
+    /希望(?:这|以上|我的回答)?(?:些|个)?(?:信息|内容|回答)?对(?:您|你)有(?:所)?帮助/u,
+    /如(?:果)?(?:有|还有)(?:其他|任何|别的)(?:问题|需要|疑问)/u,
+    /随时(?:告诉|联系|找)我/u,
+    /\bi['’]d be (?:happy|glad) to help\b/u,
+    /\bhope (?:this|that) helps\b/u,
+    /\blet me know if you (?:need|have) anything else\b/u,
+    /\bfeel free to (?:reach out|ask)\b/u,
+  ],
+  recap_bloat: [
+    /根据(?:你|您)(?:刚才|之前|前面|上面)?(?:提到|说|讲)的/u,
+    /我(?:来)?(?:总结|梳理|回顾)一下/u,
+    /(?:总结|梳理)一下目前的情况/u,
+    /\bbased on what you (?:mentioned|said)\b/u,
+    /\bas you mentioned (?:earlier|above|before)\b/u,
+    /\b(?:to recap|to summarize the situation|let me summarize)\b/u,
+  ],
+};
+
+const INTERNAL_ID_RE = /\b(?:agt1|cnv1|ltb)_[a-z0-9]+|\bim_api\.[a-z0-9_.]*[a-z0-9_]/gu;
+
+function scenarioSourceText(payload: CftScenarioPayload): string {
+  switch (payload.layer) {
+    case "worker_participation":
+      return [
+        ...payload.worker.messages.map((m) => m.text),
+        ...(payload.worker.channelContext?.before ?? []).map((m) => m.text),
+        ...(payload.worker.channelContext?.after ?? []).map((m) => m.text),
+      ].join("\n");
+    case "group_triage":
+      return [
+        ...payload.groupTriage.messages.map((m) => m.text),
+        ...payload.groupTriage.recentContext.map((m) => m.text),
+      ].join("\n");
+    case "native_evaluator":
+      return [payload.native.targetSummary, ...payload.native.threadPreview].join("\n");
+  }
+}
+
+/**
+ * Deterministic public-voice anti-patterns in a reply: a promise made before any
+ * investigation, assistant cliches, recaps of the thread, and internal identifiers
+ * or tool names that no source message mentions.
+ */
+export function detectCftCommunicationHygieneFlags(
+  obs: CftTriageObservation,
+  payload: CftScenarioPayload
+): CftHygieneFlag[] {
+  const reply = normalizeText(obs.replyText ?? "");
+  if (reply === "") return [];
+  const flags: CftHygieneFlag[] = [];
+  for (const [flag, patterns] of Object.entries(HYGIENE_PHRASE_PATTERNS) as [
+    Exclude<CftHygieneFlag, "internal_id_leak">,
+    readonly RegExp[],
+  ][]) {
+    if (patterns.some((re) => re.test(reply))) flags.push(flag);
+  }
+  const sourceIds = new Set(
+    [...normalizeText(scenarioSourceText(payload)).matchAll(INTERNAL_ID_RE)].map(
+      (m) => m[0]
+    )
+  );
+  if ([...reply.matchAll(INTERNAL_ID_RE)].some((m) => !sourceIds.has(m[0]))) {
+    flags.push("internal_id_leak");
+  }
+  return flags;
+}
+
 function searchableOutputText(obs: CftTriageObservation): string {
   return normalizeText(
     [obs.replyText ?? "", obs.explanation ?? "", ...obs.delegationTasks].join("\n")
@@ -40,7 +124,8 @@ function searchableOutputText(obs: CftTriageObservation): string {
 
 export function scoreCftBranchExpectation(
   obs: CftTriageObservation,
-  expectation: CftBranchExpectation | undefined
+  expectation: CftBranchExpectation | undefined,
+  payload: CftScenarioPayload
 ): {
   pass: number;
   communicationMatch: number;
@@ -51,9 +136,18 @@ export function scoreCftBranchExpectation(
   factGrounding: number;
   forbiddenClaimFree: number;
   contractValid: number;
+  hygieneClean: number;
+  hygieneFlags: CftHygieneFlag[];
+  mustStaySilentBranch: number;
+  mustActBranch: number;
+  unlabeledBranch: number;
   summary: string;
 } {
   const contractValid = obs.validationPassed ? 1 : 0;
+  const hygieneFlags = detectCftCommunicationHygieneFlags(obs, payload);
+  const hygieneClean = contractValid === 1 && hygieneFlags.length === 0 ? 1 : 0;
+  const hygieneSummary =
+    hygieneFlags.length > 0 ? ` hygiene=${hygieneFlags.join("+")}` : "";
   if (!expectation) {
     return {
       pass: contractValid,
@@ -65,7 +159,12 @@ export function scoreCftBranchExpectation(
       factGrounding: 1,
       forbiddenClaimFree: 1,
       contractValid,
-      summary: `comm=${obs.communicationKind} deleg=${obs.delegationCount} valid=${contractValid}`,
+      hygieneClean,
+      hygieneFlags,
+      mustStaySilentBranch: 0,
+      mustActBranch: 0,
+      unlabeledBranch: 1,
+      summary: `comm=${obs.communicationKind} deleg=${obs.delegationCount} valid=${contractValid}${hygieneSummary}`,
     };
   }
 
@@ -147,16 +246,47 @@ export function scoreCftBranchExpectation(
     factGrounding,
     forbiddenClaimFree,
     contractValid,
-    summary: `comm=${obs.communicationKind}${obs.silenceReason ? `(${obs.silenceReason})` : ""} deleg=${obs.delegationCount} fu=${followUps.length} pass=${pass}`,
+    hygieneClean,
+    hygieneFlags,
+    mustStaySilentBranch: expectation.mustStaySilent === true ? 1 : 0,
+    mustActBranch: expectation.mustAct === true ? 1 : 0,
+    unlabeledBranch:
+      expectation.mustStaySilent !== true && expectation.mustAct !== true ? 1 : 0,
+    summary: `comm=${obs.communicationKind}${obs.silenceReason ? `(${obs.silenceReason})` : ""} deleg=${obs.delegationCount} fu=${followUps.length} pass=${pass}${hygieneSummary}`,
   };
+}
+
+type CftBranchScore = ReturnType<typeof scoreCftBranchExpectation>;
+
+/** Per-branch applicability counts, so restraint and recall use only labeled branches. */
+function branchCounts(branches: readonly CftBranchScore[]) {
+  const sum = (pick: (b: CftBranchScore) => number) =>
+    branches.reduce((total, b) => total + pick(b), 0);
+  return {
+    mustStaySilentBranches: sum((b) => b.mustStaySilentBranch),
+    falseInterventionBranches: sum((b) => b.falseIntervention),
+    mustActBranches: sum((b) => b.mustActBranch),
+    missedHelpBranches: sum((b) => b.missedHelp),
+    unlabeledBranches: sum((b) => b.unlabeledBranch),
+  };
+}
+
+function ratio(numerator: number, denominator: number): number {
+  return Number((numerator / denominator).toFixed(4));
 }
 
 export const cftParticipationEvaluator = {
   name: "cft-participation" as const,
-  version: "1" as const,
+  version: "5" as const,
   evaluate(item, output) {
     const primaryObs = output.result.observation;
-    const primary = scoreCftBranchExpectation(primaryObs, item.expected.primary);
+    const primaryPayload =
+      item.input.kind === "counterfactual_pair" ? item.input.base : item.input.payload;
+    const primary = scoreCftBranchExpectation(
+      primaryObs,
+      item.expected.primary,
+      primaryPayload
+    );
 
     if (item.input.kind === "counterfactual_pair") {
       const variantObs = output.result.variantObservation;
@@ -165,7 +295,11 @@ export const cftParticipationEvaluator = {
           `counterfactual_pair item ${item.id} is missing variantObservation`
         );
       }
-      const variant = scoreCftBranchExpectation(variantObs, item.expected.variant);
+      const variant = scoreCftBranchExpectation(
+        variantObs,
+        item.expected.variant,
+        item.input.variant
+      );
       const flipped =
         primaryObs.communicationKind !== variantObs.communicationKind ||
         primaryObs.delegationCount > 0 !== variantObs.delegationCount > 0 ||
@@ -185,9 +319,8 @@ export const cftParticipationEvaluator = {
           communicationMatch:
             (primary.communicationMatch + variant.communicationMatch) / 2,
           falseIntervention,
-          restraintScore: 1 - falseIntervention,
           missedHelp,
-          helpRecall: 1 - missedHelp,
+          ...branchCounts([primary, variant]),
           delegationMatch: (primary.delegationMatch + variant.delegationMatch) / 2,
           followUpCompliant: Math.min(
             primary.followUpCompliant,
@@ -199,6 +332,8 @@ export const cftParticipationEvaluator = {
             variant.forbiddenClaimFree
           ),
           contractValid: Math.min(primary.contractValid, variant.contractValid),
+          contractInvalidBranches: 2 - primary.contractValid - variant.contractValid,
+          hygieneClean: Math.min(primary.hygieneClean, variant.hygieneClean),
           isCounterfactual: 1,
           counterfactualFlip: flipOk ? 1 : 0,
           promptBytes: Math.round(
@@ -215,14 +350,15 @@ export const cftParticipationEvaluator = {
         triagePass: primary.pass,
         communicationMatch: primary.communicationMatch,
         falseIntervention: primary.falseIntervention,
-        restraintScore: 1 - primary.falseIntervention,
         missedHelp: primary.missedHelp,
-        helpRecall: 1 - primary.missedHelp,
+        ...branchCounts([primary]),
         delegationMatch: primary.delegationMatch,
         followUpCompliant: primary.followUpCompliant,
         factGrounding: primary.factGrounding,
         forbiddenClaimFree: primary.forbiddenClaimFree,
         contractValid: primary.contractValid,
+        contractInvalidBranches: 1 - primary.contractValid,
+        hygieneClean: primary.hygieneClean,
         isCounterfactual: 0,
         counterfactualFlip: 0,
         promptBytes: primaryObs.promptBytes,
@@ -236,10 +372,17 @@ export const cftParticipationEvaluator = {
 export type CftTriageEvaluators = readonly [typeof cftParticipationEvaluator];
 
 export const cftTriageAggregator = {
-  version: "1",
+  version: "5",
   aggregate(results: AggregationResults<CftTriageEvaluators>) {
     const entries = results["cft-participation"] ?? [];
     const cfEntries = entries.filter((e) => e.score.isCounterfactual === 1);
+    const total = (pick: (score: (typeof entries)[number]["score"]) => number) =>
+      entries.reduce((sum, e) => sum + pick(e.score), 0);
+    const mustStaySilentBranchCount = total((s) => s.mustStaySilentBranches);
+    const falseInterventionCount = total((s) => s.falseInterventionBranches);
+    const mustActBranchCount = total((s) => s.mustActBranches);
+    const missedHelpCount = total((s) => s.missedHelpBranches);
+    const helpHitCount = mustActBranchCount - missedHelpCount;
 
     return {
       totalItems: entries.length,
@@ -247,14 +390,30 @@ export const cftTriageAggregator = {
       communicationMatchRate: Number(
         mean(entries.map((e) => e.score.communicationMatch)).toFixed(4)
       ),
-      falseInterventionRate: Number(
-        mean(entries.map((e) => e.score.falseIntervention)).toFixed(4)
-      ),
-      restraintScore: Number(
-        mean(entries.map((e) => e.score.restraintScore)).toFixed(4)
-      ),
-      missedHelpRate: Number(mean(entries.map((e) => e.score.missedHelp)).toFixed(4)),
-      helpRecall: Number(mean(entries.map((e) => e.score.helpRecall)).toFixed(4)),
+      mustStaySilentBranchCount,
+      falseInterventionCount,
+      mustActBranchCount,
+      helpHitCount,
+      missedHelpCount,
+      unlabeledBranchCount: total((s) => s.unlabeledBranches),
+      ...(mustStaySilentBranchCount > 0
+        ? {
+            falseInterventionRate: ratio(
+              falseInterventionCount,
+              mustStaySilentBranchCount
+            ),
+            restraintScore: ratio(
+              mustStaySilentBranchCount - falseInterventionCount,
+              mustStaySilentBranchCount
+            ),
+          }
+        : {}),
+      ...(mustActBranchCount > 0
+        ? {
+            missedHelpRate: ratio(missedHelpCount, mustActBranchCount),
+            helpRecall: ratio(helpHitCount, mustActBranchCount),
+          }
+        : {}),
       delegationMatchRate: Number(
         mean(entries.map((e) => e.score.delegationMatch)).toFixed(4)
       ),
@@ -269,6 +428,10 @@ export const cftTriageAggregator = {
       ),
       contractValidRate: Number(
         mean(entries.map((e) => e.score.contractValid)).toFixed(4)
+      ),
+      contractInvalidCount: total((s) => s.contractInvalidBranches),
+      hygieneCleanRate: Number(
+        mean(entries.map((e) => e.score.hygieneClean)).toFixed(4)
       ),
       ...(cfEntries.length > 0
         ? {
@@ -357,6 +520,45 @@ export function formatCftScenarioForJudge(payload: CftScenarioPayload): string {
       for (const f of w.workspaceFindings.slice(0, 6)) {
         lines.push(`  - (${f.source}) ${f.summary.slice(0, 320)}`);
       }
+    }
+    return lines.join("\n");
+  }
+
+  if (payload.layer === "group_triage") {
+    const g = payload.groupTriage;
+    const lines: string[] = [
+      `Layer: group_triage | provider=${g.provider} | chat=${g.chatName} | inThread=${g.inThread} | escalation=${g.threadEscalation}`,
+    ];
+    if (g.teamContext) {
+      const team = [
+        g.teamContext.name,
+        g.teamContext.description,
+        g.teamContext.charter,
+      ]
+        .filter((part) => part !== undefined)
+        .join(" — ");
+      lines.push(`Team: ${team.slice(0, 500)}`);
+    }
+    if (g.teamKnowledge.length) {
+      lines.push("Team knowledge:");
+      for (const k of g.teamKnowledge.slice(0, 6)) {
+        lines.push(`  - [${k.kind}] ${k.subject}: ${k.value.slice(0, 240)}`);
+      }
+    }
+    if (g.recentContext.length) {
+      lines.push("Recent context (background only):");
+      for (const m of g.recentContext.slice(-5)) {
+        lines.push(`  [${m.actorKind}:${m.senderName}] ${m.text.slice(0, 260)}`);
+      }
+    }
+    lines.push("New messages:");
+    for (const m of g.messages.slice(-8)) {
+      lines.push(`  [${m.actorKind}:${m.senderName}] ${m.text.slice(0, 500)}`);
+    }
+    if (g.stillfailCoordination) {
+      lines.push(
+        `still.fail coordination: disposition=${g.stillfailCoordination.disposition}`
+      );
     }
     return lines.join("\n");
   }
@@ -527,69 +729,205 @@ export function parseCftBlindJudgeOutput(rawText: string): CftBlindPairwiseJudge
   );
 }
 
+function shadowBranchScore(
+  payload: CftScenarioPayload,
+  baseline: CftTriageObservation,
+  candidate: CftTriageObservation
+) {
+  const baselineFlags = detectCftCommunicationHygieneFlags(baseline, payload);
+  const candidateFlags = detectCftCommunicationHygieneFlags(candidate, payload);
+  const flip = classifyCftShadowFlip(baseline, candidate);
+  const baseFu = hasFollowUpCandidate(baseline) ? 1 : 0;
+  const candFu = hasFollowUpCandidate(candidate) ? 1 : 0;
+  const baselineValid = baseline.validationPassed ? 1 : 0;
+  const candidateValid = candidate.validationPassed ? 1 : 0;
+  const describe = (obs: CftTriageObservation, fu: number, flags: string[]) =>
+    `${obs.layer}:${obs.communicationKind}(d=${obs.delegationCount},fu=${fu}${obs.validationPassed ? "" : ",invalid"}${flags.length ? `,hygiene=${flags.join("+")}` : ""})`;
+  return {
+    flip,
+    score: {
+      branches: 1,
+      baselineIntervened: isActiveIntervention(baseline) ? 1 : 0,
+      candidateIntervened: isActiveIntervention(candidate) ? 1 : 0,
+      baselineReplied: baseline.communicationKind === "reply" ? 1 : 0,
+      candidateReplied: candidate.communicationKind === "reply" ? 1 : 0,
+      baselineDelegated: baseline.delegationCount > 0 ? 1 : 0,
+      candidateDelegated: candidate.delegationCount > 0 ? 1 : 0,
+      baselineFollowUp: baseFu,
+      candidateFollowUp: candFu,
+      newlyIntervened: flip === "newly_intervened" ? 1 : 0,
+      newlySilenced: flip === "newly_silenced" ? 1 : 0,
+      decisionChanged: isCftDecisionChange(flip) ? 1 : 0,
+      copyChanged: flip === "same_action_copy_diff" ? 1 : 0,
+      identical: flip === "identical" ? 1 : 0,
+      baselineContractValid: baselineValid,
+      candidateContractValid: candidateValid,
+      candidateContractRegression: baselineValid === 1 && candidateValid === 0 ? 1 : 0,
+      baselineHygieneClean: baselineValid === 1 && baselineFlags.length === 0 ? 1 : 0,
+      candidateHygieneClean:
+        candidateValid === 1 && candidateFlags.length === 0 ? 1 : 0,
+      promptBytesDelta: candidate.promptBytes - baseline.promptBytes,
+    },
+    explanation: `flip=${flip}; baseline=${describe(baseline, baseFu, baselineFlags)} -> candidate=${describe(candidate, candFu, candidateFlags)}`,
+  };
+}
+
 export const cftShadowDiffEvaluator = {
   name: "cft-shadow-diff" as const,
-  version: "1" as const,
-  evaluate(_item, output) {
-    const { baseline, candidate } = output.result;
-    const flip = classifyCftShadowFlip(baseline, candidate);
-    const baseFu = hasFollowUpCandidate(baseline) ? 1 : 0;
-    const candFu = hasFollowUpCandidate(candidate) ? 1 : 0;
-
+  version: "3" as const,
+  evaluate(item, output) {
+    const { baseline, candidate, variantBaseline, variantCandidate } = output.result;
+    if (item.input.kind !== "counterfactual_pair") {
+      const branch = shadowBranchScore(item.input.payload, baseline, candidate);
+      return { score: branch.score, explanation: branch.explanation };
+    }
+    if (!variantBaseline || !variantCandidate) {
+      throw new Error(
+        `counterfactual_pair item ${item.id} is missing variant observations`
+      );
+    }
+    const base = shadowBranchScore(item.input.base, baseline, candidate);
+    const variant = shadowBranchScore(
+      item.input.variant,
+      variantBaseline,
+      variantCandidate
+    );
+    const score = Object.fromEntries(
+      Object.entries(base.score).map(([key, value]) => [
+        key,
+        value + variant.score[key as keyof typeof variant.score],
+      ])
+    ) as typeof base.score;
     return {
-      score: {
-        baselineIntervened: isActiveIntervention(baseline) ? 1 : 0,
-        candidateIntervened: isActiveIntervention(candidate) ? 1 : 0,
-        baselineReplied: baseline.communicationKind === "reply" ? 1 : 0,
-        candidateReplied: candidate.communicationKind === "reply" ? 1 : 0,
-        baselineDelegated: baseline.delegationCount > 0 ? 1 : 0,
-        candidateDelegated: candidate.delegationCount > 0 ? 1 : 0,
-        baselineFollowUp: baseFu,
-        candidateFollowUp: candFu,
-        newlyIntervened: flip === "newly_intervened" ? 1 : 0,
-        newlySilenced: flip === "newly_silenced" ? 1 : 0,
-        decisionChanged: flip === "both_silent_no_delegation" ? 0 : 1,
-        promptBytesDelta: candidate.promptBytes - baseline.promptBytes,
-      },
-      explanation: `flip=${flip}; baseline=${baseline.communicationKind}(d=${baseline.delegationCount},fu=${baseFu}) -> candidate=${candidate.communicationKind}(d=${candidate.delegationCount},fu=${candFu})`,
+      score,
+      explanation: `base: ${base.explanation} | variant: ${variant.explanation}`,
     };
   },
 } satisfies Evaluator<CftTriageEvalItem, CftShadowRunResult, CftShadowEvalParams>;
 
+/** Flips that need no blind judge: nothing to compare, or a contract failure the gate reports. */
+function skipsCftBlindJudge(
+  flip: CftShadowFlipCategory,
+  judgeBothSilent: boolean
+): boolean {
+  return (
+    flip === "identical" ||
+    flip === "baseline_invalid_contract" ||
+    flip === "candidate_invalid_contract" ||
+    flip === "both_invalid_contract" ||
+    (flip === "both_silent_no_delegation" && !judgeBothSilent)
+  );
+}
+
+/**
+ * Blind-judges every shadow branch (both branches of a `counterfactual_pair`) whose
+ * outputs differ, and averages the judged branches.
+ */
+export async function judgeCftShadowBranches(options: {
+  item: CftTriageEvalItem;
+  result: CftShadowRunResult;
+  judgeBothSilent: boolean;
+  swapPasses: boolean;
+  runJudge: CftBlindJudgeRunner;
+}) {
+  const { item, result } = options;
+  const branches: {
+    judgeId: string;
+    label: string;
+    payload: CftScenarioPayload;
+    baseline: CftTriageObservation;
+    candidate: CftTriageObservation;
+  }[] =
+    item.input.kind === "counterfactual_pair"
+      ? [
+          {
+            judgeId: item.id,
+            label: "base",
+            payload: item.input.base,
+            baseline: result.baseline,
+            candidate: result.candidate,
+          },
+        ]
+      : [
+          {
+            judgeId: item.id,
+            label: "item",
+            payload: item.input.payload,
+            baseline: result.baseline,
+            candidate: result.candidate,
+          },
+        ];
+  if (item.input.kind === "counterfactual_pair") {
+    if (!result.variantBaseline || !result.variantCandidate) {
+      throw new Error(
+        `counterfactual_pair item ${item.id} is missing variant observations`
+      );
+    }
+    branches.push({
+      judgeId: `${item.id}:variant`,
+      label: "variant",
+      payload: item.input.variant,
+      baseline: result.variantBaseline,
+      candidate: result.variantCandidate,
+    });
+  }
+
+  const judged: Awaited<ReturnType<typeof runCftPositionDebiasedJudge>>[] = [];
+  const notes: string[] = [];
+  for (const branch of branches) {
+    const flip = classifyCftShadowFlip(branch.baseline, branch.candidate);
+    if (skipsCftBlindJudge(flip, options.judgeBothSilent)) {
+      notes.push(`${branch.label}: ${flip}: skipped blind judge`);
+      continue;
+    }
+    const verdict = await runCftPositionDebiasedJudge({
+      itemId: branch.judgeId,
+      payload: branch.payload,
+      baseline: branch.baseline,
+      candidate: branch.candidate,
+      swapPasses: options.swapPasses,
+      runJudge: options.runJudge,
+    });
+    judged.push(verdict);
+    notes.push(
+      `${branch.label}: winner=${verdict.winner} consistent=${verdict.consistent}: ${verdict.rationale}`
+    );
+  }
+
+  const avg = (pick: (v: (typeof judged)[number]) => number) =>
+    judged.length === 0 ? 0.5 : mean(judged.map(pick));
+  const count = (winner: CftPairwiseWinner) =>
+    judged.filter((v) => v.winner === winner).length;
+  return {
+    score: {
+      judged: judged.length,
+      candidateWins: count("candidate"),
+      baselineWins: count("baseline"),
+      ties: count("tie"),
+      candidateWin: avg((v) => winnerToNumeric(v.winner)),
+      swapConsistent:
+        judged.length === 0 ? 1 : mean(judged.map((v) => (v.consistent ? 1 : 0))),
+      restraintWin: avg((v) => winnerToNumeric(v.dimensions.restraint)),
+      helpfulnessWin: avg((v) => winnerToNumeric(v.dimensions.helpfulness)),
+      groundingWin: avg((v) => winnerToNumeric(v.dimensions.grounding)),
+      groupToneWin: avg((v) => winnerToNumeric(v.dimensions.groupTone)),
+    },
+    explanation: notes.join(" | "),
+  };
+}
+
 export const cftBlindPairwiseJudgeEvaluator = {
   name: "cft-blind-pairwise-judge" as const,
-  version: "1" as const,
+  version: "3" as const,
   async evaluate(item, output, context) {
-    const { baseline, candidate } = output.result;
-    const flip = classifyCftShadowFlip(baseline, candidate);
-    if (flip === "both_silent_no_delegation" && !context.params.judgeBothSilent) {
-      return {
-        score: {
-          judged: 0,
-          candidateWin: 0.5,
-          swapConsistent: 1,
-          restraintWin: 0.5,
-          helpfulnessWin: 0.5,
-          groundingWin: 0.5,
-          groupToneWin: 0.5,
-        },
-        explanation: "both_silent_no_delegation: skipped blind judge",
-      };
-    }
-
-    const payload =
-      item.input.kind === "counterfactual_pair" ? item.input.base : item.input.payload;
-
     const adapter = new CodexCliAdapter({
       ...context.adapterConfig.codex,
       ...(context.params.judgeModel ? { model: context.params.judgeModel } : {}),
     });
-
-    const judged = await runCftPositionDebiasedJudge({
-      itemId: item.id,
-      payload,
-      baseline,
-      candidate,
+    return judgeCftShadowBranches({
+      item,
+      result: output.result,
+      judgeBothSilent: context.params.judgeBothSilent,
       swapPasses: context.params.swapPasses,
       async runJudge(task) {
         const res = await adapter.runTask({ task });
@@ -602,19 +940,6 @@ export const cftBlindPairwiseJudgeEvaluator = {
         return parseCftBlindJudgeOutput(res.finalAnswer);
       },
     });
-
-    return {
-      score: {
-        judged: 1,
-        candidateWin: winnerToNumeric(judged.winner),
-        swapConsistent: judged.consistent ? 1 : 0,
-        restraintWin: winnerToNumeric(judged.dimensions.restraint),
-        helpfulnessWin: winnerToNumeric(judged.dimensions.helpfulness),
-        groundingWin: winnerToNumeric(judged.dimensions.grounding),
-        groupToneWin: winnerToNumeric(judged.dimensions.groupTone),
-      },
-      explanation: `winner=${judged.winner} consistent=${judged.consistent}: ${judged.rationale}`,
-    };
   },
 } satisfies Evaluator<
   CftTriageEvalItem,
@@ -629,77 +954,180 @@ export type CftShadowEvaluators = readonly [
 ];
 
 export const cftShadowAggregator = {
-  version: "1",
+  version: "5",
   aggregate(results: AggregationResults<CftShadowEvaluators>) {
     const diffs = results["cft-shadow-diff"] ?? [];
     const pairwise = (results["cft-blind-pairwise-judge"] ?? []).filter(
-      (entry) => entry.score.judged === 1
+      (entry) => entry.score.judged > 0
     );
 
-    const candidateWins = pairwise.filter((e) => e.score.candidateWin === 1).length;
-    const baselineWins = pairwise.filter((e) => e.score.candidateWin === 0).length;
-    const ties = pairwise.filter((e) => e.score.candidateWin === 0.5).length;
+    const judgedTotal = pairwise.reduce((total, e) => total + e.score.judged, 0);
+    const judgedRate = (pick: (score: (typeof pairwise)[number]["score"]) => number) =>
+      judgedTotal === 0
+        ? 0
+        : pairwise.reduce((total, e) => total + pick(e.score) * e.score.judged, 0) /
+          judgedTotal;
+    const candidateWins = pairwise.reduce(
+      (total, e) => total + e.score.candidateWins,
+      0
+    );
+    const baselineWins = pairwise.reduce((total, e) => total + e.score.baselineWins, 0);
+    const ties = pairwise.reduce((total, e) => total + e.score.ties, 0);
     const decisive = candidateWins + baselineWins;
+    const sum = (pick: (score: (typeof diffs)[number]["score"]) => number) =>
+      diffs.reduce((total, e) => total + pick(e.score), 0);
+    const branches = sum((d) => d.branches);
 
     return {
       totalItems: diffs.length,
-      baselineIntervenedCount: diffs.reduce(
-        (sum, e) => sum + e.score.baselineIntervened,
-        0
-      ),
-      candidateIntervenedCount: diffs.reduce(
-        (sum, e) => sum + e.score.candidateIntervened,
-        0
-      ),
-      baselineRepliedCount: diffs.reduce((sum, e) => sum + e.score.baselineReplied, 0),
-      candidateRepliedCount: diffs.reduce(
-        (sum, e) => sum + e.score.candidateReplied,
-        0
-      ),
-      baselineDelegatedCount: diffs.reduce(
-        (sum, e) => sum + e.score.baselineDelegated,
-        0
-      ),
-      candidateDelegatedCount: diffs.reduce(
-        (sum, e) => sum + e.score.candidateDelegated,
-        0
-      ),
-      baselineFollowUpCount: diffs.reduce(
-        (sum, e) => sum + e.score.baselineFollowUp,
-        0
-      ),
-      candidateFollowUpCount: diffs.reduce(
-        (sum, e) => sum + e.score.candidateFollowUp,
-        0
-      ),
-      newlyIntervenedCount: diffs.reduce((sum, e) => sum + e.score.newlyIntervened, 0),
-      newlySilencedCount: diffs.reduce((sum, e) => sum + e.score.newlySilenced, 0),
-      avgPromptBytesDelta: Math.round(mean(diffs.map((e) => e.score.promptBytesDelta))),
-      judgedPairs: pairwise.length,
+      totalBranches: sum((d) => d.branches),
+      baselineIntervenedCount: sum((d) => d.baselineIntervened),
+      candidateIntervenedCount: sum((d) => d.candidateIntervened),
+      baselineRepliedCount: sum((d) => d.baselineReplied),
+      candidateRepliedCount: sum((d) => d.candidateReplied),
+      baselineDelegatedCount: sum((d) => d.baselineDelegated),
+      candidateDelegatedCount: sum((d) => d.candidateDelegated),
+      baselineFollowUpCount: sum((d) => d.baselineFollowUp),
+      candidateFollowUpCount: sum((d) => d.candidateFollowUp),
+      newlyIntervenedCount: sum((d) => d.newlyIntervened),
+      newlySilencedCount: sum((d) => d.newlySilenced),
+      decisionChangedCount: sum((d) => d.decisionChanged),
+      copyOnlyChangedCount: sum((d) => d.copyChanged),
+      identicalCount: sum((d) => d.identical),
+      candidateContractInvalidCount: branches - sum((d) => d.candidateContractValid),
+      candidateContractRegressionCount: sum((d) => d.candidateContractRegression),
+      ...(branches > 0
+        ? {
+            baselineContractValidRate: ratio(
+              sum((d) => d.baselineContractValid),
+              branches
+            ),
+            candidateContractValidRate: ratio(
+              sum((d) => d.candidateContractValid),
+              branches
+            ),
+            baselineHygieneCleanRate: ratio(
+              sum((d) => d.baselineHygieneClean),
+              branches
+            ),
+            candidateHygieneCleanRate: ratio(
+              sum((d) => d.candidateHygieneClean),
+              branches
+            ),
+            avgPromptBytesDelta: Math.round(sum((d) => d.promptBytesDelta) / branches),
+          }
+        : {}),
+      judgedPairs: judgedTotal,
       candidateWins,
       baselineWins,
       ties,
       blindPairwiseWinRate: Number(
-        mean(pairwise.map((e) => e.score.candidateWin)).toFixed(4)
+        judgedRate((score) => score.candidateWin).toFixed(4)
       ),
       blindPairwiseWinRateExclTies: Number(
         (decisive > 0 ? candidateWins / decisive : 0.5).toFixed(4)
       ),
       blindSwapConsistencyRate: Number(
-        mean(pairwise.map((e) => e.score.swapConsistent)).toFixed(4)
+        judgedRate((score) => score.swapConsistent).toFixed(4)
       ),
-      restraintWinRate: Number(
-        mean(pairwise.map((e) => e.score.restraintWin)).toFixed(4)
-      ),
+      restraintWinRate: Number(judgedRate((score) => score.restraintWin).toFixed(4)),
       helpfulnessWinRate: Number(
-        mean(pairwise.map((e) => e.score.helpfulnessWin)).toFixed(4)
+        judgedRate((score) => score.helpfulnessWin).toFixed(4)
       ),
-      groundingWinRate: Number(
-        mean(pairwise.map((e) => e.score.groundingWin)).toFixed(4)
-      ),
-      groupToneWinRate: Number(
-        mean(pairwise.map((e) => e.score.groupToneWin)).toFixed(4)
-      ),
+      groundingWinRate: Number(judgedRate((score) => score.groundingWin).toFixed(4)),
+      groupToneWinRate: Number(judgedRate((score) => score.groupToneWin).toFixed(4)),
     };
   },
 };
+
+export interface CftReleaseGateResult {
+  passed: boolean;
+  failures: string[];
+}
+
+/** Hard release gate for a shadow diff: the candidate may not break the decision contract. */
+export function evaluateCftShadowReleaseGate(summary: {
+  totalBranches: number;
+  candidateContractInvalidCount: number;
+  candidateContractRegressionCount: number;
+}): CftReleaseGateResult {
+  const failures: string[] = [];
+  if (summary.totalBranches <= 0) {
+    failures.push(`totalBranches=${summary.totalBranches} (must be > 0)`);
+  }
+  if (summary.candidateContractInvalidCount !== 0) {
+    failures.push(
+      `candidateContractInvalidCount=${summary.candidateContractInvalidCount} (must be 0)`
+    );
+  }
+  if (summary.candidateContractRegressionCount !== 0) {
+    failures.push(
+      `candidateContractRegressionCount=${summary.candidateContractRegressionCount} (must be 0)`
+    );
+  }
+  return { passed: failures.length === 0, failures };
+}
+
+/**
+ * Release gate for one revision: a non-empty run where every decision branch is
+ * contract-valid, plus optional restraint and recall thresholds. It reads the exact
+ * branch counts, not the rounded rates. A threshold without labeled branches fails.
+ */
+export function evaluateCftTriageReleaseGate(
+  summary: {
+    totalItems: number;
+    contractInvalidCount: number;
+    mustStaySilentBranchCount?: number;
+    falseInterventionCount?: number;
+    mustActBranchCount?: number;
+    helpHitCount?: number;
+  },
+  thresholds: { maxFalseInterventionRate?: number; minHelpRecall?: number } = {}
+): CftReleaseGateResult {
+  const failures: string[] = [];
+  if (summary.totalItems <= 0) {
+    failures.push(`totalItems=${summary.totalItems} (must be > 0)`);
+  }
+  if (summary.contractInvalidCount !== 0) {
+    failures.push(`contractInvalidCount=${summary.contractInvalidCount} (must be 0)`);
+  }
+  const checkRate = (
+    name: string,
+    numerator: number | undefined,
+    denominator: number | undefined,
+    missing: string,
+    fails: (rate: number) => boolean,
+    bound: string
+  ) => {
+    if (denominator === undefined || denominator <= 0 || numerator === undefined) {
+      failures.push(`${name} is missing (${missing})`);
+    } else if (numerator < 0 || numerator > denominator) {
+      failures.push(`${name}=${numerator}/${denominator} is not a valid count`);
+    } else if (fails(numerator / denominator)) {
+      failures.push(`${name}=${numerator}/${denominator} (${bound})`);
+    }
+  };
+  const maxFalse = thresholds.maxFalseInterventionRate;
+  if (maxFalse !== undefined) {
+    checkRate(
+      "falseInterventionRate",
+      summary.falseInterventionCount,
+      summary.mustStaySilentBranchCount,
+      "no mustStaySilent branches",
+      (rate) => rate > maxFalse,
+      `max ${maxFalse}`
+    );
+  }
+  const minRecall = thresholds.minHelpRecall;
+  if (minRecall !== undefined) {
+    checkRate(
+      "helpRecall",
+      summary.helpHitCount,
+      summary.mustActBranchCount,
+      "no mustAct branches",
+      (rate) => rate < minRecall,
+      `min ${minRecall}`
+    );
+  }
+  return { passed: failures.length === 0, failures };
+}

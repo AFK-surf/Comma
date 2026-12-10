@@ -915,6 +915,44 @@ export function DriveFileList({
           </span>
         </div>
       ) : null}
+      {files.length > 0 && (node.status === "starting" || node.status === "error") ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-md border-b border-secondary bg-secondary px-lg py-xs text-xs text-tertiary"
+          data-node-status={node.status}
+          data-testid="drive-node-state"
+          role="status"
+        >
+          <div className="flex min-w-0 items-center gap-xs">
+            {node.status === "starting" ? (
+              <PageLoading label={messages.drive_node_starting_title()} />
+            ) : (
+              <ExclamationTriangleIcon
+                aria-hidden
+                className="size-3.5 shrink-0 text-fg-error-primary"
+              />
+            )}
+            <span className="truncate">
+              {node.status === "starting"
+                ? messages.drive_node_starting_description()
+                : node.reason
+                  ? `${messages.drive_node_error_title()} ${node.reason}`
+                  : messages.drive_node_error_title()}
+            </span>
+          </div>
+          {node.status === "error" ? (
+            <button
+              className={cx(drivePrimaryButton, "shrink-0 text-xs")}
+              data-testid="drive-node-retry"
+              onClick={onRetryNode}
+              type="button"
+            >
+              <span className="px-xxs whitespace-nowrap">
+                {messages.drive_node_retry()}
+              </span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {files.length === 0 ? (
         node.status === "starting" || node.status === "error" ? (
           <DriveNodeState node={node} onRetry={onRetryNode} />

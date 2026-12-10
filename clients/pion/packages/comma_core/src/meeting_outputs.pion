@@ -28,9 +28,9 @@ enum MeetingReq {
   // An archive job's read of its Task, and its download of one output.
   Read(Int)
   Attachment(Int, String)
-  // Cloud meeting assistant (`personal-meetings`) settings and active session list for `(group_id)`.
-  CloudBotSettings(String)
-  CloudBotList(String)
+  // Cloud meeting assistant (`personal-meetings`) settings and active session list for `(group_id, req_gen)`.
+  CloudBotSettings(String, Int)
+  CloudBotList(String, Int)
 }
 
 enum MeetingTimer {
@@ -303,6 +303,10 @@ fn Core::meeting_job_next(self : Core, j : MeetingJob) -> Unit {
     j.found = rest
     if j.completed.contains(f.extension) {
       return self.meeting_job_next(j)
+    }
+    // (a station's file is never asked of the server's conversation (`comma_protocol::attachment_owner`))
+    if comma_protocol::attachment_owner(j.task_id) != comma_protocol::AttachmentOwner::CommaServer {
+      return self.meeting_job_end(j, "error")
     }
     let path = comma_protocol::meeting_attachment_path(j.group_id, j.task_id, f.message_id, f.index)
     match self.api_request_within("GET", path, None, Pending::Meeting(j.gen, MeetingReq::Attachment(j.seq, f.extension)), MEETING_ATTACHMENT_MS) {

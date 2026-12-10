@@ -6,7 +6,25 @@ export async function expectCompactPreviewToolbar(panel: Locator, fileName: stri
   await expect(toolbar).toBeVisible();
   await expect(panel.locator(".chat-panel-file")).toHaveCount(0);
   await expect(toolbar.getByRole("heading", { level: 2 })).toHaveText(fileName);
-  await expect.poll(async () => (await toolbar.boundingBox())?.height).toBe(44);
+  expect(
+    await toolbar.evaluate(
+      (element) =>
+        new Promise<number>((done) => {
+          const check = () => {
+            const height = element.getBoundingClientRect().height;
+            if (height !== 44) return false;
+            observer.disconnect();
+            done(height);
+            return true;
+          };
+          const observer = new ResizeObserver(() => {
+            check();
+          });
+          observer.observe(element);
+          check();
+        })
+    )
+  ).toBe(44);
   const download = toolbar.getByRole("button", {
     name: `Download ${fileName}`,
     exact: true,

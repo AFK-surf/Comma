@@ -1,0 +1,262 @@
+// Nearby and AirDrop in the window (nearby.pion) to React parity: Add someone nearby offered where this computer can
+// look and only there, its list as the scan finds people, Connect making an invite and sending it to them; the connect
+// card reading whose invite it is, accepting it in the core, then answering the held offer; AirDrop's toasts asking,
+// arriving and done, each act the host's.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+let NB_URL : String = "https://app.comma.surf/#/settings?category=task-requests&invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+let NB_TOKEN : String = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+
+// (signed in, in personal workspace `ws_a`)
+fn nb_model(route~ : comma_app_state::Route = comma_app_state::Route::Home) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route~, people=[])
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Lin", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_a")))
+  m
+}
+
+fn nb_said(m : comma_app_state::AppModel, rev : Int, scan~ : String = "done", peers~ : Array[comma_app_state::NearbyPeer] = [], asks~ : Array[comma_app_state::NearbyAsk] = [], offers~ : Array[comma_app_state::NearbyOffer] = []) -> Unit {
+  m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Said(comma_app_state::NearbySnapshot::{ revision: rev, available: true, scan, peers, asks, offers })))
+}
+
+fn nb_nearby_fx(fx : Array[comma_app_state::Effect]) -> Array[comma_app_state::NearbyFx] {
+  let out : Array[comma_app_state::NearbyFx] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Nearby(x) => out.push(x)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn nb_settings_fx(fx : Array[comma_app_state::Effect]) -> Array[comma_app_state::SettingsCmd] {
+  let out : Array[comma_app_state::SettingsCmd] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(c) => out.push(c)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn nb_feed(m : comma_app_state::AppModel, f : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f)))
+}
+
+test "nearby people: offered in People only where this computer can look; the list scans, finds and asks" {
+  let m = nb_model(route=comma_app_state::Route::Place(comma_app_state::Nav::People))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  nb_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people: Some([]) })
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("nearby_dialog_title")) is None, "not offered where nothing can look")
+  nb_said(m, 1)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("nearby_dialog_title"))
+  t.run_for(400.0)
+  debug_assert(nb_nearby_fx(fx) == [comma_app_state::NearbyFx::NearbyFind], "opening it scans")
+  debug_assert(shows(t, msg("nearby_dialog_description")), "the dialog")
+  nb_said(m, 2, scan="scanning")
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("nearby_dialog_scanning")), "says it looks")
+  let ada = comma_app_state::NearbyPeer::{ id: "ad-9", name: "Ada Lovelace’s Comma", via: "airdrop" }
+  let lin = comma_app_state::NearbyPeer::{ id: "lan:r-2", name: "Lin", via: "wifi" }
+  nb_said(m, 3, peers=[ada, lin])
+  t.run_for(800.0)
+  debug_assert(shows(t, "Ada Lovelace") && shows(t, "AL") && shows(t, msg("nearby_dialog_nearby")), "Ada, her initials, beside this Mac")
+  debug_assert(shows(t, "Lin") && shows(t, msg("nearby_dialog_same_wifi")), "Lin on the same Wi-Fi")
+  debug_assert(t.query(view::Role::Button, label=msg("nearby_dialog_rescan")) is Some(_), "Look again beside Done")
+  // (Connect: an invite made, then sent to Ada)
+  let connects = t.all(view::Role::Button, label=msg("nearby_connect"))
+  debug_assert(connects.length() == 2, "a Connect each")
+  let first = connects[0]
+  t.tap(first.rect.0 + first.rect.2 / 2.0, first.rect.1 + first.rect.3 / 2.0)
+  t.run_for(100.0)
+  debug_assert(nb_settings_fx(fx).contains(comma_app_state::SettingsCmd::CreateInvite), "an invite made")
+  nb_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people: Some([]), invite: Some((NB_URL, 0L)) })
+  t.run_for(100.0)
+  debug_assert(nb_nearby_fx(fx).contains(comma_app_state::NearbyFx::NearbyAsk(NB_URL, "ad-9")), "sent to Ada")
+  nb_said(m, 4, peers=[ada, lin], asks=[comma_app_state::NearbyAsk::{ peer_id: "ad-9", status: "asking" }, comma_app_state::NearbyAsk::{ peer_id: "lan:r-2", status: "unreachable" }])
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("nearby_dialog_waiting")) && shows(t, msg("nearby_dialog_unreachable")), "waiting; could not reach Lin")
+  nb_said(m, 5, peers=[ada, lin], asks=[comma_app_state::NearbyAsk::{ peer_id: "ad-9", status: "accepted" }])
+  t.run_for(600.0)
+  debug_assert(shows(t, msg("nearby_connected_title")), "Ada connected")
+  debug_assert(t.all(view::Role::Button, label=msg("nearby_connect")).length() == 1, "her Connect became a check")
+  t.click(view::Role::Button, label=msg("nearby_done"))
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("nearby_dialog_description")), "Done closes it")
+  t.dispose()
+}
+
+test "nearby people: Settings › Task requests' Add offers someone nearby and a link; no one found offers Look again" {
+  let m = nb_model()
+  nb_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people: Some([]) })
+  nb_said(m, 1)
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
+  let t = page(m)
+  t.run_for(600.0)
+  t.click(view::Role::Button, label=msg("task_requests_add"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("task_requests_create_invite")) is Some(_), "a link")
+  t.click(view::Role::MenuItem, label=msg("nearby_dialog_title"))
+  t.run_for(400.0)
+  debug_assert(nb_nearby_fx(fx) == [comma_app_state::NearbyFx::NearbyFind], "scans")
+  debug_assert(shows(t, msg("nearby_dialog_empty")), "no one nearby")
+  let again = t.all(view::Role::Button, label=msg("nearby_dialog_rescan"))
+  debug_assert(again.length() == 1, "Look again in the empty list only")
+  t.click(view::Role::Button, label=msg("nearby_dialog_rescan"))
+  debug_assert(nb_nearby_fx(fx).length() == 2, "looks again")
+  t.dispose()
+}
+
+test "nearby card: the sender's name while read, whose invite once read, Connect accepts then answers, connected" {
+  let m = nb_model()
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  nb_said(m, 1, offers=[comma_app_state::NearbyOffer::{ invite: NB_TOKEN, request_id: "rq-1", sender_name: "Ada’s Comma" }])
+  t.run_for(900.0)
+  debug_assert(shows(t, msg("nearby_invited_title", args=[("name", "Ada")])), "named as her computer gave it")
+  debug_assert(nb_settings_fx(fx).contains(comma_app_state::SettingsCmd::NearbyRead(NB_TOKEN, "ws_a")), "read in the personal workspace")
+  debug_assert(t.get(view::Role::Button, label=msg("nearby_connect")).disabled, "Connect waits for the read")
+  let read = comma_app_state::NearbyInviteRead::{ token: NB_TOKEN, ready: true, unreadable: false, name: "Ada Lovelace", email: "ada@example.com", own: false, back: "ws_ada", accepted: None, accept_failed: false }
+  nb_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, nearby_invite: Some(read) })
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("nearby_invited_title", args=[("name", "Ada Lovelace")])) && shows(t, "ada@example.com"), "whose it is")
+  t.click(view::Role::Button, label=msg("nearby_connect"))
+  t.run_for(100.0)
+  debug_assert(nb_settings_fx(fx).contains(comma_app_state::SettingsCmd::NearbyAccept(NB_TOKEN, "ws_ada")), "accepted into the workspace it gives back")
+  debug_assert(nb_nearby_fx(fx).length() == 0, "not answered before the core accepted")
+  nb_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, nearby_invite: Some({ ..read, accepted: Some(false) }) })
+  t.run_for(100.0)
+  debug_assert(nb_nearby_fx(fx) == [comma_app_state::NearbyFx::NearbyAnswer(true, "rq-1")], "then the held offer answered")
+  nb_said(m, 2)
+  t.run_for(700.0)
+  debug_assert(shows(t, msg("nearby_connected_title")) && shows(t, msg("nearby_connected_subtitle_one_way", args=[("name", "Ada Lovelace")])), "connected, one way")
+  t.click(view::Role::Button, label=msg("nearby_send_first"))
+  t.run_for(700.0)
+  debug_assert(!shows(t, msg("nearby_connected_title")), "the card sinks")
+  t.dispose()
+}
+
+test "nearby card: unreadable says so and only closes (declining); their own invite is declined at once" {
+  let m = nb_model()
+  let fx = effects_of(m)
+  let t = page(m)
+  nb_said(m, 1, offers=[comma_app_state::NearbyOffer::{ invite: NB_TOKEN, request_id: "rq-1", sender_name: "" }])
+  t.run_for(700.0)
+  debug_assert(shows(t, msg("nearby_invited_title_unnamed")), "no name given yet")
+  nb_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, nearby_invite: Some(comma_app_state::NearbyInviteRead::{ token: NB_TOKEN, ready: false, unreadable: true, name: "", email: "", own: false, back: "", accepted: None, accept_failed: false }) })
+  t.run_for(500.0)
+  debug_assert(shows(t, msg("nearby_invite_unreadable")), "could not be read")
+  debug_assert(t.query(view::Role::Button, label=msg("nearby_connect")) is None, "nothing to connect")
+  let closes = t.all(view::Role::Button, label=msg("nearby_close"))
+  let c = closes[closes.length() - 1]
+  t.tap(c.rect.0 + c.rect.2 / 2.0, c.rect.1 + c.rect.3 / 2.0)
+  t.run_for(100.0)
+  debug_assert(nb_nearby_fx(fx) == [comma_app_state::NearbyFx::NearbyAnswer(false, "rq-1")], "closing declines")
+  nb_said(m, 2, offers=[comma_app_state::NearbyOffer::{ invite: NB_TOKEN, request_id: "rq-2", sender_name: "Lin" }])
+  nb_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, nearby_invite: Some(comma_app_state::NearbyInviteRead::{ token: NB_TOKEN, ready: true, unreadable: false, name: "Lin", email: "lin@example.com", own: true, back: "", accepted: None, accept_failed: false }) })
+  t.run_for(300.0)
+  debug_assert(nb_nearby_fx(fx).contains(comma_app_state::NearbyFx::NearbyAnswer(false, "rq-2")), "their own: declined")
+  t.dispose()
+}
+
+test "airdrop toasts: the offer asks with Accept and Decline, the files arriving show how far, the result says it" {
+  let m = nb_model()
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  let file = comma_app_state::AirDropFile::{ kind: "image", name: "IMG_0001.HEIC", size: 2048L, preview: "", preview_w: 0, preview_h: 0 }
+  let offer = comma_app_state::AirDropTransfer::{ request_id: "rq-1", phase: "offer", sender_name: "Ada’s iPhone", chat_title: "Plan the offsite", workspace_label: "", files: [file], link_count: 0, progress: None, can_reveal: false, unattached: 0, failure: "" }
+  m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDropSaid(comma_app_state::AirDropSnapshot::{ revision: 1, transfers: [offer] })))
+  t.run_for(500.0)
+  debug_assert(shows(t, msg("airdrop_offer_title", args=[("sender", "Ada’s iPhone")])), "who offers")
+  debug_assert(shows(t, msg("airdrop_chat_destination", args=[("chat", "Plan the offsite")])), "where it goes")
+  debug_assert(shows(t, "IMG_0001.HEIC"), "the file")
+  t.click(view::Role::Button, label=msg("airdrop_accept"))
+  t.run_for(100.0)
+  debug_assert(nb_nearby_fx(fx).contains(comma_app_state::NearbyFx::AirDropAct("accept", "rq-1")), "accepted by the host")
+  debug_assert(t.query(view::Role::Button, label=msg("airdrop_decline")) is Some(_), "the toast is the host's to change")
+  m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDropSaid(comma_app_state::AirDropSnapshot::{ revision: 2, transfers: [{ ..offer, phase: "receiving", progress: Some(0.42) }] })))
+  t.run_for(1200.0)
+  debug_assert(shows(t, msg("airdrop_receiving_title", args=[("sender", "Ada’s iPhone")])) && shows(t, "42%"), "how far")
+  debug_assert(t.query(view::Role::Button, label=msg("airdrop_decline")) is None, "no answer left to give")
+  m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDropSaid(comma_app_state::AirDropSnapshot::{ revision: 3, transfers: [{ ..offer, phase: "completed", can_reveal: true, unattached: 1 }] })))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("airdrop_completed_title", args=[("chat", "Plan the offsite")])), "done")
+  t.click(view::Role::Button, label=msg("airdrop_reveal"))
+  debug_assert(nb_nearby_fx(fx).contains(comma_app_state::NearbyFx::AirDropAct("reveal", "rq-1")), "Show in Finder")
+  m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDropSaid(comma_app_state::AirDropSnapshot::{ revision: 4, transfers: [{ ..offer, phase: "failed", failure: "no_chat" }] })))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("airdrop_failed_title")) && shows(t, msg("airdrop_failed_no_chat")), "why it failed")
+  m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDropSaid(comma_app_state::AirDropSnapshot::{ revision: 5, transfers: [] })))
+  t.run_for(800.0)
+  debug_assert(!shows(t, msg("airdrop_failed_title")), "gone once the host lets it go")
+  t.dispose()
+}
+
+test "airdrop toasts: what each phase says (airDropToastProps)" {
+  let base = comma_app_state::AirDropTransfer::{ request_id: "r", phase: "offer", sender_name: "", chat_title: "Home", workspace_label: "Acme", files: [], link_count: 0, progress: None, can_reveal: false, unattached: 0, failure: "" }
+  let o = airdrop_toast_said(base)
+  debug_assert(o.status == "offer" && o.closable && o.title == msg("airdrop_offer_title", args=[("sender", msg("airdrop_unknown_sender"))]), "an unknown sender")
+  debug_assert(o.description == msg("airdrop_chat_destination_workspace", args=[("chat", "Home"), ("workspace", "Acme")]), "the workspace named while there are several")
+  let rcv = airdrop_toast_said({ ..base, phase: "receiving" })
+  debug_assert(rcv.status == "progress" && !rcv.closable && rcv.progress is None, "no size known: no bar")
+  debug_assert(airdrop_toast_said({ ..base, phase: "failed", failure: "attach" }).description == msg("airdrop_failed_attach"), "attach")
+  debug_assert(airdrop_toast_said({ ..base, phase: "failed", failure: "workspace" }).description == msg("airdrop_failed_workspace"), "workspace")
+  debug_assert(airdrop_toast_said({ ..base, phase: "failed" }).description == msg("airdrop_failed_transfer"), "transfer")
+}
+
+test "mesh avatar: Quick Chat's springs settle; the wave crosses and leaves by three seconds" {
+  debug_assert(mesh_spring(0.0, 0.05, 0.22) == 0.0, "not begun")
+  debug_assert(mesh_spring(30.0, 0.05, 0.22) > 0.999, "settled")
+  let early = mesh_uniforms(0.0)
+  let late = mesh_uniforms(3.0)
+  debug_assert(early.length() == 8 && early[0] < 0.0, "the ridge starts below the area")
+  debug_assert(late[0] > 1.0 && late[1] < 0.1 && late[6] < 0.05, "gone above it, its arc faded")
+  debug_assert(mesh_shader().index_of("vec4 invar_frag(vec2 uv0)") >= 0, "Invar's entry point")
+}
+
+// (the third review's probes, kept as they were written)
+test "R3 blocked AirDrop send preserves typed draft on Home" {
+  let (m, fx, t) = cg_home()
+  m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::IntakeHeld("incoming", "home")))
+  t.type_text("Review this")
+  t.run_for(100.0)
+  debug_assert(cg_field(t).value == "Review this", "draft present before Enter")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(cg_sends(fx).length() == 0, "no send during intake")
+  debug_assert(cg_field(t).value == "Review this", "blocked send must preserve typed draft")
+  t.dispose()
+}
+
+test "R3 accepted AirDrop cannot be omitted by existing queued uploads" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
+  let fx = effects_of(m)
+  let (a0, _) = comma_app_state::Attachments::new().add([("k-1", "a.txt", 12L)], true)
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", a0)))
+  m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::IntakeHeld("incoming", "home")))
+  let t = cp_page(m)
+  t.type_text("see these")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendAfterUploads(_, _, _) => panic("message queued with ordinary upload while approved AirDrop is missing")
+      _ => ()
+    }
+  }
+  t.dispose()
+}
+

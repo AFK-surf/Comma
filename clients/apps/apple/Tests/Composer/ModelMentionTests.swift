@@ -65,6 +65,7 @@ final class ModelMentionTests: XCTestCase {
             "models": [
                 ["id": "gpt-5.5", "name": "GPT 5.5", "vendor": "openai", "efforts": ["low", "high"], "serving": ["p1"]],
                 ["id": "unserved", "name": "Nobody's", "vendor": "x", "efforts": [], "serving": []],
+                ["id": "gpt-4o", "name": "GPT-4o", "vendor": "openai", "listed": false, "efforts": [], "serving": ["p1"]],
                 ["id": "claude-opus-5", "name": "Claude Opus 5", "vendor": "anthropic", "efforts": [], "serving": ["p1", "p2"]],
                 ["id": "broken", "name": "No serving field", "vendor": "x", "efforts": []],
             ],

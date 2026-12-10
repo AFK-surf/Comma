@@ -995,6 +995,7 @@ void comma_duplex_close(int32_t h) {
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1666,7 +1667,7 @@ void comma_duplex_close(int32_t h) {
 
 /* --- Send-safe integer handle tables wrapping std/tls (`pion_tls_*`) for macOS concurrent TLS & test TLS server --- */
 
-#define COMMA_TLS_SLOT_MAX 32
+#define COMMA_TLS_SLOT_MAX 256
 static void *comma_tls_conn_slots[COMMA_TLS_SLOT_MAX + 1];
 static void *comma_tls_list_slots[COMMA_TLS_SLOT_MAX + 1];
 
@@ -1749,6 +1750,12 @@ int32_t comma_mactls_write(int32_t h, const uint8_t *buf, int32_t len, char *err
     return pion_tls_write(c, buf, len, err_buf, err_cap);
 }
 
+int32_t comma_mactls_protocol(int32_t h, char *buf, int32_t cap) {
+    void *c = comma_tls_conn_get(h);
+    if (!c || !buf || cap <= 0) return -1;
+    return pion_tls_protocol(c, buf, cap);
+}
+
 void comma_mactls_close(int32_t h) {
     if (h <= 0 || h > COMMA_TLS_SLOT_MAX) return;
     comma_tls_slot_lock();
@@ -1807,4 +1814,672 @@ void comma_test_tls_listener_close(int32_t lh_id) {
     comma_tls_list_slots[lh_id] = NULL;
     comma_tls_slot_unlock();
     if (lh) pion_tls_listener_close(lh);
+}
+
+/* --- Cross-platform local IPC (POSIX Unix Domain Socket / Windows Named Pipe) for LocalStationAdmin --- */
+
+#define COMMA_LOCAL_IPC_MAX 64
+
+#ifdef _WIN32
+typedef struct {
+    HANDLE handle;
+    int is_server;
+} comma_local_ipc_conn_t;
+
+typedef struct {
+    wchar_t *waddr;
+} comma_local_ipc_listener_t;
+
+static comma_local_ipc_conn_t *comma_local_ipc_conns[COMMA_LOCAL_IPC_MAX + 1];
+static comma_local_ipc_listener_t *comma_local_ipc_listeners[COMMA_LOCAL_IPC_MAX + 1];
+
+static wchar_t *comma_ipc_wide(const char *s) {
+    if (!s || !*s) return NULL;
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) != n) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static int32_t comma_local_ipc_alloc_conn(HANDLE pipe, int is_server) {
+    comma_local_ipc_conn_t *c = (comma_local_ipc_conn_t *)calloc(1, sizeof *c);
+    if (!c) return -1;
+    c->handle = pipe;
+    c->is_server = is_server;
+    comma_tls_slot_lock();
+    int32_t h = -1;
+    for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
+        if (!comma_local_ipc_conns[i]) {
+            comma_local_ipc_conns[i] = c;
+            h = i;
+            break;
+        }
+    }
+    comma_tls_slot_unlock();
+    if (h < 0) free(c);
+    return h;
+}
+
+int32_t comma_local_ipc_connect(const char *addr, int32_t timeout_ms) {
+    wchar_t *waddr = comma_ipc_wide(addr);
+    if (!waddr) return -1;
+    uint64_t deadline = GetTickCount64() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 3000);
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    int timed_out = 0;
+    for (;;) {
+        pipe = CreateFileW(
+            waddr, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        if (pipe != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err != ERROR_PIPE_BUSY) break;
+        uint64_t now = GetTickCount64();
+        if (now >= deadline) {
+            timed_out = 1;
+            break;
+        }
+        DWORD rem = (DWORD)(deadline - now);
+        if (!WaitNamedPipeW(waddr, rem)) {
+            if (GetTickCount64() >= deadline) timed_out = 1;
+            break;
+        }
+    }
+    free(waddr);
+    if (pipe == INVALID_HANDLE_VALUE) return timed_out ? -2 : -1;
+    int32_t h = comma_local_ipc_alloc_conn(pipe, 0);
+    if (h < 0) {
+        CloseHandle(pipe);
+        return -1;
+    }
+    return h;
+}
+
+int32_t comma_local_ipc_write(int32_t h, const uint8_t *buf, int32_t len, int32_t timeout_ms) {
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX || !buf || len < 0) return -1;
+    if (len == 0) return 0;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    HANDLE pipe = c ? c->handle : INVALID_HANDLE_VALUE;
+    comma_tls_slot_unlock();
+    if (pipe == INVALID_HANDLE_VALUE) return -1;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev) return -1;
+    uint64_t deadline = GetTickCount64() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 3000);
+    int32_t off = 0;
+    int32_t rc = len;
+    while (off < len) {
+        ResetEvent(ev);
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof ov);
+        ov.hEvent = ev;
+        DWORD written = 0;
+        BOOL ok = WriteFile(pipe, buf + off, (DWORD)(len - off), &written, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                rc = -1;
+                break;
+            }
+            uint64_t now = GetTickCount64();
+            DWORD rem = (now < deadline) ? (DWORD)(deadline - now) : 0;
+            DWORD w = WaitForSingleObject(ev, rem);
+            if (w == WAIT_TIMEOUT) {
+                CancelIoEx(pipe, &ov);
+                GetOverlappedResult(pipe, &ov, &written, TRUE);
+                rc = -2;
+                break;
+            }
+            if (w != WAIT_OBJECT_0 || !GetOverlappedResult(pipe, &ov, &written, FALSE)) {
+                rc = -1;
+                break;
+            }
+        }
+        if (written == 0) {
+            rc = -1;
+            break;
+        }
+        off += (int32_t)written;
+    }
+    CloseHandle(ev);
+    return rc;
+}
+
+int32_t comma_local_ipc_read(int32_t h, uint8_t *buf, int32_t cap, int32_t timeout_ms) {
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX || !buf || cap <= 0) return -1;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    HANDLE pipe = c ? c->handle : INVALID_HANDLE_VALUE;
+    comma_tls_slot_unlock();
+    if (pipe == INVALID_HANDLE_VALUE) return -1;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev) return -1;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = ev;
+    DWORD got = 0;
+    BOOL ok = ReadFile(pipe, buf, (DWORD)cap, &got, &ov);
+    int32_t rc = -1;
+    if (ok) {
+        rc = (int32_t)got;
+    } else {
+        DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED) {
+            rc = 0;
+        } else if (err == ERROR_IO_PENDING) {
+            DWORD wait_ms = timeout_ms > 0 ? (DWORD)timeout_ms : 3000;
+            DWORD w = WaitForSingleObject(ev, wait_ms);
+            if (w == WAIT_TIMEOUT) {
+                CancelIoEx(pipe, &ov);
+                GetOverlappedResult(pipe, &ov, &got, TRUE);
+                rc = -2;
+            } else if (w == WAIT_OBJECT_0 && GetOverlappedResult(pipe, &ov, &got, FALSE)) {
+                rc = (int32_t)got;
+            } else {
+                DWORD e2 = GetLastError();
+                rc = (e2 == ERROR_BROKEN_PIPE || e2 == ERROR_PIPE_NOT_CONNECTED) ? 0 : -1;
+            }
+        }
+    }
+    CloseHandle(ev);
+    return rc;
+}
+
+void comma_local_ipc_close(int32_t h) {
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    comma_local_ipc_conns[h] = NULL;
+    comma_tls_slot_unlock();
+    if (!c) return;
+    if (c->handle != INVALID_HANDLE_VALUE) {
+        if (c->is_server) {
+            FlushFileBuffers(c->handle);
+            DisconnectNamedPipe(c->handle);
+        }
+        CloseHandle(c->handle);
+    }
+    free(c);
+}
+
+int32_t comma_local_ipc_listen(const char *addr) {
+    wchar_t *waddr = comma_ipc_wide(addr);
+    if (!waddr) return -1;
+    comma_local_ipc_listener_t *l = (comma_local_ipc_listener_t *)calloc(1, sizeof *l);
+    if (!l) {
+        free(waddr);
+        return -1;
+    }
+    l->waddr = waddr;
+    comma_tls_slot_lock();
+    int32_t lh = -1;
+    for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
+        if (!comma_local_ipc_listeners[i]) {
+            comma_local_ipc_listeners[i] = l;
+            lh = i;
+            break;
+        }
+    }
+    comma_tls_slot_unlock();
+    if (lh < 0) {
+        free(waddr);
+        free(l);
+    }
+    return lh;
+}
+
+int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
+    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return -1;
+    comma_tls_slot_lock();
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
+    wchar_t *waddr = (l && l->waddr) ? _wcsdup(l->waddr) : NULL;
+    comma_tls_slot_unlock();
+    if (!waddr) return -1;
+    HANDLE pipe = CreateNamedPipeW(
+        waddr,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES,
+        65536,
+        65536,
+        0,
+        NULL);
+    free(waddr);
+    if (pipe == INVALID_HANDLE_VALUE) return -1;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev) {
+        CloseHandle(pipe);
+        return -1;
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = ev;
+    BOOL ok = ConnectNamedPipe(pipe, &ov);
+    int connected = 0;
+    int timed_out = 0;
+    if (ok) {
+        connected = 1;
+    } else {
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_CONNECTED) {
+            connected = 1;
+        } else if (err == ERROR_IO_PENDING) {
+            DWORD wait_ms = timeout_ms > 0 ? (DWORD)timeout_ms : 1000;
+            DWORD w = WaitForSingleObject(ev, wait_ms);
+            DWORD dummy = 0;
+            if (w == WAIT_OBJECT_0 && GetOverlappedResult(pipe, &ov, &dummy, FALSE)) {
+                connected = 1;
+            } else {
+                CancelIoEx(pipe, &ov);
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                if (w == WAIT_TIMEOUT) timed_out = 1;
+            }
+        }
+    }
+    CloseHandle(ev);
+    if (!connected) {
+        CloseHandle(pipe);
+        return timed_out ? 0 : -1;
+    }
+    int32_t h = comma_local_ipc_alloc_conn(pipe, 1);
+    if (h < 0) {
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+        return -1;
+    }
+    return h;
+}
+
+void comma_local_ipc_listener_close(int32_t lh) {
+    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return;
+    comma_tls_slot_lock();
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
+    comma_local_ipc_listeners[lh] = NULL;
+    comma_tls_slot_unlock();
+    if (!l) return;
+    free(l->waddr);
+    free(l);
+}
+#else
+typedef struct {
+    int fd;
+} comma_local_ipc_conn_t;
+
+typedef struct {
+    int fd;
+    char path[256];
+} comma_local_ipc_listener_t;
+
+static comma_local_ipc_conn_t *comma_local_ipc_conns[COMMA_LOCAL_IPC_MAX + 1];
+static comma_local_ipc_listener_t *comma_local_ipc_listeners[COMMA_LOCAL_IPC_MAX + 1];
+
+static int64_t comma_ipc_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void comma_ipc_prep_fd(int fd) {
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    comma_set_nonblock_fd(fd, 1);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+}
+
+static int32_t comma_local_ipc_alloc_conn(int fd) {
+    comma_local_ipc_conn_t *c = (comma_local_ipc_conn_t *)calloc(1, sizeof *c);
+    if (!c) return -1;
+    c->fd = fd;
+    comma_tls_slot_lock();
+    int32_t h = -1;
+    for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
+        if (!comma_local_ipc_conns[i]) {
+            comma_local_ipc_conns[i] = c;
+            h = i;
+            break;
+        }
+    }
+    comma_tls_slot_unlock();
+    if (h < 0) free(c);
+    return h;
+}
+
+int32_t comma_local_ipc_connect(const char *addr, int32_t timeout_ms) {
+    if (!addr || !*addr) return -1;
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof sun);
+    size_t alen = strlen(addr);
+    if (alen >= sizeof(sun.sun_path)) return -1;
+    sun.sun_family = AF_UNIX;
+    memcpy(sun.sun_path, addr, alen + 1);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    comma_ipc_prep_fd(fd);
+    int rc = connect(fd, (struct sockaddr *)&sun, (socklen_t)sizeof(sun));
+    if (rc != 0) {
+        if (errno != EINPROGRESS && errno != EAGAIN) {
+            close(fd);
+            return -1;
+        }
+        int64_t deadline = comma_ipc_mono_ms() + (int64_t)(timeout_ms > 0 ? timeout_ms : 3000);
+        for (;;) {
+            int64_t rem = deadline - comma_ipc_mono_ms();
+            if (rem <= 0) {
+                close(fd);
+                return -2;
+            }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, (int)(rem > 60000 ? 60000 : rem));
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr == 0) {
+                close(fd);
+                return -2;
+            }
+            if (pr < 0) {
+                close(fd);
+                return -1;
+            }
+            int so_err = 0;
+            socklen_t slen = sizeof so_err;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+                close(fd);
+                return -1;
+            }
+            break;
+        }
+    }
+    int32_t h = comma_local_ipc_alloc_conn(fd);
+    if (h < 0) {
+        close(fd);
+        return -1;
+    }
+    return h;
+}
+
+int32_t comma_local_ipc_write(int32_t h, const uint8_t *buf, int32_t len, int32_t timeout_ms) {
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX || !buf || len < 0) return -1;
+    if (len == 0) return 0;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    int fd = c ? c->fd : -1;
+    comma_tls_slot_unlock();
+    if (fd < 0) return -1;
+    int64_t deadline = comma_ipc_mono_ms() + (int64_t)(timeout_ms > 0 ? timeout_ms : 3000);
+    int32_t off = 0;
+    while (off < len) {
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, buf + off, (size_t)(len - off), MSG_NOSIGNAL);
+#else
+        ssize_t n = send(fd, buf + off, (size_t)(len - off), 0);
+#endif
+        if (n > 0) {
+            off += (int32_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int64_t rem = deadline - comma_ipc_mono_ms();
+            if (rem <= 0) return -2;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, (int)(rem > 60000 ? 60000 : rem));
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr == 0) return -2;
+            if (pr < 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return len;
+}
+
+int32_t comma_local_ipc_read(int32_t h, uint8_t *buf, int32_t cap, int32_t timeout_ms) {
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX || !buf || cap <= 0) return -1;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    int fd = c ? c->fd : -1;
+    comma_tls_slot_unlock();
+    if (fd < 0) return -1;
+    int64_t deadline = comma_ipc_mono_ms() + (int64_t)(timeout_ms > 0 ? timeout_ms : 3000);
+    for (;;) {
+        ssize_t n = read(fd, buf, (size_t)cap);
+        if (n >= 0) return (int32_t)n;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int64_t rem = deadline - comma_ipc_mono_ms();
+            if (rem <= 0) return -2;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, (int)(rem > 60000 ? 60000 : rem));
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr == 0) return -2;
+            if (pr < 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+}
+
+void comma_local_ipc_close(int32_t h) {
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    comma_local_ipc_conns[h] = NULL;
+    comma_tls_slot_unlock();
+    if (!c) return;
+    if (c->fd >= 0) close(c->fd);
+    free(c);
+}
+
+int32_t comma_local_ipc_listen(const char *addr) {
+    if (!addr || !*addr) return -1;
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof sun);
+    size_t alen = strlen(addr);
+    if (alen >= sizeof(sun.sun_path) || alen >= sizeof(((comma_local_ipc_listener_t *)0)->path)) return -1;
+    (void)unlink(addr);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    comma_ipc_prep_fd(fd);
+    sun.sun_family = AF_UNIX;
+    memcpy(sun.sun_path, addr, alen + 1);
+    if (bind(fd, (struct sockaddr *)&sun, (socklen_t)sizeof(sun)) != 0 || listen(fd, 16) != 0) {
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
+    comma_local_ipc_listener_t *l = (comma_local_ipc_listener_t *)calloc(1, sizeof *l);
+    if (!l) {
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
+    l->fd = fd;
+    memcpy(l->path, addr, alen + 1);
+    comma_tls_slot_lock();
+    int32_t lh = -1;
+    for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
+        if (!comma_local_ipc_listeners[i]) {
+            comma_local_ipc_listeners[i] = l;
+            lh = i;
+            break;
+        }
+    }
+    comma_tls_slot_unlock();
+    if (lh < 0) {
+        close(fd);
+        (void)unlink(addr);
+        free(l);
+    }
+    return lh;
+}
+
+int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
+    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return -1;
+    comma_tls_slot_lock();
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
+    int lfd = l ? l->fd : -1;
+    comma_tls_slot_unlock();
+    if (lfd < 0) return -1;
+    int64_t deadline = comma_ipc_mono_ms() + (int64_t)(timeout_ms > 0 ? timeout_ms : 1000);
+    for (;;) {
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd >= 0) {
+            comma_ipc_prep_fd(cfd);
+            int32_t h = comma_local_ipc_alloc_conn(cfd);
+            if (h < 0) {
+                close(cfd);
+                return -1;
+            }
+            return h;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int64_t rem = deadline - comma_ipc_mono_ms();
+            if (rem <= 0) return 0;
+            struct pollfd pfd;
+            pfd.fd = lfd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, (int)(rem > 60000 ? 60000 : rem));
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr == 0) return 0;
+            if (pr < 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+}
+
+void comma_local_ipc_listener_close(int32_t lh) {
+    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return;
+    comma_tls_slot_lock();
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
+    comma_local_ipc_listeners[lh] = NULL;
+    comma_tls_slot_unlock();
+    if (!l) return;
+    if (l->fd >= 0) close(l->fd);
+    if (l->path[0] != '\0') (void)unlink(l->path);
+    free(l);
+}
+#endif
+
+/* Cross-platform background one-shot loopback server helper for unit/E2E tests. */
+typedef struct {
+    int32_t lh;
+    char *resp;
+    int32_t resp_len;
+    int32_t delay_ms;
+    char *out_req;
+    int32_t out_cap;
+    int32_t *out_len;
+} comma_ipc_serve_arg_t;
+
+static void comma_ipc_serve_run(comma_ipc_serve_arg_t *arg) {
+    int32_t ch = comma_local_ipc_accept(arg->lh, 3000);
+    if (ch > 0) {
+        int32_t total = 0;
+        if (arg->out_req && arg->out_cap > 0) {
+            for (int iter = 0; iter < 16 && total < arg->out_cap - 1; iter++) {
+                int32_t n = comma_local_ipc_read(ch, (uint8_t *)(arg->out_req + total), arg->out_cap - 1 - total, 500);
+                if (n <= 0) break;
+                total += n;
+                arg->out_req[total] = '\0';
+                char *sep = strstr(arg->out_req, "\r\n\r\n");
+                if (sep) {
+                    int32_t hdr_end = (int32_t)(sep - arg->out_req) + 4;
+                    int32_t want = 0;
+                    const char *cl = strstr(arg->out_req, "Content-Length:");
+                    if (cl && cl < sep) want = atoi(cl + 15);
+                    if (total - hdr_end >= want) break;
+                }
+            }
+            if (arg->out_len) *arg->out_len = total;
+        }
+        if (arg->delay_ms > 0) {
+#ifdef _WIN32
+            Sleep((DWORD)arg->delay_ms);
+#else
+            struct timespec req;
+            req.tv_sec = arg->delay_ms / 1000;
+            req.tv_nsec = (long)(arg->delay_ms % 1000) * 1000000L;
+            while (nanosleep(&req, &req) != 0 && errno == EINTR) {}
+#endif
+        }
+        if (arg->resp && arg->resp_len > 0) {
+            (void)comma_local_ipc_write(ch, (const uint8_t *)arg->resp, arg->resp_len, 1500);
+        }
+        comma_local_ipc_close(ch);
+    }
+    free(arg->resp);
+    free(arg);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI comma_ipc_serve_win_thread(LPVOID p) {
+    comma_ipc_serve_run((comma_ipc_serve_arg_t *)p);
+    return 0;
+}
+#else
+static void *comma_ipc_serve_posix_thread(void *p) {
+    comma_ipc_serve_run((comma_ipc_serve_arg_t *)p);
+    return NULL;
+}
+#endif
+
+int32_t comma_local_ipc_serve_once_async(
+    int32_t lh,
+    const char *resp,
+    int32_t resp_len,
+    int32_t delay_ms,
+    char *out_req,
+    int32_t out_cap,
+    int32_t *out_len) {
+    if (lh <= 0) return -1;
+    comma_ipc_serve_arg_t *arg = (comma_ipc_serve_arg_t *)calloc(1, sizeof(comma_ipc_serve_arg_t));
+    if (!arg) return -1;
+    arg->lh = lh;
+    arg->delay_ms = delay_ms;
+    arg->out_req = out_req;
+    arg->out_cap = out_cap;
+    arg->out_len = out_len;
+    if (resp && resp_len > 0) {
+        arg->resp = (char *)malloc((size_t)resp_len);
+        if (!arg->resp) {
+            free(arg);
+            return -1;
+        }
+        memcpy(arg->resp, resp, (size_t)resp_len);
+        arg->resp_len = resp_len;
+    }
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, comma_ipc_serve_win_thread, arg, 0, NULL);
+    if (!th) {
+        free(arg->resp);
+        free(arg);
+        return -1;
+    }
+    CloseHandle(th);
+#else
+    pthread_t th;
+    if (pthread_create(&th, NULL, comma_ipc_serve_posix_thread, arg) != 0) {
+        free(arg->resp);
+        free(arg);
+        return -1;
+    }
+    pthread_detach(th);
+#endif
+    return 0;
 }

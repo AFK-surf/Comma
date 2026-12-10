@@ -1,7 +1,6 @@
 import { initializeCommaI18n } from "@comma/i18n";
 import { CoreProvider, type CoreClient } from "@comma/core-client";
-import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
-import userEvent from "@testing-library/user-event";
+import { act, fireEvent, render, screen } from "@comma/test-utils/render";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ConversationView, type ConversationViewActions } from "../ConversationView";
 import {
@@ -190,21 +189,6 @@ describe("ConversationView multi-session run switch guard (R1 Item 10)", () => {
     ).toHaveLength(1);
     expect(screen.getByText("Lead, claude-sonnet-4-6, Active: Working")).toBeTruthy();
     expect(screen.getByText("Reviewer, gpt-5.3-codex, Waiting")).toBeTruthy();
-  });
-
-  it("Astra R5 P1: keyboard Tab focuses a session row to reveal its Tooltip and Escape dismisses it", async () => {
-    const user = userEvent.setup();
-    render(<WorkerSessionsRoster sessions={[leadSession, reviewerSession]} />);
-
-    await user.tab();
-    const tooltip = await screen.findByRole("tooltip");
-    expect(tooltip.textContent).toContain("claude-sonnet-4-6");
-    expect(tooltip.textContent).toContain("Working");
-
-    await user.keyboard("{Escape}");
-    await waitFor(() => {
-      expect(screen.queryByRole("tooltip")).toBeNull();
-    });
   });
 
   it("workerSessionVendor maps runtime and falls back to model prefix for salix/empty runtime", () => {

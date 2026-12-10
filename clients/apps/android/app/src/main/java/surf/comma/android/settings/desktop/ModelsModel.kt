@@ -9,12 +9,12 @@ import surf.comma.android.core.CoreError
 import surf.comma.android.core.TopicValue
 
 /** A model the catalog offers: its thinking efforts and the connected accounts ([serving]) that can run it. */
-internal data class ModelOption(val id: String, val name: String, val vendor: String, val efforts: List<String>, val serving: List<String>) {
+internal data class ModelOption(val id: String, val name: String, val vendor: String, val efforts: List<String>, val serving: List<String>, val listed: Boolean = true) {
     companion object {
         fun parse(json: JSONObject): ModelOption? {
             val id = json.string("id") ?: return null
             val name = json.string("name") ?: return null
-            return ModelOption(id, name, json.string("vendor").orEmpty(), json.strings("efforts"), json.strings("serving"))
+            return ModelOption(id, name, json.string("vendor").orEmpty(), json.strings("efforts"), json.strings("serving"), json.optBoolean("listed", true))
         }
     }
 }

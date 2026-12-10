@@ -12,7 +12,7 @@ import "ui"
 import "view"
 
 fn pp_person(id : String, name : String, sends~ : Option[(String, Bool)] = None, receives~ : String = "") -> comma_app_state::PersonRow {
-  comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends, receives, blocked: false }
+  comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends, receives, blocked: false, avatar: "" }
 }
 
 fn pp_feed(people : Array[comma_app_state::PersonRow]) -> comma_app_state::SettingsFeed {
@@ -26,7 +26,7 @@ fn pp_load(m : comma_app_state::AppModel, f : comma_app_state::SettingsFeed) -> 
 // (People in workspace `ws_a`, signed in)
 fn pp_model() -> comma_app_state::AppModel {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::People), people=[])
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Acme", kind: "standard", org_name: "", icon_hash: "" }], "ws_a")))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_a")))
   // (People offered on this device, as a personal workspace needs it)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
@@ -58,40 +58,40 @@ test "people add: Add's menu copies the server's invite link, says so; the paste
   let fx = effects_of(m)
   pp_load(m, pp_feed([pp_person("u_kai", "Kai Chen")]))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("people_add"))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(t.query(view::Role::MenuItem, label=msg("people_add_link")) is Some(_) && t.query(view::Role::MenuItem, label=msg("people_add_enter")) is Some(_) && t.query(view::Role::MenuItem, label=msg("people_start_by_email")) is Some(_), "copy, enter and by email")
   t.click(view::Role::MenuItem, label=msg("people_add_link"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::CreateInvite), "a new invite asked")
   let url = "https://app.comma.surf/#/settings?category=task-requests&invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
   pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_kai", "Kai Chen")]), invite: Some((url, 0L)) })
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.clipboard() == url, "the server's link on the clipboard: " + t.clipboard())
   debug_assert(shows(t, msg("task_requests_invite_copied")), "said copied")
   // (its toast gone before the next way of adding someone: one toast at a time here)
-  t.run_shown(comma_ui::toast_stays + 1000.0)
+  t.run_for(comma_ui::toast_stays + 1000.0)
   // (Use an invite link…: the paste dialog)
   t.click(view::Role::Button, label=msg("people_add"))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   t.click(view::Role::MenuItem, label=msg("people_add_enter"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("people_add_enter_title")), "the dialog")
   debug_assert(t.get(view::Role::Button, label=msg("people_accept")).disabled, "Accept waits for a read link")
   t.click(view::Role::TextField, label=msg("task_requests_invite_link"))
   t.type_text(url)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::EnterInvite(url)), "read as typed")
   let entered = comma_app_state::EnteredLink::{ kind: "invite", ready: true, accepted: false, inviter: "Ray", workspace: "Ray's", own: false, provider: "", account: "" }
   pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_kai", "Kai Chen")]), entered: Some(entered) })
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, msg("people_accept_from", args=[("name", "Ray")])), "whose it is")
   t.click(view::Role::Button, label=msg("people_accept"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::AcceptEntered), "accepted")
   pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_kai", "Kai Chen"), pp_person("u_ray", "Ray")]), entered: Some({ ..entered, accepted: true }) })
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("people_accepted", args=[("name", "Ray")])) && shows(t, "Ray") && !shows(t, msg("people_add_enter_title")), "said, closed, Ray listed")
   t.dispose()
 }
@@ -102,22 +102,22 @@ test "people tasks: a Task together and a request from the person count two, in 
   let sf = comma_app_state::SettingsFeed::{
     ..pp_feed([p1]),
     incoming_requests: Some([
-      comma_app_state::IncomingRequestRow::{ id: "rq1", sender_id: "p1", task: "", sender: "Pat Lee", email: "p1@example.com", title: "Check the deck", content: "Please", status: "pending", task_status: "", created_ms: comma_app_state::fixture_now_ms - 60000L, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ avatar: "", id: "rq1", sender_id: "p1", task: "", sender: "Pat Lee", email: "p1@example.com", title: "Check the deck", content: "Please", status: "pending", task_status: "", created_ms: comma_app_state::fixture_now_ms - 60000L, decline_reason: "", cft: None },
     ]),
   }
   pp_load(m, sf)
   let task = comma_app_state::TaskItem::{ id: "t_tog", title: "Plan the offsite", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - 120000L, report: "" }
   m.act(comma_app_state::AppAction::TasksLoaded([task]))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ id: "t_tog", activity: "running", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id: "t_tog", activity: "running", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }]))))
   m.act(comma_app_state::AppAction::OpenPerson(Some("p1")))
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("people_detail_tasks")) && shows(t, "2"), "Tasks 2")
   debug_assert(shows(t, msg("people_tasks_waiting")) && shows(t, "Check the deck"), "the request waits for the account")
   debug_assert(shows(t, status_of(comma_app_state::TaskState::InProgress).label(locale())) && shows(t, "Plan the offsite"), "the Task together in progress")
   debug_assert(t.query(view::Role::Button, label=msg("people_tasks_all")) is Some(_) && t.query(view::Role::Button, label=msg("people_tasks_requests")) is Some(_), "the filter with both kinds")
   t.click(view::Role::Button, label=msg("people_tasks_requests"))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, "Check the deck") && !shows(t, "Plan the offsite"), "requests only")
   t.dispose()
 }
@@ -129,11 +129,11 @@ test "people tasks: right-click gates archive on finished tasks, rolls back on f
   let sf = comma_app_state::SettingsFeed::{
     ..pp_feed([p1]),
     incoming_requests: Some([
-      comma_app_state::IncomingRequestRow::{ id: "rq_router", sender_id: "p1", task: "", sender: "Pat Lee", email: "p1@example.com", title: "Router handoff", content: "Via router", status: "accepted", task_status: "", created_ms: comma_app_state::fixture_now_ms - 50000L, decline_reason: "", cft: None },
-      comma_app_state::IncomingRequestRow::{ id: "rq_unloaded", sender_id: "p1", task: "t_unloaded", sender: "Pat Lee", email: "p1@example.com", title: "Unloaded incoming", content: "Missing task", status: "accepted", task_status: "completed", created_ms: comma_app_state::fixture_now_ms - 45000L, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ avatar: "", id: "rq_router", sender_id: "p1", task: "", sender: "Pat Lee", email: "p1@example.com", title: "Router handoff", content: "Via router", status: "accepted", task_status: "", created_ms: comma_app_state::fixture_now_ms - 50000L, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ avatar: "", id: "rq_unloaded", sender_id: "p1", task: "t_unloaded", sender: "Pat Lee", email: "p1@example.com", title: "Unloaded incoming", content: "Missing task", status: "accepted", task_status: "completed", created_ms: comma_app_state::fixture_now_ms - 45000L, decline_reason: "", cft: None },
     ]),
     sent_requests: Some([
-      comma_app_state::SentRequestRow::{ id: "sr_done", to_id: "p1", to: "Pat Lee", email: "p1@example.com", title: "Check weather", content: "Weather?", status: "accepted", sender_status: "replied", decline_reason: "", task_status: "completed", reply: "Sunny", updated_ms: comma_app_state::fixture_now_ms - 30000L },
+      comma_app_state::SentRequestRow::{ avatar: "", id: "sr_done", to_id: "p1", to: "Pat Lee", email: "p1@example.com", title: "Check weather", content: "Weather?", status: "accepted", sender_status: "replied", decline_reason: "", task_status: "completed", reply: "Sunny", updated_ms: comma_app_state::fixture_now_ms - 30000L },
     ]),
   }
   pp_load(m, sf)
@@ -141,42 +141,42 @@ test "people tasks: right-click gates archive on finished tasks, rolls back on f
   let done_task = comma_app_state::TaskItem::{ id: "t_tog", title: "Plan the offsite", state: comma_app_state::TaskState::Done, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - 120000L, report: "" }
   m.act(comma_app_state::AppAction::TasksLoaded([running, done_task]))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
-    comma_app_state::TaskMeta::{ id: "t_run", activity: "running", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
-    comma_app_state::TaskMeta::{ id: "t_tog", activity: "idle", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
+    comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id: "t_run", activity: "running", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
+    comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id: "t_tog", activity: "idle", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
   ]))))
   m.act(comma_app_state::AppAction::OpenPerson(Some("p1")))
   let t = page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   // Running hosted task, router-accepted incoming request, and unloaded incoming task do NOT expose Archive.
   let run_rect = t.get(view::Role::Button, label="Running offsite").rect
   t.right_click(run_rect.0 + run_rect.2 / 2.0, run_rect.1 + run_rect.3 / 2.0)
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(!shows(t, msg("tasks_archive")), "running hosted task exposes no Archive menu")
   let router_rect = t.get(view::Role::Button, label="Router handoff").rect
   t.right_click(router_rect.0 + router_rect.2 / 2.0, router_rect.1 + router_rect.3 / 2.0)
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(!shows(t, msg("task_requests_archive")) && !shows(t, msg("tasks_archive")), "router-accepted incoming request exposes no Archive menu")
   let unloaded_rect = t.get(view::Role::Button, label="Unloaded incoming").rect
   t.right_click(unloaded_rect.0 + unloaded_rect.2 / 2.0, unloaded_rect.1 + unloaded_rect.3 / 2.0)
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(!shows(t, msg("tasks_archive")), "unloaded incoming task exposes no Archive menu")
   // Finished hosted task exposes Archive, hides optimistically, and restores on archive failure.
   let host_rect = t.get(view::Role::Button, label="Plan the offsite").rect
   t.right_click(host_rect.0 + host_rect.2 / 2.0, host_rect.1 + host_rect.3 / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.tap_text(msg("tasks_archive"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::ArchiveTask("t_tog")), "right-click archives finished hosted task")
   debug_assert(!shows(t, "Plan the offsite"), "archived task hides optimistically")
   pp_load(m, comma_app_state::SettingsFeed::{ ..sf, failed: Some(("archive:t_tog", "not_finished")) })
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, "Plan the offsite"), "failed archive rolls back optimistic hide")
   // Right-click the replied sent request and Cancel it (even after recipient replied/completed).
   let sent_rect = t.get(view::Role::Button, label="Check weather").rect
   t.right_click(sent_rect.0 + sent_rect.2 / 2.0, sent_rect.1 + sent_rect.3 / 2.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.tap_text(msg("task_requests_cancel"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::UpdateSentRequest("sr_done", "cancel")), "right-click cancels replied sent request")
   t.dispose()
 }
@@ -187,22 +187,22 @@ test "people together: Collaborate takes another person and an address, starts w
   pp_load(m, pp_feed([pp_person("u_a", "Ann Lee", sends=Some(("g_a", false))), pp_person("u_b", "Bo Chen", sends=Some(("g_b", false)))]))
   m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("people_task_together"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("people_together_with", args=[("names", "Ann Lee")])), "with Ann")
   t.click(view::Role::Button, label=msg("people_add_people"))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   pp_menu_row(t, "Bo Chen")
-  t.run_shown(250.0)
+  t.run_for(250.0)
   debug_assert(shows(t, msg("people_together_with", args=[("names", "Ann Lee and Bo Chen")])), "with Ann and Bo")
   t.click(view::Role::Button, label=msg("people_invite_email"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::TextField, label=msg("people_invite_email"))
   t.type_text("c@x.com")
-  t.run_shown(50.0)
+  t.run_for(50.0)
   t.click(view::Role::Button, label=msg("people_invite_email_add"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("people_invite_email_note")), "the address will be emailed")
   match signals::untracked(fn() { m.together.get() }) {
     Some(d) => {
@@ -214,7 +214,7 @@ test "people together: Collaborate takes another person and an address, starts w
     }
     None => debug_assert(false, "a Task together being written")
   }
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("people_start_failed_invite_daily_limit")), "the limit in words")
   t.dispose()
 }
@@ -229,15 +229,15 @@ test "people request: Request their Comma opens a request to their first workspa
   pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([a]), targets })
   m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("people_send_request"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   match signals::untracked(fn() { m.new_task.get() }) {
     Some(d) => debug_assert(d.asking && d.recipient == "g_open" && d.recipient_name == "Ann Lee", "a request to the open one")
     None => debug_assert(false, "the New task window")
   }
   t.click(view::Role::Button, label="Ann Lee")
-  t.run_shown(250.0)
+  t.run_for(250.0)
   let full = "Ann Lee Home · " + msg("task_requests_sent_today", args=[("count", "20"), ("limit", "20")])
   let open = "Ann Lee Lab · " + msg("task_requests_sent_today", args=[("count", "3"), ("limit", "20")])
   debug_assert(t.query(view::Role::MenuItem, label=full) is Some(_) && t.get(view::Role::MenuItem, label=full).disabled, "the full one listed, not to be chosen")
@@ -250,21 +250,21 @@ test "people read failed: the rail says it with Retry, which reads People again;
   let fx = effects_of(m)
   pp_load(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people_failed: "http_500" })
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("people_load_failed")), "said")
   let before = pp_settings(fx).length()
   t.click(view::Role::Button, label=msg("common_retry"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let after = pp_settings(fx)
   debug_assert(after.length() == before + 1 && after[after.length() - 1] == comma_app_state::SettingsCmd::OpenArea("people"), "People read again")
   // (their tasks: Tasks narrowed to `from:<them>`)
   pp_load(m, pp_feed([pp_person("u_a", "Ann Lee", sends=Some(("g_a", false)))]))
   m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("people_actions", args=[("name", "Ann Lee")]))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   t.click(view::Role::MenuItem, label=msg("people_their_tasks"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   match signals::untracked(fn() { m.route.get() }) {
     comma_app_state::Route::Tasks(_, _, _) => ()
     _ => debug_assert(false, "on Tasks")
@@ -279,7 +279,7 @@ test "people rail: a 60-character name ends in … inside its row's padding" {
   debug_assert(long.length() == 60, "60 characters")
   pp_load(m, pp_feed([pp_person("u_long", long)]))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // (the rail beside the app's sidebar: its row ends at the rail's `px-xs` and the row's `px-md`)
   let rail = t.get(view::Role::Group, label=msg("people_title")).rect
   let row_right = rail.0 + rail.2 - comma_tokens::space_xs - comma_tokens::space_md
@@ -303,9 +303,9 @@ test "people tasks (#6804): a Task row opens in the right sidebar and the person
   pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_a", "Ann Lee")]), collabs: Some([collab]) })
   m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label="Plan the launch")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let mut opened = false
   for tab in signals::untracked(fn() { m.sidebar.tabs.get() }) {
     match tab {
@@ -316,5 +316,30 @@ test "people tasks (#6804): a Task row opens in the right sidebar and the person
   debug_assert(opened, "the Task opened in the right sidebar")
   debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::People), "still on People")
   debug_assert(signals::untracked(fn() { m.person_open.get() }) == Some("u_a"), "Ann still chosen")
+  t.dispose()
+}
+
+test "people picker: each person with their face, their picture once its bytes are here" {
+  let m = pp_model()
+  let k = person_avatar_key("u_b", "rev")
+  let b = comma_app_state::PersonRow::{ ..pp_person("u_b", "Bo Chen", sends=Some(("g_b", false))), avatar: k }
+  pp_load(m, pp_feed([pp_person("u_a", "Ann Lee", sends=Some(("g_a", false))), b]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(k, comma_app_state::MediaState::MediaHere(sample_png(), "image/png")))))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_task_together"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_add_people"))
+  t.run_for(500.0)
+  let rect = match t.query(view::Role::MenuItem, label="Bo Chen") { Some(n) => n.rect; None => t.get(view::Role::MenuItemCheckbox, label="Bo Chen").rect }
+  let mut drawn = false
+  for d in t.drawn() {
+    match d.image {
+      Some((src, _, _)) => if src.contains(k) && d.x >= rect.0 && d.x + d.w <= rect.0 + rect.2 + 0.5 && d.y >= rect.1 && d.y + d.h <= rect.1 + rect.3 + 0.5 { drawn = true }
+      None => ()
+    }
+  }
+  debug_assert(drawn, "Bo's row shows their picture")
   t.dispose()
 }

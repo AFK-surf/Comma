@@ -41,7 +41,7 @@ defmodule Comma.Analytics.ExportTest do
 
     SystemsRuntime.Proc.send(worker, :flush)
     :sys.get_state(worker)
-    assert_receive {:posthog, "/batch/", %{"api_key" => "phc_test", "batch" => events}}
+    assert_received {:posthog, "/batch/", %{"api_key" => "phc_test", "batch" => events}}
     profile = Enum.find(events, &(&1["event"] == "$identify"))
     assert profile["distinct_id"] == user["id"]
     assert profile["properties"]["$set"]["email"] == "alice@example.com"
@@ -54,12 +54,12 @@ defmodule Comma.Analytics.ExportTest do
     refute Map.has_key?(registration["properties"], "email")
 
     assert {:ok, nil} = Export.page()
-    assert_receive {:posthog, _, %{"batch" => repeated}}
+    assert_received {:posthog, _, %{"batch" => repeated}}
     assert [refreshed] = repeated
     assert refreshed["properties"] == profile["properties"]
     assert refreshed["uuid"] != profile["uuid"]
     assert :ok = Export.entries([%{user_id: user["id"], event: :profile}])
-    assert_receive {:posthog, _, %{"batch" => [identified]}}
+    assert_received {:posthog, _, %{"batch" => [identified]}}
     assert identified["properties"] == profile["properties"]
   end
 
@@ -84,7 +84,7 @@ defmodule Comma.Analytics.ExportTest do
                %{user_id: guest.id, event: :profile}
              ])
 
-    refute_receive {:posthog, _, _}
+    refute_received {:posthog, _, _}
   end
 
   test "the worker retries unchanged events then stops after three failures", %{status: status} do
@@ -102,8 +102,8 @@ defmodule Comma.Analytics.ExportTest do
     requests =
       for attempt <- 1..3 do
         SystemsRuntime.Proc.send(worker, :flush)
-        assert_receive {:posthog, _, %{"batch" => [event]}}
         :sys.get_state(worker)
+        assert_received {:posthog, _, %{"batch" => [event]}}
 
         if attempt == 1 do
           Comma.Analytics.capture(user["id"], "comma_task_review_accepted", "review-next", %{})
@@ -117,15 +117,13 @@ defmodule Comma.Analytics.ExportTest do
 
     for _ <- 1..3 do
       SystemsRuntime.Proc.send(worker, :flush)
-
-      assert_receive {:posthog, _, %{"batch" => [%{"event" => "comma_task_review_accepted"}]}}
-
       :sys.get_state(worker)
+      assert_received {:posthog, _, %{"batch" => [%{"event" => "comma_task_review_accepted"}]}}
     end
 
     SystemsRuntime.Proc.send(worker, :flush)
     :sys.get_state(worker)
-    refute_receive {:posthog, _, _}
+    refute_received {:posthog, _, _}
   end
 
   test "DNT suppresses task observations and ordinary task observations still enqueue" do

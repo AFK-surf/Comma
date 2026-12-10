@@ -37,13 +37,155 @@ fn sheet_scrim() -> Int64 {
   if comma_ui::is_dark() { comma_tokens::palette_alpha_black50 } else { comma_tokens::palette_alpha_black20 }
 }
 
+// Label for the currently selected New Task runtime environment (#6737: aligned with desktop NewStationTaskDialog).
+fn mobile_env_label(m : comma_app_state::AppModel) -> String {
+  let target = match m.new_task.get() {
+    Some(d) => d.target
+    None => comma_app_state::NewTaskTarget::TargetCloud
+  }
+  match target {
+    comma_app_state::NewTaskTarget::TargetCloud => comma_app::msg("station_task_cloud")
+    comma_app_state::NewTaskTarget::TargetComputer(id) => {
+      let (_, stations, _) = comma_app::new_task_machines()
+      for s in stations {
+        if s.id == id {
+          return s.name
+        }
+      }
+      id
+    }
+    comma_app_state::NewTaskTarget::TargetStation(dev_id, st_id) => {
+      for dv in m.new_task_devices.get() {
+        if dv.id == dev_id {
+          if dv.stations.length() > 1 {
+            for st in dv.stations {
+              if st.0 == st_id {
+                return dv.name + " · " + st.1
+              }
+            }
+          }
+          return dv.name
+        }
+      }
+      comma_app::msg("station_task_cloud")
+    }
+    comma_app_state::NewTaskTarget::TargetRepo(owner, name, _) =>
+      if owner != "" && name != "" { owner + "/" + name } else { comma_app::en_zh("Write code", "写代码") }
+  }
+}
+
+// Label for the currently selected New Task model (`cloudTaskModels`, #6737).
+fn mobile_model_label(m : comma_app_state::AppModel) -> String {
+  let target = match m.new_task.get() {
+    Some(d) => d.target
+    None => comma_app_state::NewTaskTarget::TargetCloud
+  }
+  match target {
+    comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => {
+      let runs = comma_app::new_task_runs()
+      let chosen_run = comma_app::new_task_run_chosen()
+      let draft_model = match m.new_task.get() { Some(d) => d.model.unwrap_or(""); None => "" }
+      let pick = if chosen_run != "" { chosen_run } else { draft_model }
+      for r in runs {
+        if r.0 == pick {
+          return r.1
+        }
+      }
+      if runs.length() > 0 {
+        return runs[0].1
+      }
+    }
+    _ => ()
+  }
+  let models = m.new_task_models.get()
+  let chosen = match m.new_task.get() {
+    Some(d) => d.model
+    None => None
+  }
+  match chosen {
+    Some(id) => {
+      for md in models {
+        if md.id == id {
+          return md.name
+        }
+      }
+    }
+    None => {
+      for md in models {
+        if md.default {
+          return md.name
+        }
+      }
+    }
+  }
+  if models.length() > 0 {
+    models[0].name
+  } else {
+    comma_app::en_zh("Model", "模型")
+  }
+}
+
+///|
+/// Environment choices offered in the mobile New Task sheet (#6737, PhoneCodingModel.swift:479):
+/// Cloud computer and Write code (always, including Team workspaces), plus (in personal workspaces)
+/// ready enrolled/own computers with duplicate-name short-ID disambiguation and connected Monoid stations.
+pub fn mobile_env_choices(m : comma_app_state::AppModel) -> Array[(String, comma_app_state::NewTaskTarget)] {
+  let repo_target = match comma_app::new_task_default_repo() {
+    Some((owner, name, branch)) => comma_app_state::NewTaskTarget::TargetRepo(owner, name, branch)
+    None => comma_app_state::NewTaskTarget::TargetRepo("", "", "")
+  }
+  let out : Array[(String, comma_app_state::NewTaskTarget)] = [
+    (comma_app::msg("station_task_cloud"), comma_app_state::NewTaskTarget::TargetCloud),
+    (comma_app::en_zh("Write code", "写代码"), repo_target),
+  ]
+  if m.workspace_team.get() {
+    return out
+  }
+  let (_, stations, _) = comma_app::new_task_machines()
+  for s in stations {
+    if !s.online {
+      continue
+    }
+    let mut dup = 0
+    for o in stations {
+      if o.name == s.name {
+        dup += 1
+      }
+    }
+    let label = if dup > 1 { s.name + " · " + comma_app::short_device_id(s.id) } else { s.name }
+    out.push((label, comma_app_state::NewTaskTarget::TargetComputer(s.id)))
+  }
+  for dv in m.new_task_devices.get() {
+    if dv.stations.length() > 1 {
+      for st in dv.stations {
+        out.push((dv.name + " · " + st.1, comma_app_state::NewTaskTarget::TargetStation(dv.id, st.0)))
+      }
+    } else {
+      let st = signals::untracked(fn() { m.station_for(dv) })
+      out.push((dv.name, comma_app_state::NewTaskTarget::TargetStation(dv.id, st)))
+    }
+  }
+  out
+}
+
 ///|
 /// The New task sheet in `parent` while the model's New task panel is open.
 pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav, up~ : signals::Signal[Bool] = signals::signal(false), shown~ : Option[signals::Signal[Bool]] = None) -> Unit {
   let starting = fn() { match m.new_task.get() { Some(d) => d.stage == comma_app_state::NewTaskStage::NewTaskStarting; None => false } }
-  let can_start = fn() { match m.new_task.get() { Some(d) => d.text.trim(" ").to_string() != "" && d.stage != comma_app_state::NewTaskStage::NewTaskStarting; None => false } }
-  let refused = fn() { match m.new_task.get() { Some(d) => match d.stage { comma_app_state::NewTaskStage::NewTaskRefused(w) => w; _ => "" }; None => "" } }
+  let can_start = fn() { match m.new_task.get() { Some(d) => d.text.trim(" ").to_string() != "" && d.stage != comma_app_state::NewTaskStage::NewTaskStarting && comma_app::new_task_place_ready(m); None => false } }
+  let refused = fn() {
+    let r = match m.new_task.get() { Some(d) => match d.stage { comma_app_state::NewTaskStage::NewTaskRefused(w) => w; _ => "" }; None => "" }
+    if r != "" { r } else { comma_app::new_task_place_problem(m) }
+  }
+  let env_open = signals::signal(false)
+  let repo_open = signals::signal(false)
+  let branch_open = signals::signal(false)
+  let model_open = signals::signal(false)
   let close = fn() {
+    env_open.set(false)
+    repo_open.set(false)
+    branch_open.set(false)
+    model_open.set(false)
     nav.new_task_requested.set(false)
     m.act(comma_app_state::AppAction::CloseNewTask)
   }
@@ -71,11 +213,21 @@ pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : 
         let _ = h.box(fn(mid : view::View) -> Unit {
           let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
           let _ = lg::liquid_bar_pill_group_node(mid, fn(cap : view::View) -> Unit {
-            let _ = cap.max_width(view::Live::Is(Some(240.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            .padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
-            let _ = comma_app::words_node(cap, fn() { comma_app::en_zh("Comma cloud", "Comma 云端") }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
-            let _ = comma_ui::icon_node(cap, comma_icons::outlined_chevron_down_small, chip_chevron, ink_primary)
-          }, height=touch, pad=0.0, gap=comma_tokens::space_sm, label=fn() { comma_app::en_zh("Run in", "运行于") })
+            let _ = comma_app::plain_button(cap, fn() { comma_app::en_zh("Run in", "运行于") }, fn() {
+              comma_ui::cause(fn() {
+                repo_open.set(false)
+                branch_open.set(false)
+                model_open.set(false)
+                env_open.set(!signals::untracked(fn() { env_open.get() }))
+              })
+            }, fn(btn : view::View) {
+              let _ = btn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+              .max_width(view::Live::Is(Some(240.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              .padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
+              let _ = comma_app::words_node(btn, fn() { mobile_env_label(m) }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
+              let _ = comma_ui::icon_node(btn, comma_icons::outlined_chevron_down_small, chip_chevron, ink_primary)
+            })
+          }, height=touch, pad=0.0, gap=0.0, label=fn() { comma_app::en_zh("Run in", "运行于") })
         })
         // (Create: `.glassProminent` in the brand, the arrow white; textPlaceholder while there is nothing to make)
         let _ = comma_app::plain_button(h, fn() { comma_app::en_zh("Create task", "创建任务") }, fn() {
@@ -90,7 +242,7 @@ pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : 
           .shadow(view::Live::By(fn() { if comma_ui::is_dark() { (6.0, 2.0, 0x00000038L) } else { (10.0, 3.0, 0x0000000FL) } }))
           comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
           let _ = comma_ui::icon_node(b, comma_icons::outlined_arrow_up, new_task_glyph, fn() { comma_ui::colors().text_white })
-        })
+        }, disabled=fn() { !can_start() })
       })
       // (the editor: the first message filling the sheet; its placeholder 5 further in and 12 down)
       let _ = sh.box(fn(ed : view::View) -> Unit {
@@ -118,17 +270,194 @@ pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : 
       // (the properties under the editor, 16 in and 12 over and under: the model's chip, a glass capsule 44 high, 12
       // in, its glyph 16, its name in `.subheadline` medium and the small chevron 12, 6 apart)
       let _ = sh.box(fn(pr : view::View) -> Unit {
-        let _ = pr.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((grouped_margin, comma_tokens::space_lg, grouped_margin, comma_tokens::space_lg)))
+        let _ = pr.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((grouped_margin, comma_tokens::space_lg, grouped_margin, comma_tokens::space_lg)))
+        pr.show(fn() {
+          match m.new_task.get() {
+            Some(d) => match d.target { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false }
+            None => false
+          }
+        }, fn(rp : view::View) -> Unit {
+          let _ = lg::liquid_bar_pill_group_node(rp, fn(chip : view::View) -> Unit {
+            let _ = comma_app::plain_button(chip, fn() { comma_app::msg("coding_repo") }, fn() {
+              comma_ui::cause(fn() {
+                env_open.set(false)
+                branch_open.set(false)
+                model_open.set(false)
+                repo_open.set(!signals::untracked(fn() { repo_open.get() }))
+              })
+            }, fn(btn : view::View) {
+              let _ = btn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+              .max_width(view::Live::Is(Some(180.0))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+              let _ = comma_app::words_node(btn, fn() {
+                match m.new_task.get() {
+                  Some(d) => match d.target {
+                    comma_app_state::NewTaskTarget::TargetRepo(o, n, _) if o != "" && n != "" => o + "/" + n
+                    _ => comma_app::msg("coding_repo")
+                  }
+                  None => comma_app::msg("coding_repo")
+                }
+              }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
+              let _ = comma_ui::icon_node(btn, comma_icons::outlined_chevron_down_small, chip_chevron, ink_primary)
+            })
+          }, height=touch, pad=0.0, gap=0.0, label=fn() { comma_app::msg("coding_repo") })
+        })
+        pr.show(fn() {
+          match m.new_task.get() {
+            Some(d) => match d.target {
+              comma_app_state::NewTaskTarget::TargetRepo(o, n, _) if o != "" && n != "" =>
+                match comma_app::new_task_branches(o, n) {
+                  Some(bs) => bs.length() > 0
+                  None => false
+                }
+              _ => false
+            }
+            None => false
+          }
+        }, fn(bp : view::View) -> Unit {
+          let _ = lg::liquid_bar_pill_group_node(bp, fn(chip : view::View) -> Unit {
+            let _ = comma_app::plain_button(chip, fn() { comma_app::msg("coding_base_branch") }, fn() {
+              comma_ui::cause(fn() {
+                env_open.set(false)
+                repo_open.set(false)
+                model_open.set(false)
+                branch_open.set(!signals::untracked(fn() { branch_open.get() }))
+              })
+            }, fn(btn : view::View) {
+              let _ = btn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+              .width(view::Live::Is(Some(92.0))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+              let _ = comma_app::words_node(btn, fn() {
+                match m.new_task.get() {
+                  Some(d) => match d.target {
+                    comma_app_state::NewTaskTarget::TargetRepo(_, _, b) if b != "" => b
+                    _ => comma_app::msg("coding_base_branch")
+                  }
+                  None => comma_app::msg("coding_base_branch")
+                }
+              }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
+              let _ = comma_ui::icon_node(btn, comma_icons::outlined_chevron_down_small, chip_chevron, ink_primary)
+            })
+          }, height=touch, pad=0.0, gap=0.0, label=fn() { comma_app::msg("coding_base_branch") })
+        })
         let _ = lg::liquid_bar_pill_group_node(pr, fn(chip : view::View) -> Unit {
-          let _ = chip.max_width(view::Live::Is(Some(220.0))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
-          // (`central-brain` is not among the glyphs comma_icons carries: the nearest, the sparkles, stands in)
-          let _ = comma_ui::icon_node(chip, comma_icons::outlined_sparkles_two, chip_glyph, ink_primary)
-          let _ = comma_app::words_node(chip, fn() { comma_app::en_zh("Model", "模型") }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
-          let _ = comma_ui::icon_node(chip, comma_icons::outlined_chevron_down_small, chip_chevron, ink_primary)
-        }, height=touch, pad=0.0, gap=comma_tokens::space_sm, label=fn() { comma_app::en_zh("Model and account", "模型与账号") })
+          let _ = comma_app::plain_button(chip, fn() { comma_app::en_zh("Model and account", "模型与账号") }, fn() {
+            comma_ui::cause(fn() {
+              env_open.set(false)
+              repo_open.set(false)
+              branch_open.set(false)
+              model_open.set(!signals::untracked(fn() { model_open.get() }))
+            })
+          }, fn(btn : view::View) {
+            let _ = btn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+            .width(view::Live::Is(Some(160.0))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+            // (`central-brain` is not among the glyphs comma_icons carries: the nearest, the sparkles, stands in)
+            let _ = comma_ui::icon_node(btn, comma_icons::outlined_sparkles_two, chip_glyph, ink_primary)
+            let _ = comma_app::words_node(btn, fn() { mobile_model_label(m) }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
+            let _ = comma_ui::icon_node(btn, comma_icons::outlined_chevron_down_small, chip_chevron, ink_primary)
+          })
+        }, height=touch, pad=0.0, gap=0.0, label=fn() { comma_app::en_zh("Model and account", "模型与账号") })
       })
       // (the home indicator's room, less what the sheet already stands off the screen's foot)
       let _ = sh.box(fn(sb : view::View) -> Unit { let _ = sb.height(view::Live::By(fn() { let r = safe_bottom() - sheet_float_inset; Some(if r < 0.0 { 0.0 } else { r }) })).shrink(view::Live::Is(0.0)) })
+      pull_menu(sh, env_open, fn() { new_task_header_top + touch }, fn() {
+        let cur = match signals::untracked(fn() { m.new_task.get() }) {
+          Some(d) => d.target
+          None => comma_app_state::NewTaskTarget::TargetCloud
+        }
+        let rows : Array[MenuItem] = []
+        for ch in signals::untracked(fn() { mobile_env_choices(m) }) {
+          let tgt = ch.1
+          let is_checked = match (cur, tgt) {
+            (comma_app_state::NewTaskTarget::TargetRepo(_, _, _), comma_app_state::NewTaskTarget::TargetRepo(_, _, _)) => true
+            _ => cur == tgt
+          }
+          rows.push(menu_item(ch.0, fn() {
+            comma_ui::cause(fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(tgt)) })
+          }, checked=is_checked))
+        }
+        rows
+      }, label=comma_app::en_zh("Run in", "运行于"))
+      pull_menu(sh, repo_open, fn() { new_task_header_top + touch }, fn() {
+        let cur = match signals::untracked(fn() { m.new_task.get() }) {
+          Some(d) => d.target
+          None => comma_app_state::NewTaskTarget::TargetCloud
+        }
+        let rows : Array[MenuItem] = []
+        match comma_app::new_task_repos().list {
+          Some(list) => {
+            for r in list {
+              let tgt = comma_app_state::NewTaskTarget::TargetRepo(r.owner, r.name, r.default_branch)
+              rows.push(menu_item(r.owner + "/" + r.name, fn() {
+                comma_ui::cause(fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(tgt)) })
+              }, checked=cur == tgt))
+            }
+          }
+          None => ()
+        }
+        rows
+      }, label=comma_app::msg("coding_repo"))
+      pull_menu(sh, branch_open, fn() { new_task_header_top + touch }, fn() {
+        let cur = match signals::untracked(fn() { m.new_task.get() }) {
+          Some(d) => d.target
+          None => comma_app_state::NewTaskTarget::TargetCloud
+        }
+        let rows : Array[MenuItem] = []
+        match cur {
+          comma_app_state::NewTaskTarget::TargetRepo(o, n, cur_b) if o != "" && n != "" =>
+            match comma_app::new_task_branches(o, n) {
+              Some(bs) => {
+                for br in bs {
+                  let next_b = br
+                  rows.push(menu_item(br, fn() {
+                    comma_ui::cause(fn() {
+                      m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(o, n, next_b)))
+                    })
+                  }, checked=cur_b == br))
+                }
+              }
+              None => ()
+            }
+          _ => ()
+        }
+        rows
+      }, label=comma_app::msg("coding_base_branch"))
+      pull_menu(sh, model_open, fn() { new_task_header_top + touch }, fn() {
+        let cur_target = match signals::untracked(fn() { m.new_task.get() }) {
+          Some(d) => d.target
+          None => comma_app_state::NewTaskTarget::TargetCloud
+        }
+        let cur = match signals::untracked(fn() { m.new_task.get() }) {
+          Some(d) => d.model
+          None => None
+        }
+        let rows : Array[MenuItem] = []
+        match cur_target {
+          comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => {
+            let runs = comma_app::new_task_runs()
+            let active_run = comma_app::new_task_run_chosen()
+            for r in runs {
+              let rid = r.0
+              let checked = active_run == rid || (active_run == "" && cur == Some(rid))
+              rows.push(menu_item(r.1, fn() {
+                comma_ui::cause(fn() {
+                  comma_app::new_task_choose_run(rid)
+                  m.act(comma_app_state::AppAction::NewTaskModel(rid))
+                })
+              }, checked~))
+            }
+          }
+          _ => ()
+        }
+        if rows.length() == 0 {
+          for md in signals::untracked(fn() { m.new_task_models.get() }) {
+            let mid = md.id
+            let checked = match cur { Some(c) => c == mid; None => md.default }
+            rows.push(menu_item(md.name, fn() {
+              comma_ui::cause(fn() { m.act(comma_app_state::AppAction::NewTaskModel(mid)) })
+            }, checked~))
+          }
+        }
+        rows
+      }, label=comma_app::en_zh("Model and account", "模型与账号"))
     })
   })
 }

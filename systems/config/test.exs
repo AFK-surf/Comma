@@ -189,8 +189,8 @@ config :systems_observability, port: 0
 # assertions against the node-global Salix test database.
 config :salix_im, :conversation_search_worker, false
 config :salix_im, :conversation_archive_worker, false
-# Tests run the station Task owner sweep themselves (`SalixIM.StationTaskWatchRecovery.sweep/1`).
-config :salix_im, :station_task_watch_recovery, false
+# Tests run the Task owner sweep themselves (`SalixIM.TaskWatchRecovery.sweep/1`).
+config :salix_im, :task_watch_recovery, false
 config :salix_im, :task_files_backfill, false
 config :salix_im, :task_feed_backfill, false
 # Its sampler's timer would run beside every test; a test starts its own.

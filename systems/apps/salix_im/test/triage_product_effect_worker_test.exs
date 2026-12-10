@@ -26,19 +26,19 @@ defmodule SalixIM.Triage.ProductEffectWorkerTest do
                settle_fun: settle_fun
              )
 
-    assert_receive {:claim_opts, [limit: 5, lease_ms: 30_000]}
+    assert_received {:claim_opts, [limit: 5, lease_ms: 30_000]}
 
-    assert_receive {:settled_effect,
-                    %{
-                      adapter: :audit_sink,
-                      outcome: :applied,
-                      external_writes: 0,
-                      communication: %{
-                        "kind" => "reply",
-                        "status" => "captured",
-                        "text" => "Please confirm the owner."
-                      }
-                    }}
+    assert_received {:settled_effect,
+                     %{
+                       adapter: :audit_sink,
+                       outcome: :applied,
+                       external_writes: 0,
+                       communication: %{
+                         "kind" => "reply",
+                         "status" => "captured",
+                         "text" => "Please confirm the owner."
+                       }
+                     }}
   end
 
   test "a local-completion retry audits the provider write that already happened" do
@@ -59,8 +59,8 @@ defmodule SalixIM.Triage.ProductEffectWorkerTest do
                end
              )
 
-    assert_receive {:completion_retry_effect,
-                    %{outcome: :failed, retry: true, external_writes: 1}}
+    assert_received {:completion_retry_effect,
+                     %{outcome: :failed, retry: true, external_writes: 1}}
   end
 
   test "a retryable delegation failure cannot settle the obligation as applied" do
@@ -83,15 +83,15 @@ defmodule SalixIM.Triage.ProductEffectWorkerTest do
                settle_fun: settle_fun
              )
 
-    assert_receive {:settled_delegation_effect,
-                    %{
-                      outcome: :failed,
-                      retry: true,
-                      metadata: %{
-                        "delegation_error" => "task_create_unavailable",
-                        "delegations" => [%{"status" => "retry_scheduled"}]
-                      }
-                    }}
+    assert_received {:settled_delegation_effect,
+                     %{
+                       outcome: :failed,
+                       retry: true,
+                       metadata: %{
+                         "delegation_error" => "task_create_unavailable",
+                         "delegations" => [%{"status" => "retry_scheduled"}]
+                       }
+                     }}
   end
 
   test "an effect waiting for the CMFT voice keeps retrying past the attempt limit" do

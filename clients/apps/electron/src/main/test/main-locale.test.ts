@@ -55,19 +55,4 @@ describe("initializeElectronMainI18n", () => {
       })
     ).toBe("zh-CN");
   });
-
-  it("localizes the shutdown-safety dialog in Electron Main", () => {
-    expect(
-      messages.electron_shutdown_blocked_title(
-        { productName: "Comma" },
-        { locale: "zh-CN" }
-      )
-    ).toBe("Comma 无法安全退出");
-    expect(
-      messages.electron_shutdown_blocked_detail(
-        { productName: "Comma" },
-        { locale: "zh-CN" }
-      )
-    ).toContain("应用将保持打开");
-  });
 });

@@ -30,39 +30,11 @@ OUT="$(cd "$OUT" && pwd)"
 size_of() { stat -f %z "$1" 2>/dev/null || stat -c %s "$1"; }
 report() { printf '%-44s %12s B  %8.2f MB\n' "$1" "$2" "$(echo "$2 / 1048576" | bc -l)"; }
 
-# The app's Info.plist: edge to edge (MBUIEdge: the view reaches under the status bar and the home indicator, which
-# the system says to the app as its safe area), the page's colour under the bars light and dark (MBUIGround: Comma's
-# bg-primary), a launch screen so the app takes the whole screen, iPhone only.
-info_plist() {
-  cat <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-  <key>CFBundleName</key><string>Comma</string>
-  <key>CFBundleDisplayName</key><string>Comma</string>
-  <key>CFBundleExecutable</key><string>Comma</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleSupportedPlatforms</key><array><string>$1</string></array>
-  <key>MinimumOSVersion</key><string>16.0</string>
-  <key>UIDeviceFamily</key><array><integer>1</integer></array>
-  <key>UILaunchScreen</key><dict/>
-  <key>UIApplicationSupportsIndirectInputEvents</key><true/>
-  <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
-  <key>MBUIEdge</key><true/>
-  <key>MBUIGround</key><string>#FFFFFF,#0E0F11</string>
-</dict>
-</plist>
-EOF
-}
-
 echo "== iOS Simulator (ios_sim_arm64)"
 mkdir -p "$OUT/ios-sim/Comma.app"
 "$PIONC" build --release --target ios_sim_arm64 -o "$OUT/ios-sim/Comma.app/Comma" "$APP"
-info_plist iPhoneSimulator > "$OUT/ios-sim/Comma.app/Info.plist"
+bash packages/comma_mobile/scripts/ios-info-plist.sh iPhoneSimulator "$BUNDLE_ID" > "$OUT/ios-sim/Comma.app/Info.plist"
+plutil -lint -s "$OUT/ios-sim/Comma.app/Info.plist"
 codesign --force --sign - --timestamp=none "$OUT/ios-sim/Comma.app"
 report "ios-sim Comma (Mach-O)" "$(size_of "$OUT/ios-sim/Comma.app/Comma")"
 

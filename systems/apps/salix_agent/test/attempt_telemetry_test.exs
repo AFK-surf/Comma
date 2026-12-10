@@ -101,6 +101,26 @@ defmodule SalixAgent.AttemptTelemetryTest do
     assert fact.charge_status == "unattributed"
   end
 
+  test "an unavailable service reported inside an HTTP 200 answer is named in the fact" do
+    error =
+      {:error,
+       %{
+         "category" => "retryable_provider_error",
+         "message" => "LLM provider response ended as failed",
+         "provider_status" => "failed",
+         "status" => 503,
+         "body" =>
+           ~s({"type":"error","sequence_number":2,"error":{"type":"service_unavailable_error","code":null,"param":null,"message":"Unable to verify model access right now. Please retry."}}),
+         "retryable" => true
+       }}
+
+    fact =
+      AttemptTelemetry.build(@meter_ctx, 1, 6, :retry, error, 5_000, 1_200, 1_789_372_800_000)
+
+    assert fact.http_status == 503
+    assert fact.reason == "failed service_unavailable_error"
+  end
+
   test "provider bodies, messages, exception text and exit values never reach the fact" do
     secrets = [
       "sk-live-4f8a2c9e1b7d6a3f0e5c8b2a9d1f4e7c",

@@ -27,11 +27,13 @@ pub struct Place {
   pub keychain_service : String
 }
 
-// Runs the host until the render thread sends `Quit`; `downloads` where a download is written ("" none).
-pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place, downloads~ : String = "") -> Unit {
+// Runs the host until the render thread sends `Quit`; `downloads` where a download is written ("" none), `mesh_lib`
+// where the clients' iroh is ("" none: no station is reached).
+pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place, downloads~ : String = "", mesh_lib~ : String = "") -> Unit {
   let (secrets, store) = open_stores(w, place)
   let host = comma_net::NetHost::new(calls, secrets, store)
   host.set_downloads(downloads)
+  host.set_mesh_lib(mesh_lib)
   host.run(w, fn(ev : comma_net::NetEvent) -> Bool {
     sink.put(ev)
     true

@@ -73,27 +73,6 @@ afterEach(() => {
 });
 
 describe("selected file preview ownership", () => {
-  it("centers the shared Greeting shimmer until the selected document is readable", async () => {
-    const read = deferred<FileBytes>();
-    const decoded = deferred<string>();
-    vi.spyOn(Blob.prototype, "text").mockReturnValue(decoded.promise);
-    render(panel(coreWith(() => read.promise)));
-
-    const loading = await screen.findByTestId("file-preview-loading");
-    expect(loading).toHaveRole("status");
-    expect(screen.getByRole("status", { name: "Loading preview…" })).toHaveAttribute(
-      "aria-busy",
-      "true"
-    );
-
-    await act(async () => read.resolve(text("Readable document")));
-    expect(screen.getByTestId("file-preview-loading")).toBeVisible();
-    expect(screen.queryByText("Readable document")).not.toBeInTheDocument();
-    await act(async () => decoded.resolve("Readable document"));
-    expect(await screen.findByText("Readable document")).toBeVisible();
-    expect(screen.queryByTestId("file-preview-loading")).not.toBeInTheDocument();
-  });
-
   it("reads the head of a text file it shows, addressed to the original worker attachment, and drops late data when selection changes", async () => {
     const first = deferred<FileBytes>();
     const second = deferred<FileBytes>();

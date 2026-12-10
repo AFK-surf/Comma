@@ -203,3 +203,18 @@ test "bridge voice: preferences, custom voice, preview, 2-step verification, PIN
   settle_do(r, comma_app_state::SettingsCmd::VoiceSetKeyActive("vk_demo", false))
   debug_assert(asked(r, "PATCH", "/v1/comma/workspaces/ws_demo/voice-api-keys/vk_demo") == 1, "key status patched")
 }
+
+test "bridge settings: Briefing's proactive switch is read while the page shows and let go when it is left" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+  r.b.sync()
+  debug_assert(m.settings_feed.get().proactive == "on", "read with the page: \{m.settings_feed.get().proactive}")
+  // (recommendations.ts `proactive` stop: the page left, its value let go; opened again, the kept value then the read)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+  r.b.sync()
+  debug_assert(m.settings_feed.get().proactive == "", "let go: \{m.settings_feed.get().proactive}")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+  r.b.sync()
+  debug_assert(m.settings_feed.get().proactive == "on" && asked(r, "GET", "/v1/comma/groups/g_demo/proactive") == 2, "read again")
+}

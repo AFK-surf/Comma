@@ -11,7 +11,7 @@ defmodule SalixIM.TelegramTaskTopicsTest do
   }
 
   alias SalixStore.{Ids, S3}
-  alias SalixIM.TestSupport.BanditServer
+  alias SalixIM.TestSupport.{BanditServer, ReplyLedger}
 
   defmodule API do
     import Plug.Conn
@@ -199,6 +199,25 @@ defmodule SalixIM.TelegramTaskTopicsTest do
     settle_refute_receive({:telegram, "sendMessage", _}, 100)
   end
 
+  # A Message of the Task reaches the person in Telegram only through the
+  # topic. The Worker's reply goes there. The Router's does not, so the person
+  # still waits after it.
+  test "the Worker's reply answers the person in the topic, the Router's does not", ctx do
+    task = create_task(ctx, "Answered")
+    {:ok, binding} = open(ctx, task)
+    settle_receive({:telegram, "createForumTopic", _})
+
+    assert {:ok, :queued} =
+             ProviderHTTP.handle_telegram_update(ctx.connect, update(binding, 801, "A question"))
+
+    {payload, opts} = agent_input(ctx.worker["agent_id"], "A question")
+    scope = %{tenant_id: ctx.tenant, group_id: ctx.group}
+    waiting = &ReplyLedger.waiting_after_reply(&1, scope, task, payload, opts, &2)
+
+    assert waiting.(ctx.worker, "topic-worker-reply") == []
+    assert [_person] = waiting.(ctx.router, "topic-router-reply")
+  end
+
   test "a reply in the topic of a Task that ended reaches the Router", ctx do
     router = ctx.router["agent_id"]
     task = create_task(ctx, "Ended")
@@ -294,6 +313,17 @@ defmodule SalixIM.TelegramTaskTopicsTest do
              ProviderHTTP.handle_telegram_update(next, update(binding, 601, "old topic"))
 
     refute task_text(ctx.group, task) =~ "old topic"
+  end
+
+  defp agent_input(agent, text, attempts \\ 10)
+  defp agent_input(_, text, 0), do: flunk("the Agent did not receive the message: #{text}")
+
+  defp agent_input(agent, text, attempts) do
+    settle_receive({:agent_input, ^agent, payload, opts})
+
+    if String.contains?(inspect(payload[:content]), text),
+      do: {payload, opts},
+      else: agent_input(agent, text, attempts - 1)
   end
 
   defp assert_agent_input(agent, text, attempts \\ 10)

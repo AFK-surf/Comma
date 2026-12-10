@@ -1,0 +1,140 @@
+// The content panel as two cards (shell-layout.css `.comma-content-split`) and the rail's room moving the window
+// (window-chrome.css `.comma-app-shell { -webkit-app-region: drag }`).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (the content panel's cards as drawn: each one's hairline, radius-xl, 0.5px border-primary, as tall as the panel)
+fn split_cards(t : ui::Tester) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for d in t.drawn() {
+    if d.radius == comma_tokens::radius_xl && d.edge.0 == comma_tokens::border_width_0_5 && d.edge.1 == comma_ui::colors().border_primary && d.h > 600.0 && d.alpha > 0.5 {
+      out.push((d.x, d.y, d.w, d.h))
+    }
+  }
+  if out.length() == 2 && out[0].0 > out[1].0 {
+    let a = out[0]
+    out[0] = out[1]
+    out[1] = a
+  }
+  out
+}
+
+fn r4(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}, \{r.3})"
+}
+
+fn rs4(rs : Array[(Double, Double, Double, Double)]) -> String {
+  let parts : Array[String] = []
+  for r in rs {
+    parts.push(r4(r))
+  }
+  parts.join(" ")
+}
+
+test "content split: the route and the open Chat Sidebar are two cards space-md apart; closed, the route's card alone" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("req-1"), w=1440.0, h=900.0)
+  let t = page(m)
+  t.run_shown(400.0)
+  let one = split_cards(t)
+  debug_assert(one.length() == 1, "one card while the sidebar is closed: \{rs4(one)}")
+  let (x0, y0, w0, h0) = one[0]
+  debug_assert(x0 == comma_ui::left_rail_width && x0 + w0 == 1440.0 - comma_tokens::space_xs, "the route's card from the rail to the window's gutter: \{r4(one[0])}")
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(600.0)
+  let two = split_cards(t)
+  debug_assert(two.length() == 2, "two cards while the sidebar is open: \{rs4(two)}")
+  let (rx, ry, rw, rh) = two[0]
+  let (sx, sy, sw, sh) = two[1]
+  debug_assert(rx == x0 && ry == y0 && rh == h0, "the route's card keeps its place: \{r4(two[0])}")
+  debug_assert(sx - (rx + rw) == comma_ui::split_panel_gap, "a clear space-md between them: \{rx + rw} .. \{sx}")
+  debug_assert(sx + sw == 1440.0 - comma_tokens::space_xs && sy == ry && sh == rh, "the sidebar's card to the window's gutter: \{r4(two[1])}")
+  debug_assert(sw == m.clamped_sidebar_width(), "as wide as the sidebar: \{sw}")
+  // (nothing drawn in the gap: the window's ground shows through it)
+  let mid = rx + rw + comma_ui::split_panel_gap * 0.5
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().main_panel_bg && d.alpha > 0.5 && d.x < mid && d.x + d.w > mid && d.y < 400.0 && d.y + d.h > 400.0 {
+      debug_assert(false, "a main-panel-bg ground over the gap: \{r4((d.x, d.y, d.w, d.h))}")
+    }
+  }
+  // (closed again: it slides out past the window's edge and the route's card has all of it back)
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(600.0)
+  debug_assert(split_cards(t).length() == 1 && r4(split_cards(t)[0]) == r4(one[0]), "one card again: \{rs4(split_cards(t))}")
+  t.dispose()
+}
+
+test "left rail: a press where none of its places is moves the window; its places and the account's face take their presses" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("req-1"), w=1440.0, h=900.0)
+  let t = page(m)
+  t.run_shown(400.0)
+  let x = comma_ui::left_rail_width * 0.5
+  // (below Plugins, above the call's item and the account's face)
+  debug_assert(t.drags_window_at(x, 600.0), "the rail's room moves the window")
+  debug_assert(t.drags_window_at(2.0, 600.0), "its edge too")
+  let home = t.get(view::Role::Button, label=msg("nav_home")).rect
+  debug_assert(!t.drags_window_at(home.0 + home.2 * 0.5, home.1 + home.3 * 0.5), "Home is no window handle")
+  debug_assert(t.press_lands_at(home.0 + home.2 * 0.5, home.1 + home.3 * 0.5) == "pressed", "Home takes its press")
+  t.click(view::Role::Button, label=msg("nav_home"))
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "pressing Home goes Home")
+  // (the content panel is no window handle)
+  debug_assert(!t.drags_window_at(700.0, 600.0), "the route's card keeps its presses")
+  t.dispose()
+}
+
+// (the Chat Sidebar's card as drawn now: the content panel's card right of the rail's; None while it is not drawn)
+fn side_card(t : ui::Tester) -> Option[(Double, Double, Double, Double)] {
+  for c in split_cards(t) {
+    if c.0 > comma_ui::left_rail_width + 1.0 {
+      return Some(c)
+    }
+  }
+  None
+}
+
+test "content split: in a narrow window the sidebar's card keeps its drawn width all the way in and all the way out" {
+  // (960: the route's minimum 560 leaves the sidebar 320, less than the 440 chosen)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("req-1"), w=960.0, h=800.0)
+  let t = page(m, w=960.0, h=800.0)
+  t.run_shown(400.0)
+  let want = 960.0 - 4.0 - 68.0 - 560.0 - comma_app_state::split_panel_gap
+  comma_ui::cause(fn() { m.act(comma_app_state::AppAction::ToggleRightSidebar) })
+  let mut seen_in = 0
+  for _ in 0..<20 {
+    t.run_shown(16.0)
+    match side_card(t) {
+      Some((x, _, w, _)) => {
+        seen_in += 1
+        debug_assert(w == want, "on its way in at \{x}: \{w} wide, not \{want}")
+      }
+      None => ()
+    }
+  }
+  t.run_shown(400.0)
+  let (rest_x, _, rest_w, _) = side_card(t).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(rest_w == want && rest_x == 960.0 - 4.0 - want, "at rest: \{rest_x} \{rest_w}")
+  debug_assert(seen_in > 1, "seen on its way in: \{seen_in} frames")
+  comma_ui::cause(fn() { m.act(comma_app_state::AppAction::ToggleRightSidebar) })
+  let mut seen_out = 0
+  let mut last_x = rest_x
+  for _ in 0..<20 {
+    t.run_shown(16.0)
+    match side_card(t) {
+      Some((x, _, w, _)) => {
+        seen_out += 1
+        debug_assert(w == want, "on its way out at \{x}: \{w} wide, not \{want}")
+        debug_assert(x >= last_x, "it only slides out: \{last_x} then \{x}")
+        last_x = x
+      }
+      None => ()
+    }
+  }
+  debug_assert(seen_out > 1 && last_x > rest_x, "seen on its way out: \{seen_out} frames, to \{last_x}")
+  t.run_shown(400.0)
+  debug_assert(side_card(t) is None, "gone once out")
+  t.dispose()
+}

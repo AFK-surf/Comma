@@ -1061,13 +1061,6 @@ defmodule SalixIM.TaskPlacement do
     do:
       "the Group's Cloud VM did not come up in time: give runs_on {kind: cloud_vm} to have the Task wait for it"
 
-  # A Team Workspace runs only in the cloud (`SalixAgent.TeamWorkspace`).
-  defp runs_on_refusal(:team_workspace_cloud_only, _source),
-    do:
-      "this is a Team Workspace, which runs only in the cloud and never on a member's own " <>
-        "computer or the Cloud VM: give runs_on {kind: sandbox} for a managed sandbox " <>
-        "(with repo {owner, name} to work in a repository), or {kind: salix}. The Task was not made."
-
   defp runs_on_refusal(:device_offline, _source),
     do: "that station is not connected now; the Task was not made"
 

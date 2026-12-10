@@ -61,7 +61,7 @@ defmodule Comma.ProactiveText do
 
       Regex.match?(@latin_term_re, trimmed) ->
         Regex.match?(
-          ~r/(?:^|[^\p{L}\p{N}_])#{Regex.escape(trimmed)}(?:$|[^\p{L}\p{N}_])/iu,
+          ~r/(?:^|[^A-Za-z0-9_])#{Regex.escape(trimmed)}(?:$|[^A-Za-z0-9_])/iu,
           text
         )
 

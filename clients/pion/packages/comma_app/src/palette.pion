@@ -257,8 +257,10 @@ fn palette_row(parent : view::View, m : comma_app_state::AppModel, e : comma_app
 /// bound the scene zooms toward the next comma over 2 s on `easeInOut`, then holds 1.4 s (`sharedCycle`); the outer
 /// mark fades out by 30.88% of the cycle while the next comma (and its aperture in `bg-primary`) grows from 1% of the
 /// zoom to its end about its own middle and fades in by 23.97%, so the cycle's end is its start. Still where motion is
-/// reduced.
-pub fn comma_logo_animation_node(parent : view::View, side : Double, ink : () -> Int64) -> view::View {
+/// reduced. While `paused` it stands where it was (`[data-paused="true"]`: `animation-play-state: paused`); the next
+/// comma's aperture is drawn in `aperture` (`.comma-logo-animation__nested-aperture`'s fill, `bg-primary` unless its
+/// host says another).
+pub fn comma_logo_animation_node(parent : view::View, side : Double, ink : () -> Int64, paused~ : () -> Bool = fn() { false }, aperture~ : () -> Int64 = fn() { comma_ui::colors().bg_primary }) -> view::View {
   // (CommaLogoAnimation.tsx `logoPath`, `commaPath`, `nestedTransform`, `aperture`, the 730 view box)
   let logo_path = "M365.205 0C566.902 0 730.411 163.508 730.411 365.205C730.411 392.364 727.389 418.813 721.737 444.273C719.941 452.362 708.534 452.973 704.742 445.605C688.107 413.29 662.342 385.203 628.529 365.681C534.639 311.479 414.537 343.676 360.331 437.565C306.144 531.45 338.338 651.516 432.215 705.722C433.08 706.222 433.949 706.715 434.82 707.198C442.064 711.222 441.112 722.559 432.968 724.093C411.011 728.229 388.362 730.411 365.205 730.411C163.51 730.411 0.00300803 566.9 0 365.205C0.000195125 163.508 163.508 0.000175857 365.205 0Z"
   let comma_path = "M429.061 468.826C465.24 406.162 545.367 384.693 608.03 420.871C668.125 455.568 690.333 530.683 660.141 592.052C660.216 592.125 660.291 592.197 660.366 592.27C659.322 594.203 658.133 596.254 656.801 598.406C656.532 598.885 656.261 599.364 655.986 599.84C649.213 611.571 640.898 621.858 631.448 630.594C600.921 662.613 550.308 698.191 480.175 708.083C477.447 708.468 475.903 705.159 477.946 703.31C490.729 691.748 505.726 678.045 520.57 663.529C505.64 660.994 490.898 655.812 477.015 647.796C414.351 611.617 392.882 531.489 429.061 468.826Z"
@@ -276,7 +278,17 @@ pub fn comma_logo_animation_node(parent : view::View, side : Double, ink : () ->
   parent.box(fn(mark : view::View) -> Unit {
     let _ = mark.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).radius(view::Live::Is(side * 0.5)).points(view::Live::Is(false))
     .says(view::Live::Is(Some(view::said(view::Role::Image, label="Animated Comma logo"))))
-    let at = fn() { if ui::reduced_motion() { 0.0 } else { mark.cycle(cycle_ms) * cycle_ms } }
+    let held = signals::ref_new(0.0)
+    let at = fn() {
+      if ui::reduced_motion() {
+        0.0
+      } else if paused() {
+        held.v
+      } else {
+        held.v = mark.cycle(cycle_ms) * cycle_ms
+        held.v
+      }
+    }
     let zoomed = fn() { let t = at() / zoom_ms; if t >= 1.0 { 1.0 } else { logo_ease(t) } }
     let grown = fn() {
       let from = zoom_ms * 0.01
@@ -302,7 +314,7 @@ pub fn comma_logo_animation_node(parent : view::View, side : Double, ink : () ->
       layer(comma_svg, ink, fn() { 1.0 }, false)
       // (comma-logo-nested-fade: none till 17.6072%, whole by 23.9723%)
       let nested_alpha = fn() { let s = share(); if s <= 0.176072 { 0.0 } else if s >= 0.239723 { 1.0 } else { (s - 0.176072) / 0.063651 } }
-      layer(aperture_svg, fn() { comma_ui::colors().bg_primary }, nested_alpha, true)
+      layer(aperture_svg, aperture, nested_alpha, true)
       layer(nested_svg, ink, nested_alpha, true)
     })
   })
@@ -707,8 +719,11 @@ pub fn task_preview_node(parent : view::View, m : comma_app_state::AppModel, id 
     let _ = card.box(fn(b : view::View) -> Unit {
       let _ = b.fill()
       let open = signals::untracked(fn() { m.thread_messages(id) })
+      // (TaskConversationPreview.tsx renders ConversationThread: it opens following its foot, as a Task does
+      // (useStickToBottom), the newest message in sight)
       if open.length() > 0 {
-        let _ = thread_node(b, open, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m)
+        let ts = thread_scroll()
+        let _ = live_thread_node(b, fn() { open }, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m, scroll=ts.scroll, place=ts.place, follows=true, thread=id)
         return
       }
       // (read once as it shows: the core keeps what it read a while, Retry asks again)
@@ -738,7 +753,8 @@ pub fn task_preview_node(parent : view::View, m : comma_app_state::AppModel, id 
           }
           (Some(comma_app_state::TaskPreviewState::PreviewReady(_)), Some(msgs)) =>
             if msgs.length() > 0 {
-              let _ = thread_node(pane, msgs, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m)
+              let ts = thread_scroll()
+              let _ = live_thread_node(pane, fn() { msgs }, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m, scroll=ts.scroll, place=ts.place, follows=true, thread=id)
             } else {
               let _ = pane.box(fn(none : view::View) -> Unit {
                 let _ = none.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, comma_tokens::space_lg)))

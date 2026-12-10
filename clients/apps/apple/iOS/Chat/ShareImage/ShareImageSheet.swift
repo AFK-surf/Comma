@@ -86,6 +86,7 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
             }
         }
         controller.modalPresentationStyle = .overFullScreen
+        controller.modalPresentationCapturesStatusBarAppearance = true
         self.overlay = controller
         present(controller, animated: false)
     }
@@ -118,10 +119,12 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
 }
 
 /// Hosts `UIActivityViewController` inside a native `.pageSheet` (`UISheetPresentationController`) on compact widths
-/// (matching SwiftUI's `.sheet(item:)` container). On iOS 27, presenting `UIActivityViewController` directly triggers
-/// a Liquid Glass center-scale presentation (`_UIActivityViewControllerPresentationController`); hosting it inside a
-/// `.pageSheet` preserves native bottom-edge slide-in / slide-out transitions, `.medium()` / `.large()` detents, and
-/// interactive swipe-down dismissal across iOS 18, 26, and 27.
+/// (matching SwiftUI's `.sheet(item:)` container) or a native popover on regular ones. On iOS 27, presenting
+/// `UIActivityViewController` directly triggers a Liquid Glass center-scale presentation
+/// (`_UIActivityViewControllerPresentationController`) in the middle of the screen, over the floating card of an
+/// unfolded iPhone Duo. Hosting it preserves the `.pageSheet`'s bottom-edge slide-in / slide-out transitions,
+/// `.medium()` / `.large()` detents, and interactive swipe-down dismissal across iOS 18, 26, and 27, and keeps the
+/// popover at its anchor beside or below the card.
 @MainActor private final class ShareActivitySheetContainerController: UIViewController {
     let activity: UIActivityViewController
     var onWillAppear: ((UIViewControllerTransitionCoordinator?) -> Void)?
@@ -129,10 +132,16 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
     var onDidDismiss: (() -> Void)?
     var onSheetFrameChange: ((CGRect) -> Void)?
 
-    init(activity: UIActivityViewController) {
+    /// The popover's size until the share sheet says its own.
+    static let popoverSize = CGSize(width: 360, height: 480)
+
+    init(activity: UIActivityViewController, style: UIModalPresentationStyle) {
         self.activity = activity
         super.init(nibName: nil, bundle: nil)
-        modalPresentationStyle = .pageSheet
+        modalPresentationStyle = style
+        if style == .popover {
+            preferredContentSize = Self.popoverSize
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -147,52 +156,12 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
         activity.didMove(toParent: self)
     }
 
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        guard isBeingPresented else { return }
-        if let coordinator = transitionCoordinator {
-            coordinator.animate(alongsideTransition: { [weak self] _ in
-                UIView.performWithoutAnimation {
-                    self?.onWillAppear?(coordinator)
-                }
-            })
-        } else {
-            onWillAppear?(nil)
-        }
+    override func preferredContentSizeDidChange(forChildContentContainer container: any UIContentContainer) {
+        super.preferredContentSizeDidChange(forChildContentContainer: container)
+        let size = container.preferredContentSize
+        guard modalPresentationStyle == .popover, size.width > 0, size.height > 0 else { return }
+        preferredContentSize = CGSize(width: Self.popoverSize.width, height: size.height)
     }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        if let presented = presentationController?.presentedView, let window = presented.window {
-            let frame = presented.convert(presented.bounds, to: window)
-            if frame.height > 0 {
-                onSheetFrameChange?(frame)
-            }
-        }
-    }
-
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        if isBeingDismissed {
-            onWillDismiss?(transitionCoordinator)
-        }
-    }
-
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
-        if isBeingDismissed {
-            onDidDismiss?()
-        }
-    }
-}
-
-/// Tracks the exact moment `UIActivityViewController` starts presenting or dismissing when presented directly as a
-/// regular-width popover (iPhone Duo unfolded, iPad) so the floating share card moves in lockstep with the sheet.
-@MainActor private final class TrackedActivityViewController: UIActivityViewController {
-    var onWillAppear: ((UIViewControllerTransitionCoordinator?) -> Void)?
-    var onWillDismiss: ((UIViewControllerTransitionCoordinator?) -> Void)?
-    var onDidDismiss: (() -> Void)?
-    var onSheetFrameChange: ((CGRect) -> Void)?
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
@@ -262,6 +231,7 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
     private var pendingPresentationMode: SheetPresentationMode?
     private var presentationModeSyncTask: Task<Void, Never>?
     private var divisionRect: CGRect?
+    private var occlusionRect: CGRect?
     private var displayLink: CADisplayLink?
     private var activeTransitionUsesMetal = false
     private var hasStartedPresentation = false
@@ -289,26 +259,34 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
         self.stageModel = ShareCardStageModel(card: request.card)
         self.stageHosting = UIHostingController(rootView: ShareCardStageView(model: stageModel))
         super.init(nibName: nil, bundle: nil)
-        self.stageModel.onDivisionChange = { [weak self] division in
+        self.stageModel.onRegionsChange = { [weak self] regions in
             guard let self else { return }
-            let changed: Bool
-            switch (self.divisionRect, division) {
-            case (nil, nil):
-                changed = false
-            case (let lhs?, let rhs?):
-                changed = abs(lhs.minX - rhs.minX) > 1 || abs(lhs.minY - rhs.minY) > 1
-                    || abs(lhs.width - rhs.width) > 1 || abs(lhs.height - rhs.height) > 1
-            default:
-                changed = true
+            func moved(_ old: CGRect?, _ new: CGRect?) -> Bool {
+                switch (old, new) {
+                case (nil, nil): false
+                case (let lhs?, let rhs?):
+                    abs(lhs.minX - rhs.minX) > 1 || abs(lhs.minY - rhs.minY) > 1
+                        || abs(lhs.width - rhs.width) > 1 || abs(lhs.height - rhs.height) > 1
+                default: true
+                }
             }
-            guard changed else { return }
-            self.divisionRect = division
+            guard moved(self.divisionRect, regions.division) || moved(self.occlusionRect, regions.occlusion) else { return }
+            self.divisionRect = regions.division
+            self.occlusionRect = regions.occlusion
             self.recomputeLayout()
             self.updatePopoverAnchor()
         }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var prefersStatusBarHidden: Bool {
+        usesDuoVerticalBar
+    }
+
+    override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
+        .fade
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -377,6 +355,7 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
             self.recomputeLayout()
             self.syncCardHostParent()
             self.updatePopoverAnchor()
+            self.setNeedsStatusBarAppearanceUpdate()
         }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
@@ -551,6 +530,7 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
             isRegularHeight: isRegularHeight,
             hasVerticalBar: usesDuoVerticalBar,
             divisionRect: divisionRect,
+            occlusionRect: occlusionRect,
             sheetTopY: effectiveSheetTop,
             cardSize: request.card.size
         )
@@ -663,74 +643,57 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
             self.handleActivityDidDismiss()
         }
 
-        if mode == .compactPageSheet {
-            // Compact width / compact height (candybar iPhone, iPhone Duo cover screen, iPad compact Split View):
-            // host `UIActivityViewController` inside a native `.pageSheet` (`UISheetPresentationController`) so it
-            // always slides in and out from the bottom edge across iOS 18, 26, and 27 with native detents.
-            let activity = UIActivityViewController(activityItems: [request.file], applicationActivities: nil)
-            let container = ShareActivitySheetContainerController(activity: activity)
-            presentedSheetController = container
+        // Either way `UIActivityViewController` is a child of a container this presents: presented by itself on an
+        // iPhone, an unfolded iPhone Duo too, iOS 27 gives it its own presentation, which scales it up in the middle
+        // of the screen whatever its style or anchor (an iPad keeps it a popover).
+        // - Compact width / compact height (candybar iPhone, iPhone Duo cover screen, iPad compact Split View): a
+        //   native `.pageSheet`, so it slides in and out from the bottom edge across iOS 18, 26, and 27 with detents.
+        // - Regular×regular (iPhone Duo unfolded, iPad): a native popover anchored beside or below the floating card
+        //   with `passthroughViews`, so both card and share controls stay visible and interactive with zero overlap.
+        let activity = UIActivityViewController(activityItems: [request.file], applicationActivities: nil)
+        let container = ShareActivitySheetContainerController(
+            activity: activity,
+            style: mode == .compactPageSheet ? .pageSheet : .popover
+        )
+        presentedSheetController = container
 
-            if let sheet = container.sheetPresentationController {
-                sheet.detents = [.medium(), .large()]
-                sheet.prefersScrollingExpandsWhenScrolledToEdge = true
-                sheet.delegate = self
-            }
-            container.onWillAppear = onWillAppear
-            container.onSheetFrameChange = onSheetFrameChange
-            container.onWillDismiss = onWillDismiss
-            container.onDidDismiss = onDidDismiss
-            activity.completionWithItemsHandler = { [weak self, weak container] _, _, _, _ in
-                Task { @MainActor [weak self, weak container] in
-                    guard let self, !self.isSwitchingPresentationMode,
-                          let container, self.presentedSheetController === container else { return }
-                    self.activityCompleted = true
-                    self.presentationModeSyncTask?.cancel()
-                    self.presentationModeSyncTask = nil
-                    if container.presentingViewController != nil, !container.isBeingDismissed {
-                        container.dismiss(animated: true)
-                    } else if container.presentingViewController == nil {
-                        self.handleActivityDidDismiss()
-                    }
-                }
-            }
-
-            present(container, animated: animated)
-        } else {
-            // Regular×regular width & height (iPhone Duo unfolded, iPad): present directly as a native popover
-            // anchored beside or below the floating card with `passthroughViews` so both card and share controls stay
-            // visible and interactive with zero overlap.
-            let activity = TrackedActivityViewController(activityItems: [request.file], applicationActivities: nil)
-            presentedSheetController = activity
-
-            if let sheet = activity.sheetPresentationController {
-                sheet.detents = [.medium(), .large()]
-                sheet.prefersScrollingExpandsWhenScrolledToEdge = true
-                sheet.delegate = self
-            }
-            if let popover = activity.popoverPresentationController {
-                popover.delegate = self
-                updatePopoverAnchor(popover: popover)
-            }
-            activity.onWillAppear = onWillAppear
-            activity.onSheetFrameChange = onSheetFrameChange
-            activity.onWillDismiss = onWillDismiss
-            activity.onDidDismiss = onDidDismiss
-            activity.completionWithItemsHandler = { [weak self, weak activity] _, _, _, _ in
-                Task { @MainActor [weak self, weak activity] in
-                    guard let self, !self.isSwitchingPresentationMode,
-                          let activity, self.presentedSheetController === activity else { return }
-                    self.activityCompleted = true
-                    self.presentationModeSyncTask?.cancel()
-                    self.presentationModeSyncTask = nil
-                    if activity.presentingViewController == nil {
-                        self.handleActivityDidDismiss()
-                    }
-                }
-            }
-
-            present(activity, animated: animated)
+        if let sheet = container.sheetPresentationController {
+            sheet.detents = [.medium(), .large()]
+            sheet.prefersScrollingExpandsWhenScrolledToEdge = true
+            sheet.delegate = self
         }
+        if let popover = container.popoverPresentationController {
+            popover.delegate = self
+            updatePopoverAnchor(popover: popover)
+        }
+        container.onWillAppear = onWillAppear
+        container.onSheetFrameChange = onSheetFrameChange
+        container.onWillDismiss = onWillDismiss
+        container.onDidDismiss = onDidDismiss
+        activity.completionWithItemsHandler = { [weak self, weak container] _, _, _, _ in
+            Task { @MainActor [weak self, weak container] in
+                guard let self, !self.isSwitchingPresentationMode,
+                      let container, self.presentedSheetController === container else { return }
+                self.activityCompleted = true
+                self.presentationModeSyncTask?.cancel()
+                self.presentationModeSyncTask = nil
+                if container.presentingViewController != nil, !container.isBeingDismissed {
+                    container.dismiss(animated: true)
+                } else if container.presentingViewController == nil {
+                    self.handleActivityDidDismiss()
+                }
+            }
+        }
+
+        present(container, animated: animated)
+    }
+
+    /// A popover stays one in every size class: `switchPresentationMode` swaps it for the sheet when the layout asks.
+    func adaptivePresentationStyle(
+        for controller: UIPresentationController,
+        traitCollection: UITraitCollection
+    ) -> UIModalPresentationStyle {
+        controller is UIPopoverPresentationController ? .none : controller.presentedViewController.modalPresentationStyle
     }
 
     /// Synchronizes the active UIKit share presentation (`.pageSheet` vs `.popover`) when a live resize, rotation, or
@@ -758,6 +721,7 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
             self.recomputeLayout()
             self.syncCardHostParent()
             self.updatePopoverAnchor()
+            self.setNeedsStatusBarAppearanceUpdate()
         }
     }
 
@@ -885,24 +849,40 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
 
     // MARK: - Genie Animation Driver
 
-    private func applyIslandPulse(_ pulse: CGFloat) {
-        guard !UIAccessibility.isReduceMotionEnabled,
-              pulse > 0.001,
-              let base = stageModel.layout.islandBaseRect
-        else {
+    private func applyIslandPulse(_ state: ShareCardGenieState) {
+        guard !UIAccessibility.isReduceMotionEnabled else {
             islandPulseView.isHidden = true
             return
         }
-        let width = base.width + 30.0 * pulse
-        let height = base.height + 3.0 * pulse
-        islandPulseView.frame = CGRect(
-            x: base.midX - width * 0.5,
-            y: base.minY,
-            width: width,
-            height: height
-        )
-        islandPulseView.layer.cornerRadius = height * 0.5
-        islandPulseView.isHidden = false
+        if let base = stageModel.layout.islandBaseRect, state.islandPulse > 0.001 {
+            let pulse = state.islandPulse
+            let width = base.width + 30.0 * pulse
+            let height = base.height + 3.0 * pulse
+            islandPulseView.frame = CGRect(
+                x: base.midX - width * 0.5,
+                y: base.minY,
+                width: width,
+                height: height
+            )
+            islandPulseView.layer.cornerRadius = height * 0.5
+            islandPulseView.isHidden = false
+        } else if let base = stageModel.layout.housingBaseRect, state.housingPulse > 0.001 {
+            // Circular camera housing pulse on iPhone Duo: expands smoothly out from the resting camera circle as the
+            // card emerges or retracts, then breathes slowly back to the housing silhouette.
+            let expand = 12.0 * state.housingPulse
+            let width = base.width + expand
+            let height = base.height + expand
+            islandPulseView.frame = CGRect(
+                x: base.midX - width * 0.5,
+                y: base.midY - height * 0.5,
+                width: width,
+                height: height
+            )
+            islandPulseView.layer.cornerRadius = min(width, height) * 0.5
+            islandPulseView.isHidden = false
+        } else {
+            islandPulseView.isHidden = true
+        }
     }
 
     private func renderMetalFrame(_ state: ShareCardGenieState) {
@@ -945,7 +925,7 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
             : startState
         currentGenie = initial
         applyBackdrop(initial.backdrop)
-        applyIslandPulse(initial.islandPulse)
+        applyIslandPulse(initial)
 
         if useMetal {
             stageHosting.view.isHidden = true
@@ -1021,7 +1001,7 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
             let next = ShareCardGenieMotion.open(elapsed: elapsed, from: from, reducedMotion: useCrossfade)
             currentGenie = next
             applyBackdrop(next.backdrop)
-            applyIslandPulse(next.islandPulse)
+            applyIslandPulse(next)
 
             if elapsed >= duration {
                 phase = .settled
@@ -1029,7 +1009,7 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
                 stageModel.isAnimating = false
                 stageModel.didSettle()
                 applyBackdrop(1)
-                applyIslandPulse(0)
+                applyIslandPulse(.settled)
                 stageHosting.view.alpha = 1
                 stageHosting.view.isHidden = !stageModel.layout.showsPreview
                 stageHosting.view.layoutIfNeeded()
@@ -1054,13 +1034,13 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
             let next = ShareCardGenieMotion.close(elapsed: elapsed, from: from, reducedMotion: useCrossfade)
             currentGenie = next
             applyBackdrop(next.backdrop)
-            applyIslandPulse(next.islandPulse)
+            applyIslandPulse(next)
 
             if elapsed >= duration {
                 phase = .closed
                 currentGenie = .hidden
                 applyBackdrop(0)
-                applyIslandPulse(0)
+                applyIslandPulse(.hidden)
                 genieMetalView.isHidden = true
                 genieMetalView.clearSnapshot()
                 stageHosting.view.isHidden = true
@@ -1113,10 +1093,11 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
         cardFrame: .zero,
         contentHeight: 0,
         isScrollable: false,
-        clipTop: 0,
+        slit: ShareCardGenieSlit(edge: .top, depth: 0, center: 0),
         neckWidth: 90,
         cornerRadius: 18,
         islandBaseRect: nil,
+        housingBaseRect: nil,
         popoverPlacement: .compactSheet,
         showsPreview: false
     )
@@ -1131,7 +1112,7 @@ struct ShareImagePresentation: UIViewControllerRepresentable {
     var transitionSnapshot: UIImage?
     /// Incremented once the open animation lands so long cards briefly flash their native scroll indicator.
     var flashIndicatorToken = 0
-    @ObservationIgnored var onDivisionChange: ((CGRect?) -> Void)?
+    @ObservationIgnored var onRegionsChange: ((ShareCardReservedRegions) -> Void)?
 
     init(card: ShareCardImage) {
         self.card = card
@@ -1302,7 +1283,7 @@ private struct ShareCardStageView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background { ShareCardDivisionObserver { model.onDivisionChange?($0) } }
+        .background { ShareCardRegionObserver { model.onRegionsChange?($0) } }
         .ignoresSafeArea()
     }
 
@@ -1377,17 +1358,38 @@ private struct ShareCardStageView: View {
     }
 }
 
-/// Observes iPhone Duo's active or inactive hinge division frame on iOS 27.1+ without interfering with hit testing.
-private struct ShareCardDivisionObserver: View {
-    let onChange: (CGRect?) -> Void
+/// What an iPhone Duo reserves of the overlay, in its coordinates.
+struct ShareCardReservedRegions: Equatable {
+    /// The hinge's division, active or not.
+    var division: CGRect?
+    /// The sensor housing, without the margins the system keeps around it.
+    var occlusion: CGRect?
+}
+
+/// Observes the regions an iPhone Duo reserves on iOS 27.1+ without interfering with hit testing.
+private struct ShareCardRegionObserver: View {
+    let onChange: (ShareCardReservedRegions) -> Void
 
     var body: some View {
         #if canImport(SwiftUI, _version: 8.0.85)
         if #available(iOS 27.1, *) {
             Color.clear
                 .allowsHitTesting(false)
-                .onGeometryChange(for: CGRect?.self) { proxy in
-                    proxy.reservedRegions(kind: .division, options: .includeInactive).first?.frame
+                .onGeometryChange(for: ShareCardReservedRegions.self) { proxy in
+                    // The status column around the housing is an occlusion too: the housing is the smallest.
+                    let housing = proxy.reservedRegions(kind: .occlusion)
+                        .min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+                    return ShareCardReservedRegions(
+                        division: proxy.reservedRegions(kind: .division, options: .includeInactive).first?.frame,
+                        occlusion: housing.map { region in
+                            CGRect(
+                                x: region.frame.minX + region.margins.leading,
+                                y: region.frame.minY + region.margins.top,
+                                width: region.frame.width - region.margins.leading - region.margins.trailing,
+                                height: region.frame.height - region.margins.top - region.margins.bottom
+                            )
+                        }
+                    )
                 } action: { _, newValue in
                     onChange(newValue)
                 }

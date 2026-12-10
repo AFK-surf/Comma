@@ -49,7 +49,18 @@ pub fn install_drops(root : view::View, bridge : comma_bridge::Bridge) -> DropHo
     bridge.act(comma_app_state::AppAction::FilesHeld(at))
   }
   let _ = ui::paths_onto(root, held=on_held, take=fn(_x : Double, _y : Double) -> Option[(Array[ui::DroppedPath]) -> Unit] {
-    if !h.composing() || on_drive_route(bridge) {
+    if !h.composing() {
+      return None
+    }
+    if on_drive_route(bridge) {
+      if !comma_app::drive_takes_drops(bridge.model) {
+        return None
+      }
+      if bridge.has_local_drive_drop_paths() {
+        return Some(fn(paths : Array[ui::DroppedPath]) {
+          h.take_paths_into_drive(paths)
+        })
+      }
       return None
     }
     let thread = bridge.model.thread_now()
@@ -172,6 +183,27 @@ pub fn DropHost::take_paths_for(self : DropHost, thread : String, paths : Array[
   take_dropped_paths(self.bridge, thread, paths, fn(any : Bool, refused : Array[Refusal]) {
     self.finish_drop(any, refused)
   })
+}
+
+///|
+/// Local file paths let go on Drive routed into the active writable local Drive space via `staged-imports`.
+pub fn DropHost::take_paths_into_drive(self : DropHost, paths : Array[ui::DroppedPath]) -> Unit {
+  self.held.set(false)
+  self.bridge.act(comma_app_state::AppAction::FilesHeld(None))
+  let srcs : Array[String] = []
+  for p in paths {
+    if !p.dir && p.path != "" {
+      srcs.push(p.path)
+    }
+  }
+  if srcs.length() == 0 {
+    return
+  }
+  if self.bridge.drop_paths_into_drive(srcs) {
+    self.attached = self.attached + 1
+  } else {
+    self.refused = self.refused + 1
+  }
 }
 
 ///|

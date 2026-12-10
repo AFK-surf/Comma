@@ -33,11 +33,15 @@ defmodule SalixIM.WeComProviderTest do
   end
 
   setup do
+    SalixAgent.TestSupport.stop_all_agents()
+    SalixIM.TestSupport.Fleet.stop_all!()
+
     previous = %{
       s3: SystemsRuntime.get_env(:salix_store, :s3_backend),
       url: SystemsRuntime.get_env(:salix_im, :wecom_socket_url),
       workspace: SystemsRuntime.get_env(:salix_im, :agent_workspace_mod),
-      hosts: SystemsRuntime.get_env(:salix_im, :wecom_media_test_hosts)
+      hosts: SystemsRuntime.get_env(:salix_im, :wecom_media_test_hosts),
+      delivery: SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
     }
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
@@ -48,12 +52,16 @@ defmodule SalixIM.WeComProviderTest do
     SystemsRuntime.put_env(:salix_im, :wecom_socket_url, fake.url)
     SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, Workspace)
     SystemsRuntime.put_env(:salix_im, :wecom_media_test_hosts, ["127.0.0.1"])
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.NoopAgentDelivery)
 
     on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+      SalixIM.TestSupport.Fleet.stop_all!()
       restore(:salix_store, :s3_backend, previous.s3)
       restore(:salix_im, :wecom_socket_url, previous.url)
       restore(:salix_im, :agent_workspace_mod, previous.workspace)
       restore(:salix_im, :wecom_media_test_hosts, previous.hosts)
+      restore(:salix_im, :agent_delivery_mod, previous.delivery)
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()
@@ -425,10 +433,10 @@ defmodule SalixIM.WeComProviderTest do
         {:fake_wecom, :frame, %{"cmd" => "aibot_respond_msg", "body" => %{"msgtype" => "file"}}}
       )
 
-      settle_refute_receive(
-        {:fake_wecom, :frame, %{"body" => %{"stream" => %{"content" => "处理时间较长，结果会另外发送。"}}}},
-        10 * 60_000
-      )
+      settle_after(10 * 60_000)
+
+      refute_received {:fake_wecom, :frame,
+                       %{"body" => %{"stream" => %{"content" => "处理时间较长，结果会另外发送。"}}}}
     end
 
     test "a working line no answer finished is closed before WeCom ends the stream", ctx do
@@ -449,10 +457,8 @@ defmodule SalixIM.WeComProviderTest do
          %{"body" => %{"stream" => %{"id" => "comma_m-slow", "finish" => false}}}}
       )
 
-      settle_refute_receive(
-        {:fake_wecom, :frame, %{"body" => %{"stream" => %{"finish" => true}}}},
-        8 * 60_000
-      )
+      settle_after(8 * 60_000)
+      refute_received {:fake_wecom, :frame, %{"body" => %{"stream" => %{"finish" => true}}}}
 
       settle_after(60_000)
 

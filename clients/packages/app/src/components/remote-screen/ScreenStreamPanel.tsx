@@ -1,6 +1,10 @@
 import type { ListedScreen } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
-import { Button } from "@comma/ui/components/Button";
+import {
+  Button,
+  SegmentedIndicator,
+  useSegmentedIndicator,
+} from "@comma/ui/components/Button";
 import { RightSidebarAgentControlToolbar } from "@comma/ui/components/right-sidebar";
 import {
   PanelRightIcon,
@@ -428,29 +432,14 @@ export function ScreenStreamPanel({
                 />
               )}
               {simulated || looks || showAgentControlBar ? null : (
-                <fieldset
-                  aria-label={messages.remote_screen_control()}
-                  className="comma-remote-screen-segments"
-                >
-                  {[
-                    [false, messages.remote_screen_watch()] as const,
-                    [true, messages.remote_screen_control()] as const,
-                  ].map(([value, label]) => (
-                    <Tooltip key={label} content={label} placement="bottom">
-                      <Button
-                        aria-pressed={control === value}
-                        className={control === value ? "bg-sidebar-bg-item" : ""}
-                        data-attention={(value && watchHint.attention) || undefined}
-                        hierarchy="tertiary-gray"
-                        disabled={value && !canControl}
-                        onPress={() => choose(value)}
-                        size="xs"
-                      >
-                        {label}
-                      </Button>
-                    </Tooltip>
-                  ))}
-                </fieldset>
+                <ScreenPanelControlSegments
+                  attention={watchHint.attention}
+                  canControl={canControl}
+                  control={control}
+                  controlLabel={messages.remote_screen_control()}
+                  onChoose={choose}
+                  watchLabel={messages.remote_screen_watch()}
+                />
               )}
             </div>
             <div className="comma-remote-screen-toolbar-tools">
@@ -618,5 +607,64 @@ export function ScreenStreamPanel({
         ) : null}
       </div>
     </OverlayPortalProvider>
+  );
+}
+
+function ScreenPanelControlSegments({
+  attention,
+  canControl,
+  control,
+  controlLabel,
+  onChoose,
+  watchLabel,
+}: {
+  attention: boolean;
+  canControl: boolean;
+  control: boolean;
+  controlLabel: string;
+  onChoose: (next: boolean) => void;
+  watchLabel: string;
+}) {
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(control);
+
+  return (
+    <fieldset
+      aria-label={controlLabel}
+      className="comma-segmented-track comma-remote-screen-segments"
+      data-segmented-ready={ready ? "true" : undefined}
+      ref={containerRef}
+    >
+      <SegmentedIndicator
+        className="rounded-sm bg-sidebar-bg-item"
+        indicatorRef={indicatorRef}
+      />
+      {(
+        [
+          [false, watchLabel],
+          [true, controlLabel],
+        ] as const
+      ).map(([value, label]) => (
+        <Tooltip key={label} content={label} placement="bottom">
+          <Button
+            aria-pressed={control === value}
+            className={
+              control === value
+                ? ready
+                  ? "bg-transparent [--comma-button-hover-bg:transparent]"
+                  : "bg-sidebar-bg-item"
+                : ""
+            }
+            data-attention={(value && attention) || undefined}
+            disabled={value && !canControl}
+            hierarchy="tertiary-gray"
+            onPress={() => onChoose(value)}
+            size="xs"
+          >
+            {label}
+          </Button>
+        </Tooltip>
+      ))}
+    </fieldset>
   );
 }

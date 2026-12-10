@@ -45,7 +45,7 @@ function Fixture() {
           source: "salix.conversation",
           title: `Task ${index} — review the implementation and the release notes`,
           status: "ready_for_review",
-          updatedAt: Date.now() - Math.floor(index / 50) * 86400000,
+          updatedAt: 1_750_000_000_000 - Math.floor(index / 50) * 86400000,
         }))
       ),
     update: () =>

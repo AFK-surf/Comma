@@ -1,0 +1,492 @@
+// Real Unix Domain Socket / Named Pipe loopback E2E & unit tests for:
+// - `LocalStation` process lifecycle (`HELD=3`, backoff, clean `SIGTERM` stop)
+// - `LocalStationAdmin` real local-IPC HTTP/1.1 client aligned with `systems/station/src/accounts/index.ts`
+//   (`workspaceId`, `runtimes` object map, `source: "endpoint"`, full workspace response, 409 conflict,
+//   401/malformed/timeout -> `LOCAL_STATION_UNAVAILABLE` with zero token leak)
+// - `WorkspaceConnectorRuntime` + `system-proxy` (`<data>/connector/instances`, retiring old tokens on renewal,
+//   device.json, 403 recovery, scope.json strict fail-closed on null/corrupt, real `.status.json` `state=="connected"`
+//   + valid `scope` ack, Team refusal, 3-workspace LRU eviction, 75% TTL renewal, leftovers)
+// - `LocalFileSnapshotStore` (`entries/<43-char-object-id>.json` + `objects/<43-char-object-id>` matching
+//   `systems/station/src/connector/local-file-index.ts` `parseRecord`, 64 MiB+1 large write)
+// - `station_step_at` 409 `connector_reconfiguration_required` waiting for new mint + new `connector_run_id` ack
+
+import "comma_net"
+import "comma_protocol"
+import "comma_tls"
+import "json"
+
+fn test_ipc_addr(tmp_dir : String, name : String) -> String {
+  if desktop_os() == DesktopOs::Windows {
+    "\\\\.\\pipe\\comma-test-" + name + "-" + comma_net::os_random_i64().abs().to_string()
+  } else {
+    tmp_dir + "/" + name + ".sock"
+  }
+}
+
+fn serve_and_capture(listener : comma_tls::LocalIpcListener, resp : String, delay_ms~ : Int = 0) -> (Ptr, Ptr) {
+  let req_buf = ptr_alloc(8192L)
+  let req_len = ptr_alloc(8L)
+  ptr_write_i32(req_len, 0L, 0)
+  debug_assert(listener.serve_once_async(resp, req_buf, 8192, req_len, delay_ms=delay_ms), "serve_once_async started")
+  (req_buf, req_len)
+}
+
+fn read_and_free_capture(cap : (Ptr, Ptr)) -> String {
+  let n = ptr_read_i32(cap.1, 0L)
+  let out = if n > 0 { bytes_from_ptr(cap.0, n).to_string() } else { "" }
+  ptr_free(cap.0)
+  ptr_free(cap.1)
+  out
+}
+
+test "local_station_admin real loopback ipc e2e" {
+  let tmp = "/tmp/comma-ls-test-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let _ = fs_mkdir_private(tmp + "/run")
+  let secret_token = "tok_secret_never_leak_987654"
+  let addr = test_ipc_addr(tmp, "admin")
+  debug_assert(fs_write_atomic(tmp + "/local-admin.token", secret_token + "\n", mode_0600=true), "write token")
+  debug_assert(fs_write_atomic(tmp + "/run/local-admin.address", addr + "\n", mode_0600=true), "write addr")
+
+  let listener = match comma_tls::local_ipc_listen(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "listen failed: " + e)
+      return
+    }
+  }
+  let admin = LocalStationAdmin::new(tmp, timeout_ms=1500, check_timeout_ms=3000)
+
+  // 1. GET /local/accounts with real Station JSON shape (`workspaceId` + `runtimes` object map + `endpoint`)
+  let body0 = "{\"workspaces\":[{\"workspaceId\":\"ws_1\",\"name\":\"Demo\",\"runtimes\":{\"codex\":{\"source\":\"workspace\",\"chosen\":true,\"workspaceAvailable\":true,\"workspaceAccounts\":[],\"local\":null,\"endpoint\":{\"address\":\"http://127.0.0.1:11434/v1\",\"keyed\":false,\"state\":\"ok\",\"detail\":\"\",\"models\":[\"qwen\"]}},\"claude\":{\"source\":\"endpoint\",\"chosen\":true,\"workspaceAvailable\":false,\"workspaceAccounts\":[],\"local\":null,\"endpoint\":{\"address\":\"http://127.0.0.1:8080\",\"keyed\":true,\"state\":\"ok\",\"detail\":\"\",\"models\":[\"qwen2.5\",\"llama3.3\"]}}}}]}"
+  let resp0 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body0.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + body0
+  let cap0 = serve_and_capture(listener, resp0)
+  match admin.get_accounts() {
+    Ok(ws_list) => {
+      debug_assert(ws_list.length() == 1 && ws_list[0].workspace_id == "ws_1", "1 workspace decoded from workspaceId")
+      let mut saw_codex = false
+      let mut saw_claude = false
+      for rt in ws_list[0].runtimes {
+        if rt.runtime == "codex" {
+          saw_codex = true
+          debug_assert(rt.source == "workspace" && rt.local.is_none(), "non-endpoint source strips endpoint")
+        } else if rt.runtime == "claude" {
+          saw_claude = true
+          debug_assert(rt.source == "endpoint", "claude uses endpoint source")
+          match rt.local {
+            Some(ep) => debug_assert(ep.base_url == "http://127.0.0.1:8080" && ep.has_api_key && ep.models == ["qwen2.5", "llama3.3"] && ep.status == "ok", "endpoint fields and discovered models decoded")
+            None => debug_assert(false, "expected endpoint")
+          }
+        }
+      }
+      debug_assert(saw_codex && saw_claude, "both runtimes decoded from map")
+    }
+    Err(e) => debug_assert(false, "get_accounts failed: " + e)
+  }
+  let r0 = read_and_free_capture(cap0)
+  debug_assert(r0.contains("GET /local/accounts HTTP/1.1") && r0.contains("Authorization: Bearer " + secret_token), "GET with bearer auth")
+
+  // 2. PUT /local/accounts/ws_1/codex sends source="endpoint" and decodes full { workspaces } response
+  let body1 = "{\"workspaces\":[{\"workspaceId\":\"ws_1\",\"name\":\"Demo\",\"runtimes\":{\"codex\":{\"source\":\"endpoint\",\"chosen\":true,\"workspaceAvailable\":false,\"workspaceAccounts\":[],\"local\":null,\"endpoint\":{\"address\":\"http://127.0.0.1:11434/v1\",\"keyed\":true,\"state\":\"ok\",\"detail\":\"\",\"models\":[\"qwen2.5\"]}}}}]}"
+  let resp1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body1.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + body1
+  let cap1 = serve_and_capture(listener, resp1)
+  match admin.set_account_source("ws_1", "codex", "endpoint", endpoint=Some(("http://127.0.0.1:11434/v1", "sk-local"))) {
+    Ok(ws_list) => {
+      debug_assert(ws_list.length() == 1 && ws_list[0].runtimes.length() == 1, "PUT returned full workspaces view")
+      debug_assert(ws_list[0].runtimes[0].source == "endpoint" && ws_list[0].runtimes[0].local.is_some(), "codex set to endpoint")
+    }
+    Err(e) => debug_assert(false, "set_account_source failed: " + e)
+  }
+  let r1 = read_and_free_capture(cap1)
+  debug_assert(r1.contains("PUT /local/accounts/ws_1/codex HTTP/1.1") && r1.contains("\"source\":\"endpoint\"") && r1.contains("\"endpoint\":\"http://127.0.0.1:11434/v1\""), "PUT sends source=endpoint")
+
+  // 3. POST & DELETE /local/accounts/ws_1/codex/sign-in return full { workspaces }
+  let cap2 = serve_and_capture(listener, resp1)
+  debug_assert(admin.start_account_sign_in("ws_1", "codex").is_ok(), "start sign-in ok")
+  let _ = read_and_free_capture(cap2)
+
+  let cap3 = serve_and_capture(listener, resp1)
+  debug_assert(admin.cancel_account_sign_in("ws_1", "codex").is_ok(), "cancel sign-in ok")
+  let _ = read_and_free_capture(cap3)
+
+  // 4. 409 Conflict -> LOCAL_STATION_CONFLICT
+  let cap4 = serve_and_capture(listener, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"busy\"}")
+  match admin.set_account_source("ws_1", "codex", "none") {
+    Err(e) => debug_assert(e == LOCAL_STATION_CONFLICT, "409 maps to LOCAL_STATION_CONFLICT")
+    Ok(_) => debug_assert(false, "expected 409 conflict")
+  }
+  let _ = read_and_free_capture(cap4)
+
+  // 5. 401 Unauthorized -> LOCAL_STATION_UNAVAILABLE without leaking token
+  let cap5 = serve_and_capture(listener, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"error\":\"unauthorized\"}")
+  match admin.get_accounts() {
+    Err(e) => {
+      debug_assert(e == LOCAL_STATION_UNAVAILABLE, "401 maps to LOCAL_STATION_UNAVAILABLE")
+      debug_assert(!e.contains(secret_token), "token never leaked")
+    }
+    Ok(_) => debug_assert(false, "expected 401 error")
+  }
+  let _ = read_and_free_capture(cap5)
+
+  // 6. Fail-fast timeout when server stalls
+  let cap6 = serve_and_capture(listener, "", delay_ms=400)
+  let fast_admin = LocalStationAdmin::new(tmp, timeout_ms=120, check_timeout_ms=120)
+  match fast_admin.get_accounts() {
+    Err(e) => debug_assert(e == LOCAL_STATION_UNAVAILABLE, "timeout fails fast with LOCAL_STATION_UNAVAILABLE")
+    Ok(_) => debug_assert(false, "expected timeout")
+  }
+  ls_sleep_ms(320)
+  let _ = read_and_free_capture(cap6)
+  listener.close()
+}
+
+test "local_station process lifecycle held backoff and clean stop" {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let tmp = "/tmp/comma-ls-proc-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+
+  let held_sh = tmp + "/held.sh"
+  debug_assert(fs_write_atomic(held_sh, "#!/bin/sh\nexit 3\n", mode_0600=true), "write held.sh")
+  debug_assert(ls_fs_chmod_exec(held_sh), "chmod +x held.sh")
+  let st_held = LocalStation::new(tmp, tmp, desktop_os(), bin_override=held_sh)
+  debug_assert(st_held.start(1000L), "spawn held script")
+  let mut code : Option[Int] = None
+  for _i in 0..<40 {
+    code = st_held.poll_and_supervise(1100L)
+    if code.is_some() {
+      break
+    }
+    ls_sleep_ms(20)
+  }
+  debug_assert(code == Some(3) && st_held.held && !st_held.running(), "HELD=3 stops restarting")
+  debug_assert(!st_held.start(50000L), "held refuses restart")
+
+  let sleep_sh = tmp + "/sleep.sh"
+  debug_assert(fs_write_atomic(sleep_sh, "#!/bin/sh\nsleep 30\n", mode_0600=true), "write sleep.sh")
+  debug_assert(ls_fs_chmod_exec(sleep_sh), "chmod +x sleep.sh")
+  let st_run = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sleep_sh)
+  debug_assert(st_run.start(1000L) && st_run.running(), "spawn running script")
+  st_run.stop(grace_ms=1000L)
+  debug_assert(!st_run.running() && st_run.stopped, "clean stop terminates child")
+}
+
+test "connector_runtime instances dir retiring tokens strict scope fail-closed and connected ack" {
+  // System proxy rules (system-proxy.ts)
+  debug_assert(proxy_query_url("wss://api.comma.surf/ws") == "https://api.comma.surf/ws", "wss -> https")
+  debug_assert(proxy_query_url("ws://127.0.0.1:8080/ws") == "http://127.0.0.1:8080/ws", "ws -> http")
+  debug_assert(station_proxy("DIRECT").is_none(), "DIRECT -> None")
+  debug_assert(station_proxy("PROXY 127.0.0.1:7890; DIRECT") == Some("http://127.0.0.1:7890"), "PROXY -> http://")
+  debug_assert(station_proxy("HTTPS proxy.corp:443") == Some("https://proxy.corp:443"), "HTTPS -> https://")
+  debug_assert(station_proxy("SOCKS5 127.0.0.1:1080") == Some("socks5://127.0.0.1:1080"), "SOCKS5 -> socks5://")
+
+  let tmp = "/tmp/comma-cr-test-" + comma_net::os_random_i64().abs().to_string()
+  let station_data = tmp + "/station"
+  let inst_dir = connector_instances_dir(station_data)
+  debug_assert(inst_dir.ends_with("/connector/instances"), "uses real connector/instances dir")
+  let _ = fs_mkdir_private(inst_dir)
+  // Leftover retirement in connector/instances: parses (workspace_id, token) for revocation BEFORE deleting files
+  let stale_path = inst_dir + "/ws-stale.json"
+  let stale_status = stale_path + ".status.json"
+  let _ = fs_write_atomic(stale_path, "{\"comma\":{\"workspace_id\":\"ws_crash\"},\"connector\":{\"connector_token\":\"ctok_crash_1\"}}", mode_0600=true)
+  let _ = fs_write_atomic(stale_status, "{\"state\":\"connected\"}", mode_0600=true)
+  let rt = WorkspaceConnectorRuntime::new(tmp, station_data, tmp, tmp)
+  let leftover_revs = rt.retire_leftovers()
+  debug_assert(leftover_revs == [("ws_crash", "ctok_crash_1")], "retired leftover ws-*.json returns credential to revoke")
+  debug_assert(!ls_fs_exists(stale_path) && !ls_fs_exists(stale_status), "leftover ws-*.json and .status.json deleted")
+
+  // Team Workspace refusal
+  debug_assert(rt.admit_workspace("ws_team", true, 1000L).is_err(), "team workspace refused")
+
+  // Strict fail-closed scope.json: corrupt, null, missing key all -> local_file_read
+  let ws1_dir = connector_workspace_state_dir(tmp, "ws_1")
+  let _ = fs_mkdir_private(ws1_dir)
+  let _ = fs_write_atomic(ws1_dir + "/scope.json", "{not valid json", mode_0600=true)
+  debug_assert(read_workspace_scope(tmp, "ws_1") == comma_protocol::LOCAL_FILE_READ_SCOPE, "corrupt scope fails closed")
+  let _ = fs_write_atomic(ws1_dir + "/scope.json", "{\"scope\":null}", mode_0600=true)
+  debug_assert(read_workspace_scope(tmp, "ws_1") == comma_protocol::LOCAL_FILE_READ_SCOPE, "null scope fails closed to Read")
+  let _ = fs_write_atomic(ws1_dir + "/scope.json", "{}", mode_0600=true)
+  debug_assert(read_workspace_scope(tmp, "ws_1") == comma_protocol::LOCAL_FILE_READ_SCOPE, "missing scope fails closed to Read")
+
+  // Admit ws_1, apply token, renew token -> old token retained in retiring list and revoked on eviction/shutdown
+  debug_assert(rt.admit_workspace("ws_1", false, 1000L).is_ok(), "admit ws_1")
+  let tok1 = comma_protocol::ConnectorToken::{
+    token: "ctok_1",
+    server: "wss://api.comma.surf",
+    connect_url: None,
+    device_id: Some("dev_stable_1"),
+    name: Some("Studio Mac"),
+    alias: Some("studio"),
+    access_scope: None,
+    expires_at: Some(8200L),
+    station_device_cutover: false,
+    env: [].to_imm(),
+  }
+  let cfg1 = match rt.apply_token("ws_1", tok1, 1000000L, proxy=Some("http://127.0.0.1:7890")) {
+    Ok(p) => p
+    Err(e) => {
+      debug_assert(false, "apply_token failed: " + e)
+      ""
+    }
+  }
+  debug_assert(cfg1.contains("/connector/instances/ws-") && ls_fs_exists(cfg1), "instance config written in connector/instances")
+  let tok1_renewed = comma_protocol::ConnectorToken::{ ..tok1, token: "ctok_1_renewed" }
+  debug_assert(rt.apply_token("ws_1", tok1_renewed, 1005000L).is_ok(), "renewed token applied")
+
+  // 403 stable_device_unavailable drops device.json once and requests immediate retry
+  debug_assert(rt.on_mint_error("ws_1", 403, "stable_device_unavailable", 1000000L), "403 drops device once")
+  debug_assert(read_stable_device_id(tmp, "ws_1").is_none(), "device.json dropped")
+  debug_assert(!rt.on_mint_error("ws_1", 403, "stable_device_unavailable", 1000000L), "second 403 backs off")
+
+  // set_scope requires state=="connected" AND explicit valid scope
+  let status_path = connector_instance_status_path(station_data, "ws_1")
+  let _ = fs_write_atomic(status_path, "{\"connector_run_id\":\"run_1\",\"device_id\":\"dev_stable_1\",\"scope\":\"\",\"state\":\"connecting\",\"local_file_index_version\":2,\"updated_at\":1000}", mode_0600=true)
+  debug_assert(rt.set_scope("ws_1", "", timeout_ms=60L, poll_ms=20L) == Err("connector_scope_timeout"), "non-connected state rejected")
+  let _ = fs_write_atomic(status_path, "{\"connector_run_id\":\"run_1\",\"device_id\":\"dev_stable_1\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":1000}", mode_0600=true)
+  debug_assert(rt.set_scope("ws_1", "", timeout_ms=60L, poll_ms=20L) == Err("connector_scope_timeout"), "missing scope rejected")
+  let _ = fs_write_atomic(status_path, "{\"connector_run_id\":\"run_1\",\"device_id\":\"dev_stable_1\",\"scope\":\"\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":1000}", mode_0600=true)
+  debug_assert(rt.set_scope("ws_1", "", timeout_ms=500L, poll_ms=20L).is_ok(), "connected + matching scope acknowledged")
+  debug_assert(read_workspace_scope(tmp, "ws_1") == "", "scope.json updated to Full")
+
+  // LRU eviction at > 3 workspaces revokes BOTH current and retired tokens of evicted ws_1
+  debug_assert(rt.admit_workspace("ws_2", false, 2000L).is_ok(), "admit ws_2")
+  debug_assert(rt.admit_workspace("ws_3", false, 3000L).is_ok(), "admit ws_3")
+  match rt.admit_workspace("ws_4", false, 4000L) {
+    Ok(evicted) => {
+      debug_assert(evicted.length() == 2, "evicted ws_1 revokes both current and retiring token")
+      debug_assert(evicted[0] == ("ws_1", "ctok_1_renewed") && evicted[1] == ("ws_1", "ctok_1"), "both tokens returned")
+      debug_assert(!ls_fs_exists(cfg1), "evicted ws_1 config deleted")
+    }
+    Err(_) => debug_assert(false, "expected LRU eviction of ws_1")
+  }
+
+  let renew = compute_renew_at_ms(1000000L, Some(1000L + 7200L))
+  debug_assert(renew == 1000000L + 5400000L, "renew at 75% of 7200s TTL")
+}
+
+test "local_file_snapshot station parseRecord layout 64MiB+ write and 409 wait-for-new-run-id ack e2e" {
+  let tmp = "/tmp/comma-lfi-test-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let src = tmp + "/secret-notes.txt"
+  let _ = fs_write_atomic(src, "hello local agent snapshot", mode_0600=true)
+
+  // Verify 64 MiB + 1 byte private write succeeds (no 64 MiB cap failure)
+  let big_path = tmp + "/big-65mb.bin"
+  let big_bytes = Bytes::new(64 * 1024 * 1024 + 1)
+  debug_assert(native_write_private(big_path, big_bytes), "64 MiB + 1 private write succeeds")
+  debug_assert(ls_fs_size(big_path) == (64 * 1024 * 1024 + 1).to_int64(), "64 MiB + 1 size verified")
+  let _ = ls_fs_remove(big_path)
+
+  let store = LocalFileSnapshotStore::new(tmp)
+  let entry = match store.snapshot_file(src, "secret-notes.txt", "text/plain", "u_1", 1000L) {
+    Ok(e) => e
+    Err(e) => {
+      debug_assert(false, "snapshot failed: " + e)
+      return
+    }
+  }
+  debug_assert(comma_protocol::is_valid_local_file_ref(entry.local_file_ref), "valid lfi1_ ref")
+  // Verify exact Station `local-file-index.ts` `parseRecord` invariants:
+  // object_id == 43-char ref suffix, entries/<object_id>.json (NO lfi1_ prefix), objects/<object_id>
+  let expected_obj_id = entry.local_file_ref.slice(5, entry.local_file_ref.length())
+  debug_assert(entry.object_id == expected_obj_id && entry.object_id.length() == 43, "object_id is 43-char ref suffix")
+  debug_assert(ls_fs_exists(store.root + "/entries/" + expected_obj_id + ".json"), "entry filename omits lfi1_ prefix")
+  debug_assert(!ls_fs_exists(store.root + "/entries/" + entry.local_file_ref + ".json"), "no lfi1_ prefixed entry file")
+  debug_assert(ls_fs_exists(store.root + "/objects/" + expected_obj_id), "object blob stored under 43-char object_id")
+  debug_assert(entry.version == 2 && entry.state == "draft" && entry.size == 26L && entry.sha256.length() == 64, "V2 entry valid")
+  let blk = entry.to_block()
+  debug_assert(!blk.local_file_ref.contains("/tmp/") && blk.display_name == "secret-notes.txt", "no host path leak")
+
+  // StationWorkerState::Start revokes crash-leftover ws-*.json credentials before removing files,
+  // and LocalFilesReadinessChanged only flips true when .status.json acks connected + local_file_index_version == 2.
+  let st = StationWorkerState::new(tmp, tmp, desktop_os())
+  let inst_dir = connector_instances_dir(tmp + "/station")
+  let _ = fs_mkdir_private(inst_dir)
+  let crash_cfg = inst_dir + "/ws-prev.json"
+  let _ = fs_write_atomic(crash_cfg, "{\"comma\":{\"workspace_id\":\"ws_prev\"},\"connector\":{\"connector_token\":\"ctok_prev\"}}", mode_0600=true)
+  let events : Array[StationEv] = []
+  let emit = fn(ev : StationEv) { events.push(ev) }
+  station_step_at(500L, "", st, StationCmd::Start, emit)
+  debug_assert(
+    events.length() == 1 && match events[0] { StationEv::NeedRevokeToken("ws_prev", "ctok_prev", _) => true; _ => false },
+    "Start emits NeedRevokeToken for crash-leftover ws-*.json before cleanup",
+  )
+  debug_assert(!ls_fs_exists(crash_cfg), "Start removes leftover ws-*.json")
+  events.clear()
+
+  let _ = st.connector.admit_workspace("ws_1", false, 1000L)
+  let status_p = connector_instance_status_path(tmp + "/station", "ws_1")
+  // Connecting or v1 status must NOT mark local files ready
+  let _ = fs_write_atomic(
+    status_p,
+    "{\"connector_run_id\":\"run_42\",\"device_id\":\"dev_42\",\"scope\":\"local_file_read\",\"state\":\"connecting\",\"local_file_index_version\":2,\"updated_at\":900}",
+    mode_0600=true,
+  )
+  station_step_at(900L, "", st, StationCmd::Tick, emit)
+  debug_assert(events.length() == 0, "connecting status does not emit LocalFilesReadinessChanged(true)")
+  let _ = fs_write_atomic(
+    status_p,
+    "{\"connector_run_id\":\"run_42\",\"device_id\":\"dev_42\",\"scope\":\"local_file_read\",\"state\":\"connected\",\"local_file_index_version\":1,\"updated_at\":950}",
+    mode_0600=true,
+  )
+  station_step_at(950L, "", st, StationCmd::Tick, emit)
+  debug_assert(events.length() == 0, "v1 index status does not emit LocalFilesReadinessChanged(true)")
+  let _ = fs_write_atomic(
+    status_p,
+    "{\"connector_run_id\":\"run_42\",\"device_id\":\"dev_42\",\"scope\":\"local_file_read\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":1000}",
+    mode_0600=true,
+  )
+  station_step_at(1000L, "", st, StationCmd::Tick, emit)
+  debug_assert(
+    events.length() == 1 && match events[0] { StationEv::LocalFilesReadinessChanged("ws_1", true) => true; _ => false },
+    "connected + v2 status emits LocalFilesReadinessChanged(ws_1, true)",
+  )
+  events.clear()
+  station_step_at(1000L, "", st, StationCmd::SnapshotLocalFiles(7, "ws_1", "conv_1", "check this", "u_1", [(src, "secret-notes.txt", "text/plain")].to_imm()), emit)
+  debug_assert(events.length() == 1, "emitted NeedRegisterLocalFile")
+  let ref1 = match events[0] {
+    StationEv::NeedRegisterLocalFile(7, "ws_1", "run_42", r, "dev_42") => r
+    _ => {
+      debug_assert(false, "expected NeedRegisterLocalFile with connector_run_id run_42")
+      ""
+    }
+  }
+  events.clear()
+
+  // Simulate 409 connector_reconfiguration_required -> MUST emit ONLY NeedMintToken (NOT immediate retry with stale run_42!)
+  station_step_at(1000L, "", st, StationCmd::LocalFileRefResult(7, ref1, 409, "connector_reconfiguration_required"), emit)
+  debug_assert(events.length() == 1, "409 emits ONLY NeedMintToken and waits for new run_id ack")
+  match events[0] {
+    StationEv::NeedMintToken("ws_1", _, _, _) => ()
+    _ => debug_assert(false, "expected NeedMintToken on 409")
+  }
+  events.clear()
+
+  // Tick while .status.json still has stale run_42 -> MUST NOT retry yet
+  station_step_at(1500L, "", st, StationCmd::Tick, emit)
+  debug_assert(events.length() == 0, "waits while connector_run_id is still stale run_42")
+
+  // Station reconnects and writes new connector_run_id run_43 -> Tick dispatches NeedRegisterLocalFile with run_43
+  let _ = fs_write_atomic(
+    status_p,
+    "{\"connector_run_id\":\"run_43\",\"device_id\":\"dev_42\",\"scope\":\"local_file_read\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":2000}",
+    mode_0600=true,
+  )
+  station_step_at(2000L, "", st, StationCmd::Tick, emit)
+  debug_assert(events.length() == 1, "resumed registration once run_43 acked")
+  match events[0] {
+    StationEv::NeedRegisterLocalFile(7, "ws_1", "run_43", r, "dev_42") if r == ref1 => ()
+    _ => debug_assert(false, "expected NeedRegisterLocalFile with new connector_run_id run_43")
+  }
+  events.clear()
+
+  // Retry succeeds -> transitions to bound and emits LocalFilesReadyToSend
+  station_step_at(2100L, "", st, StationCmd::LocalFileRefResult(7, ref1, 0, ""), emit)
+  debug_assert(events.length() == 1, "emitted LocalFilesReadyToSend")
+  match events[0] {
+    StationEv::LocalFilesReadyToSend(7, "conv_1", "check this", blks) => {
+      debug_assert(blks.length() == 1 && blks[0].0 == ref1 && blks[0].3 == 26L, "ready block matches snapshot")
+    }
+    _ => debug_assert(false, "expected LocalFilesReadyToSend with req_id 7")
+  }
+  match st.snapshots.read_entry(ref1) {
+    Some(b) => debug_assert(b.state == "bound", "entry transitioned to bound")
+    None => debug_assert(false, "bound entry missing")
+  }
+
+  // Prune removes expired draft entry and unreferenced objects while keeping bound entry
+  debug_assert(store.prune(1000L, 5000L) >= 1, "pruned expired draft entry")
+  debug_assert(st.snapshots.read_entry(ref1).is_some(), "bound entry preserved")
+}
+
+test "connector_runtime writes bundled Windows cua-driver.exe into electron.computer_use_helper_app" {
+  let bundled = "C:\\Comma\\resources\\native\\win32\\x64\\cua-driver.exe"
+  let found = resolve_bundled_computer_use_helper("C:\\Comma\\resources", DesktopOs::Windows, fn(p : String) { p == bundled })
+  debug_assert(found == bundled, "discovers bundled Windows cua-driver.exe: " + found)
+  debug_assert(resolve_bundled_computer_use_helper("/App/Contents/Resources", DesktopOs::MacOS, fn(_p : String) { true }) == "", "non-Windows returns empty")
+  let tok = comma_protocol::ConnectorToken::{
+    token: "ct_win_1",
+    server: "wss://salix.example/ws",
+    connect_url: None,
+    alias: Some("win-box"),
+    name: Some("Win Box"),
+    device_id: Some("dev_win_1"),
+    access_scope: None,
+    expires_at: None,
+    station_device_cutover: false,
+    env: [].to_imm(),
+  }
+  let cfg_str = build_instance_config_json(
+    "ws_win",
+    tok,
+    "",
+    "C:\\data\\connectors\\ws_win",
+    "C:\\data\\local-file-index",
+    "C:\\Comma\\resources",
+    "C:\\data",
+    None,
+    computer_use_helper_app=found,
+  )
+  match json::parse(cfg_str) {
+    Ok(v) =>
+      match v.get("electron") {
+        Some(el) => debug_assert(el.get_str("computer_use_helper_app") == Some(bundled), "electron.computer_use_helper_app matches bundled cua-driver.exe")
+        None => debug_assert(false, "missing electron section")
+      }
+    Err(_) => debug_assert(false, "invalid instance config JSON")
+  }
+  let tmp = "/tmp/comma-cu-cfg-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let rt = WorkspaceConnectorRuntime::new(tmp, tmp + "/station", "C:\\Comma\\resources", tmp, computer_use_helper_app=found)
+  debug_assert(rt.admit_workspace("ws_win", false, 1000L).is_ok(), "admit ws_win")
+  match rt.apply_token("ws_win", tok, 1000L) {
+    Ok(cfg_path) =>
+      match ls_fs_read_text(cfg_path) {
+        Some(text) => debug_assert(text.contains("\"computer_use_helper_app\""), "persisted ws config includes computer_use_helper_app")
+        None => debug_assert(false, "could not read persisted ws config")
+      }
+    Err(e) => debug_assert(false, "apply_token failed: " + e)
+  }
+}
+
+test "connector credential: what the server's mint answer carries in its env never reaches the connection's commands" {
+  // (Salix's mint answer carries `env` with SALIX_SERVER and SALIX_CONNECTOR_TOKEN (salix_env connector_tokens.ex);
+  // the station merges `electron.env` into every command an Agent runs (station connector/config.ts): only the app's
+  // own keys belong there (Electron: COMMA_CLIENT_CONTROL_*, SYNCH_DATA_DIR), never the device's credential)
+  let tmp = "/tmp/comma-env-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let st = StationWorkerState::new(tmp, tmp, desktop_os())
+  let events : Array[StationEv] = []
+  let emit = fn(ev : StationEv) { events.push(ev) }
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_env", false), emit)
+  let tok = comma_protocol::ConnectorToken::{
+    token: "salix_tok_secret",
+    server: "wss://example.invalid",
+    connect_url: None,
+    device_id: Some("dev_env"),
+    name: None,
+    alias: None,
+    access_scope: None,
+    expires_at: None,
+    station_device_cutover: false,
+    env: [("SALIX_SERVER", "wss://example.invalid"), ("SALIX_CONNECTOR_TOKEN", "salix_tok_secret")].to_imm(),
+  }
+  station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_env", Ok(tok)), emit)
+  let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_env")).unwrap_or("")
+  let cfg = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "the connection file: " + text)
+      return
+    }
+  }
+  let env_keys = match cfg.get("electron") {
+    Some(e) => match e.get("env") { Some(json::Json::Object(m)) => m.keys().length(); _ => -1 }
+    None => -1
+  }
+  debug_assert(env_keys == 0, "electron.env holds none of the mint answer's env: " + text)
+  // (the station connects with the connection's own fields)
+  let conn_tok = match cfg.get("connector") { Some(c) => c.get_str("connector_token").unwrap_or(""); None => "" }
+  debug_assert(conn_tok == "salix_tok_secret" && text.split("salix_tok_secret").length() == 2, "the credential only in connector.connector_token")
+}

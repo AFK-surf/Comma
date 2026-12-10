@@ -155,9 +155,9 @@ defmodule CommaWeb.BlenderPluginTest do
     assert "blender" in listed.([{"x-comma-client", "electron/windows/1.0.8"}, capable])
   end
 
-  # Owner decision, 2026-12-01: a Team Workspace runs only in the cloud. A
-  # plugin that runs on a member's own computer is not installed there.
-  test "a Team Workspace installs no Blender or Mac apps on a member's computer", %{
+  # Owner decision, 2026-12-09: a Team Workspace allows `:local_computers`,
+  # including device-local plugins such as Blender and Mac apps.
+  test "a Team Workspace offers and installs Blender on a member's computer", %{
     user: user,
     workspace: w
   } do
@@ -178,18 +178,18 @@ defmodule CommaWeb.BlenderPluginTest do
         ]
       )
 
-    for plugin <- ["blender", "mac-apps"] do
-      assert {:error, :not_found} =
-               PluginConnections.install(user, %{}, w["id"], plugin, %{"device_id" => device_id})
-
-      assert {:error, :not_found} = Comma.Plugins.offered(user, %{}, w["id"], plugin, nil)
-    end
-
+    assert :ok = Comma.Plugins.offered(user, %{}, w["id"], "blender", nil)
     assert {:ok, catalog} = Comma.Plugins.list(user, %{}, w["id"])
-    assert Enum.all?(catalog, &(&1["id"] not in ["blender", "mac-apps"]))
+    assert Enum.any?(catalog, &(&1["id"] == "blender"))
 
-    assert SalixMCP.Store.list_group_bindings(w["salix_tenant_id"], w["default_group_id"]) == []
-    refute_received {:client_mcp, _, _}
+    assert {:ok, %{"plugin" => %{"installed" => true}}} =
+             PluginConnections.install(user, %{}, w["id"], "blender", %{"device_id" => device_id})
+
+    assert [binding] =
+             SalixMCP.Store.list_group_bindings(w["salix_tenant_id"], w["default_group_id"])
+
+    assert binding["alias"] == "blender"
+    assert_received {:client_mcp, "blender", %{"method" => "initialize"}}
   end
 
   defp install!(user, w, behavior) do

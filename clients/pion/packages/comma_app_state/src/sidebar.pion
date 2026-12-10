@@ -76,10 +76,12 @@ pub struct AppTab {
 }
 
 ///|
-/// A tab that is no file, session history or web page.
+/// A tab that is no file, session history or web page. `Drive` a Drive file previewed (ChatSidebarDrivePreview: the
+/// file's id), opened from Drive and kept beside the browser's pages until closed.
 #derive(Eq, Debug)
 pub enum SideTab {
   Task(TaskTab)
+  Drive(String)
   App(AppTab)
   Screen(ScreenTab)
   Changes(ChangesTab)
@@ -92,6 +94,7 @@ pub enum SideTab {
 pub fn SideTab::id(self : SideTab) -> String {
   match self {
     SideTab::Task(t) => "task:" + t.task
+    SideTab::Drive(f) => "drive:" + f
     SideTab::App(a) => "app:" + a.app
     SideTab::Screen(s) => "screen:" + s.device
     SideTab::Changes(c) => "changes:" + c.task
@@ -100,16 +103,17 @@ pub fn SideTab::id(self : SideTab) -> String {
   }
 }
 
-// (its kind, as the strip orders them (ChatSidebar.tsx `kindOrderedTabs`): files come between Tasks and apps, session
-// histories between screens and changes, web pages last)
+// (its kind, as the strip orders them (ChatSidebar.tsx `kindOrderedTabs`): files come between Tasks and apps, Drive's
+// files before apps, session histories between screens and changes, web pages last)
 fn SideTab::kind(self : SideTab) -> Int {
   match self {
     SideTab::Task(_) => 0
     SideTab::AgentBrowser(_) => 1
-    SideTab::App(_) => 2
-    SideTab::Screen(_) => 3
-    SideTab::Changes(_) => 4
-    SideTab::Link(l) => if l.kind == "stillfail" { 5 } else { 6 }
+    SideTab::Drive(_) => 2
+    SideTab::App(_) => 3
+    SideTab::Screen(_) => 4
+    SideTab::Changes(_) => 5
+    SideTab::Link(l) => if l.kind == "stillfail" { 6 } else { 7 }
   }
 }
 
@@ -310,13 +314,13 @@ pub fn AppModel::sidebar_items(self : AppModel) -> Array[SidebarItem] {
   for k in self.more.preview_tabs.get().tabs {
     all.push(SidebarItem::SideFile(k))
   }
-  of_kinds(1, 3)
+  of_kinds(1, 4)
   if self.session_history_enabled() {
     for h in self.sidebar.histories.get() {
       all.push(SidebarItem::SideHistory(h))
     }
   }
-  of_kinds(4, 6)
+  of_kinds(5, 7)
   for p in self.ui.browser_tabs.get() {
     all.push(SidebarItem::SidePage(p))
   }
@@ -373,9 +377,12 @@ fn AppModel::sidebar_now(self : AppModel) -> SidebarView {
 // leaving History or closing the right sidebar closes any open history SSE stream immediately
 // while preserving the last loaded snapshot in case the reader switches back to the tab)
 fn AppModel::sidebar_read(self : AppModel) -> Array[Effect] {
-  let open = signals::untracked(fn() { self.right_sidebar_open.get() })
+  if !signals::untracked(fn() { self.right_sidebar_open.get() }) {
+    let streaming = signals::untracked(fn() { self.more.history_stream_active.get() })
+    return if streaming { self.apply_more(MoreAct::Do(MoreCmd::StopSessionHistoryStream)) } else { [] }
+  }
   match self.sidebar_now().panel {
-    SidebarPanel::PanelItem(SidebarItem::SideHistory(h)) if open => {
+    SidebarPanel::PanelItem(SidebarItem::SideHistory(h)) => {
       let here = match signals::untracked(fn() { self.more.session_history.get() }) {
         Some(f) => f.conversation == h.conversation && f.participant == h.participant
         None => false
@@ -939,6 +946,55 @@ pub fn AppModel::browser_pages_all(self : AppModel) -> Array[Int] {
 }
 
 ///|
+/// The Drive files a tab holds in any conversation's sidebar, the one shown and the ones kept.
+fn AppModel::drive_tabs_all(self : AppModel) -> Array[String] {
+  let out : Array[String] = []
+  let add = fn(tabs : Array[SideTab]) {
+    for t in tabs {
+      match t {
+        SideTab::Drive(id) => if !out.contains(id) { out.push(id) }
+        _ => ()
+      }
+    }
+  }
+  add(signals::untracked(fn() { self.sidebar.tabs.get() }))
+  for k in self.sidebar.kept {
+    add(k.1.tabs)
+  }
+  out
+}
+
+// (Drive's preview is the Drive tab the sidebar shows while open (ChatSidebar.tsx `activeDrivePreview`), None while it
+// shows another or is closed; a file no Drive tab holds any more, closed or its sidebar gone, let go of: its read and
+// its pictures)
+fn AppModel::drive_follow(self : AppModel) -> Array[Effect] {
+  let shown = if signals::untracked(fn() { self.right_sidebar_open.get() }) {
+    match self.sidebar_now().panel {
+      SidebarPanel::PanelItem(SidebarItem::SideMore(SideTab::Drive(id))) => Some(id)
+      _ => None
+    }
+  } else {
+    None
+  }
+  let at = signals::untracked(fn() { self.drive.get() })
+  if at.preview != shown {
+    self.drive.set(DriveAt::{ ..at, preview: shown })
+  }
+  let now = self.drive_tabs_all()
+  let fx : Array[Effect] = []
+  for id in self.drive_held {
+    if !now.contains(id) {
+      fx.push(Effect::Surface(SurfaceFx::ForgetFile(id)))
+    }
+  }
+  self.drive_held.clear()
+  for id in now {
+    self.drive_held.push(id)
+  }
+  fx
+}
+
+///|
 /// Whose data a web page of sidebar `host` keeps (the host's web view's partition: cookies, storage, cache): a Team
 /// workspace's own (`team`: never shared with Personal nor another Team, browser-sidebar/index.ts
 /// `browserSidebarPartition`), else the one the other workspaces share; with `isolated` (Settings › Browser) a Task's or
@@ -1052,55 +1108,96 @@ fn AppModel::sidebar_session(self : AppModel) -> SidebarSession {
 }
 
 fn AppModel::sidebar_put(self : AppModel, s : SidebarSession) -> Unit {
-  self.right_sidebar_open.set(s.open)
-  self.sidebar_tab.set(s.tab)
-  self.more.preview_tabs.set(s.files)
-  self.ui.browser_tabs.set(s.pages)
-  self.ui.browser_at.set(s.page_at)
-  self.sidebar.histories.set(s.histories)
-  self.sidebar.history_at.set(s.history_at)
-  self.sidebar.tabs.set(s.tabs)
-  self.sidebar.tab_at.set(s.tab_at)
-  self.sidebar.pinned.set(s.pinned)
+  self.sidebar_put_diff(self.sidebar_session(), s)
+}
+
+fn AppModel::sidebar_put_diff(self : AppModel, prev : SidebarSession, s : SidebarSession) -> Unit {
+  if prev.open != s.open {
+    self.right_sidebar_open.set(s.open)
+  }
+  if prev.tab != s.tab {
+    self.sidebar_tab.set(s.tab)
+  }
+  if prev.files != s.files {
+    self.more.preview_tabs.set(s.files)
+  }
+  if prev.pages != s.pages {
+    self.ui.browser_tabs.set(s.pages)
+  }
+  if prev.page_at != s.page_at {
+    self.ui.browser_at.set(s.page_at)
+  }
+  if prev.histories != s.histories {
+    self.sidebar.histories.set(s.histories)
+  }
+  if prev.history_at != s.history_at {
+    self.sidebar.history_at.set(s.history_at)
+  }
+  if prev.tabs != s.tabs {
+    self.sidebar.tabs.set(s.tabs)
+  }
+  if prev.tab_at != s.tab_at {
+    self.sidebar.tab_at.set(s.tab_at)
+  }
+  if prev.pinned != s.pinned {
+    self.sidebar.pinned.set(s.pinned)
+  }
 }
 
 // (the route went to another conversation or page: its sidebar shown as it was left, the one before kept)
 fn AppModel::sidebar_follow(self : AppModel) -> Array[Effect] {
   let route = signals::untracked(fn() { self.route.get() })
-  let host = match route {
-    Route::Tasks(TasksView::Inbox, _, None) =>
-      match signals::untracked(fn() { self.split.selected.get() }) {
-        Some(id) if id != "" => id
-        _ => sidebar_host(route)
-      }
-    _ => sidebar_host(route)
-  }
+  let host = sidebar_host(route)
   let was = signals::untracked(fn() { self.sidebar.host.get() })
   if host == was {
     return []
   }
   let book = self.sidebar
   let left = self.sidebar_session()
-  let mut next = sidebar_session_new()
+  let empty = sidebar_session_new()
+  let left_is_empty = left == empty
+  if left_is_empty && book.kept.is_empty() {
+    book.host.set(host)
+    return self.sidebar_read()
+  }
+  let mut next = empty
+  let mut found_next = false
   let others : Array[(String, SidebarSession)] = []
   for k in book.kept {
     if k.0 == host {
       next = k.1
+      found_next = true
     } else {
       others.push(k)
     }
   }
-  if left != sidebar_session_new() {
+  if !left_is_empty {
     others.push((was, left))
   }
   // (the one shown now is one of them)
+  let kept_evicted = others.length() > sidebar_hosts_kept - 1
   book.kept = latest(others, sidebar_hosts_kept - 1)
+  if left_is_empty && !found_next {
+    book.host.set(host)
+    return self.sidebar_read()
+  }
+  if left == next {
+    book.host.set(host)
+    if kept_evicted {
+      self.pages_changed()
+    }
+    return self.sidebar_read()
+  }
   signals::start_batch()
   book.host.set(host)
-  self.sidebar_put(next)
+  self.sidebar_put_diff(left, next)
   signals::end_batch()
-  self.pages_changed()
-  self.refold()
+  if kept_evicted || left.pages != next.pages || left.page_at != next.page_at {
+    self.pages_changed()
+  }
+  if left.open != next.open {
+    self.refold()
+  }
   self.sidebar_read()
 }
 

@@ -76,6 +76,21 @@ defmodule SalixStore.Stations do
   end
 
   @doc """
+  Reads the persistent `salix_stations` row for `station_id` directly, without
+  filtering on `removed_at` or `StationMembers.workspace_active?/2`. Distinguishes
+  a genuinely removed or moved station from a temporarily deactivated project or
+  organization workspace.
+  """
+  def get_roster_row(station_id) do
+    with true <- valid_id?(station_id),
+         %Station{} = station <- Repo.get(Station, station_id) do
+      {:ok, station}
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  @doc """
   Whether `station_id` has ever been enrolled in `salix_stations` (active or
   removed). Distinguishes unenrolled personal desktop computers from removed
   enrolled stations.
@@ -114,49 +129,92 @@ defmodule SalixStore.Stations do
     with true <- valid_id?(station_id) || {:error, :invalid_request},
          {:ok, name} <- name(Map.get(attrs, :name)) do
       version = version(Map.get(attrs, :version))
+      on_admit = Map.get(attrs, :on_admit)
 
       Repo.transaction(fn ->
         existing = lock(station_id)
         now = SystemsClock.utc_now()
 
-        if in_group?(existing, tenant_id, group_id) do
-          {:ok, row} =
-            Repo.update(Ecto.Changeset.change(existing, version: version || existing.version))
+        {row, moved_from} =
+          if in_group?(existing, tenant_id, group_id) do
+            enrolled_at = monotonic_enrolled_at(existing, now)
 
-          {row, nil}
-        else
-          room!(tenant_id, group_id, station_id)
+            {:ok, row} =
+              Repo.update(
+                Ecto.Changeset.change(existing,
+                  version: version || existing.version,
+                  enrolled_at: enrolled_at
+                )
+              )
 
-          moved_from =
-            if existing && is_nil(existing.removed_at),
-              do: {existing.tenant_id, existing.group_id}
+            {row, nil}
+          else
+            room!(tenant_id, group_id, station_id)
 
-          if existing do
-            StationTaskIndex.delete_station(station_id)
-            StationStatsIndex.delete_station(station_id)
+            moved_from =
+              if existing && is_nil(existing.removed_at),
+                do: {existing.tenant_id, existing.group_id}
+
+            if existing do
+              StationTaskIndex.delete_station(station_id)
+              StationStatsIndex.delete_station(station_id)
+            end
+
+            enrolled_at = monotonic_enrolled_at(existing, now)
+
+            row =
+              write(existing, station_id, %{
+                tenant_id: tenant_id,
+                group_id: group_id,
+                name: name,
+                version: version,
+                kind: "device",
+                enrolled_by: Map.get(attrs, :enrolled_by),
+                enrolled_at: enrolled_at,
+                removed_at: nil,
+                last_seen_at: nil,
+                index_epoch: nil,
+                index_through: nil
+              })
+
+            {row, moved_from}
           end
 
-          row =
-            write(existing, station_id, %{
-              tenant_id: tenant_id,
-              group_id: group_id,
-              name: name,
-              version: version,
-              kind: "device",
-              enrolled_by: Map.get(attrs, :enrolled_by),
-              enrolled_at: now,
-              removed_at: nil,
-              last_seen_at: nil,
-              index_epoch: nil,
-              index_through: nil
-            })
+        case on_admit do
+          fun when is_function(fun, 2) ->
+            enroll_xid = current_enroll_xact_id!()
 
-          {row, moved_from}
+            case fun.(row, enroll_xid) do
+              {:ok, callback_result} -> {:with_callback, row, moved_from, callback_result}
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          fun when is_function(fun, 1) ->
+            if match?(%DateTime{}, row.enrolled_at) do
+              acquire_enroll_xact_lock!(
+                station_id,
+                DateTime.to_unix(row.enrolled_at, :microsecond)
+              )
+            end
+
+            case fun.(row) do
+              {:ok, callback_result} -> {:with_callback, row, moved_from, callback_result}
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          _ ->
+            {row, moved_from}
         end
       end)
       |> case do
-        {:ok, {row, moved_from}} -> {:ok, row, moved_from}
-        {:error, reason} -> {:error, reason}
+        {:ok, {:with_callback, row, moved_from, callback_result}} ->
+          {:ok, row, moved_from, callback_result}
+
+        {:ok, {row, moved_from}} ->
+          {:ok, row, moved_from}
+
+        {:error, reason} ->
+          {:error, reason}
       end
     end
   end
@@ -291,26 +349,103 @@ defmodule SalixStore.Stations do
   `station_removed`, and the Task and Stats indexes it sent are deleted.
   """
   def remove(tenant_id, group_id, station_id) do
+    case remove_returning_enrolled_at(tenant_id, group_id, station_id) do
+      {:ok, _enrolled_at_us} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Live roster check for Station-enrolled Connector credentials.
+  Returns `true` only when `station_id` is still active (`removed_at == nil`)
+  in `(tenant_id, group_id)` and `enrolled_at_us` is a positive integer matching
+  the exact enrollment generation (`enrolled_at` in unix microseconds).
+  """
+  @spec active_enrollment?(String.t(), String.t(), String.t(), integer() | nil) :: boolean()
+  def active_enrollment?(tenant_id, group_id, station_id, enrolled_at_us)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(station_id) and
+             is_integer(enrolled_at_us) and enrolled_at_us > 0 do
+    case Repo.get(Station, station_id) do
+      %Station{
+        tenant_id: ^tenant_id,
+        group_id: ^group_id,
+        removed_at: nil,
+        enrolled_at: %DateTime{} = ea
+      } ->
+        DateTime.to_unix(ea, :microsecond) == enrolled_at_us
+
+      _ ->
+        false
+    end
+  end
+
+  def active_enrollment?(_tenant_id, _group_id, _station_id, _enrolled_at_us), do: false
+
+  @doc """
+  Removes `station_id` from `(tenant_id, group_id)` and returns the removed
+  enrollment's `enrolled_at` unix-microsecond generation so caller cleanup
+  only fences that enrollment and never revokes a concurrent re-enrollment.
+  """
+  def remove_returning_enrolled_at(
+        tenant_id,
+        group_id,
+        station_id,
+        expected_enrolled_at_us \\ nil
+      ) do
     now = SystemsClock.utc_now()
 
     Repo.transaction(fn ->
-      case Repo.update_all(
-             from(s in in_group(tenant_id, group_id), where: s.id == ^station_id),
-             set: [removed_at: now, updated_at: now]
-           ) do
-        {1, _} ->
+      base =
+        from(s in in_group(tenant_id, group_id),
+          where: s.id == ^station_id,
+          select: s.enrolled_at
+        )
+
+      query =
+        case expected_enrolled_at_us do
+          us when is_integer(us) and us > 0 ->
+            expected_dt = DateTime.from_unix!(us, :microsecond)
+            from(s in base, where: s.enrolled_at == ^expected_dt)
+
+          nil ->
+            base
+        end
+
+      case Repo.update_all(query, set: [removed_at: now, updated_at: now]) do
+        {1, [enrolled_at]} ->
           StationTaskIndex.delete_station(station_id)
           StationStatsIndex.delete_station(station_id)
+
+          if match?(%DateTime{}, enrolled_at), do: DateTime.to_unix(enrolled_at, :microsecond)
 
         {0, _} ->
           Repo.rollback(:not_found)
       end
     end)
     |> case do
-      {:ok, :ok} -> :ok
-      {:error, reason} -> {:error, reason}
+      {:ok, enrolled_at_us} ->
+        {:ok, enrolled_at_us}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
+
+  defp monotonic_enrolled_at(
+         %Station{enrolled_at: %DateTime{} = prev, inserted_at: inserted_at},
+         %DateTime{} = now
+       ) do
+    floor =
+      if match?(%DateTime{}, inserted_at) and DateTime.compare(inserted_at, prev) == :gt,
+        do: inserted_at,
+        else: prev
+
+    if DateTime.compare(now, floor) == :gt,
+      do: now,
+      else: DateTime.add(floor, 1, :microsecond)
+  end
+
+  defp monotonic_enrolled_at(_existing, %DateTime{} = now), do: now
 
   @doc """
   Anonymizes every station tombstone row in `(tenant_id, group_id)` during
@@ -530,9 +665,121 @@ defmodule SalixStore.Stations do
   @doc "A presence socket opened: last seen now, and the version it reports."
   def connected(station_id, version) do
     now = SystemsClock.utc_now()
-    set = [last_seen_at: now, updated_at: now]
-    set = if v = version(version), do: Keyword.put(set, :version, v), else: set
-    Repo.update_all(from(s in Station, where: s.id == ^station_id), set: set)
+
+    query =
+      from(s in Station,
+        where: s.id == ^station_id,
+        update: [
+          set: [
+            last_seen_at:
+              fragment(
+                "GREATEST(COALESCE(? + interval '1 microsecond', ?), ?)",
+                s.last_seen_at,
+                ^now,
+                ^now
+              ),
+            updated_at:
+              fragment(
+                "GREATEST(COALESCE(? + interval '1 microsecond', ?), ?)",
+                s.updated_at,
+                ^now,
+                ^now
+              )
+          ]
+        ]
+      )
+
+    query =
+      if v = version(version),
+        do: update(query, set: [version: ^v]),
+        else: query
+
+    Repo.update_all(query, [])
+    :ok
+  end
+
+  @doc """
+  Authoritatively reports whether an enrollment attempt `(station_id, enrolled_at_us, enroll_xid)`
+  is `:in_flight`, `:committed`, or `:uncommitted`.
+
+  When `enroll_xid` (a PostgreSQL 64-bit transaction id from `pg_current_xact_id()`) is provided,
+  `pg_xact_status($1::xid8)` queries PostgreSQL's own commit log (CLOG) directly—distinguishing
+  concurrent in-flight attempts, committed attempts, and aborted attempts independently of wall
+  clock skew or subsequent re-enrollments. Falls back to the row timestamp only if the xid is
+  ancient beyond CLOG retention (`NULL`), or to the transaction-scoped advisory lock when called
+  without an `enroll_xid`.
+  """
+  @spec enroll_attempt_status(String.t(), integer(), String.t() | nil) ::
+          {:ok, :in_flight | :committed | :uncommitted} | {:error, term()}
+  def enroll_attempt_status(station_id, enrolled_at_us, enroll_xid \\ nil)
+
+  def enroll_attempt_status(station_id, enrolled_at_us, enroll_xid)
+      when is_binary(station_id) and is_integer(enrolled_at_us) and enrolled_at_us > 0 do
+    if valid_xid_string?(enroll_xid) do
+      case Repo.query!("SELECT pg_xact_status(($1::text)::xid8)", [enroll_xid]) do
+        %{rows: [["in progress"]]} ->
+          {:ok, :in_flight}
+
+        %{rows: [["committed"]]} ->
+          {:ok, :committed}
+
+        %{rows: [["aborted"]]} ->
+          {:ok, :uncommitted}
+
+        %{rows: [[nil]]} ->
+          {:ok, row_enrolled_status(station_id, enrolled_at_us)}
+      end
+    else
+      Repo.transaction(fn ->
+        case Repo.query!(
+               "SELECT pg_try_advisory_xact_lock(hashtextextended('salix_station_enroll_v1:' || $1 || ':' || $2::text, 0))",
+               [station_id, Integer.to_string(enrolled_at_us)]
+             ) do
+          %{rows: [[false]]} ->
+            :in_flight
+
+          %{rows: [[true]]} ->
+            row_enrolled_status(station_id, enrolled_at_us)
+        end
+      end)
+    end
+  rescue
+    err -> {:error, err}
+  end
+
+  defp row_enrolled_status(station_id, enrolled_at_us) do
+    case Repo.get(Station, station_id) do
+      %Station{enrolled_at: %DateTime{} = ea} ->
+        if DateTime.to_unix(ea, :microsecond) >= enrolled_at_us,
+          do: :committed,
+          else: :uncommitted
+
+      nil ->
+        :uncommitted
+    end
+  end
+
+  defp valid_xid_string?(xid) when is_binary(xid) and byte_size(xid) > 0 do
+    case Integer.parse(xid) do
+      {n, ""} when n > 0 -> true
+      _ -> false
+    end
+  end
+
+  defp valid_xid_string?(_), do: false
+
+  defp current_enroll_xact_id! do
+    %{rows: [[xid]]} = Repo.query!("SELECT pg_current_xact_id()::text", [])
+    xid
+  end
+
+  defp acquire_enroll_xact_lock!(station_id, enrolled_at_us)
+       when is_binary(station_id) and is_integer(enrolled_at_us) do
+    Repo.query!(
+      "SELECT pg_advisory_xact_lock(hashtextextended('salix_station_enroll_v1:' || $1 || ':' || $2::text, 0))",
+      [station_id, Integer.to_string(enrolled_at_us)]
+    )
+
     :ok
   end
 
@@ -568,8 +815,20 @@ defmodule SalixStore.Stations do
     end
   end
 
-  defp write(nil, station_id, attrs),
-    do: Repo.insert!(struct(Station, Map.put(attrs, :id, station_id)))
+  defp write(nil, station_id, attrs) do
+    attrs =
+      case Map.get(attrs, :enrolled_at) do
+        %DateTime{} = ea ->
+          attrs
+          |> Map.put_new(:inserted_at, ea)
+          |> Map.put_new(:updated_at, ea)
+
+        _ ->
+          attrs
+      end
+
+    Repo.insert!(struct(Station, Map.put(attrs, :id, station_id)))
+  end
 
   defp write(%Station{} = existing, _station_id, attrs),
     do: Repo.update!(Ecto.Changeset.change(existing, attrs))

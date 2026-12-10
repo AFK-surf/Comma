@@ -388,6 +388,7 @@
    "name": "Daybreak Blue",
    "family": "Daybreak Blue",
    "vendor": "openai",
+   "release_date": "2026-08-07",
    "efforts": [
     "low",
     "medium",
@@ -432,6 +433,7 @@
    "name": "Daybreak Red",
    "family": "Daybreak Red",
    "vendor": "openai",
+   "release_date": "2026-08-07",
    "efforts": [
     "low",
     "medium",
@@ -464,6 +466,7 @@
    "name": "GPT 5.1 Thinking",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2025-11-12",
    "efforts": [
     "minimal",
     "low",
@@ -491,6 +494,7 @@
    "name": "GPT Astra Latest",
    "family": "GPT Astra",
    "vendor": "openai",
+   "release_date": "2026-09-11",
    "efforts": [
     "low",
     "medium",
@@ -531,6 +535,7 @@
    "name": "GPT Chat Latest",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [],
    "images": true,
    "context_tokens": 400000,
@@ -556,6 +561,7 @@
    "name": "GPT Luna Latest",
    "family": "GPT Luna",
    "vendor": "openai",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -596,6 +602,7 @@
    "name": "GPT Mini Latest",
    "family": "GPT mini",
    "vendor": "openai",
+   "release_date": "2026-04-27",
    "efforts": [
     "low",
     "medium",
@@ -622,6 +629,7 @@
    "name": "GPT OSS 20B",
    "family": "GPT OSS",
    "vendor": "openai",
+   "release_date": "2025-08-05",
    "efforts": [
     "low",
     "medium",
@@ -671,6 +679,7 @@
    "name": "GPT OSS 120B",
    "family": "GPT OSS",
    "vendor": "openai",
+   "release_date": "2025-08-05",
    "efforts": [
     "low",
     "medium",
@@ -728,6 +737,7 @@
    "name": "GPT Sol Latest",
    "family": "GPT Sol",
    "vendor": "openai",
+   "release_date": "2026-09-29",
    "efforts": [
     "low",
     "medium",
@@ -768,6 +778,7 @@
    "name": "GPT Terra Latest",
    "family": "GPT Terra",
    "vendor": "openai",
+   "release_date": "2026-10-26",
    "efforts": [
     "low",
     "medium",
@@ -808,6 +819,7 @@
    "name": "GPT-3.5 Turbo",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2023-03-01",
    "efforts": [],
    "images": false,
    "context_tokens": 16385,
@@ -864,6 +876,7 @@
    "name": "GPT-4",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2023-11-06",
    "efforts": [],
    "images": false,
    "context_tokens": 8192,
@@ -892,6 +905,7 @@
    "name": "GPT-4 Turbo",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2023-11-06",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -924,6 +938,7 @@
    "name": "GPT-4 Turbo Vision",
    "family": "GPT Vision",
    "vendor": "openai",
+   "release_date": "2023-11-06",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -944,6 +959,7 @@
    "name": "GPT-4.1",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2025-04-14",
    "efforts": [],
    "images": true,
    "context_tokens": 1047576,
@@ -981,6 +997,7 @@
    "name": "GPT-4.1 mini",
    "family": "GPT mini",
    "vendor": "openai",
+   "release_date": "2025-04-14",
    "efforts": [],
    "images": true,
    "context_tokens": 1047576,
@@ -1018,6 +1035,7 @@
    "name": "GPT-4.1 nano",
    "family": "GPT nano",
    "vendor": "openai",
+   "release_date": "2025-04-14",
    "efforts": [],
    "images": true,
    "context_tokens": 1047576,
@@ -1055,6 +1073,7 @@
    "name": "GPT-4o",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2024-05-13",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -1092,6 +1111,7 @@
    "name": "GPT-4o mini",
    "family": "GPT mini",
    "vendor": "openai",
+   "release_date": "2024-07-18",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -1129,6 +1149,7 @@
    "name": "GPT-5",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2025-08-07",
    "efforts": [
     "minimal",
     "low",
@@ -1175,6 +1196,7 @@
    "name": "GPT-5 Chat Latest",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -1195,6 +1217,7 @@
    "name": "GPT-5 Mini",
    "family": "GPT mini",
    "vendor": "openai",
+   "release_date": "2025-08-07",
    "efforts": [
     "minimal",
     "low",
@@ -1241,6 +1264,7 @@
    "name": "GPT-5 Nano",
    "family": "GPT nano",
    "vendor": "openai",
+   "release_date": "2025-08-07",
    "efforts": [
     "minimal",
     "low",
@@ -1287,6 +1311,7 @@
    "name": "GPT-5 Pro",
    "family": "GPT Pro",
    "vendor": "openai",
+   "release_date": "2025-10-06",
    "efforts": [
     "high"
    ],
@@ -1321,6 +1346,7 @@
    "name": "GPT-5-Codex",
    "family": "GPT Codex",
    "vendor": "openai",
+   "release_date": "2025-09-15",
    "efforts": [
     "low",
     "medium",
@@ -1354,6 +1380,7 @@
    "name": "GPT-5.1",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2025-11-13",
    "efforts": [
     "low",
     "medium",
@@ -1395,6 +1422,7 @@
    "name": "GPT-5.1 Codex",
    "family": "GPT Codex",
    "vendor": "openai",
+   "release_date": "2025-11-13",
    "efforts": [
     "low",
     "medium",
@@ -1432,6 +1460,7 @@
    "name": "GPT-5.1 Codex Max",
    "family": "GPT Codex Max",
    "vendor": "openai",
+   "release_date": "2025-11-13",
    "efforts": [
     "low",
     "medium",
@@ -1470,6 +1499,7 @@
    "name": "GPT-5.1 Codex mini",
    "family": "GPT Codex mini",
    "vendor": "openai",
+   "release_date": "2025-11-13",
    "efforts": [
     "low",
     "medium",
@@ -1507,6 +1537,7 @@
    "name": "GPT-5.2",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2025-12-11",
    "efforts": [
     "low",
     "medium",
@@ -1549,6 +1580,7 @@
    "name": "GPT-5.2 Chat",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [
     "medium",
     "xhigh"
@@ -1576,6 +1608,7 @@
    "name": "GPT-5.2 Codex",
    "family": "GPT Codex",
    "vendor": "openai",
+   "release_date": "2025-12-11",
    "efforts": [
     "low",
     "medium",
@@ -1614,6 +1647,7 @@
    "name": "GPT-5.2 Pro",
    "family": "GPT Pro",
    "vendor": "openai",
+   "release_date": "2025-12-11",
    "efforts": [
     "medium",
     "high",
@@ -1650,6 +1684,7 @@
    "name": "GPT-5.3 Chat",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -1670,6 +1705,7 @@
    "name": "GPT-5.3 Codex",
    "family": "GPT Codex",
    "vendor": "openai",
+   "release_date": "2026-02-05",
    "efforts": [
     "low",
     "medium",
@@ -1716,6 +1752,7 @@
    "name": "GPT-5.3 Codex Spark",
    "family": "GPT Codex Spark",
    "vendor": "openai",
+   "release_date": "2026-02-05",
    "efforts": [
     "low",
     "medium",
@@ -1750,6 +1787,7 @@
    "name": "GPT-5.4",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2026-03-05",
    "efforts": [
     "low",
     "medium",
@@ -1811,6 +1849,7 @@
    "name": "GPT-5.4 mini",
    "family": "GPT mini",
    "vendor": "openai",
+   "release_date": "2026-03-17",
    "efforts": [
     "low",
     "medium",
@@ -1861,6 +1900,7 @@
    "name": "GPT-5.4 nano",
    "family": "GPT nano",
    "vendor": "openai",
+   "release_date": "2026-03-17",
    "efforts": [
     "low",
     "medium",
@@ -1911,6 +1951,7 @@
    "name": "GPT-5.4 Pro",
    "family": "GPT Pro",
    "vendor": "openai",
+   "release_date": "2026-03-05",
    "efforts": [
     "medium",
     "high",
@@ -1965,6 +2006,7 @@
    "name": "GPT-5.5",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2026-04-23",
    "efforts": [
     "low",
     "medium",
@@ -2026,6 +2068,7 @@
    "name": "GPT-5.5 Pro",
    "family": "GPT Pro",
    "vendor": "openai",
+   "release_date": "2026-04-23",
    "efforts": [
     "medium",
     "high",
@@ -2080,6 +2123,7 @@
    "name": "GPT-5.6",
    "family": "GPT",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [
     "low",
     "medium",
@@ -2120,6 +2164,7 @@
    "name": "GPT-5.6 Luna",
    "family": "GPT Luna",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [
     "low",
     "medium",
@@ -2192,6 +2237,7 @@
    "name": "GPT-5.6 Luna Pro",
    "family": "GPT Luna Pro",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [
     "low",
     "medium",
@@ -2232,6 +2278,7 @@
    "name": "GPT-5.6 Sol",
    "family": "GPT Sol",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [
     "low",
     "medium",
@@ -2300,6 +2347,7 @@
    "name": "GPT-5.6 Sol Pro",
    "family": "GPT Sol Pro",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [
     "low",
     "medium",
@@ -2340,6 +2388,7 @@
    "name": "GPT-5.6 Terra",
    "family": "GPT Terra",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [
     "low",
     "medium",
@@ -2408,6 +2457,7 @@
    "name": "GPT-5.6 Terra Pro",
    "family": "GPT Terra Pro",
    "vendor": "openai",
+   "release_date": "2026-07-09",
    "efforts": [
     "low",
     "medium",
@@ -2448,6 +2498,7 @@
    "name": "GPT-6 Astra",
    "family": "GPT Astra",
    "vendor": "openai",
+   "release_date": "2026-09-04",
    "efforts": [
     "low",
     "medium",
@@ -2516,6 +2567,7 @@
    "name": "GPT-6 Astra Pro",
    "family": "GPT Astra Pro",
    "vendor": "openai",
+   "release_date": "2026-09-04",
    "efforts": [
     "low",
     "medium",
@@ -2556,6 +2608,7 @@
    "name": "GPT-6 Luna",
    "family": "GPT Luna",
    "vendor": "openai",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -2628,6 +2681,7 @@
    "name": "GPT-6 Luna Pro",
    "family": "GPT Luna Pro",
    "vendor": "openai",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -2668,6 +2722,7 @@
    "name": "GPT-6 Sol",
    "family": "GPT Sol",
    "vendor": "openai",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -2736,6 +2791,7 @@
    "name": "GPT-6 Sol Pro",
    "family": "GPT Sol Pro",
    "vendor": "openai",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -2776,6 +2832,7 @@
    "name": "GPT-6.1 Sol",
    "family": "GPT Sol",
    "vendor": "openai",
+   "release_date": "2026-09-29",
    "efforts": [
     "low",
     "medium",
@@ -2844,6 +2901,7 @@
    "name": "GPT-6.1 Sol Pro",
    "family": "GPT Sol Pro",
    "vendor": "openai",
+   "release_date": "2026-09-29",
    "efforts": [
     "low",
     "medium",
@@ -2884,6 +2942,7 @@
    "name": "GPT-6.1 Terra",
    "family": "GPT Terra",
    "vendor": "openai",
+   "release_date": "2026-10-26",
    "efforts": [
     "low",
     "medium",
@@ -2949,6 +3008,7 @@
    "name": "GPT-6.1 Terra Pro",
    "family": "GPT Terra Pro",
    "vendor": "openai",
+   "release_date": "2026-10-26",
    "efforts": [
     "low",
     "medium",
@@ -2989,6 +3049,7 @@
    "name": "GPT-Audio",
    "family": "GPT Audio",
    "vendor": "openai",
+   "release_date": "2025-08-28",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -3009,6 +3070,7 @@
    "name": "GPT-Audio Mini",
    "family": "GPT Audio Mini",
    "vendor": "openai",
+   "release_date": "2025-10-06",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -3029,6 +3091,7 @@
    "name": "o1",
    "family": "o",
    "vendor": "openai",
+   "release_date": "2024-12-05",
    "efforts": [
     "low",
     "medium",
@@ -3094,6 +3157,7 @@
    "name": "o3",
    "family": "o",
    "vendor": "openai",
+   "release_date": "2025-04-16",
    "efforts": [
     "low",
     "medium",
@@ -3135,6 +3199,7 @@
    "name": "o3-mini",
    "family": "o mini",
    "vendor": "openai",
+   "release_date": "2024-12-20",
    "efforts": [
     "low",
     "medium",
@@ -3176,6 +3241,7 @@
    "name": "o3-pro",
    "family": "o pro",
    "vendor": "openai",
+   "release_date": "2025-06-10",
    "efforts": [
     "low",
     "medium",
@@ -3212,6 +3278,7 @@
    "name": "o4-mini",
    "family": "o mini",
    "vendor": "openai",
+   "release_date": "2025-04-16",
    "efforts": [
     "low",
     "medium",
@@ -3253,6 +3320,7 @@
    "name": "Claude Mythos 5",
    "family": "Claude Mythos",
    "vendor": "anthropic",
+   "release_date": "2026-06-09",
    "efforts": [
     "low",
     "medium",
@@ -3280,6 +3348,7 @@
    "name": "Fable 5",
    "family": "Fable",
    "vendor": "anthropic",
+   "release_date": "2026-06-07",
    "efforts": [
     "low",
     "medium",
@@ -3336,6 +3405,7 @@
    "name": "Fable 5.1",
    "family": "Fable",
    "vendor": "anthropic",
+   "release_date": "2026-09-01",
    "efforts": [
     "low",
     "medium",
@@ -3392,6 +3462,7 @@
    "name": "Fable 5.2",
    "family": "Fable",
    "vendor": "anthropic",
+   "release_date": "2026-11-09",
    "efforts": [
     "low",
     "medium",
@@ -3440,6 +3511,7 @@
    "name": "Fable Latest",
    "family": "Fable",
    "vendor": "anthropic",
+   "release_date": "2026-11-09",
    "efforts": [
     "low",
     "medium",
@@ -3484,6 +3556,7 @@
    "name": "Haiku 3.5",
    "family": "Haiku",
    "vendor": "anthropic",
+   "release_date": "2024-10-22",
    "efforts": [],
    "images": true,
    "context_tokens": 200000,
@@ -3506,6 +3579,7 @@
    "name": "Haiku 4.5",
    "family": "Haiku",
    "vendor": "anthropic",
+   "release_date": "2025-10-15",
    "efforts": [
     "low",
     "medium",
@@ -3560,6 +3634,7 @@
    "name": "Haiku 5.5",
    "family": "Haiku",
    "vendor": "anthropic",
+   "release_date": "2026-10-07",
    "efforts": [
     "low",
     "medium",
@@ -3632,6 +3707,7 @@
    "name": "Haiku Latest",
    "family": "Haiku",
    "vendor": "anthropic",
+   "release_date": "2026-10-07",
    "efforts": [
     "low",
     "medium",
@@ -3672,6 +3748,7 @@
    "name": "Opus 4",
    "family": "Opus",
    "vendor": "anthropic",
+   "release_date": "2025-05-22",
    "efforts": [
     "low",
     "medium",
@@ -3692,6 +3769,7 @@
    "name": "Opus 4.1",
    "family": "Opus",
    "vendor": "anthropic",
+   "release_date": "2025-08-05",
    "efforts": [
     "low",
     "medium",
@@ -3722,6 +3800,7 @@
    "name": "Opus 4.5",
    "family": "Opus",
    "vendor": "anthropic",
+   "release_date": "2025-11-24",
    "efforts": [
     "low",
     "medium",
@@ -3772,6 +3851,7 @@
    "name": "Opus 4.6",
    "family": "Opus",
    "vendor": "anthropic",
+   "release_date": "2026-02-04",
    "efforts": [
     "low",
     "medium",
@@ -3823,6 +3903,7 @@
    "name": "Opus 4.7",
    "family": "Opus",
    "vendor": "anthropic",
+   "release_date": "2026-04-14",
    "efforts": [
     "low",
     "medium",
@@ -3879,6 +3960,7 @@
    "name": "Opus 4.8",
    "family": "Opus",
    "vendor": "anthropic",
+   "release_date": "2026-05-28",
    "efforts": [
     "low",
     "medium",
@@ -3935,6 +4017,7 @@
    "name": "Opus 5",
    "family": "Opus",
    "vendor": "anthropic",
+   "release_date": "2026-07-24",
    "efforts": [
     "low",
     "medium",
@@ -3991,6 +4074,7 @@
    "name": "Opus 5.5",
    "family": "Opus",
    "vendor": "anthropic",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -4047,6 +4131,7 @@
    "name": "Opus Latest",
    "family": "Opus",
    "vendor": "anthropic",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -4075,6 +4160,7 @@
    "name": "Sonnet 4",
    "family": "Sonnet",
    "vendor": "anthropic",
+   "release_date": "2025-05-22",
    "efforts": [
     "low",
     "medium",
@@ -4121,6 +4207,7 @@
    "name": "Sonnet 4.5",
    "family": "Sonnet",
    "vendor": "anthropic",
+   "release_date": "2025-09-29",
    "efforts": [
     "low",
     "medium",
@@ -4171,6 +4258,7 @@
    "name": "Sonnet 4.6",
    "family": "Sonnet",
    "vendor": "anthropic",
+   "release_date": "2026-02-17",
    "efforts": [
     "low",
     "medium",
@@ -4226,6 +4314,7 @@
    "name": "Sonnet 5",
    "family": "Sonnet",
    "vendor": "anthropic",
+   "release_date": "2026-06-29",
    "efforts": [
     "low",
     "medium",
@@ -4282,6 +4371,7 @@
    "name": "Sonnet 5.5",
    "family": "Sonnet",
    "vendor": "anthropic",
+   "release_date": "2026-09-28",
    "efforts": [
     "low",
     "medium",
@@ -4338,6 +4428,7 @@
    "name": "Sonnet Latest",
    "family": "Sonnet",
    "vendor": "anthropic",
+   "release_date": "2026-09-28",
    "efforts": [
     "low",
     "medium",
@@ -4366,6 +4457,7 @@
    "name": "DiffusionGemma 26B A4B IT",
    "family": "DiffusionGemma",
    "vendor": "google",
+   "release_date": "2026-06-09",
    "efforts": [
     "minimal",
     "low",
@@ -4389,6 +4481,7 @@
    "name": "Gemini 2.5 Flash",
    "family": "Gemini Flash",
    "vendor": "google",
+   "release_date": "2025-06-17",
    "efforts": [
     "low",
     "medium",
@@ -4422,6 +4515,7 @@
    "name": "Gemini 2.5 Flash-Lite",
    "family": "Gemini Flash Lite",
    "vendor": "google",
+   "release_date": "2025-07-22",
    "efforts": [
     "low",
     "medium",
@@ -4459,6 +4553,7 @@
    "name": "Gemini 2.5 Pro",
    "family": "Gemini Pro",
    "vendor": "google",
+   "release_date": "2025-06-17",
    "efforts": [
     "low",
     "medium",
@@ -4503,6 +4598,7 @@
    "name": "Gemini 2.5 Pro Preview 06-05",
    "family": "Gemini Pro",
    "vendor": "google",
+   "release_date": "2025-06-05",
    "efforts": [
     "low",
     "medium",
@@ -4540,6 +4636,7 @@
    "name": "Gemini 3 Flash",
    "family": "Gemini Flash",
    "vendor": "google",
+   "release_date": "2025-12-17",
    "efforts": [
     "low",
     "high"
@@ -4568,6 +4665,7 @@
    "name": "Gemini 3 Flash Preview",
    "family": "Gemini Flash",
    "vendor": "google",
+   "release_date": "2025-12-17",
    "efforts": [
     "minimal",
     "low",
@@ -4602,6 +4700,7 @@
    "name": "Gemini 3 Pro",
    "family": "Gemini Pro",
    "vendor": "google",
+   "release_date": "2025-11-18",
    "efforts": [
     "low",
     "high"
@@ -4637,6 +4736,7 @@
    "name": "Gemini 3.1 Flash Lite",
    "family": "Gemini Flash Lite",
    "vendor": "google",
+   "release_date": "2026-05-07",
    "efforts": [
     "minimal",
     "low",
@@ -4675,6 +4775,7 @@
    "name": "Gemini 3.1 Flash Lite Preview",
    "family": "Gemini Flash Lite",
    "vendor": "google",
+   "release_date": "2026-03-03",
    "efforts": [
     "minimal",
     "low",
@@ -4709,6 +4810,7 @@
    "name": "Gemini 3.1 Pro Preview",
    "family": "Gemini Pro",
    "vendor": "google",
+   "release_date": "2026-02-19",
    "efforts": [
     "low",
     "medium",
@@ -4761,6 +4863,7 @@
    "name": "Gemini 3.1 Pro Preview Custom Tools",
    "family": "Gemini Pro Custom Tools",
    "vendor": "google",
+   "release_date": "2026-02-19",
    "efforts": [
     "low",
     "medium",
@@ -4805,6 +4908,7 @@
    "name": "Gemini 3.5 Flash",
    "family": "Gemini Flash",
    "vendor": "google",
+   "release_date": "2026-05-19",
    "efforts": [
     "minimal",
     "low",
@@ -4851,6 +4955,7 @@
    "name": "Gemini 3.5 Flash Lite",
    "family": "Gemini Flash Lite",
    "vendor": "google",
+   "release_date": "2026-07-21",
    "efforts": [
     "minimal",
     "low",
@@ -4893,6 +4998,7 @@
    "name": "Gemini 3.6 Flash",
    "family": "Gemini Flash",
    "vendor": "google",
+   "release_date": "2026-07-21",
    "efforts": [
     "minimal",
     "low",
@@ -4939,6 +5045,7 @@
    "name": "Gemini 3.7 Flash",
    "family": "Gemini Flash",
    "vendor": "google",
+   "release_date": "2026-08-13",
    "efforts": [
     "low",
     "medium",
@@ -4984,6 +5091,7 @@
    "name": "Gemini 3.8 Flash",
    "family": "Gemini Flash",
    "vendor": "google",
+   "release_date": "2026-09-02",
    "efforts": [
     "low",
     "medium",
@@ -5029,6 +5137,7 @@
    "name": "Gemini 4 Argon",
    "family": "Gemini Argon",
    "vendor": "google",
+   "release_date": "2026-10-13",
    "efforts": [
     "low",
     "medium",
@@ -5078,6 +5187,7 @@
    "name": "Gemini 4 Argon Contributor",
    "family": "Gemini Argon Contributor",
    "vendor": "google",
+   "release_date": "2026-10-13",
    "efforts": [
     "low",
     "medium",
@@ -5103,6 +5213,7 @@
    "name": "Gemini 4 Carbon",
    "family": "Gemini Carbon",
    "vendor": "google",
+   "release_date": "2026-11-10",
    "efforts": [
     "low",
     "medium",
@@ -5148,6 +5259,7 @@
    "name": "Gemini 4 Hydrogen",
    "family": "Gemini Hydrogen",
    "vendor": "google",
+   "release_date": "2026-11-12",
    "efforts": [
     "low",
     "medium",
@@ -5194,6 +5306,7 @@
    "name": "Gemini 4 Neon",
    "family": "Gemini Neon",
    "vendor": "google",
+   "release_date": "2026-11-18",
    "efforts": [
     "low",
     "medium",
@@ -5240,6 +5353,7 @@
    "name": "Gemini Flash Latest",
    "family": "Gemini Flash",
    "vendor": "google",
+   "release_date": "2026-09-02",
    "efforts": [
     "low",
     "medium",
@@ -5273,6 +5387,7 @@
    "name": "Gemini Flash-Lite Latest",
    "family": "Gemini Flash Lite",
    "vendor": "google",
+   "release_date": "2026-07-21",
    "efforts": [
     "minimal",
     "low",
@@ -5303,6 +5418,7 @@
    "name": "Gemini Pro Latest",
    "family": "Gemini Pro",
    "vendor": "google",
+   "release_date": "2026-02-19",
    "efforts": [
     "low",
     "medium",
@@ -5347,6 +5463,7 @@
    "name": "Gemma 3 4B IT",
    "family": "Gemma",
    "vendor": "google",
+   "release_date": "2025-03-12",
    "efforts": [],
    "images": true,
    "context_tokens": 131072,
@@ -5371,6 +5488,7 @@
    "name": "Gemma 3 12B IT",
    "family": "Gemma",
    "vendor": "google",
+   "release_date": "2025-03-12",
    "efforts": [],
    "images": true,
    "context_tokens": 131072,
@@ -5399,6 +5517,7 @@
    "name": "Gemma 3 27B IT",
    "family": "Gemma",
    "vendor": "google",
+   "release_date": "2025-03-12",
    "efforts": [],
    "images": true,
    "context_tokens": 131072,
@@ -5424,6 +5543,7 @@
    "name": "Gemma 4 26B A4B IT",
    "family": "Gemma",
    "vendor": "google",
+   "release_date": "2026-04-02",
    "efforts": [
     "low",
     "medium",
@@ -5469,6 +5589,7 @@
    "name": "Gemma 4 31B IT",
    "family": "Gemma",
    "vendor": "google",
+   "release_date": "2026-04-02",
    "efforts": [
     "low",
     "medium",
@@ -5513,6 +5634,7 @@
    "name": "Nano Banana 2.1",
    "family": "Nano Banana",
    "vendor": "google",
+   "release_date": "2026-10-06",
    "efforts": [
     "minimal",
     "high"
@@ -5532,6 +5654,7 @@
    "name": "Grok 4.1 Fast (Non-Reasoning)",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2025-06-27",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -5557,6 +5680,7 @@
    "name": "Grok 4.1 Fast (Reasoning)",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2025-06-27",
    "efforts": [
     "low",
     "medium",
@@ -5586,6 +5710,7 @@
    "name": "Grok 4.3",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2026-04-17",
    "efforts": [
     "low",
     "medium",
@@ -5635,6 +5760,7 @@
    "name": "Grok 4.5",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2026-07-08",
    "efforts": [
     "low",
     "medium",
@@ -5692,6 +5818,7 @@
    "name": "Grok 4.6",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2026-08-12",
    "efforts": [
     "low",
     "medium",
@@ -5757,6 +5884,7 @@
    "name": "Grok 4.7",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2026-09-21",
    "efforts": [
     "low",
     "medium",
@@ -5822,6 +5950,7 @@
    "name": "Grok 4.20",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2026-03-31",
    "efforts": [
     "low",
     "medium",
@@ -5858,6 +5987,7 @@
    "name": "Grok 4.20 (Non-Reasoning)",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2026-03-09",
    "efforts": [],
    "images": true,
    "context_tokens": 1000000,
@@ -5894,6 +6024,7 @@
    "name": "Grok 4.20 (Reasoning)",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2026-03-09",
    "efforts": [
     "low",
     "medium",
@@ -5934,6 +6065,7 @@
    "name": "Grok 4.20 Beta Non-Reasoning",
    "family": "Grok Non Reasoning",
    "vendor": "xai",
+   "release_date": "2026-03-11",
    "efforts": [],
    "images": true,
    "context_tokens": 2000000,
@@ -5966,6 +6098,7 @@
    "name": "Grok 4.20 Beta Reasoning",
    "family": "Grok Reasoning",
    "vendor": "xai",
+   "release_date": "2026-03-11",
    "efforts": [
     "low",
     "medium",
@@ -6002,6 +6135,7 @@
    "name": "Grok 4.20 Multi Agent Beta",
    "family": "Grok Multi Agent",
    "vendor": "xai",
+   "release_date": "2026-03-11",
    "efforts": [
     "low",
     "medium",
@@ -6038,6 +6172,7 @@
    "name": "Grok 4.20 Multi-Agent",
    "family": "Grok Multi Agent",
    "vendor": "xai",
+   "release_date": "2026-03-10",
    "efforts": [
     "low",
     "medium",
@@ -6074,6 +6209,7 @@
    "name": "Grok 4.20 Non-Reasoning",
    "family": "Grok Non Reasoning",
    "vendor": "xai",
+   "release_date": "2026-03-09",
    "efforts": [],
    "images": true,
    "context_tokens": 2000000,
@@ -6110,6 +6246,7 @@
    "name": "Grok 4.20 Reasoning",
    "family": "Grok Reasoning",
    "vendor": "xai",
+   "release_date": "2026-03-09",
    "efforts": [
     "low",
     "medium",
@@ -6150,6 +6287,7 @@
    "name": "Grok Build 0.1",
    "family": "Grok Build",
    "vendor": "xai",
+   "release_date": "2026-04-16",
    "efforts": [
     "low",
     "medium",
@@ -6198,6 +6336,7 @@
    "name": "Grok Code Fast 1",
    "family": "Grok Code",
    "vendor": "xai",
+   "release_date": "2025-08-28",
    "efforts": [
     "low",
     "medium",
@@ -6218,6 +6357,7 @@
    "name": "Grok Latest",
    "family": "Grok",
    "vendor": "xai",
+   "release_date": "2026-09-21",
    "efforts": [
     "low",
     "medium",
@@ -6257,6 +6397,7 @@
    "name": "DeepSeek Chat",
    "family": "DeepSeek",
    "vendor": "deepseek",
+   "release_date": "2025-12-01",
    "efforts": [],
    "images": false,
    "context_tokens": 163840,
@@ -6277,6 +6418,7 @@
    "name": "DeepSeek Pro Latest",
    "family": "DeepSeek Pro",
    "vendor": "deepseek",
+   "release_date": "2026-09-14",
    "efforts": [
     "low",
     "high",
@@ -6302,6 +6444,7 @@
    "name": "DeepSeek R1 0528",
    "family": "DeepSeek R",
    "vendor": "deepseek",
+   "release_date": "2025-05-28",
    "efforts": [
     "low",
     "medium",
@@ -6331,6 +6474,7 @@
    "name": "DeepSeek V3 0324",
    "family": "DeepSeek",
    "vendor": "deepseek",
+   "release_date": "2025-03-24",
    "efforts": [],
    "images": false,
    "context_tokens": 163840,
@@ -6356,6 +6500,7 @@
    "name": "DeepSeek V3.1",
    "family": "DeepSeek",
    "vendor": "deepseek",
+   "release_date": "2025-08-21",
    "efforts": [
     "low",
     "medium",
@@ -6393,6 +6538,7 @@
    "name": "DeepSeek V3.1 Terminus",
    "family": "DeepSeek Terminus",
    "vendor": "deepseek",
+   "release_date": "2025-09-22",
    "efforts": [
     "low",
     "medium",
@@ -6417,6 +6563,7 @@
    "name": "DeepSeek V3.2",
    "family": "DeepSeek",
    "vendor": "deepseek",
+   "release_date": "2025-12-01",
    "efforts": [
     "low",
     "medium",
@@ -6462,6 +6609,7 @@
    "name": "DeepSeek V3.2 Exp",
    "family": "DeepSeek",
    "vendor": "deepseek",
+   "release_date": "2025-09-29",
    "efforts": [
     "low",
     "medium",
@@ -6486,6 +6634,7 @@
    "name": "DeepSeek V3.2 Thinking",
    "family": "DeepSeek",
    "vendor": "deepseek",
+   "release_date": "2025-12-01",
    "efforts": [
     "low",
     "medium",
@@ -6510,6 +6659,7 @@
    "name": "DeepSeek V4 Flash",
    "family": "DeepSeek Flash",
    "vendor": "deepseek",
+   "release_date": "2026-10-17",
    "efforts": [
     "low",
     "high",
@@ -6563,6 +6713,7 @@
    "name": "DeepSeek V4 Flash 0731",
    "family": "DeepSeek Flash",
    "vendor": "deepseek",
+   "release_date": "2026-07-31",
    "efforts": [
     "high",
     "max"
@@ -6619,6 +6770,7 @@
    "name": "DeepSeek V4 Flash Vision Exp",
    "family": "DeepSeek Flash Vision",
    "vendor": "deepseek",
+   "release_date": "2026-10-17",
    "efforts": [
     "low",
     "high",
@@ -6664,6 +6816,7 @@
    "name": "DeepSeek V4 Pro",
    "family": "DeepSeek Pro",
    "vendor": "deepseek",
+   "release_date": "2026-08-13",
    "efforts": [
     "low",
     "high",
@@ -6725,6 +6878,7 @@
    "name": "DeepSeek V4 Pro 0813",
    "family": "DeepSeek Pro",
    "vendor": "deepseek",
+   "release_date": "2026-08-13",
    "efforts": [
     "high",
     "max"
@@ -6781,6 +6935,7 @@
    "name": "DeepSeek V4.1 Flash",
    "family": "DeepSeek Flash",
    "vendor": "deepseek",
+   "release_date": "2026-09-10",
    "efforts": [
     "low",
     "high",
@@ -6850,6 +7005,7 @@
    "name": "DeepSeek V4.1 Flash 1017",
    "family": "DeepSeek Flash",
    "vendor": "deepseek",
+   "release_date": "2026-10-17",
    "efforts": [
     "low",
     "high",
@@ -6911,6 +7067,7 @@
    "name": "DeepSeek V4.1 Flash 1017",
    "family": "DeepSeek Flash",
    "vendor": "deepseek",
+   "release_date": "2026-10-17",
    "efforts": [
     "low",
     "high",
@@ -6944,6 +7101,7 @@
    "name": "DeepSeek V4.1 Flash 1017 Ultrafast",
    "family": "DeepSeek Flash Ultrafast",
    "vendor": "deepseek",
+   "release_date": "2026-11-06",
    "efforts": [
     "low",
     "high",
@@ -6973,6 +7131,7 @@
    "name": "DeepSeek-R1",
    "family": "DeepSeek R",
    "vendor": "deepseek",
+   "release_date": "2025-05-28",
    "efforts": [
     "low",
     "medium",
@@ -7005,6 +7164,7 @@
    "name": "DeepSeek-V3",
    "family": "DeepSeek",
    "vendor": "deepseek",
+   "release_date": "2025-03-24",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -7049,6 +7209,7 @@
    "name": "Qwen 3 Coder 30B A3B Instruct",
    "family": "Qwen Coder",
    "vendor": "qwen",
+   "release_date": "2025-07-31",
    "efforts": [
     "low",
     "medium",
@@ -7122,6 +7283,7 @@
    "name": "Qwen 3.5 Flash",
    "family": "Qwen Flash",
    "vendor": "qwen",
+   "release_date": "2026-02-23",
    "efforts": [
     "minimal",
     "low",
@@ -7171,6 +7333,7 @@
    "name": "Qwen 3.8 Max Prime",
    "family": "Qwen Max Prime",
    "vendor": "qwen",
+   "release_date": "2026-09-23",
    "efforts": [
     "minimal",
     "low",
@@ -7202,6 +7365,7 @@
    "name": "Qwen 3.32B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-04-28",
    "efforts": [
     "low",
     "medium",
@@ -7226,6 +7390,7 @@
    "name": "Qwen Max Latest (Qwen3.8 Max)",
    "family": "Qwen Max",
    "vendor": "qwen",
+   "release_date": "2026-09-02",
    "efforts": [
     "low",
     "medium",
@@ -7251,6 +7416,7 @@
    "name": "Qwen Plus",
    "family": "Qwen Plus",
    "vendor": "qwen",
+   "release_date": "2024-01-25",
    "efforts": [],
    "images": false,
    "context_tokens": 1000000,
@@ -7285,6 +7451,7 @@
    "name": "Qwen2.5 72B Instruct",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2024-09-19",
    "efforts": [],
    "images": false,
    "context_tokens": 32768,
@@ -7305,6 +7472,7 @@
    "name": "Qwen2.5-Coder-32B-Instruct",
    "family": "Qwen Coder",
    "vendor": "qwen",
+   "release_date": "2024-11-12",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -7325,6 +7493,7 @@
    "name": "Qwen3 8B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-04-29",
    "efforts": [
     "low",
     "medium",
@@ -7353,6 +7522,7 @@
    "name": "Qwen3 14B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-04-28",
    "efforts": [
     "low",
     "medium",
@@ -7377,6 +7547,7 @@
    "name": "Qwen3 30B A3B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-04-28",
    "efforts": [
     "low",
     "medium",
@@ -7433,6 +7604,7 @@
    "name": "Qwen3 30B-A3B Instruct 2507",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-07-28",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -7454,6 +7626,7 @@
    "name": "Qwen3 32B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-04-28",
    "efforts": [
     "low",
     "medium",
@@ -7482,6 +7655,7 @@
    "name": "Qwen3 235B A22B Instruct 2507",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-07-21",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -7575,6 +7749,7 @@
    "name": "Qwen3 235B-A22B Instruct 2507",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-07-21",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -7595,6 +7770,7 @@
    "name": "Qwen3 Coder 480B A35B",
    "family": "Qwen Coder",
    "vendor": "qwen",
+   "release_date": "2025-07-22",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -7624,6 +7800,7 @@
    "name": "Qwen3 Coder 480B A35B Instruct",
    "family": "Qwen Coder",
    "vendor": "qwen",
+   "release_date": "2025-07-22",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -7644,6 +7821,7 @@
    "name": "Qwen3 Coder Flash",
    "family": "Qwen Coder Flash",
    "vendor": "qwen",
+   "release_date": "2025-07-28",
    "efforts": [],
    "images": false,
    "context_tokens": 1000000,
@@ -7688,6 +7866,7 @@
    "name": "Qwen3 Coder Next",
    "family": "Qwen Coder Next",
    "vendor": "qwen",
+   "release_date": "2026-02-03",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -7753,6 +7932,7 @@
    "name": "Qwen3 Max",
    "family": "Qwen Max",
    "vendor": "qwen",
+   "release_date": "2025-09-23",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -7769,6 +7949,7 @@
    "name": "Qwen3 Max Preview",
    "family": "Qwen Max",
    "vendor": "qwen",
+   "release_date": "2025-09-05",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -7817,6 +7998,7 @@
    "name": "Qwen3 VL 8B Instruct",
    "family": "Qwen VL",
    "vendor": "qwen",
+   "release_date": "2025-10-15",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -7838,6 +8020,7 @@
    "name": "Qwen3 VL 30B A3B Instruct",
    "family": "Qwen VL",
    "vendor": "qwen",
+   "release_date": "2025-10-04",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -7862,6 +8045,7 @@
    "name": "Qwen3 VL 235B A22B Instruct",
    "family": "Qwen VL",
    "vendor": "qwen",
+   "release_date": "2025-09-23",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -7919,6 +8103,7 @@
    "name": "Qwen3 VL 235B A22B Thinking",
    "family": "Qwen VL",
    "vendor": "qwen",
+   "release_date": "2025-07-25",
    "efforts": [
     "low",
     "medium",
@@ -7959,6 +8144,7 @@
    "name": "Qwen3 VL Instruct",
    "family": "Qwen VL",
    "vendor": "qwen",
+   "release_date": "2025-09-23",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -7980,6 +8166,7 @@
    "name": "Qwen3-14B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-04-28",
    "efforts": [
     "low",
     "medium",
@@ -8004,6 +8191,7 @@
    "name": "Qwen3-30B-A3B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-04-28",
    "efforts": [
     "low",
     "medium",
@@ -8028,6 +8216,7 @@
    "name": "Qwen3-235B-A22B-Thinking-2507",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2025-07-25",
    "efforts": [
     "low",
     "medium",
@@ -8052,6 +8241,7 @@
    "name": "Qwen3-Coder 30B-A3B Instruct",
    "family": "Qwen Coder",
    "vendor": "qwen",
+   "release_date": "2025-07-31",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -8076,6 +8266,7 @@
    "name": "Qwen3-Coder-480B-A35B-Instruct",
    "family": "Qwen Coder",
    "vendor": "qwen",
+   "release_date": "2025-07-22",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -8096,6 +8287,7 @@
    "name": "Qwen3-Next 80B-A3B Instruct",
    "family": "Qwen Next",
    "vendor": "qwen",
+   "release_date": "2025-09",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -8124,6 +8316,7 @@
    "name": "Qwen3.5 9B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-02-23",
    "efforts": [
     "low",
     "medium",
@@ -8156,6 +8349,7 @@
    "name": "Qwen3.5 27B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-02-23",
    "efforts": [
     "low",
     "medium",
@@ -8184,6 +8378,7 @@
    "name": "Qwen3.5 35B-A3B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-02-23",
    "efforts": [
     "low",
     "medium",
@@ -8213,6 +8408,7 @@
    "name": "Qwen3.5 122B-A10B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-02-23",
    "efforts": [
     "low",
     "medium",
@@ -8241,6 +8437,7 @@
    "name": "Qwen3.5 397B-A17B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-02-15",
    "efforts": [
     "low",
     "medium",
@@ -8274,6 +8471,7 @@
    "name": "Qwen3.5 Plus 2026-02-15",
    "family": "Qwen Plus",
    "vendor": "qwen",
+   "release_date": "2026-02-16",
    "efforts": [
     "low",
     "medium",
@@ -8308,6 +8506,7 @@
    "name": "Qwen3.5 Plus 2026-04-20",
    "family": "Qwen Plus",
    "vendor": "qwen",
+   "release_date": "2026-04-27",
    "efforts": [
     "low",
     "medium",
@@ -8352,6 +8551,7 @@
    "name": "Qwen3.5-Flash",
    "family": "Qwen Flash",
    "vendor": "qwen",
+   "release_date": "2026-02-25",
    "efforts": [
     "low",
     "medium",
@@ -8376,6 +8576,7 @@
    "name": "Qwen3.6 27B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-04-22",
    "efforts": [
     "low",
     "medium",
@@ -8412,6 +8613,7 @@
    "name": "Qwen3.6 35B-A3B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-04-17",
    "efforts": [
     "low",
     "medium",
@@ -8441,6 +8643,7 @@
    "name": "Qwen3.6 Flash",
    "family": "Qwen Flash",
    "vendor": "qwen",
+   "release_date": "2026-04-27",
    "efforts": [
     "low",
     "medium",
@@ -8485,6 +8688,7 @@
    "name": "Qwen3.6 Plus",
    "family": "Qwen Plus",
    "vendor": "qwen",
+   "release_date": "2026-04-02",
    "efforts": [
     "low",
     "medium",
@@ -8541,6 +8745,7 @@
    "name": "Qwen3.7 Flash",
    "family": "Qwen Flash",
    "vendor": "qwen",
+   "release_date": "2026-07-15",
    "efforts": [
     "low",
     "medium",
@@ -8593,6 +8798,7 @@
    "name": "Qwen3.7 Max",
    "family": "Qwen Max",
    "vendor": "qwen",
+   "release_date": "2026-05-21",
    "efforts": [
     "low",
     "medium",
@@ -8635,6 +8841,7 @@
    "name": "Qwen3.7 Plus",
    "family": "Qwen Plus",
    "vendor": "qwen",
+   "release_date": "2026-06-02",
    "efforts": [
     "low",
     "medium",
@@ -8689,6 +8896,7 @@
    "name": "Qwen3.8 2.4T A95B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-08-12",
    "efforts": [
     "low",
     "medium",
@@ -8726,6 +8934,7 @@
    "name": "Qwen3.8 27B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-08-14",
    "efforts": [
     "low",
     "medium",
@@ -8771,6 +8980,7 @@
    "name": "Qwen3.8 27B",
    "family": "Qwen",
    "vendor": "qwen",
+   "release_date": "2026-08-14",
    "efforts": [
     "low",
     "medium",
@@ -8796,6 +9006,7 @@
    "name": "Qwen3.8 Flash",
    "family": "Qwen Flash",
    "vendor": "qwen",
+   "release_date": "2026-08-26",
    "efforts": [
     "low",
     "medium",
@@ -8841,6 +9052,7 @@
    "name": "Qwen3.8 Max",
    "family": "Qwen Max",
    "vendor": "qwen",
+   "release_date": "2026-08-03",
    "efforts": [
     "low",
     "medium",
@@ -8886,6 +9098,7 @@
    "name": "Qwen3.8 Max 0902",
    "family": "Qwen Max",
    "vendor": "qwen",
+   "release_date": "2026-09-02",
    "efforts": [
     "minimal",
     "low",
@@ -8917,6 +9130,7 @@
    "name": "Qwen3.8 Max Preview",
    "family": "Qwen Max",
    "vendor": "qwen",
+   "release_date": "2026-08-03",
    "efforts": [
     "low",
     "medium",
@@ -8941,6 +9155,7 @@
    "name": "Qwen3.8 Omni Flash",
    "family": "Qwen Omni Flash",
    "vendor": "qwen",
+   "release_date": "2026-09-17",
    "efforts": [
     "low",
     "medium",
@@ -8970,6 +9185,7 @@
    "name": "Kimi Fast Latest",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2026-07-16",
    "efforts": [
     "low",
     "medium",
@@ -8996,6 +9212,7 @@
    "name": "Kimi For Coding HighSpeed",
    "family": "kimi for coding",
    "vendor": "kimi",
+   "release_date": "2026-06-12",
    "efforts": [
     "low",
     "medium",
@@ -9016,6 +9233,7 @@
    "name": "Kimi K2 Instruct",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2025-07-11",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -9040,6 +9258,7 @@
    "name": "Kimi K2 Instruct 0905",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2025-09-05",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -9060,6 +9279,7 @@
    "name": "Kimi K2 Thinking",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2025-11-06",
    "efforts": [
     "low",
     "medium",
@@ -9089,6 +9309,7 @@
    "name": "Kimi K2.5",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2026-01-27",
    "efforts": [
     "low",
     "medium",
@@ -9142,6 +9363,7 @@
    "name": "Kimi K2.6",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2026-04-20",
    "efforts": [
     "low",
     "medium",
@@ -9215,6 +9437,7 @@
    "name": "Kimi K2.7 Code",
    "family": "Kimi Code",
    "vendor": "kimi",
+   "release_date": "2026-06-12",
    "efforts": [
     "low",
     "medium",
@@ -9292,6 +9515,7 @@
    "name": "Kimi K2.7 Code HighSpeed",
    "family": "Kimi Code",
    "vendor": "kimi",
+   "release_date": "2026-06-12",
    "efforts": [
     "low",
     "medium",
@@ -9325,6 +9549,7 @@
    "name": "Kimi K3",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2026-07-16",
    "efforts": [
     "low",
     "high",
@@ -9399,6 +9624,7 @@
    "name": "Kimi K3-256K",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2026-07-16",
    "efforts": [
     "low",
     "high",
@@ -9419,6 +9645,7 @@
    "name": "Kimi K3.1 Pro",
    "family": "Kimi Pro",
    "vendor": "kimi",
+   "release_date": "2026-10-23",
    "efforts": [
     "low",
     "high",
@@ -9477,6 +9704,7 @@
    "name": "Kimi K3.1 Pro Highspeed",
    "family": "Kimi Pro",
    "vendor": "kimi",
+   "release_date": "2026-10-23",
    "efforts": [
     "low",
     "high",
@@ -9515,6 +9743,7 @@
    "name": "Kimi Latest",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2026-07-16",
    "efforts": [
     "low",
     "high",
@@ -9544,6 +9773,7 @@
    "name": "kimi-for-coding",
    "family": "kimi for coding",
    "vendor": "kimi",
+   "release_date": "2026-09-11",
    "efforts": [
     "low",
     "high",
@@ -9584,6 +9814,7 @@
    "name": "Kimi-K2-Instruct-0905",
    "family": "Kimi",
    "vendor": "kimi",
+   "release_date": "2025-09-25",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -9604,6 +9835,7 @@
    "name": "GLM 4.7 FlashX",
    "family": "GLM FlashX",
    "vendor": "glm",
+   "release_date": "2026-01-19",
    "efforts": [
     "low",
     "medium",
@@ -9629,6 +9861,7 @@
    "name": "GLM 5.3 Fast",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-08-14",
    "efforts": [
     "low",
     "high",
@@ -9654,6 +9887,7 @@
    "name": "GLM 5.3 FlashX",
    "family": "GLM FlashX",
    "vendor": "glm",
+   "release_date": "2026-09-18",
    "efforts": [
     "low",
     "high",
@@ -9683,6 +9917,7 @@
    "name": "GLM 5.3 FlashX Legal",
    "family": "GLM FlashX Legal",
    "vendor": "glm",
+   "release_date": "2026-11-02",
    "efforts": [
     "low",
     "high",
@@ -9712,6 +9947,7 @@
    "name": "GLM 5.3 Prime",
    "family": "GLM Prime",
    "vendor": "glm",
+   "release_date": "2026-09-23",
    "efforts": [
     "low",
     "high",
@@ -9737,6 +9973,7 @@
    "name": "GLM Flash Latest",
    "family": "GLM Flash",
    "vendor": "glm",
+   "release_date": "2026-08-27",
    "efforts": [
     "low",
     "high",
@@ -9766,6 +10003,7 @@
    "name": "GLM Latest",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-08-19",
    "efforts": [
     "low",
     "high",
@@ -9795,6 +10033,7 @@
    "name": "GLM-4.5",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2025-07-28",
    "efforts": [
     "low",
     "medium",
@@ -9828,6 +10067,7 @@
    "name": "GLM-4.5-Air",
    "family": "GLM Air",
    "vendor": "glm",
+   "release_date": "2025-07-28",
    "efforts": [
     "low",
     "medium",
@@ -9861,6 +10101,7 @@
    "name": "GLM-4.5V",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2025-08-11",
    "efforts": [
     "low",
     "medium",
@@ -9894,6 +10135,7 @@
    "name": "GLM-4.6",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2025-09-30",
    "efforts": [
     "low",
     "medium",
@@ -9931,6 +10173,7 @@
    "name": "GLM-4.6V",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2025-12-08",
    "efforts": [
     "low",
     "medium",
@@ -9984,6 +10227,7 @@
    "name": "GLM-4.7",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2025-12-22",
    "efforts": [
     "low",
     "medium",
@@ -10029,6 +10273,7 @@
    "name": "GLM-4.7-Flash",
    "family": "GLM Flash",
    "vendor": "glm",
+   "release_date": "2026-01-19",
    "efforts": [
     "low",
     "medium",
@@ -10069,6 +10314,7 @@
    "name": "GLM-5",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-02-12",
    "efforts": [
     "low",
     "medium",
@@ -10122,6 +10368,7 @@
    "name": "GLM-5-Turbo",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-03-16",
    "efforts": [
     "low",
     "medium",
@@ -10155,6 +10402,7 @@
    "name": "GLM-5.1",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-04-07",
    "efforts": [
     "low",
     "medium",
@@ -10208,6 +10456,7 @@
    "name": "GLM-5.2",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-06-13",
    "efforts": [
     "high",
     "max"
@@ -10304,6 +10553,7 @@
    "name": "GLM-5.2 Highspeed",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-06-13",
    "efforts": [
     "high",
     "max"
@@ -10323,6 +10573,7 @@
    "name": "GLM-5.3",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-08-14",
    "efforts": [
     "low",
     "high",
@@ -10348,6 +10599,7 @@
    "name": "GLM-5.3",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-08-14",
    "efforts": [
     "low",
     "high",
@@ -10429,6 +10681,7 @@
    "name": "GLM-5.3 Highspeed",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-08-14",
    "efforts": [
     "low",
     "high",
@@ -10453,6 +10706,7 @@
    "name": "GLM-5.3-Flash",
    "family": "GLM Flash",
    "vendor": "glm",
+   "release_date": "2026-08-26",
    "efforts": [
     "low",
     "high",
@@ -10530,6 +10784,7 @@
    "name": "GLM-5V-Turbo",
    "family": "GLM",
    "vendor": "glm",
+   "release_date": "2026-04-01",
    "efforts": [
     "low",
     "medium",
@@ -10559,6 +10814,7 @@
    "name": "MiniMax Latest",
    "family": "MiniMax",
    "vendor": "minimax",
+   "release_date": "2026-06-01",
    "efforts": [
     "low",
     "medium",
@@ -10608,6 +10864,7 @@
    "name": "MiniMax M2.1 Lightning",
    "family": "MiniMax Lightning",
    "vendor": "minimax",
+   "release_date": "2025-12-23",
    "efforts": [
     "low",
     "medium",
@@ -10634,6 +10891,7 @@
    "name": "MiniMax-M2",
    "family": "MiniMax",
    "vendor": "minimax",
+   "release_date": "2025-10-27",
    "efforts": [
     "low",
     "medium",
@@ -10670,6 +10928,7 @@
    "name": "MiniMax-M2.1",
    "family": "MiniMax",
    "vendor": "minimax",
+   "release_date": "2025-12-23",
    "efforts": [
     "low",
     "medium",
@@ -10712,6 +10971,7 @@
    "name": "MiniMax-M2.5",
    "family": "MiniMax",
    "vendor": "minimax",
+   "release_date": "2026-02-12",
    "efforts": [
     "low",
     "medium",
@@ -10770,6 +11030,7 @@
    "name": "MiniMax-M2.5-highspeed",
    "family": "MiniMax",
    "vendor": "minimax",
+   "release_date": "2026-02-13",
    "efforts": [
     "low",
     "medium",
@@ -10804,6 +11065,7 @@
    "name": "MiniMax-M2.7",
    "family": "MiniMax",
    "vendor": "minimax",
+   "release_date": "2026-03-18",
    "efforts": [
     "low",
     "medium",
@@ -10858,6 +11120,7 @@
    "name": "MiniMax-M2.7-highspeed",
    "family": "MiniMax",
    "vendor": "minimax",
+   "release_date": "2026-03-18",
    "efforts": [
     "low",
     "medium",
@@ -10892,6 +11155,7 @@
    "name": "MiniMax-M3",
    "family": "MiniMax",
    "vendor": "minimax",
+   "release_date": "2026-06-01",
    "efforts": [
     "low",
     "medium",
@@ -10960,6 +11224,7 @@
    "name": "MiniMax-M3.1-Flash",
    "family": "MiniMax Flash",
    "vendor": "minimax",
+   "release_date": "2026-10-19",
    "efforts": [
     "low",
     "medium",
@@ -11015,6 +11280,7 @@
    "name": "Codestral",
    "family": "Codestral",
    "vendor": "mistral",
+   "release_date": "2025-07-30",
    "efforts": [],
    "images": false,
    "context_tokens": 256000,
@@ -11040,6 +11306,7 @@
    "name": "Codestral 25.01",
    "family": "Codestral",
    "vendor": "mistral",
+   "release_date": "2025-01-01",
    "efforts": [],
    "images": false,
    "context_tokens": 256000,
@@ -11060,6 +11327,7 @@
    "name": "Codestral 25.08",
    "family": "Codestral",
    "vendor": "mistral",
+   "release_date": "2025-07-30",
    "efforts": [],
    "images": false,
    "context_tokens": 256000,
@@ -11085,6 +11353,7 @@
    "name": "Devstral 2",
    "family": "Devstral",
    "vendor": "mistral",
+   "release_date": "2025-12-09",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -11109,6 +11378,7 @@
    "name": "Devstral 2",
    "family": "Devstral",
    "vendor": "mistral",
+   "release_date": "2026-05-27",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -11129,6 +11399,7 @@
    "name": "Devstral 2",
    "family": "Devstral",
    "vendor": "mistral",
+   "release_date": "2025-12-09",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -11149,6 +11420,7 @@
    "name": "Devstral Medium",
    "family": "Devstral Medium",
    "vendor": "mistral",
+   "release_date": "2025-07-01",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -11165,6 +11437,7 @@
    "name": "Devstral Small",
    "family": "Devstral Small",
    "vendor": "mistral",
+   "release_date": "2025-07-01",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -11197,6 +11470,7 @@
    "name": "Devstral Small 2505",
    "family": "Devstral Small",
    "vendor": "mistral",
+   "release_date": "2025-05-01",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -11231,6 +11505,7 @@
    "name": "Magistral Medium",
    "family": "Magistral Medium",
    "vendor": "mistral",
+   "release_date": "2025-03-17",
    "efforts": [
     "high"
    ],
@@ -11253,6 +11528,7 @@
    "name": "Ministral 3 3B",
    "family": "Ministral",
    "vendor": "mistral",
+   "release_date": "2025-12-02",
    "efforts": [],
    "images": true,
    "context_tokens": 131072,
@@ -11278,6 +11554,7 @@
    "name": "Ministral 3 8B",
    "family": "Ministral",
    "vendor": "mistral",
+   "release_date": "2025-12-02",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -11303,6 +11580,7 @@
    "name": "Ministral 3 14B",
    "family": "Ministral",
    "vendor": "mistral",
+   "release_date": "2025-12-02",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -11328,6 +11606,7 @@
    "name": "Ministral 3B",
    "family": "Ministral",
    "vendor": "mistral",
+   "release_date": "2025-12-02",
    "efforts": [],
    "images": true,
    "context_tokens": 131072,
@@ -11357,6 +11636,7 @@
    "name": "Ministral 8B",
    "family": "Ministral",
    "vendor": "mistral",
+   "release_date": "2025-12-02",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -11382,6 +11662,7 @@
    "name": "Ministral 14B",
    "family": "Ministral",
    "vendor": "mistral",
+   "release_date": "2025-12-02",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -11414,6 +11695,7 @@
    "name": "Mistral Large",
    "family": "Mistral Large",
    "vendor": "mistral",
+   "release_date": "2026-10-05",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -11439,6 +11721,7 @@
    "name": "Mistral Large 2.1",
    "family": "Mistral Large",
    "vendor": "mistral",
+   "release_date": "2024-11-18",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -11455,6 +11738,7 @@
    "name": "Mistral Large 3",
    "family": "Mistral Large",
    "vendor": "mistral",
+   "release_date": "2025-12-02",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -11480,6 +11764,7 @@
    "name": "Mistral Large 3",
    "family": "Mistral Large",
    "vendor": "mistral",
+   "release_date": "2025-12-02",
    "efforts": [],
    "images": true,
    "context_tokens": 262144,
@@ -11496,6 +11781,7 @@
    "name": "Mistral Large 4",
    "family": "Mistral Large",
    "vendor": "mistral",
+   "release_date": "2026-10-05",
    "efforts": [
     "low",
     "medium",
@@ -11529,6 +11815,7 @@
    "name": "Mistral Large 4",
    "family": "Mistral Large",
    "vendor": "mistral",
+   "release_date": "2026-10-05",
    "efforts": [
     "low",
     "medium",
@@ -11554,6 +11841,7 @@
    "name": "Mistral Large 4.0.8",
    "family": "Mistral Large",
    "vendor": "mistral",
+   "release_date": "2026-10-05",
    "efforts": [
     "low",
     "medium",
@@ -11579,6 +11867,7 @@
    "name": "Mistral Large 2407",
    "family": "Mistral Large",
    "vendor": "mistral",
+   "release_date": "2024-07-24",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -11600,6 +11889,7 @@
    "name": "Mistral Medium",
    "family": "Mistral Medium",
    "vendor": "mistral",
+   "release_date": "2026-04-28",
    "efforts": [
     "high"
    ],
@@ -11623,6 +11913,7 @@
    "name": "Mistral Medium 3",
    "family": "Mistral Medium",
    "vendor": "mistral",
+   "release_date": "2025-05-07",
    "efforts": [],
    "images": true,
    "context_tokens": 131072,
@@ -11667,6 +11958,7 @@
    "name": "Mistral Medium 3.5",
    "family": "Mistral Medium",
    "vendor": "mistral",
+   "release_date": "2026-04-28",
    "efforts": [
     "high"
    ],
@@ -11690,6 +11982,7 @@
    "name": "Mistral Medium 3.5",
    "family": "Mistral Medium",
    "vendor": "mistral",
+   "release_date": "2026-04-28",
    "efforts": [
     "high"
    ],
@@ -11720,6 +12013,7 @@
    "name": "Mistral Nemo",
    "family": "Mistral Nemo",
    "vendor": "mistral",
+   "release_date": "2024-07-18",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -11748,6 +12042,7 @@
    "name": "Mistral Small",
    "family": "Mistral Small",
    "vendor": "mistral",
+   "release_date": "2026-03-16",
    "efforts": [
     "high"
    ],
@@ -11775,6 +12070,7 @@
    "name": "Mistral Small 3.1",
    "family": "Mistral Small",
    "vendor": "mistral",
+   "release_date": "2025-03-01",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -11795,6 +12091,7 @@
    "name": "Mistral Small 3.1 24B",
    "family": "Mistral Small",
    "vendor": "mistral",
+   "release_date": "2025-03-17",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -11823,6 +12120,7 @@
    "name": "Mistral Small 3.2",
    "family": "Mistral Small",
    "vendor": "mistral",
+   "release_date": "2025-06-20",
    "efforts": [],
    "images": true,
    "context_tokens": 128000,
@@ -11843,6 +12141,7 @@
    "name": "Mistral Small 3.2 24B",
    "family": "Mistral Small",
    "vendor": "mistral",
+   "release_date": "2025-06-20",
    "efforts": [],
    "images": true,
    "context_tokens": 256000,
@@ -11864,6 +12163,7 @@
    "name": "Mistral Small 4",
    "family": "Mistral Small",
    "vendor": "mistral",
+   "release_date": "2026-03-16",
    "efforts": [
     "high"
    ],
@@ -12016,6 +12316,7 @@
    "name": "Saba",
    "family": "Saba",
    "vendor": "mistral",
+   "release_date": "2025-02-17",
    "efforts": [],
    "images": false,
    "context_tokens": 32768,
@@ -12037,6 +12338,7 @@
    "name": "Voxtral Small",
    "family": "Voxtral Small",
    "vendor": "mistral",
+   "release_date": "2025-07-15",
    "efforts": [],
    "images": false,
    "context_tokens": 32768,
@@ -12057,6 +12359,7 @@
    "name": "Voxtral Small",
    "family": "Voxtral Small",
    "vendor": "mistral",
+   "release_date": "2025-07-15",
    "efforts": [],
    "images": false,
    "context_tokens": 32768,
@@ -12097,6 +12400,7 @@
    "name": "MiMo-V2.5",
    "family": "MiMo",
    "vendor": "xiaomi",
+   "release_date": "2026-04-22",
    "efforts": [
     "low",
     "medium",
@@ -12130,6 +12434,7 @@
    "name": "MiMo-V2.5-Pro",
    "family": "MiMo Pro",
    "vendor": "xiaomi",
+   "release_date": "2026-04-22",
    "efforts": [
     "low",
     "medium",
@@ -12163,6 +12468,7 @@
    "name": "MiMo-V2.5-Pro-UltraSpeed",
    "family": "MiMo Pro UltraSpeed",
    "vendor": "xiaomi",
+   "release_date": "2026-04-22",
    "efforts": [
     "low",
     "medium",
@@ -12188,6 +12494,7 @@
    "name": "MiMo-V2.6-Flash",
    "family": "MiMo Flash",
    "vendor": "xiaomi",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -12225,6 +12532,7 @@
    "name": "MiMo-V2.6-Pro",
    "family": "MiMo Pro",
    "vendor": "xiaomi",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -12262,6 +12570,7 @@
    "name": "MiMo-V2.6-Pro-UltraSpeed",
    "family": "MiMo Pro UltraSpeed",
    "vendor": "xiaomi",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "medium",
@@ -12311,6 +12620,7 @@
    "name": "Ling 2.6 Flash",
    "family": "Ling Flash",
    "vendor": "ant-ling",
+   "release_date": "2026-04-21",
    "efforts": [],
    "images": false,
    "context_tokens": 262144,
@@ -12327,6 +12637,7 @@
    "name": "Ling 3.0 Flash",
    "family": "Ling Flash",
    "vendor": "ant-ling",
+   "release_date": "2026-07-23",
    "efforts": [
     "low",
     "medium",
@@ -12356,6 +12667,7 @@
    "name": "Ling 3.0 Flash Fin",
    "family": "Ling Flash Fin",
    "vendor": "ant-ling",
+   "release_date": "2026-08-27",
    "efforts": [
     "low",
     "medium",
@@ -12385,6 +12697,7 @@
    "name": "Ling 3.0 Flash Sante",
    "family": "Ling Flash Sante",
    "vendor": "ant-ling",
+   "release_date": "2026-09-04",
    "efforts": [
     "low",
     "medium",
@@ -12410,6 +12723,7 @@
    "name": "Ling 3.0 Flash VL",
    "family": "Ling Flash VL",
    "vendor": "ant-ling",
+   "release_date": "2026-09-10",
    "efforts": [
     "low",
     "medium",
@@ -12439,6 +12753,7 @@
    "name": "Ling 3.1 Flash",
    "family": "Ling Flash",
    "vendor": "ant-ling",
+   "release_date": "2026-09-29",
    "efforts": [
     "low",
     "medium",
@@ -12468,6 +12783,7 @@
    "name": "Ling 3.1 Flash 1019",
    "family": "Ling Flash",
    "vendor": "ant-ling",
+   "release_date": "2026-10-30",
    "efforts": [
     "low",
     "medium",
@@ -12513,6 +12829,7 @@
    "name": "Ring 2.6 1T",
    "family": "Ring",
    "vendor": "ant-ling",
+   "release_date": "2026-05-08",
    "efforts": [
     "high",
     "xhigh"
@@ -12532,6 +12849,7 @@
    "name": "Llama 3.1 8B",
    "family": "Llama",
    "vendor": "meta",
+   "release_date": "2024-07-23",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -12552,6 +12870,7 @@
    "name": "Llama 3.1 8B Instruct",
    "family": "Llama",
    "vendor": "meta",
+   "release_date": "2024-07-23",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -12572,6 +12891,7 @@
    "name": "Llama 3.1 70B Instruct",
    "family": "Llama",
    "vendor": "meta",
+   "release_date": "2024-07-23",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -12608,6 +12928,7 @@
    "name": "Llama 3.3 70B",
    "family": "Llama",
    "vendor": "meta",
+   "release_date": "2024-12-06",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -12628,6 +12949,7 @@
    "name": "Llama 3.3 70B",
    "family": "Llama",
    "vendor": "meta",
+   "release_date": "2024-12-06",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -12648,6 +12970,7 @@
    "name": "Llama 4 Maverick",
    "family": "Llama Maverick",
    "vendor": "meta",
+   "release_date": "2025-04-05",
    "efforts": [],
    "images": true,
    "context_tokens": 524288,
@@ -12673,6 +12996,7 @@
    "name": "Llama 4 Maverick 17B 128E Instruct FP8",
    "family": "Llama Maverick",
    "vendor": "meta",
+   "release_date": "2025-04-05",
    "efforts": [],
    "images": true,
    "context_tokens": 1000000,
@@ -12693,6 +13017,7 @@
    "name": "Llama 4 Scout",
    "family": "Llama Scout",
    "vendor": "meta",
+   "release_date": "2025-04-05",
    "efforts": [],
    "images": true,
    "context_tokens": 327680,
@@ -12717,6 +13042,7 @@
    "name": "Llama 4 Scout 17B 16E Instruct",
    "family": "Llama Scout",
    "vendor": "meta",
+   "release_date": "2025-04-05",
    "efforts": [],
    "images": true,
    "context_tokens": 131000,
@@ -12745,6 +13071,7 @@
    "name": "Llama-3.1-8B-Instruct",
    "family": "Llama",
    "vendor": "meta",
+   "release_date": "2024-07-23",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -12769,6 +13096,7 @@
    "name": "Llama-3.1-70B-Instruct",
    "family": "Llama",
    "vendor": "meta",
+   "release_date": "2024-07-23",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -12805,6 +13133,7 @@
    "name": "Llama-3.3-70B-Instruct",
    "family": "Llama",
    "vendor": "meta",
+   "release_date": "2024-12-06",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
@@ -12834,6 +13163,7 @@
    "name": "Llama-3.3-70B-Instruct",
    "family": "Llama",
    "vendor": "meta",
+   "release_date": "2024-12-06",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -12854,6 +13184,7 @@
    "name": "Muse Ember",
    "family": "Muse Ember",
    "vendor": "meta",
+   "release_date": "2026-11-09",
    "efforts": [
     "minimal",
     "low",
@@ -12887,6 +13218,7 @@
    "name": "Muse Ember 1.0",
    "family": "Muse Ember",
    "vendor": "meta",
+   "release_date": "2026-11-09",
    "efforts": [
     "minimal",
     "low",
@@ -12916,6 +13248,7 @@
    "name": "Muse Glimmer 30B",
    "family": "Muse Glimmer",
    "vendor": "meta",
+   "release_date": "2026-08-10",
    "efforts": [
     "low",
     "medium",
@@ -12950,6 +13283,7 @@
    "name": "Muse Spark 1.1",
    "family": "Muse Spark",
    "vendor": "meta",
+   "release_date": "2026-04-08",
    "efforts": [
     "minimal",
     "low",
@@ -12981,6 +13315,7 @@
    "name": "Muse Spark 1.2",
    "family": "Muse Spark",
    "vendor": "meta",
+   "release_date": "2026-08-05",
    "efforts": [
     "minimal",
     "low",
@@ -13016,6 +13351,7 @@
    "name": "Muse Spark 1.2 Contributor",
    "family": "Muse Spark Contributor",
    "vendor": "meta",
+   "release_date": "2026-08-21",
    "efforts": [
     "minimal",
     "low",
@@ -13051,6 +13387,7 @@
    "name": "Muse Spark 1.3",
    "family": "Muse Spark",
    "vendor": "meta",
+   "release_date": "2026-09-02",
    "efforts": [
     "minimal",
     "low",
@@ -13087,6 +13424,7 @@
    "name": "Muse Spark 1.3 Contributor",
    "family": "Muse Spark Contributor",
    "vendor": "meta",
+   "release_date": "2026-09-02",
    "efforts": [
     "minimal",
     "low",
@@ -13123,6 +13461,7 @@
    "name": "Muse Spark Open",
    "family": "Muse Spark Open",
    "vendor": "meta",
+   "release_date": "2026-10-15",
    "efforts": [
     "low",
     "medium",
@@ -13161,6 +13500,7 @@
    "name": "Muse Wonder",
    "family": "Muse Wonder",
    "vendor": "meta",
+   "release_date": "2026-10-12",
    "efforts": [
     "minimal",
     "low",
@@ -13253,6 +13593,7 @@
    "name": "Nemotron 3 Nano 30B A3B",
    "family": "Nemotron Nano",
    "vendor": "nvidia",
+   "release_date": "2025-12-15",
    "efforts": [
     "low",
     "medium",
@@ -13282,6 +13623,7 @@
    "name": "Nemotron 3 Nano Omni",
    "family": "Nemotron Nano Omni",
    "vendor": "nvidia",
+   "release_date": "2026-04-28",
    "efforts": [
     "low",
     "medium",
@@ -13302,6 +13644,7 @@
    "name": "Nemotron 3 Super 120B",
    "family": "Nemotron Super",
    "vendor": "nvidia",
+   "release_date": "2026-03-11",
    "efforts": [
     "low",
     "high"
@@ -13329,6 +13672,7 @@
    "name": "Nemotron 3 Super 120B A12B",
    "family": "Nemotron Super",
    "vendor": "nvidia",
+   "release_date": "2026-03-11",
    "efforts": [
     "low",
     "medium"
@@ -13360,6 +13704,7 @@
    "name": "Nemotron 3 Ultra",
    "family": "Nemotron Ultra",
    "vendor": "nvidia",
+   "release_date": "2026-06-04",
    "efforts": [
     "high"
    ],
@@ -13383,6 +13728,7 @@
    "name": "Nemotron 3 Ultra 550B A55B",
    "family": "Nemotron Ultra",
    "vendor": "nvidia",
+   "release_date": "2026-06-04",
    "efforts": [
     "medium",
     "high"
@@ -13419,6 +13765,7 @@
    "name": "Nemotron 3.5 Lightning 30B A3B",
    "family": "Nemotron Lightning",
    "vendor": "nvidia",
+   "release_date": "2026-08-11",
    "efforts": [
     "low",
     "medium",
@@ -13448,6 +13795,7 @@
    "name": "Nemotron 3.5 Lightning 30B A3B",
    "family": "Nemotron Lightning",
    "vendor": "nvidia",
+   "release_date": "2026-08-11",
    "efforts": [
     "low",
     "medium",
@@ -13468,6 +13816,7 @@
    "name": "Nemotron 3.5 Lightning 30B A3B",
    "family": "Nemotron Lightning",
    "vendor": "nvidia",
+   "release_date": "2026-08-11",
    "efforts": [
     "low",
     "medium",
@@ -13493,6 +13842,7 @@
    "name": "Nemotron 3.5 Super VL",
    "family": "Nemotron Super VL",
    "vendor": "nvidia",
+   "release_date": "2026-10-15",
    "efforts": [
     "low",
     "medium",
@@ -13564,6 +13914,7 @@
    "name": "Nvidia Nemotron Nano 9B V2",
    "family": "Nvidia Nemotron Nano",
    "vendor": "nvidia",
+   "release_date": "2025-08-18",
    "efforts": [
     "low",
     "medium",
@@ -13588,6 +13939,7 @@
    "name": "Nvidia Nemotron Nano 12B V2 VL",
    "family": "Nvidia Nemotron Nano VL",
    "vendor": "nvidia",
+   "release_date": "2025-10-28",
    "efforts": [
     "low",
     "medium",
@@ -13612,6 +13964,7 @@
    "name": "Aion 3.5",
    "family": "Aion",
    "vendor": "other",
+   "release_date": "2026-09-23",
    "efforts": [
     "low",
     "high",
@@ -13637,6 +13990,7 @@
    "name": "Aion 3.5 Mini",
    "family": "Aion Mini",
    "vendor": "other",
+   "release_date": "2026-09-23",
    "efforts": [
     "low",
     "high",
@@ -13662,6 +14016,7 @@
    "name": "Aion-2.0",
    "family": "Aion",
    "vendor": "other",
+   "release_date": "2025-12-21",
    "efforts": [
     "low",
     "medium",
@@ -13687,6 +14042,7 @@
    "name": "Aion-3.0",
    "family": "Aion",
    "vendor": "other",
+   "release_date": "2026-05-05",
    "efforts": [
     "low",
     "medium",
@@ -13712,6 +14068,7 @@
    "name": "Aion-3.0-Mini",
    "family": "Aion Mini",
    "vendor": "other",
+   "release_date": "2026-05-14",
    "efforts": [
     "low",
     "medium",
@@ -13737,6 +14094,7 @@
    "name": "Ampersand v0.1",
    "family": "Ampersand",
    "vendor": "other",
+   "release_date": "2026-11-06",
    "efforts": [
     "low",
     "medium",
@@ -13758,6 +14116,7 @@
    "name": "Apex",
    "family": "Apex",
    "vendor": "other",
+   "release_date": "2026-10-08",
    "efforts": [
     "low",
     "medium",
@@ -13783,6 +14142,7 @@
    "name": "Arrow 2",
    "family": "Arrow",
    "vendor": "other",
+   "release_date": "2026-09-16",
    "efforts": [
     "low",
     "medium",
@@ -13810,6 +14170,7 @@
    "name": "Arrow 2 Telos",
    "family": "Arrow Telos",
    "vendor": "other",
+   "release_date": "2026-09-16",
    "efforts": [
     "low",
     "medium",
@@ -13837,6 +14198,7 @@
    "name": "Beam 1.0",
    "family": "Beam",
    "vendor": "other",
+   "release_date": "2026-10-05",
    "efforts": [
     "low",
     "medium",
@@ -13859,6 +14221,7 @@
    "name": "Beam 1.0 501B A23B",
    "family": "Beam",
    "vendor": "other",
+   "release_date": "2026-10-05",
    "efforts": [
     "low",
     "medium",
@@ -13890,6 +14253,7 @@
    "name": "Command A",
    "family": "Command A",
    "vendor": "other",
+   "release_date": "2025-03-13",
    "efforts": [],
    "images": false,
    "context_tokens": 256000,
@@ -13918,6 +14282,7 @@
    "name": "Command A+",
    "family": "Command A+",
    "vendor": "other",
+   "release_date": "2026-05-20",
    "efforts": [
     "low",
     "medium",
@@ -13943,6 +14308,7 @@
    "name": "Command R",
    "family": "Command R",
    "vendor": "other",
+   "release_date": "2024-08-30",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -13963,6 +14329,7 @@
    "name": "Command R+",
    "family": "Command R+",
    "vendor": "other",
+   "release_date": "2024-08-30",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -13983,6 +14350,7 @@
    "name": "Command R7B",
    "family": "Command R7B",
    "vendor": "other",
+   "release_date": "2024-12-13",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -14003,6 +14371,7 @@
    "name": "Ember-1",
    "family": "Ember",
    "vendor": "other",
+   "release_date": "2026-09-22",
    "efforts": [
     "low",
     "high",
@@ -14036,6 +14405,7 @@
    "name": "Fugu Max",
    "family": "Fugu Max",
    "vendor": "other",
+   "release_date": "2026-09-11",
    "efforts": [
     "high",
     "xhigh",
@@ -14065,6 +14435,7 @@
    "name": "Fugu Ultra",
    "family": "Fugu Ultra",
    "vendor": "other",
+   "release_date": "2026-06-15",
    "efforts": [
     "high",
     "xhigh",
@@ -14105,6 +14476,7 @@
    "name": "Fugu Ultra v2",
    "family": "Fugu Ultra",
    "vendor": "other",
+   "release_date": "2026-09-11",
    "efforts": [
     "high",
     "xhigh",
@@ -14145,6 +14517,7 @@
    "name": "Fusion",
    "family": "Fusion",
    "vendor": "other",
+   "release_date": "2026-06-13",
    "efforts": [
     "low",
     "medium",
@@ -14165,6 +14538,7 @@
    "name": "Glimpse",
    "family": "Glimpse",
    "vendor": "other",
+   "release_date": "2026-10-16",
    "efforts": [
     "low",
     "medium",
@@ -14190,6 +14564,7 @@
    "name": "Glyph Cluster",
    "family": "Glyph Cluster",
    "vendor": "other",
+   "release_date": "2026-10-07",
    "efforts": [
     "low",
     "medium",
@@ -14211,6 +14586,7 @@
    "name": "Granite 4.0 H Micro",
    "family": "Granite H Micro",
    "vendor": "other",
+   "release_date": "2025-10-02",
    "efforts": [],
    "images": false,
    "context_tokens": 131000,
@@ -14235,6 +14611,7 @@
    "name": "Granite 4.2 8B",
    "family": "Granite",
    "vendor": "other",
+   "release_date": "2026-08-25",
    "efforts": [
     "low",
     "high"
@@ -14259,6 +14636,7 @@
    "name": "Hy3",
    "family": "Hy",
    "vendor": "other",
+   "release_date": "2026-07-06",
    "efforts": [
     "low",
     "high"
@@ -14295,6 +14673,7 @@
    "name": "Hy4",
    "family": "Hy",
    "vendor": "other",
+   "release_date": "2026-11-04",
    "efforts": [
     "low",
     "high"
@@ -14327,6 +14706,7 @@
    "name": "Hy4 preview",
    "family": "Hy",
    "vendor": "other",
+   "release_date": "2026-08-28",
    "efforts": [
     "low",
     "high"
@@ -14363,6 +14743,7 @@
    "name": "Inkling",
    "family": "Inkling",
    "vendor": "other",
+   "release_date": "2026-07-15",
    "efforts": [
     "minimal",
     "low",
@@ -14406,6 +14787,7 @@
    "name": "Inkling Small",
    "family": "Inkling Small",
    "vendor": "other",
+   "release_date": "2026-07-30",
    "efforts": [
     "minimal",
     "low",
@@ -14445,6 +14827,7 @@
    "name": "Interfaze Beta",
    "family": "Interfaze",
    "vendor": "other",
+   "release_date": "2025-10-07",
    "efforts": [
     "low",
     "medium",
@@ -14485,6 +14868,7 @@
    "name": "Laguna S 2.1",
    "family": "Laguna S",
    "vendor": "other",
+   "release_date": "2026-07-21",
    "efforts": [
     "low",
     "medium",
@@ -14510,6 +14894,7 @@
    "name": "Laguna XS 2.1",
    "family": "Laguna XS",
    "vendor": "other",
+   "release_date": "2026-07-02",
    "efforts": [
     "low",
     "medium",
@@ -14530,6 +14915,7 @@
    "name": "LFM2.5-24B-A2B",
    "family": "LFM",
    "vendor": "other",
+   "release_date": "2026-10-13",
    "efforts": [
     "low",
     "medium",
@@ -14559,6 +14945,7 @@
    "name": "LFM3-1.7B",
    "family": "LFM",
    "vendor": "other",
+   "release_date": "2026-10-27",
    "efforts": [
     "low",
     "medium",
@@ -14584,6 +14971,7 @@
    "name": "LongCat 2.5",
    "family": "LongCat",
    "vendor": "other",
+   "release_date": "2026-11-02",
    "efforts": [
     "low",
     "medium",
@@ -14609,6 +14997,7 @@
    "name": "LongCat-2.0",
    "family": "LongCat",
    "vendor": "other",
+   "release_date": "2026-06-30",
    "efforts": [
     "low",
     "medium",
@@ -14634,6 +15023,7 @@
    "name": "MAI-Code-1-Flash",
    "family": "MAI Code Flash",
    "vendor": "other",
+   "release_date": "2026-08-11",
    "efforts": [
     "low",
     "medium",
@@ -14654,6 +15044,7 @@
    "name": "MAI-Code-1.1-Flash",
    "family": "MAI Code Flash",
    "vendor": "other",
+   "release_date": "2026-08-11",
    "efforts": [
     "low",
     "medium",
@@ -14729,6 +15120,7 @@
    "name": "Mercury 3",
    "family": "Mercury",
    "vendor": "other",
+   "release_date": "2026-10-19",
    "efforts": [
     "low",
     "medium",
@@ -14774,6 +15166,7 @@
    "name": "Model Router",
    "family": "Model Router",
    "vendor": "other",
+   "release_date": "2025-05-19",
    "efforts": [],
    "images": true,
    "context_tokens": 200000,
@@ -14794,6 +15187,7 @@
    "name": "Nova 2 Lite",
    "family": "Nova Lite",
    "vendor": "other",
+   "release_date": "2025-12-02",
    "efforts": [
     "low",
     "medium",
@@ -14818,6 +15212,7 @@
    "name": "Nova 2 Lite",
    "family": "Nova Lite",
    "vendor": "other",
+   "release_date": "2025-12-02",
    "efforts": [
     "low",
     "medium",
@@ -14838,6 +15233,7 @@
    "name": "Nova Lite",
    "family": "Nova Lite",
    "vendor": "other",
+   "release_date": "2024-12-03",
    "efforts": [],
    "images": true,
    "context_tokens": 300000,
@@ -14860,6 +15256,7 @@
    "name": "Nova Lite 1.0",
    "family": "Nova Lite",
    "vendor": "other",
+   "release_date": "2024-12-05",
    "efforts": [],
    "images": true,
    "context_tokens": 300000,
@@ -14880,6 +15277,7 @@
    "name": "Nova Micro",
    "family": "Nova Micro",
    "vendor": "other",
+   "release_date": "2024-12-03",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -14902,6 +15300,7 @@
    "name": "Nova Micro 1.0",
    "family": "Nova Micro",
    "vendor": "other",
+   "release_date": "2024-12-05",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -14943,6 +15342,7 @@
    "name": "Nova Pro",
    "family": "Nova Pro",
    "vendor": "other",
+   "release_date": "2024-12-03",
    "efforts": [],
    "images": true,
    "context_tokens": 300000,
@@ -14965,6 +15365,7 @@
    "name": "Nova Pro 1.0",
    "family": "Nova Pro",
    "vendor": "other",
+   "release_date": "2024-12-05",
    "efforts": [],
    "images": true,
    "context_tokens": 300000,
@@ -14985,6 +15386,7 @@
    "name": "Pareto Latest",
    "family": "Pareto",
    "vendor": "other",
+   "release_date": "2026-10-15",
    "efforts": [],
    "images": true,
    "context_tokens": 1048576,
@@ -15006,6 +15408,7 @@
    "name": "Particle-1",
    "family": "Particle",
    "vendor": "other",
+   "release_date": "2026-10-28",
    "efforts": [
     "minimal",
     "low",
@@ -15038,6 +15441,7 @@
    "name": "Perceptron Mk1.5",
    "family": "Perceptron Mk",
    "vendor": "other",
+   "release_date": "2026-09-25",
    "efforts": [
     "minimal",
     "low",
@@ -15063,6 +15467,7 @@
    "name": "Phi-4-mini",
    "family": "Phi mini",
    "vendor": "other",
+   "release_date": "2025-02-26",
    "efforts": [],
    "images": false,
    "context_tokens": 128000,
@@ -15083,6 +15488,7 @@
    "name": "Phi-4-mini-reasoning",
    "family": "Phi mini reasoning",
    "vendor": "other",
+   "release_date": "2025-04-30",
    "efforts": [
     "low",
     "medium",
@@ -15107,6 +15513,7 @@
    "name": "Reka Edge",
    "family": "Reka Edge",
    "vendor": "other",
+   "release_date": "2026-03-11",
    "efforts": [],
    "images": true,
    "context_tokens": 16384,
@@ -15127,6 +15534,7 @@
    "name": "Relace Search",
    "family": "Relace Search",
    "vendor": "other",
+   "release_date": "2025-12-08",
    "efforts": [],
    "images": false,
    "context_tokens": 256000,
@@ -15147,6 +15555,7 @@
    "name": "Ripple 65B Preview",
    "family": "Ripple",
    "vendor": "other",
+   "release_date": "2026-11-04",
    "efforts": [
     "low",
     "medium",
@@ -15192,6 +15601,7 @@
    "name": "Sakana Namazu",
    "family": "Sakana Namazu",
    "vendor": "other",
+   "release_date": "2026-08-03",
    "efforts": [
     "high"
    ],
@@ -15215,6 +15625,7 @@
    "name": "Sakana Namazu",
    "family": "Sakana Namazu",
    "vendor": "other",
+   "release_date": "2026-08-03",
    "efforts": [
     "minimal",
     "low",
@@ -15316,6 +15727,7 @@
    "name": "Seed 2.0 Lite",
    "family": "Seed Lite",
    "vendor": "other",
+   "release_date": "2026-02-14",
    "efforts": [
     "minimal",
     "low",
@@ -15351,6 +15763,7 @@
    "name": "Seed 2.0 Mini",
    "family": "Seed Mini",
    "vendor": "other",
+   "release_date": "2026-02-14",
    "efforts": [
     "minimal",
     "low",
@@ -15386,6 +15799,7 @@
    "name": "Seed 2.1 Turbo",
    "family": "Seed",
    "vendor": "other",
+   "release_date": "2026-06-23",
    "efforts": [
     "low",
     "medium",
@@ -15414,6 +15828,7 @@
    "name": "Solar Mini 4",
    "family": "Solar Mini",
    "vendor": "other",
+   "release_date": "2026-09-22",
    "efforts": [
     "minimal",
     "low",
@@ -15442,6 +15857,7 @@
    "name": "Solar Pro 4",
    "family": "Solar Pro",
    "vendor": "other",
+   "release_date": "2026-08-06",
    "efforts": [
     "minimal",
     "low",
@@ -15470,6 +15886,7 @@
    "name": "Sonar",
    "family": "Sonar",
    "vendor": "other",
+   "release_date": "2025-02-19",
    "efforts": [],
    "images": true,
    "context_tokens": 127000,
@@ -15491,6 +15908,7 @@
    "name": "Space Bunny",
    "family": "Space Bunny",
    "vendor": "other",
+   "release_date": "2026-09-23",
    "efforts": [
     "low",
     "medium",
@@ -15519,6 +15937,7 @@
    "name": "Step 3.5 Flash",
    "family": "Step Flash",
    "vendor": "other",
+   "release_date": "2026-01-29",
    "efforts": [
     "low",
     "medium",
@@ -15543,6 +15962,7 @@
    "name": "Step 3.7 Flash",
    "family": "Step Flash",
    "vendor": "other",
+   "release_date": "2026-05-29",
    "efforts": [
     "low",
     "medium",
@@ -15576,6 +15996,7 @@
    "name": "Step 5 Preview",
    "family": "Step",
    "vendor": "other",
+   "release_date": "2026-09-16",
    "efforts": [
     "low",
     "medium",
@@ -15609,6 +16030,7 @@
    "name": "Ternary Bonsai 2 9B",
    "family": "Ternary Bonsai",
    "vendor": "other",
+   "release_date": "2026-10-16",
    "efforts": [
     "low",
     "medium",
@@ -15634,6 +16056,7 @@
    "name": "Ternary Bonsai 2 27B",
    "family": "Ternary Bonsai",
    "vendor": "other",
+   "release_date": "2026-09-18",
    "efforts": [
     "medium",
     "xhigh"
@@ -15658,6 +16081,7 @@
    "name": "Toast 1",
    "family": "Toast",
    "vendor": "other",
+   "release_date": "2026-08-13",
    "efforts": [],
    "images": false,
    "context_tokens": 131000,
@@ -15679,6 +16103,7 @@
    "name": "Voxtral Small 24B 2507",
    "family": "Voxtral Small",
    "vendor": "other",
+   "release_date": "2025-07-15",
    "efforts": [],
    "images": false,
    "context_tokens": 32768,

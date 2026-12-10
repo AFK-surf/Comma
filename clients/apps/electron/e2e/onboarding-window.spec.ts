@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
 import { startSessionProjectionStub } from "../../../e2e/helpers/session-fixture";
 import { closeElectronTestApp } from "./close-electron-test-app";
+import { waitForFileCondition } from "./e2e-wait-helpers";
 
 const electronAppDir = resolve(process.cwd(), "apps/electron");
 const electronMain = resolve(electronAppDir, ".vite/build/main.js");
@@ -77,20 +78,28 @@ test.describe("onboarding window", () => {
         ).toBeVisible();
         // On first launch the onboarding comes before the product: the main
         // window loads hidden and shows only once the onboarding has closed.
-        await expect.poll(() => mainWindowVisible(app)).toBe(false);
+        expect(await waitForMainWindowVisible(app, false)).toBe(false);
         // Its intro sound starts as it opens, without waiting for a press: the
         // window's autoplay policy lets it play. Whether it is heard depends on
         // the machine having an output device, which CI runners lack.
-        await expect
-          .poll(() =>
-            onboarding.evaluate(() => {
-              const audio = document.querySelector<HTMLAudioElement>(
-                ".comma-onboarding audio"
-              );
-              return Boolean(audio && !audio.paused);
-            })
-          )
-          .toBe(true);
+        const introAudio = onboarding.locator(".comma-onboarding audio");
+        await expect(introAudio).toBeAttached();
+        expect(
+          await introAudio.evaluate((audio: HTMLAudioElement) => {
+            if (!audio.paused) return true;
+            return new Promise<boolean>((done) => {
+              const onPlay = () => {
+                if (audio.paused) return;
+                audio.removeEventListener("play", onPlay);
+                audio.removeEventListener("playing", onPlay);
+                done(true);
+              };
+              audio.addEventListener("play", onPlay);
+              audio.addEventListener("playing", onPlay);
+              if (!audio.paused) onPlay();
+            });
+          })
+        ).toBe(true);
         await expect(mainWindow.getByTestId("comma-window-bar-search")).toBeVisible();
         await expect(
           mainWindow.getByRole("dialog", { name: "Welcome to Comma" })
@@ -100,7 +109,7 @@ test.describe("onboarding window", () => {
         await expect(presentOnboardingWindow(mainWindow, lease)).resolves.toEqual({
           presented: true,
         });
-        await expect.poll(() => onboardingWindowCount(app)).toBe(1);
+        expect(await onboardingWindowCount(app)).toBe(1);
 
         // The product under it stands down: its Search shortcut stays shut, and
         // Home holds its surface back so nothing shows through the onboarding.
@@ -149,15 +158,14 @@ test.describe("onboarding window", () => {
           resizable: false,
         });
         // The page paints nothing of its own: the desktop shows through.
-        await expect
-          .poll(() =>
-            onboarding.evaluate(() =>
-              [document.documentElement, document.body].map(
-                (element) => getComputedStyle(element).backgroundColor
-              )
-            )
-          )
-          .toEqual(["rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)"]);
+        await expect(onboarding.locator("html")).toHaveCSS(
+          "background-color",
+          "rgba(0, 0, 0, 0)"
+        );
+        await expect(onboarding.locator("body")).toHaveCSS(
+          "background-color",
+          "rgba(0, 0, 0, 0)"
+        );
 
         // A failed plugin authorization reports through a toast, which stays
         // in the sheet: the sheet covers the Dock, so all of it is usable. Start
@@ -170,30 +178,58 @@ test.describe("onboarding window", () => {
           .filter({ hasText: "Couldn’t connect the app." });
         await expect(toast).toBeVisible();
         // How far the toast reaches past the sheet, once it has slid in.
-        await expect
-          .poll(() =>
-            toast.evaluate((element) => {
+        expect(
+          await toast.evaluate(async (element) => {
+            const overflow = () => {
               const box = element.getBoundingClientRect();
               return Math.max(box.bottom - innerHeight, box.right - innerWidth);
-            })
-          )
-          .toBeLessThanOrEqual(0);
+            };
+            await Promise.allSettled(
+              element
+                .getAnimations({ subtree: true })
+                .map((animation) => animation.finished)
+            );
+            const initial = overflow();
+            if (initial <= 0) return initial;
+            return new Promise<number>((done) => {
+              const check = () => {
+                const value = overflow();
+                if (value <= 0) {
+                  cleanup();
+                  done(value);
+                }
+              };
+              const resizeObserver = new ResizeObserver(check);
+              const mutationObserver = new MutationObserver(check);
+              const cleanup = () => {
+                resizeObserver.disconnect();
+                mutationObserver.disconnect();
+                element.removeEventListener("transitionend", check);
+                element.removeEventListener("animationend", check);
+              };
+              resizeObserver.observe(element);
+              mutationObserver.observe(element, {
+                attributes: true,
+                attributeFilter: ["style", "class", "data-mounted", "data-expanded"],
+              });
+              element.addEventListener("transitionend", check);
+              element.addEventListener("animationend", check);
+              check();
+            });
+          })
+        ).toBeLessThanOrEqual(0);
 
         // Closing the window by hand (⌘W) closes the onboarding: Main records
         // it as completed for this account, and the product takes its
         // shortcuts back. The hero returns; the composer is not forced focus.
         expect(await closeElectronWindow(app, onboarding)).toBe("closed");
         expect(await onboardingWindowCount(app)).toBe(0);
-        await expect.poll(() => mainWindowVisible(app)).toBe(true);
-        await expect
-          .poll(() => readCompletedUserIds(userDataPath))
-          .toContain(sessionStub.userId);
+        expect(await waitForMainWindowVisible(app, true)).toBe(true);
+        expect(
+          await waitForCompletedUserId(userDataPath, sessionStub.userId)
+        ).toContain(sessionStub.userId);
         await expect(hero).toHaveCSS("opacity", "1");
-        await expect(mainWindow.getByTestId("floating-router-window")).toHaveAttribute(
-          "data-open",
-          "false"
-        );
-        await expect(homeComposer(mainWindow)).toHaveCount(0);
+        await expect(homeComposer(mainWindow)).not.toBeFocused();
         await pressSearchShortcut(mainWindow);
         await expect(
           mainWindow.getByRole("dialog", { name: "Search Comma" })
@@ -221,7 +257,8 @@ test.describe("onboarding window", () => {
           30_000
         );
         await expect(hero).toHaveCSS("opacity", "0");
-        await expect.poll(() => mainWindowVisible(app)).toBe(false);
+        expect(await waitForMainWindowVisible(app, false)).toBe(false);
+        const replayClosed = replay.waitForEvent("close");
         await replay.evaluate(() => {
           // Main destroys the window as soon as it answers.
           void (
@@ -234,12 +271,13 @@ test.describe("onboarding window", () => {
             }
           ).commaNative.onboarding.closeWindow({});
         });
-        await expect.poll(() => onboardingWindowCount(app)).toBe(0);
-        await expect.poll(() => mainWindowVisible(app)).toBe(true);
+        await replayClosed;
+        expect(await onboardingWindowCount(app)).toBe(0);
+        expect(await waitForMainWindowVisible(app, true)).toBe(true);
         // Main records the completion for the user it presented the window to.
-        await expect
-          .poll(() => readCompletedUserIds(userDataPath))
-          .toContain(sessionStub.userId);
+        expect(
+          await waitForCompletedUserId(userDataPath, sessionStub.userId)
+        ).toContain(sessionStub.userId);
         await expect(homeComposer(mainWindow)).toBeFocused();
         await expect(hero).toHaveCSS("opacity", "1");
       } finally {
@@ -310,32 +348,38 @@ type RendererNative = typeof globalThis & {
           phase: string;
           session: { audience: string; sessionId: string } | null;
         }>;
+        subscribe(
+          listener: (snapshot: {
+            authority: { authorityInstanceId: string };
+            generation: number;
+            phase: string;
+            session: { audience: string; sessionId: string } | null;
+          }) => void
+        ): () => void;
       };
     };
   };
 };
 
 async function signedInLease(page: Page) {
-  let lease: unknown;
-  await expect
-    .poll(async () => {
-      lease = await page.evaluate(async () => {
-        const snapshot = await (
-          globalThis as RendererNative
-        ).commaNative.session.state.get();
-        return snapshot.phase === "signed_in" && snapshot.session
-          ? {
-              audience: snapshot.session.audience,
-              authorityInstanceId: snapshot.authority.authorityInstanceId,
-              generation: snapshot.generation,
-              sessionId: snapshot.session.sessionId,
-            }
-          : undefined;
-      });
-      return lease !== undefined;
-    })
-    .toBe(true);
-  return lease;
+  return page.evaluate(
+    () =>
+      new Promise<unknown>((done) => {
+        const bridge = (globalThis as RendererNative).commaNative.session.state;
+        let settled = false;
+        const stop = bridge.subscribe((snapshot) => {
+          if (settled || snapshot.phase !== "signed_in" || !snapshot.session) return;
+          settled = true;
+          queueMicrotask(() => stop());
+          done({
+            audience: snapshot.session.audience,
+            authorityInstanceId: snapshot.authority.authorityInstanceId,
+            generation: snapshot.generation,
+            sessionId: snapshot.session.sessionId,
+          });
+        });
+      })
+  );
 }
 
 // The call the main window's onboarding host makes for an account that has
@@ -362,13 +406,38 @@ function pressSearchShortcut(page: Page) {
   );
 }
 
-/** Whether the main window (the one with no hash route) is on screen. */
-function mainWindowVisible(app: ElectronApplication) {
-  return app.evaluate(({ BrowserWindow }) =>
-    BrowserWindow.getAllWindows().some(
-      (window) => !window.webContents.getURL().includes("#/") && window.isVisible()
-    )
-  );
+/** Waits for the main window (the one with no hash route) to reach `expected` visibility. */
+function waitForMainWindowVisible(app: ElectronApplication, expected: boolean) {
+  return app.evaluate(({ BrowserWindow }, wantVisible) => {
+    const main = BrowserWindow.getAllWindows().find(
+      (window) => !window.webContents.getURL().includes("#/")
+    );
+    if (!main) return false;
+    if (main.isVisible() === wantVisible) return main.isVisible();
+    return new Promise<boolean>((done) => {
+      const cleanup = () => {
+        if (wantVisible) main.off("show", onChange);
+        else main.off("hide", onChange);
+        main.off("closed", onClosed);
+      };
+      const onChange = () => {
+        if (main.isVisible() !== wantVisible) return;
+        cleanup();
+        done(main.isVisible());
+      };
+      const onClosed = () => {
+        cleanup();
+        done(false);
+      };
+      if (wantVisible) main.on("show", onChange);
+      else main.on("hide", onChange);
+      main.on("closed", onClosed);
+      if (main.isVisible() === wantVisible) {
+        cleanup();
+        done(main.isVisible());
+      }
+    });
+  }, expected);
 }
 
 function onboardingWindowCount(app: ElectronApplication) {
@@ -377,6 +446,15 @@ function onboardingWindowCount(app: ElectronApplication) {
       BrowserWindow.getAllWindows().filter((window) =>
         window.webContents.getURL().includes("#/onboarding")
       ).length
+  );
+}
+
+function waitForCompletedUserId(userDataPath: string, userId: string) {
+  const preferencesPath = join(userDataPath, "app-preferences.json");
+  return waitForFileCondition(
+    preferencesPath,
+    () => readCompletedUserIds(userDataPath),
+    (ids) => ids.includes(userId)
   );
 }
 

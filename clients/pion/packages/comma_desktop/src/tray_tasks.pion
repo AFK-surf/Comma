@@ -28,32 +28,30 @@ pub struct TrayTask {
 ///|
 /// The In progress Tasks of `tasks` the menu lists: the newest `TRAY_TASK_LIMIT` by their update, each titled.
 pub fn tray_tasks(tasks : Array[comma_app_state::TaskItem]) -> Array[TrayTask] {
-  let live : Array[comma_app_state::TaskItem] = []
+  // Single-pass O(N) top-K selection (newest first; the same moment keeps the list's order).
+  let top : Array[comma_app_state::TaskItem] = Array::with_capacity(TRAY_TASK_LIMIT)
   for t in tasks {
-    if t.state == comma_app_state::TaskState::InProgress {
-      live.push(t)
+    if t.state != comma_app_state::TaskState::InProgress {
+      continue
     }
-  }
-  // (newest first; the same moment keeps the list's order)
-  let order : Array[Int] = []
-  for i in 0..<live.length() {
-    order.push(i)
-  }
-  let mut i = 1
-  while i < order.length() {
-    let mut j = i
-    while j > 0 && live[order[j - 1]].updated_ms < live[order[j]].updated_ms {
-      order.swap(j - 1, j)
+    let n = top.length()
+    if n == TRAY_TASK_LIMIT && t.updated_ms <= top[n - 1].updated_ms {
+      continue
+    }
+    if n < TRAY_TASK_LIMIT {
+      top.push(t)
+    } else {
+      top[n - 1] = t
+    }
+    let mut j = top.length() - 1
+    while j > 0 && top[j - 1].updated_ms < top[j].updated_ms {
+      top.swap(j - 1, j)
       j = j - 1
     }
-    i = i + 1
   }
-  let out : Array[TrayTask] = []
-  for k in order {
-    if out.length() >= TRAY_TASK_LIMIT {
-      break
-    }
-    out.push(TrayTask::{ id: live[k].id, label: task_label(live[k].title) })
+  let out : Array[TrayTask] = Array::with_capacity(top.length())
+  for t in top {
+    out.push(TrayTask::{ id: t.id, label: task_label(t.title) })
   }
   out
 }

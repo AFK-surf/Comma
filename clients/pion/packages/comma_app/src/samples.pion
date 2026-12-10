@@ -50,6 +50,31 @@ pub fn sample_png() -> Bytes {
   })
 }
 
+///|
+/// A made-up profile photo, 96 × 96, for the pictures of people's avatars: a backdrop in `ground` washing to a lighter
+/// tone, a head and shoulders in `skin` and `shirt`, and hair in `hair` (no one real).
+pub fn sample_portrait(ground : Int, skin : Int, hair : Int, shirt : Int) -> Bytes {
+  let n = 96
+  png_of(n, n, fn(x : Int, y : Int) {
+    let dx = x - 48
+    let head_dy = y - 42
+    let in_head = dx * dx * 100 / 324 + head_dy * head_dy * 100 / 484 <= 100
+    let in_hair = dx * dx * 100 / 400 + (y - 34) * (y - 34) * 100 / 441 <= 100 && y < 38
+    let body_dy = y - 104
+    let in_body = dx * dx * 100 / 1600 + body_dy * body_dy * 100 / 1296 <= 100
+    if in_hair {
+      hair
+    } else if in_head {
+      // (a little shade towards the jaw)
+      mix(skin, 0x000000, if head_dy > 8 { 0.08 } else { 0.0 })
+    } else if in_body {
+      shirt
+    } else {
+      mix(ground, 0xFFFFFF, y.to_double() / n.to_double() * 0.35)
+    }
+  })
+}
+
 fn package(parts : Array[(String, String)]) -> Bytes {
   let z = ooxml_zip::ZipWriter::new()
   for p in parts {

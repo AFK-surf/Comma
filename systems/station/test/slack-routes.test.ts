@@ -158,7 +158,7 @@ function appApi(fake: FakeSlack, start: Json = slackManifest("ember")) {
 const configToken = (teamId: string, team: string, by: string) => ({
   accessToken: `xoxe.xoxp-${teamId}`,
   refreshToken: "xoxe-1",
-  expiresAt: Date.now() + 3_600_000,
+  expiresAt: 4_102_444_800_000,
   teamId,
   by,
   owner: { team, teamDomain: null, teamIcon: null, user: "Ada", email: "ada@example.com", image: null },

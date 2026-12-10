@@ -237,19 +237,14 @@ defmodule SalixAgent.CondensedWorkspaceE2ETest do
     end)
   end
 
-  defp await_settled!(agent_id, session_id, attempts \\ 3000)
-  defp await_settled!(_agent_id, _session_id, 0), do: flunk("session did not settle")
+  defp await_settled!(agent_id, session_id) do
+    settle_until(fn ->
+      :ok = SalixAgent.TestSupport.join_session_owner(agent_id, session_id)
+      {:ok, session} = InternalSessionStore.read(agent_id, session_id)
 
-  defp await_settled!(agent_id, session_id, attempts) do
-    :ok = SalixAgent.TestSupport.join_session_owner(agent_id, session_id)
-    {:ok, session} = InternalSessionStore.read(agent_id, session_id)
-
-    if InternalSession.last_ack_message_id(session) ==
-         List.last(InternalSession.get(session, :messages)).id do
-      session
-    else
-      SystemsClock.sleep(10)
-      await_settled!(agent_id, session_id, attempts - 1)
-    end
+      if InternalSession.last_ack_message_id(session) ==
+           List.last(InternalSession.get(session, :messages)).id,
+         do: session
+    end)
   end
 end

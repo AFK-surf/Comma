@@ -7,9 +7,16 @@
 // to the app) and gets its answers back by a script the app runs in the page; the session is the host's, bound to the
 // view, never the frame's to name. A link out of the app is not followed. What the core answers as the host's
 // (`host`) is done here: an outside link opened (after the viewer confirmed), the clipboard written or read, a
-// notification shown, words put in the composer, files picked in the system's picker; the rest this host does not run
-// (the camera, the location, the calendar, the microphone: Invar's `hostapi` has none of them for an app's page) is not
-// offered to the frame, so `comma.supports` says false and a call is refused `unsupported`.
+// notification shown, words put in the composer, files picked in the system's picker, the screen kept on, the app full
+// screen (on a person's own click or key press in the page, as its host saw it: `ui::NativeView::user_activated`),
+// this Mac's calendar read, the system's MIDI inputs heard (`ui::MidiAccess`; not on Android, whose host has none), the
+// microphone, the page's own, run by the SDK in the page as MiniAppDevices runs it in the Electron app, the system web
+// view's ask let through once for each call the core let through (`MediaGate`, `site_frame_allows`; not on Linux, whose
+// host cannot check the asking frame's origin), and the camera, the host's own sheet
+// (a web view of its own over the app's page, never the app's: MiniAppFrame's camera sheet), the one photo the viewer
+// takes the app's (miniapp_host_devices.pion). Any other ask of the app's page is denied: never its camera. The location, sharing and haptics (the
+// Electron app's Mac host offers none of them) are not offered to the frame, so `comma.supports` says false and a call
+// is refused `unsupported`.
 //
 // As MiniAppFrame watches its frame: an app whose page has not said it is ready 10 seconds after it began loading
 // fails (`mini_app_failed_title`, Reload); one that is ready is pinged each second, and one that leaves 5 pings in a row
@@ -43,6 +50,27 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "const bytes=(v)=>{if(v&&typeof v===\"object\"&&typeof v.$bytes===\"string\"){const s=atob(v.$bytes);const u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u.buffer;}return v;};\n" +
 "const enc=(v)=>{const u=v instanceof ArrayBuffer?new Uint8Array(v):ArrayBuffer.isView(v)?new Uint8Array(v.buffer,v.byteOffset,v.byteLength):null;if(!u)throw new CommaError(\"invalid\",\"data is text or bytes\");let s=\"\";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return{$bytes:btoa(s)};};\n" +
 "Object.defineProperty(window,\"__commaAnswer\",{value:(id,a)=>{const p=pending.get(id);if(!p)return;pending.delete(id);if(a&&a.status===\"done\")p.ok(a.value);else p.no(new CommaError((a&&a.code)||\"failed\",(a&&a.message)||\"The call failed.\"));}});\n" +
+"const streams=new Map();\n" +
+"const late=(f,...a)=>{try{f(...a)}catch(e){queueMicrotask(()=>{throw e})}};\n" +
+"Object.defineProperty(window,\"__commaStream\",{value:(id,list)=>{const s=streams.get(id);if(s)for(const d of list)late(s.data,d);}});\n" +
+"Object.defineProperty(window,\"__commaStreamEnd\",{value:(id,why)=>{const s=streams.get(id);if(!s)return;streams.delete(id);if(s.end)late(s.end,why);}});\n" +
+"const unsup=(m)=>new CommaError(\"unsupported\",m);\n" +
+"const media=()=>navigator.mediaDevices;\n" +
+"const mediaError=(e,d)=>{const n=(e&&e.name)||\"\";if(n===\"NotAllowedError\"||n===\"SecurityError\")return new CommaError(\"denied\",\"The \"+d+\" is not allowed for Comma.\");if(n===\"NotReadableError\")return new CommaError(\"unavailable\",\"The \"+d+\" is in use or cannot be read.\");if(n===\"OverconstrainedError\")return new CommaError(\"unavailable\",\"The requested \"+d+\" settings are not available.\");if(n===\"NotFoundError\")return new CommaError(\"unavailable\",\"There is no \"+d+\".\");return new CommaError(\"failed\",\"The \"+d+\" could not start.\");};\n" +
+"const held=new Map();let heldSeq=0;\n" +
+"const room=()=>{if(held.size>=4)throw new CommaError(\"rate_limited\",\"Too many open streams.\");};\n" +
+"const hold=(close,onEnd)=>{const id=++heldSeq;const end=(why,tell)=>{if(!held.has(id))return;held.delete(id);try{close()}catch(e){}if(tell&&onEnd)late(onEnd,why);};held.set(id,end);return{id,end,stop:async()=>{end(\"stopped\",false);}};};\n" +
+"const range=(r)=>r&&r.min!==undefined&&r.max!==undefined?{min:r.min,max:r.max}:undefined;\n" +
+"const audioInputs=async()=>{const list=async()=>(await media().enumerateDevices()).filter((d)=>d.kind===\"audioinput\");let ds=await list();if(ds.length>0&&ds.every((d)=>!d.label)){const m=await media().getUserMedia({audio:true});for(const t of m.getTracks())t.stop();ds=await list();}return ds.map((d)=>{const c=typeof d.getCapabilities===\"function\"?d.getCapabilities():{};const o={id:d.deviceId,name:d.label};const cc=range(c.channelCount),sr=range(c.sampleRate);if(cc)o.channelCount=cc;if(sr)o.sampleRate=sr;return o;});};\n" +
+"const record=async(op,args,deviceId,o,onSamples,onEnd)=>{if(!media()||!media().getUserMedia)throw unsup(\"The microphone is not available here.\");room();await call(op,args);let m;try{m=await media().getUserMedia({audio:Object.assign(deviceId===undefined?{}:{deviceId:{exact:deviceId}},{channelCount:o?{exact:o.channelCount}:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false})});}catch(e){throw mediaError(e,\"microphone\");}\n" +
+"const off=()=>{for(const t of m.getTracks())t.stop();};const track=m.getAudioTracks()[0];const count=o?o.channelCount:1;\n" +
+"if(o&&(!track||track.getSettings().channelCount!==count)){off();throw unsup(\"The browser cannot confirm the requested input channel count.\");}\n" +
+"const channels=o&&o.channels?o.channels.slice():Array.from({length:count},(_,i)=>i);let ctx,source,capture;\n" +
+"try{ctx=new(window.AudioContext||window.webkitAudioContext)({latencyHint:\"interactive\"});source=ctx.createMediaStreamSource(m);capture=ctx.createScriptProcessor(2048,count,1);capture.channelCount=count;capture.channelCountMode=\"explicit\";capture.channelInterpretation=\"discrete\";source.connect(capture);capture.connect(ctx.destination);ctx.resume().catch(()=>{});}catch(e){off();if(ctx)ctx.close().catch(()=>{});throw mediaError(e,\"microphone\");}\n" +
+"const h=hold(()=>{capture.disconnect();source.disconnect();off();ctx.close().catch(()=>{});},onEnd);\n" +
+"capture.onaudioprocess=(ev)=>{if(!held.has(h.id))return;const b=ev.inputBuffer;if(o){if(b.numberOfChannels!==count){h.end(\"unavailable\",true);return;}late(onSamples,channels.map((c)=>b.getChannelData(c).slice()));}else late(onSamples,b.getChannelData(0).slice());};\n" +
+"for(const t of m.getTracks())t.addEventListener(\"ended\",()=>h.end(\"ended\",true),{once:true});\n" +
+"const r={stop:h.stop,sampleRate:ctx.sampleRate,device:{id:(track&&track.getSettings().deviceId)||\"\",name:(track&&track.label)||\"\"}};if(o){r.channelCount=count;r.channels=channels;}return r;};\n" +
 "const OPS={\"identity.basic\":[\"viewer\"],\"ai.chat\":[\"ai.chat\",\"ai.decide\"],\"web.search\":[\"web.search\"],\"chat.draft\":[\"chat.draft\"],\"tasks.create\":[\"tasks.propose\"],\"files.pick\":[\"files.pick\"],\"drive.app_folder\":[\"drive.list\",\"drive.read\",\"drive.write\",\"drive.delete\"],\"calendar.read\":[\"calendar.events\"],\"notifications\":[\"notify\"],\"clipboard.write\":[\"clipboard.write\"],\"links.open\":[\"links.open\"],\"microphone\":[\"microphone.devices\",\"microphone.watch\",\"microphone.start\",\"microphone.startChannels\",\"microphone.stop\"],\"camera\":[\"camera.capture\"],\"location\":[\"location.current\"],\"screen.wake\":[\"screen.keepAwake\"],\"fullscreen\":[\"screen.fullscreen\"],\"clipboard.read\":[\"clipboard.read\"],\"share\":[\"share\"],\"haptics\":[\"haptics\"],\"midi\":[\"midi.start\",\"midi.stop\"]};\n" +
 "const caps=new Set(Array.isArray(init.capabilities)?init.capabilities:[]);const scopes=new Set(Array.isArray(init.storage)?init.storage:[]);\n" +
 "const supports=(op)=>{if(typeof op!==\"string\")return false;if(op===\"backend.fetch\")return init.backend===true;const m=/^storage\\.(device|user|app)\\.(get|put|delete|list)$/.exec(op);if(m)return scopes.has(m[1]);for(const c in OPS)if(OPS[c].includes(op))return caps.has(c);return false;};\n" +
@@ -63,13 +91,16 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "calendar:Object.freeze({events:(r)=>call(\"calendar.events\",{from:new Date(r.from).toISOString(),to:new Date(r.to).toISOString()})}),\n" +
 "notify:async(title,body)=>{await call(\"notify\",body===undefined?{title}:{title,body});},\n" +
 "clipboard:Object.freeze({write:async(t)=>{await call(\"clipboard.write\",{text:t});},read:async()=>{const v=await call(\"clipboard.read\",{});if(!v||typeof v.text!==\"string\")throw new CommaError(\"denied\",\"The viewer did not allow it.\");return v.text;}}),\n" +
-"microphone:Object.freeze({devices:async()=>(await call(\"microphone.devices\",{})).devices,watch:()=>call(\"microphone.watch\",{}),start:(_s,_e,o)=>call(\"microphone.start\",o&&o.deviceId!==undefined?{deviceId:o.deviceId}:{}),startChannels:(o)=>call(\"microphone.startChannels\",o||{})}),\n" +
+"microphone:Object.freeze({devices:async()=>{if(!media()||!media().enumerateDevices)throw unsup(\"The microphone is not available here.\");await call(\"microphone.devices\",{});try{return await audioInputs();}catch(e){throw mediaError(e,\"microphone\");}},\n" +
+"watch:async(onChange,onEnd)=>{if(!media()||!media().enumerateDevices)throw unsup(\"The microphone is not available here.\");room();await call(\"microphone.watch\",{});let devices;try{devices=await audioInputs();}catch(e){throw mediaError(e,\"microphone\");}let serial=0;const changed=()=>{const mine=++serial;audioInputs().then((next)=>{if(mine===serial&&held.has(h.id))late(onChange,next);},()=>{});};const h=hold(()=>media().removeEventListener(\"devicechange\",changed),onEnd);media().addEventListener(\"devicechange\",changed);return{stop:h.stop,devices};},\n" +
+"start:(onSamples,onEnd,o)=>{const d=o&&o.deviceId!==undefined?o.deviceId:undefined;return record(\"microphone.start\",d===undefined?{}:{deviceId:d},d,undefined,onSamples,onEnd);},\n" +
+"startChannels:(o,onSamples,onEnd)=>record(\"microphone.startChannels\",o||{},o?o.deviceId:undefined,o||{channelCount:1},onSamples,onEnd)}),\n" +
 "camera:Object.freeze({capture:async(o)=>{const a={};if(o&&o.facing!==undefined)a.facing=o.facing;const v=await call(\"camera.capture\",a);return v?{mime:v.mime,width:v.width,height:v.height,data:bytes(v.data)}:null;}}),\n" +
 "location:Object.freeze({current:()=>call(\"location.current\",{})}),\n" +
 "screen:Object.freeze({keepAwake:async(on)=>{await call(\"screen.keepAwake\",{on:on===true});},fullscreen:async(on)=>{await call(\"screen.fullscreen\",{on:on===true});}}),\n" +
 "share:(c)=>call(\"share\",c||{}),\n" +
 "haptics:(p)=>call(\"haptics\",{pattern:Array.isArray(p)?p:[p]}),\n" +
-"midi:Object.freeze({start:()=>call(\"midi.start\",{})}),\n" +
+"midi:Object.freeze({start:async(onMessage,onEnd)=>{const v=await call(\"midi.start\",{});const id=v.stream;streams.set(id,{data:(m)=>onMessage({input:m.input,data:new Uint8Array(m.data),time:performance.now()-m.age}),end:onEnd});return{inputs:v.inputs,stop:async()=>{if(!streams.delete(id))return;await call(\"midi.stop\",{stream:id});}};}}),\n" +
 "open:(url)=>call(\"links.open\",{url}),\n" +
 "storage:Object.freeze({app:store(\"app\"),user:store(\"user\"),device:store(\"device\")}),\n" +
 "backend:Object.freeze({fetch:async(path,i={})=>{const headers={};new Headers(i.headers).forEach((v,k)=>{headers[k]=v;});let body=i.body;if(body instanceof URLSearchParams){if(!headers[\"content-type\"])headers[\"content-type\"]=\"application/x-www-form-urlencoded;charset=UTF-8\";body=body.toString();}else if(typeof Blob!==\"undefined\"&&body instanceof Blob){if(body.type&&!headers[\"content-type\"])headers[\"content-type\"]=body.type;body=enc(await body.arrayBuffer());}else if(body instanceof ArrayBuffer||ArrayBuffer.isView(body)){body=enc(body);}else if(body!==undefined&&body!==null&&typeof body!==\"string\"){throw new CommaError(\"invalid\",\"Use a string, ArrayBuffer, Blob or URLSearchParams body.\");}const r=await call(\"backend.fetch\",{path,method:(i.method||\"GET\").toUpperCase(),headers,body});const empty=r.status===204||r.status===205||r.status===304;return new Response(empty?null:bytes(r.body),{status:r.status,headers:r.headers||{}});}}),\n" +
@@ -78,6 +109,7 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "Object.defineProperty(window,\"comma\",{value:Object.freeze(comma),enumerable:true});\n" +
 "paint(theme,init.tokens);\n" +
 "Object.defineProperty(window,\"__commaPing\",{value:(n)=>post({t:\"pong\",n})});\n" +
+"addEventListener(\"keydown\",(e)=>{if(e.key===\"Escape\")post({t:\"escape\"});},true);\n" +
 "const startError=(e)=>post({t:\"error\",reason:String((e&&e.message)||\"\").slice(0,300)});addEventListener(\"error\",startError);\n" +
 "addEventListener(\"DOMContentLoaded\",()=>{removeEventListener(\"error\",startError);post({t:\"ready\"});});\n" +
 "})();\n"
@@ -87,12 +119,13 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 pub let MINI_APP_CSP : String = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'"
 
 ///|
-/// The capabilities this host carries out: what it does itself (a file picked in the system's picker, the clipboard
-/// read through Invar's `hostapi`) and what the core answers; the camera, the location, the calendar, the microphone,
-/// the screen, sharing, haptics and MIDI it does not (no such `hostapi` for an app's page): those are not offered to the
-/// frame. The same on the desktop and the phone (where the core offers no device capability).
+/// The capabilities every such host carries out: what it does itself (a file picked in the system's picker, the
+/// clipboard read through Invar's `hostapi`, the host's own camera sheet) and what the core answers. A host given more
+/// runs more (`MiniAppHost::runs`: the screen, this Mac's calendar, MIDI where the system has it, the page's own
+/// microphone where its host checks the asking frame's origin); the location, sharing and haptics none (the Electron app's Mac host offers none of them:
+/// `MAC_UNSUPPORTED`): those are not offered to the frame.
 pub fn host_runs(capability : String) -> Bool {
-  ["identity.basic", "ai.chat", "web.search", "chat.draft", "tasks.create", "files.pick", "drive.app_folder", "notifications", "clipboard.write", "clipboard.read", "links.open"].contains(capability)
+  ["identity.basic", "ai.chat", "web.search", "chat.draft", "tasks.create", "files.pick", "drive.app_folder", "notifications", "clipboard.write", "clipboard.read", "links.open", "camera"].contains(capability)
 }
 
 // MiniAppFrame's MINI_APP_START_TIMEOUT_MS, PING_EVERY_MS and STALL_AFTER_PINGS; MAX_PICKED_FILES and MAX_PICKED_BYTES.
@@ -208,6 +241,8 @@ pub fn StartWatch::step(self : StartWatch, now : Double) -> WatchStep {
 enum HostWait {
   PickWait(hostapi::Pick, json::Json)
   ClipWait(hostapi::ClipRead)
+  // (the answer once it is made: the calendar read, the app put over its window)
+  LaterWait(signals::Ref[Option[json::Json]])
 }
 
 // A call the host answers once the system has: its app, its session's key, its id.
@@ -226,6 +261,8 @@ struct MiniPage {
   mut calls : Int
   mut dark : Bool
   watch : StartWatch
+  // (the calls the page said within `user_activated`'s window of a person's own input to it: full screen's)
+  activated : Array[String]
 }
 
 ///|
@@ -244,13 +281,26 @@ pub struct MiniAppHost {
   slots : Map[String, view::View]
   // Calls the system answers later.
   asks : Array[HostAsk]
+  // The screen kept on for the apps (the desktop's awake guard; none: not offered).
+  mut wake : Option[ScreenWake]
+  // This Mac's calendar read from..to, answered later (none: not offered).
+  mut calendar : Option[(String, String, (CalendarRead) -> Unit) -> Unit]
+  // Window id (0 the main one) -> the app over all of it.
+  covers : Map[Int, FullCover]
+  // The captures the apps' pages may start (the microphone's).
+  media : MediaGate
+  // The app whose camera sheet shows ("" none), and how its `camera.capture` is answered, facing which way.
+  shooting : signals::Signal[String]
+  mut shot : Option[(String, signals::Ref[Option[json::Json]], String)]
+  // The apps' MIDI streams.
+  midi : MidiStreams
 }
 
 ///|
 /// The host installed for `bridge` before `ui::run`: its pages answered before each frame, and, with `windows` (the
 /// desktop), a window of its own for an app where this run opens one.
 pub fn install_mini_app_host(bridge : comma_bridge::Bridge, log~ : (String) -> Unit = fn(_s : String) { () }, windows~ : Bool = true) -> MiniAppHost {
-  let h = MiniAppHost::{ bridge, pages: [], windows: Map::new(), log, ready: [], phases: Map::new(), slots: Map::new(), asks: [] }
+  let h = MiniAppHost::{ bridge, pages: [], windows: Map::new(), log, ready: [], phases: Map::new(), slots: Map::new(), asks: [], wake: None, calendar: None, covers: Map::new(), media: MediaGate::new(), shooting: signals::signal(""), shot: None, midi: MidiStreams::new() }
   let _ = ui::on_before_frame(fn() { h.pump() })
   if windows && hostapi::windows_in_process() {
     // (Invar's one maker of windows' trees is windows.pion's: this host makes its kind's)
@@ -264,11 +314,95 @@ pub fn install_mini_app_host(bridge : comma_bridge::Bridge, log~ : (String) -> U
         }
         None => ()
       }
+      h.covers.remove(wid)
     })
     bridge.on_app_window(Some(fn(id : String) { h.open_window(id) }))
     bridge.on_app_window_close(Some(fn(id : String) { h.close_window(id) }))
   }
   h
+}
+
+///|
+/// What this host carries out for a frame (`host_runs`), with the screen kept on where it was given the desktop's
+/// awake guard, the app full screen on a computer, this Mac's calendar where it was given its reader, and MIDI off
+/// Android (its host has no MIDI: `ui::MidiState::Unavailable`).
+pub fn MiniAppHost::runs(self : MiniAppHost, capability : String) -> Bool {
+  host_offers(capability, wake=self.wake is Some(_), calendar=self.calendar is Some(_), phone=is_phone_platform(), midi=ui::platform() != 2, microphone=site_asker_origin_checked())
+}
+
+///|
+/// What a host offers a frame (`host_runs`), with the screen kept on where it keeps it (`wake`), the app full screen
+/// off a phone, this Mac's calendar where it reads it (`calendar`), MIDI where the system has it (`midi`), and the
+/// microphone where the site view's host checks the asking frame's origin (`microphone`: `site_asker_origin_checked`,
+/// not Linux).
+pub fn host_offers(capability : String, wake~ : Bool, calendar~ : Bool, phone~ : Bool, midi~ : Bool, microphone~ : Bool) -> Bool {
+  host_runs(capability) ||
+  (capability == "microphone" && microphone) ||
+  (capability == "screen.wake" && wake) ||
+  (capability == "fullscreen" && !phone) ||
+  (capability == "calendar.read" && calendar) ||
+  (capability == "midi" && midi)
+}
+
+///|
+/// Whether an app may go full screen now: its page running (not starting, failed or stalled), in a window that is
+/// shown and in front, asked within 5 seconds of a person's own click, touch or key press in its page as its host saw
+/// it (`activated`: `ui::NativeView::user_activated`, which the page's scripts cannot make).
+pub fn full_screen_allowed(phase : PagePhase, shown : Bool, in_front : Bool, activated : Bool) -> Bool {
+  phase == PagePhase::Running && shown && in_front && activated
+}
+
+///|
+/// The screen kept on for an app through `hold` (a reason, held or let go: the desktop's awake guard), while the
+/// window its page is in shows.
+pub fn MiniAppHost::set_screen_wake(self : MiniAppHost, hold : (String, Bool) -> Unit) -> Unit {
+  self.wake = Some(ScreenWake::new(hold~, shown=fn(wid : Int) { ui::window_visible_of(wid) }))
+}
+
+///|
+/// This Mac's calendar read by `read` (from, to as ISO times; what it read told later, on this thread).
+pub fn MiniAppHost::set_calendar(self : MiniAppHost, read : (String, String, (CalendarRead) -> Unit) -> Unit) -> Unit {
+  self.calendar = Some(read)
+}
+
+// The window the app's page is in (0 the main one).
+fn MiniAppHost::window_of(self : MiniAppHost, app : String) -> Int {
+  for w in self.windows.keys() {
+    if self.windows.get(w) == Some(app) {
+      return w
+    }
+  }
+  0
+}
+
+fn MiniAppHost::cover_of(self : MiniAppHost, wid : Int) -> FullCover {
+  match self.covers.get(wid) {
+    Some(c) => c
+    None => {
+      let c = FullCover::new()
+      self.covers.set(wid, c)
+      c
+    }
+  }
+}
+
+// The app stopped (its page let go, reloaded): the screen let sleep, the app out of full screen, its MIDI streams
+// ended and no capture left let through for it (MiniAppDevices `stop`).
+fn MiniAppHost::stop_devices(self : MiniAppHost, app : String) -> Unit {
+  self.media.stop(app)
+  self.midi.stop_app(app)
+  // (its camera sheet closed, the app answered none)
+  self.shot_done(app, None)
+  match self.wake {
+    Some(w) => w.stop(app)
+    None => ()
+  }
+  for wid in self.covers.keys() {
+    match self.covers.get(wid) {
+      Some(c) => c.stop(app)
+      None => ()
+    }
+  }
 }
 
 let WINDOW_PREFIX : String = "mini-app:"
@@ -502,6 +636,7 @@ fn MiniAppHost::window_prompt(self : MiniAppHost, parent : view::View, id : Stri
 }
 
 fn MiniAppHost::drop_pages(self : MiniAppHost, app : String) -> Unit {
+  self.stop_devices(app)
   let keep : Array[MiniPage] = []
   for p in self.pages {
     if p.app == app {
@@ -548,9 +683,19 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
     return false
   }
   self.drop_pages(id)
+  // (the page's own camera and microphone asks, each let through once for a call the core let through: MediaGate)
+  let mounted : signals::Ref[Option[ui::NativeView]] = signals::ref_new(None)
   let page = ui::NativeView::site("/", fn(req : ui::SiteRequest, reply : ui::SiteReply) { self.serve(id, req, reply) }, leave=fn(_u : String) {
     (self.log)("mini app " + id + ": a link out of the app was not followed")
-  }, said=fn(text : String) { self.said(id, text) })
+  }, said=fn(text : String) { self.said(id, text) }, media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) {
+    let allow = self.media.allows(id, origin, main_frame, kinds, hostapi::now(), origin_checked=site_asker_origin_checked())
+    (self.log)("mini app " + id + ": capture " + kinds.join("+") + (if allow { " let through" } else { " denied" }))
+    match mounted.v {
+      Some(v) => v.media_answer(ask, allow)
+      None => ()
+    }
+  })
+  mounted.v = Some(page)
   if !page.here() {
     page.close()
     return false
@@ -558,7 +703,7 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
   // (a page's own: the slot made again for a page anew, as a reload makes it, starts again)
   let phase = signals::signal(PagePhase::Starting)
   self.phases.set(id, phase)
-  self.pages.push(MiniPage::{ app: id, view: page, waiting: [], calls: 0, dark: comma_ui::is_dark(), watch: StartWatch::new(hostapi::now()) })
+  self.pages.push(MiniPage::{ app: id, view: page, waiting: [], calls: 0, dark: comma_ui::is_dark(), watch: StartWatch::new(hostapi::now()), activated: [] })
   if !in_window {
     self.slots.set(id, slot)
   }
@@ -566,15 +711,25 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
   // no width; on the phone the run sheet's whole page, square, on the desktop the slot's `rounded-xl`)
   let r = if is_phone_platform() { 0.0 } else { comma_tokens::radius_xl }
   let _ = slot.fill().fills_across(view::Live::Is(true))
-  slot.switch_by(fn() { page_lives(phase.get()) }, fn(s : view::View, lives : Bool) -> Unit {
+  // (the page is the host's to close, not its node's: it moves between its place and the cover over the window as the
+  // app goes full screen; it closes as its place goes)
+  let _ = slot.owns(fn() { page.close() })
+  let cover = self.cover_of(ui::current_window_id())
+  self.cover_node(slot, cover, id, page, phase)
+  slot.switch_by(fn() { (page_lives(phase.get()), cover.away.get() == id) }, fn(s : view::View, now : (Bool, Bool)) -> Unit {
+    let (lives, away) = now
     let _ = s.fill().fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-    if lives {
-      let _ = ui::native(s, page, corners=fn() { (r, r, r, r) }).fill().fills_across(view::Live::Is(true))
+    if lives && away {
+      // (over all of the window: its place keeps its ground)
+      ()
+    } else if lives {
+      let _ = ui::native(s, page, corners=fn() { (r, r, r, r) }, kept=true).fill().fills_across(view::Live::Is(true))
       // (drawn after the page, so over it: MiniAppFrame's loader while the app starts)
-      s.show(fn() { phase.get() == PagePhase::Starting }, fn(cover : view::View) -> Unit {
-        let _ = cover.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
-        page_loader(cover, comma_app::msg("mini_app_loading"))
+      s.show(fn() { phase.get() == PagePhase::Starting }, fn(loader : view::View) -> Unit {
+        let _ = loader.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+        page_loader(loader, comma_app::msg("mini_app_loading"))
       })
+      self.camera_over(s, id)
     } else {
       self.page_notice(s, id, phase.untracked())
     }
@@ -585,6 +740,34 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
 fn page_lives(p : PagePhase) -> Bool {
   p == PagePhase::Starting || p == PagePhase::Running
 }
+
+// The cover over all of the window the app `id`'s place is in (MiniAppFrame's container full screen: the app and its
+// grant or confirm sheet over it, nothing else), living with its place: the page in it while the app is over the
+// window.
+fn MiniAppHost::cover_node(self : MiniAppHost, slot : view::View, cover : FullCover, id : String, page : ui::NativeView, phase : signals::Signal[PagePhase]) -> Unit {
+  let mut root = slot
+  while true {
+    match root.parent() {
+      Some(p) => root = p
+      None => break
+    }
+  }
+  let _ = root.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .stacked(view::Live::Is(COVER_STACK))
+    .laid_nowhere(view::Live::By(fn() { cover.shown.get() != id }))
+    c.show(fn() { cover.shown.get() == id && page_lives(phase.get()) }, fn(o : view::View) -> Unit {
+      let _ = o.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-full-screen:" + id))))
+      self.window_prompt(o, id)
+      let _ = ui::native(o, page, kept=true).fill().fills_across(view::Live::Is(true))
+      self.camera_over(o, id)
+    })
+  }).lives_with(slot)
+}
+
+// (over all the window holds, comma_ui's layer of floating parts (1) too)
+let COVER_STACK : Int = 2
 
 // (LoadingIndicator: `size-4` LoadingCircle turning, said as busy, its words under it)
 fn page_loader(parent : view::View, label : String) -> Unit {
@@ -702,6 +885,18 @@ pub fn sdk_for(init : String) -> String {
   SDK_JS.replace("__INIT__", init)
 }
 
+///|
+/// The camera sheet's words for app `name` (MiniAppCameraSheet's), as its page takes them.
+pub fn camera_words(name : String) -> String {
+  comma_protocol::encode(comma_protocol::jobj([
+    ("title", comma_protocol::jstr(comma_app::msg("mini_app_camera_title", args=[("name", name)]))),
+    ("description", comma_protocol::jstr(comma_app::msg("mini_app_camera_description"))),
+    ("cancel", comma_protocol::jstr(comma_app::msg("mini_app_cancel"))),
+    ("take", comma_protocol::jstr(comma_app::msg("mini_app_camera_take"))),
+    ("failed", comma_protocol::jstr(comma_app::msg("mini_app_camera_failed"))),
+  ]))
+}
+
 fn MiniAppHost::answer_waiting(self : MiniAppHost, p : MiniPage) -> Unit {
   if p.waiting.length() == 0 {
     return
@@ -747,7 +942,7 @@ fn MiniAppHost::answer_waiting(self : MiniAppHost, p : MiniPage) -> Unit {
     }
     if path == "/__comma/sdk.js" {
       reply.head(200, page_headers("text/javascript; charset=utf-8"))
-      reply.chunk(sdk_for(self.bridge.mini_app_init(key, comma_ui::is_dark(), host_runs)).to_bytes())
+      reply.chunk(sdk_for(self.bridge.mini_app_init(key, comma_ui::is_dark(), fn(c : String) { self.runs(c) })).to_bytes())
       reply.end()
       continue
     }
@@ -789,7 +984,13 @@ fn MiniAppHost::said(self : MiniAppHost, app : String, text : String) -> Unit {
       let op = v.get_str("op").unwrap_or("")
       let args = comma_protocol::encode(v.get("args").unwrap_or(comma_protocol::jobj([])))
       match self.page_of(app) {
-        Some(p) => p.calls = p.calls + 1
+        Some(p) => {
+          p.calls = p.calls + 1
+          // (said within 5 s of a person's own input to the page, as its host saw it: full screen may follow it)
+          if op == "screen.fullscreen" && p.view.user_activated() {
+            p.activated.push(call)
+          }
+        }
         None => ()
       }
       (self.log)("mini app " + app + ": call " + call + " " + op)
@@ -815,6 +1016,14 @@ fn MiniAppHost::said(self : MiniAppHost, app : String, text : String) -> Unit {
     match self.page_of(app) {
       Some(p) => p.watch.pong()
       None => ()
+    }
+    // (Escape takes the app out of full screen, as a browser's does)
+    Some("escape") => {
+      let c = self.cover_of(self.window_of(app))
+      if c.app() == app {
+        c.ask(app, false)
+        hostapi::request_frame()
+      }
     }
     Some("error") =>
     // (an error while its scripts start fails the start: MiniAppFrame's `error` message)
@@ -851,6 +1060,7 @@ fn MiniAppHost::drop_over(self : MiniAppHost, app : String) -> Unit {
   let keep : Array[MiniPage] = []
   for p in self.pages {
     if p.app == app && p.watch.over {
+      self.stop_devices(app)
       for w in p.waiting {
         w.1.end(error="closed")
       }
@@ -879,6 +1089,7 @@ fn MiniAppHost::pump(self : MiniAppHost) -> Unit {
   for p in self.pages {
     self.answer_waiting(p)
     if self.bridge.mini_app_reloaded(p.app) {
+      self.stop_devices(p.app)
       p.calls = 0
       p.watch.restart(now)
       let rest : Array[String] = []
@@ -923,6 +1134,14 @@ fn MiniAppHost::pump(self : MiniAppHost) -> Unit {
       }
       None => ()
     }
+    // (what its MIDI streams heard since, and those the system ended)
+    let (told, ended_streams) = self.midi.take(p.app, now)
+    for t in told {
+      p.view.script("window.__commaStream&&window.__commaStream(" + t.0.to_string() + "," + comma_protocol::encode(t.1) + ")")
+    }
+    for e in ended_streams {
+      p.view.script("window.__commaStreamEnd&&window.__commaStreamEnd(" + e.0.to_string() + "," + comma_protocol::encode(comma_protocol::jstr(e.1)) + ")")
+    }
     match p.watch.step(now) {
       WatchStep::WatchPing(n) => {
         p.view.script("window.__commaPing&&window.__commaPing(" + n.to_string() + ")")
@@ -940,6 +1159,17 @@ fn MiniAppHost::pump(self : MiniAppHost) -> Unit {
   }
   for e in ended {
     self.end_page(e.0, e.1)
+  }
+  // (what an app asked of the window this frame is of, done in its place)
+  match self.covers.get(ui::current_window_id()) {
+    Some(c) => c.step(hostapi::full_screen(), set_full=fn(on : Bool) { hostapi::set_full_screen(on) })
+    None => ()
+  }
+  for wid in self.covers.keys() {
+    match self.covers.get(wid) {
+      Some(c) => if c.waiting() { busy = true }
+      None => ()
+    }
   }
   if self.follow_asks() {
     busy = true
@@ -980,6 +1210,7 @@ fn MiniAppHost::follow_asks(self : MiniAppHost) -> Bool {
         None => None
         Some(got) => Some(done(comma_protocol::jobj([("text", comma_protocol::jstr(got.text))])))
       }
+      HostWait::LaterWait(answer) => answer.v
     }
     match out {
       None => keep.push(a)
@@ -1008,6 +1239,7 @@ fn MiniAppHost::sweep(self : MiniAppHost) -> Unit {
   let keep : Array[MiniPage] = []
   for p in self.pages {
     if self.bridge.mini_app_key(p.app).is_none() || !p.view.here() {
+      self.stop_devices(p.app)
       for w in p.waiting {
         w.1.end(error="closed")
       }
@@ -1058,6 +1290,50 @@ pub fn MiniAppHost::grab_page(self : MiniAppHost, app : String) -> Option[Bytes]
   }
 }
 
+// The camera sheet over the app `id`'s page while it takes its photo: the host's own page in a web view of its own,
+// the app's answered with what it says (the photo, or none) and the sheet let go of after the frame under way.
+fn MiniAppHost::camera_over(self : MiniAppHost, parent : view::View, id : String) -> Unit {
+  parent.show(fn() { self.shooting.get() == id }, fn(o : view::View) -> Unit {
+    let _ = o.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Dialog, label="mini-app-camera-sheet:" + id))))
+    let name = match comma_app_state::find_app(self.bridge.model.apps.untracked(), id) {
+      Some(a) => a.name
+      None => id
+    }
+    let facing = match self.shot {
+      Some((_, _, f)) => f
+      None => ""
+    }
+    let page = camera_page(camera_words(name), comma_protocol::encode(comma_bridge::mini_app_tokens()), comma_ui::is_dark(), facing)
+    let _ = camera_sheet(o, page, fn(photo : Option[json::Json]) { self.shot_done(id, photo) })
+  })
+}
+
+// The app `app`'s camera sheet over: its `camera.capture` answered with the photo taken, or none (null).
+fn MiniAppHost::shot_done(self : MiniAppHost, app : String, photo : Option[json::Json]) -> Unit {
+  match self.shot {
+    Some((a, answer, _)) if a == app => {
+      self.shot = None
+      answer.v = Some(done(photo.unwrap_or(json::Json::Null)))
+      let shooting = self.shooting
+      ui::after_frame(fn() { if shooting.untracked() == app { shooting.set("") } })
+      hostapi::request_frame()
+    }
+    _ => ()
+  }
+}
+
+///|
+/// A microphone call's answer where the site view's host cannot check the asking frame's origin (`origin_checked`
+/// false, as on Linux): MiniAppDevices' where there is no capture (`unsupported`, "The microphone is not available
+/// here."); None where the page may record.
+pub fn microphone_refused(origin_checked : Bool) -> Option[json::Json] {
+  if origin_checked {
+    None
+  } else {
+    Some(refused("unsupported", "The microphone is not available here."))
+  }
+}
+
 fn done(v : json::Json) -> json::Json {
   comma_protocol::jobj([("status", comma_protocol::jstr("done")), ("value", v)])
 }
@@ -1105,6 +1381,99 @@ fn MiniAppHost::host_op(self : MiniAppHost, app : String, key : String, call : S
         None
       }
       None => Some(refused("unsupported", "The clipboard cannot be read here."))
+    }
+  } else if op == "screen.keepAwake" {
+    match self.wake {
+      Some(w) => {
+        w.keep(app, self.window_of(app), args.get_bool("on") == Some(true))
+        Some(done(json::Json::Null))
+      }
+      None => Some(refused("unsupported", "Keeping the screen on is not available here."))
+    }
+  } else if op == "screen.fullscreen" {
+    let page = match self.page_of(app) {
+      Some(p) if !is_phone_platform() => p
+      _ => return Some(refused("unsupported", "Full screen is not available here."))
+    }
+    let activated = page.activated.contains(call)
+    let rest : Array[String] = []
+    for c in page.activated {
+      if c != call {
+        rest.push(c)
+      }
+    }
+    page.activated.clear()
+    page.activated.extend(rest)
+    let on = args.get_bool("on") == Some(true)
+    let wid = self.window_of(app)
+    // (in only for an app running in front: its page up, its window shown and the one in front, and asked on a
+    // person's own click or key press in the page as its host saw it, which the page's scripts cannot make)
+    if on && !full_screen_allowed(self.page_phase(app), ui::window_visible_of(wid), ui::window_focused_of(wid), activated) {
+      return Some(refused("denied", "Full screen needs a click or a key press."))
+    }
+    // (done as the window the app is in draws its next frame, in its place: answered then)
+    let answer = later_answer()
+    self.cover_of(wid).ask(app, on, answer=fn() { answer.v = Some(done(json::Json::Null)) })
+    self.asks.push(HostAsk::{ app, key, call, wait: HostWait::LaterWait(answer) })
+    hostapi::request_frame()
+    ui::wake_after(16.0)
+    None
+  } else if op == "microphone.devices" || op == "microphone.watch" || op == "microphone.start" || op == "microphone.startChannels" {
+    // (the page's own recording, its grant held: its one ask of the system's web view let through; the SDK records
+    // once answered. Where the host cannot check the asking frame's origin (Linux) the microphone is not offered, and a
+    // call is refused as MiniAppDevices refuses it where there is no capture: `unsupported`, its words)
+    match microphone_refused(site_asker_origin_checked()) {
+      Some(no) => return Some(no)
+      None => ()
+    }
+    if self.page_of(app).is_none() {
+      return Some(refused("unavailable", "The app stopped."))
+    }
+    self.media.arm(app, hostapi::now())
+    Some(done(json::Json::Null))
+  } else if op == "camera.capture" {
+    // (the host's own camera sheet over the app's page, the confirmation itself (MiniAppFrame's): the app gets the one
+    // photo the viewer takes, or none as they close it; its page never the camera)
+    if self.page_of(app).is_none() {
+      return Some(refused("unavailable", "The app stopped."))
+    }
+    if self.shot is Some(_) {
+      return Some(refused("unavailable", "The camera is in use."))
+    }
+    let answer = later_answer()
+    self.shot = Some((app, answer, args.get_str("facing").unwrap_or("")))
+    self.shooting.set(app)
+    self.asks.push(HostAsk::{ app, key, call, wait: HostWait::LaterWait(answer) })
+    hostapi::request_frame()
+    ui::wake_after(16.0)
+    None
+  } else if op == "microphone.stop" {
+    // (the page's own streams end in the page)
+    Some(done(json::Json::Null))
+  } else if op == "midi.start" {
+    match self.midi.start(app) {
+      Ok(v) => Some(done(v))
+      Err((code, message)) => Some(refused(code, message))
+    }
+  } else if op == "midi.stop" {
+    match args.get("stream") {
+      Some(json::Json::Int(n)) => self.midi.stop(app, n.to_int())
+      _ => ()
+    }
+    Some(done(json::Json::Null))
+  } else if op == "calendar.events" {
+    match self.calendar {
+      Some(read) => {
+        let answer = later_answer()
+        read(args.get_str("from").unwrap_or(""), args.get_str("to").unwrap_or(""), fn(r : CalendarRead) {
+          answer.v = Some(calendar_answer(r))
+          hostapi::request_frame()
+        })
+        self.asks.push(HostAsk::{ app, key, call, wait: HostWait::LaterWait(answer) })
+        ui::wake_after(50.0)
+        None
+      }
+      None => Some(refused("unsupported", "The calendar is on Mac only."))
     }
   } else {
     Some(refused("unsupported", op + " is not available in this app here."))

@@ -1,0 +1,195 @@
+// The answer to a request whose unit hears it while its Account stays open (`RequestMark`, `on_product_alive`), across
+// a lease change for the same Account, a refusal, no answer, and an Account closed meanwhile (Electron `Api.#send`,
+// `session.rejected`, and the reviewer's runs at f6ea2d0094: an old 200 is taken, an old 409 ends with
+// `session_changed`, a closed Account takes nothing); and a request given up (`cancel_request`).
+
+import "json"
+
+struct AaSeen {
+  oks : Array[String]
+  fails : Array[String]
+}
+
+fn aa_seen() -> AaSeen {
+  AaSeen::{ oks: [], fails: [] }
+}
+
+fn aa_probe(session : String, user : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\"}}"
+}
+
+/// A desktop host signed in as u_1 (session s_1).
+fn aa_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("bearer-1", "s_1", "u_1", "u_1@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_1", "u_1")), "signed in")
+  h
+}
+
+/// What the core asked while it was called outside a step, carried out.
+fn aa_flush(h : FakeHost) -> Unit {
+  let out = h.core.out
+  h.core.out = []
+  for e in out {
+    h.run(e)
+  }
+}
+
+/// A plain product request (its answer goes through `on_product`).
+fn aa_send(h : FakeHost, path : String) -> Int {
+  let id = match h.core.api_request("GET", path, None, Pending::Profile(h.core.lease_gen())) {
+    Some(id) => id
+    None => abort("not sent")
+  }
+  aa_flush(h)
+  id
+}
+
+fn aa_mark(h : FakeHost) -> RequestMark {
+  match h.core.lease() {
+    Some(l) => h.core.request_mark(l)
+    None => abort("no lease")
+  }
+}
+
+/// The answer to a marked request, handed to its owner as a unit does.
+fn aa_alive(h : FakeHost, mark : RequestMark, r : HttpResult, timed_out : Bool, seen : AaSeen) -> Unit {
+  h.core.on_product_alive(mark, r, timed_out, fn(v : json::Json) { seen.oks.push(comma_protocol::encode(v)) }, fn(e : comma_protocol::ApiError) { seen.fails.push(e.code) })
+  aa_flush(h)
+}
+
+fn aa_answered(status : Int, body : String) -> HttpResult {
+  HttpResult::Answered(status, [], body.to_bytes())
+}
+
+fn aa_session(h : FakeHost) -> String {
+  match h.core.lease() {
+    Some(l) => l.session_id
+    None => "none"
+  }
+}
+
+fn aa_probes(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.path == "/v1/comma/auth/session" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+/// A request is refused for the session, and the session read again is `sid` for `who`.
+fn aa_change(h : FakeHost, who : String, sid : String) -> Unit {
+  let _ = aa_send(h, "/v1/test/refresh")
+  debug_assert(h.respond("GET", "/v1/test/refresh", 409, "{\"error\":\"session_changed\"}"), "the current session refused")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe(sid, who)), "the session read again")
+  debug_assert(h.core.account_key == who && aa_session(h) == sid, who + " in " + sid)
+}
+
+test "answer alive: an old lease's 200 reaches its owner once, as it is" {
+  let h = aa_host()
+  let mark = aa_mark(h)
+  aa_change(h, "u_1", "s_2")
+  let seen = aa_seen()
+  aa_alive(h, mark, aa_answered(200, "{\"v\":1}"), false, seen)
+  debug_assert(seen.oks == ["{\"v\":1}"] && seen.fails.length() == 0, "taken once")
+}
+
+test "answer alive: an old lease's 401 ends the request and leaves the session now alone (the probes counted before the answer)" {
+  let h = aa_host()
+  let mark = aa_mark(h)
+  aa_change(h, "u_1", "s_2")
+  let before = aa_probes(h)
+  let seen = aa_seen()
+  aa_alive(h, mark, aa_answered(401, "{\"error\":\"unauthorized\"}"), false, seen)
+  debug_assert(seen.fails == ["unauthorized"] && seen.oks.length() == 0, "failed once")
+  debug_assert(aa_probes(h) == before && aa_session(h) == "s_2", "still s_2, nothing read again")
+}
+
+test "answer alive: an old lease's 409 ends the request with session_changed, the current lease untouched" {
+  let h = aa_host()
+  let mark = aa_mark(h)
+  aa_change(h, "u_1", "s_2")
+  let before = aa_probes(h)
+  let seen = aa_seen()
+  aa_alive(h, mark, aa_answered(409, "{\"error\":\"session_changed\"}"), false, seen)
+  debug_assert(seen.fails == ["session_changed"], "failed once")
+  debug_assert(aa_probes(h) == before && aa_session(h) == "s_2", "the session now is not read again")
+}
+
+test "answer alive: no answer, its time out, and an answer that is no JSON each fail once, as `on_product` says them" {
+  let h = aa_host()
+  let mark = aa_mark(h)
+  aa_change(h, "u_1", "s_2")
+  let seen = aa_seen()
+  aa_alive(h, mark, HttpResult::Failed("connection reset"), false, seen)
+  aa_alive(h, mark, HttpResult::Failed("timeout"), true, seen)
+  aa_alive(h, mark, aa_answered(200, "not json"), false, seen)
+  debug_assert(seen.fails == ["network", "timeout", "bad_response"] && seen.oks.length() == 0, "each once")
+}
+
+test "answer alive: once its Account closed, a marked answer tells no one: signed out and back as the same user" {
+  let h = aa_host()
+  let mark = aa_mark(h)
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 204, "")
+  let seen = aa_seen()
+  aa_alive(h, mark, aa_answered(200, "{\"v\":1}"), false, seen)
+  debug_assert(seen.oks.length() == 0 && seen.fails.length() == 0, "signed out: no one told")
+  h.cmd(CoreCmd::RequestEmailCode("u_1@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"c2\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_3\",\"token\":\"bearer-3\",\"user\":{\"id\":\"u_1\",\"email\":\"u_1@example.com\",\"name\":\"U\"}}"), "verify")
+  debug_assert(h.core.account_key == "u_1" && aa_session(h) == "s_3", "the same user again")
+  aa_alive(h, mark, aa_answered(200, "{\"v\":2}"), false, seen)
+  debug_assert(seen.oks.length() == 0 && seen.fails.length() == 0, "back as the same user: no one told")
+}
+
+test "answer alive: the same user back after another one, through the session read again, is another Account: the first one's owner is not told" {
+  let h = aa_host()
+  let mark = aa_mark(h)
+  aa_change(h, "u_2", "s_2")
+  aa_change(h, "u_1", "s_3")
+  let seen = aa_seen()
+  aa_alive(h, mark, aa_answered(200, "{}"), false, seen)
+  debug_assert(seen.oks.length() == 0 && seen.fails.length() == 0, "A, then B, then A: no one told")
+}
+
+test "answer alive: a Web 401 on the current lease signs out, and its owner, gone with the Account, is not told" {
+  let info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+  }
+  let h = FakeHost::new(info)
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_1", "u_1")), "web signed in")
+  let mark = aa_mark(h)
+  let seen = aa_seen()
+  aa_alive(h, mark, aa_answered(401, "{\"error\":\"unauthorized\"}"), false, seen)
+  debug_assert(h.core.lease().is_none(), "signed out")
+  debug_assert(seen.oks.length() == 0 && seen.fails.length() == 0, "its owner is not told")
+}
+
+test "answer alive: on the current lease, its answer reaches its owner as `on_product` gives it" {
+  let h = aa_host()
+  let mark = aa_mark(h)
+  let seen = aa_seen()
+  aa_alive(h, mark, aa_answered(404, "{\"error\":\"not_found\"}"), false, seen)
+  aa_alive(h, mark, aa_answered(200, "[1]"), false, seen)
+  debug_assert(seen.fails == ["not_found"] && seen.oks == ["[1]"], "as it is")
+}
+
+test "answer alive: a request given up is taken from what waits first, then stopped; what the host says after reaches no one" {
+  let h = aa_host()
+  let id = aa_send(h, "/v1/test/a")
+  h.core.cancel_request(id)
+  aa_flush(h)
+  debug_assert(h.core.pending.get(id) is None && !h.has_request("GET", "/v1/test/a"), "taken, and the host stopped it")
+  let timers = h.timer_count()
+  h.inputs.push(Input::HttpDone(id, HttpResult::Failed("aborted")))
+  h.pump()
+  debug_assert(h.core.pending.get(id) is None && h.timer_count() == timers && aa_session(h) == "s_1", "nothing more")
+}

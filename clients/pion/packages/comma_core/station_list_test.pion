@@ -1,0 +1,471 @@
+// A workspace's stations while held (station_list.pion): the list, kept on the device, and its presence from the
+// workspace's station events. Inputs and expectations as Electron's `Stations` gives them at `dcceae11ee`
+// (`stations.test.ts` :168, :282, :768, :849, and the probe `electron_step1_probe.test.ts` Q1).
+
+let SL_EVENTS : String = "/v1/comma/workspaces/ws_1/stations/events"
+let SL_LIST : String = "/v1/comma/workspaces/ws_1/stations"
+let SL_TWO : String = "{\"stations\":[{\"id\":\"st_a\",\"name\":\"Studio\",\"version\":\"1\",\"online\":true},{\"id\":\"st_b\",\"name\":\"Lab\",\"version\":\"1\",\"online\":false}]}"
+
+fn sl_shown(h : FakeHost) -> String {
+  match h.core.station_list_view("ws_1") {
+    Some(v) => {
+      let sb = StringBuilder::new()
+      for i, s in v.stations {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(s.id + ":" + (if s.online { "online" } else { "offline" }))
+      }
+      sb.to_string()
+    }
+    None => "none"
+  }
+}
+
+fn sl_list_reads(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path == SL_LIST {
+      n += 1
+    }
+  }
+  n
+}
+
+test "station list: listed when held, its presence moved by the workspace's events, and read again when its roster changes (stations.test.ts:168)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  match h.core.station_list_view("ws_1") {
+    Some(v) => debug_assert(v.loading && v.stations.length() == 0, "loading, nothing kept yet")
+    None => debug_assert(false, "held")
+  }
+  debug_assert(!h.stream_open(SL_EVENTS), "its events wait for the list")
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO), "the list read")
+  debug_assert(sl_shown(h) == "st_a:online,st_b:offline", "as listed: " + sl_shown(h))
+  debug_assert(h.stream_open(SL_EVENTS) && h.stream_accept(SL_EVENTS, 200, ""), "then its events")
+  // (presence moves one row)
+  debug_assert(h.stream_push(SL_EVENTS, "event: station\ndata: {\"id\":\"st_b\",\"online\":true}\n\n"), "st_b online")
+  debug_assert(sl_shown(h) == "st_a:online,st_b:online", "moved: " + sl_shown(h))
+  // (the roster changed: the list is read again)
+  debug_assert(h.stream_push(SL_EVENTS, "event: stations\ndata: {}\n\n"), "the roster changed")
+  debug_assert(h.respond("GET", SL_LIST, 200, "{\"stations\":[{\"id\":\"st_a\",\"name\":\"Studio\",\"version\":\"1\",\"online\":true}]}"), "read again")
+  debug_assert(sl_shown(h) == "st_a:online" && sl_list_reads(h) == 2, "the new roster, read twice: " + sl_shown(h))
+}
+
+test "station list: its events open again after they end, 1 s, then 5 s, then every 30 s; opened, the pauses start over" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO), "the list read")
+  debug_assert(h.stream_end(SL_EVENTS, Some("reset")), "ended")
+  h.advance(999L)
+  debug_assert(!h.stream_open(SL_EVENTS), "not before 1 s")
+  h.advance(1L)
+  debug_assert(h.stream_open(SL_EVENTS), "after 1 s")
+  debug_assert(h.stream_end(SL_EVENTS, None), "ended at once")
+  h.advance(4999L)
+  debug_assert(!h.stream_open(SL_EVENTS), "not before 5 s")
+  h.advance(1L)
+  debug_assert(h.stream_open(SL_EVENTS) && h.stream_end(SL_EVENTS, None), "after 5 s, ended again")
+  h.advance(30000L)
+  debug_assert(h.stream_open(SL_EVENTS) && h.stream_accept(SL_EVENTS, 200, ""), "after 30 s, opened")
+  debug_assert(h.stream_end(SL_EVENTS, None), "ended after it opened")
+  h.advance(1000L)
+  debug_assert(h.stream_open(SL_EVENTS), "1 s again: the pauses started over")
+  debug_assert(sl_list_reads(h) == 1, "the list is not read again for that")
+}
+
+test "station list: kept on the device, shown at once when held again and after a restart; a moved presence kept too (stations.test.ts:768)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO), "the list read")
+  debug_assert(h.stream_accept(SL_EVENTS, 200, "") && h.stream_push(SL_EVENTS, "event: station\ndata: {\"id\":\"st_b\",\"online\":true}\n\n"), "st_b online")
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", false))
+  debug_assert(h.closed_streams.length() >= 1, "its events closed with the last holder")
+  // (held again: what was kept shows at once while the list is read)
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  match h.core.station_list_view("ws_1") {
+    Some(v) => debug_assert(!v.loading && sl_shown(h) == "st_a:online,st_b:online", "kept: " + sl_shown(h))
+    None => debug_assert(false, "held")
+  }
+  let next = r4_restart(h)
+  debug_assert(sl_shown(next) == "st_a:online,st_b:online", "after a restart, before any read: " + sl_shown(next))
+}
+
+test "station list: let go, a late list or event changes nothing; signed out, nothing of it is held (stations.test.ts:849)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  let first = match h.find("GET", SL_LIST) { Some(r) => r.id; None => abort("the first read") }
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", false))
+  // (let go, its read is given up at the host; an answer that still came would find no one, then it is held again:
+  // the new record reads anew)
+  debug_assert(!h.has_request("GET", SL_LIST), "given up")
+  h.inputs.push(Input::HttpDone(first, HttpResult::Answered(200, [], SL_TWO.to_bytes())))
+  h.pump()
+  debug_assert(h.core.station_list_view("ws_1") is None, "nothing held or kept from it")
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(h.respond("GET", SL_LIST, 200, "{\"stations\":[{\"id\":\"st_new\",\"name\":\"New\",\"version\":\"1\",\"online\":true}]}"), "read anew")
+  debug_assert(sl_shown(h) == "st_new:online", "the new read: " + sl_shown(h))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 204, "")
+  // (its holder still holds it: signed out, nothing of the account before is shown, and nothing can be read)
+  match h.core.station_list_view("ws_1") {
+    Some(v) => debug_assert(v.stations.length() == 0 && v.error is Some(_), "signed out: none kept, none read")
+    None => debug_assert(false, "still held")
+  }
+}
+
+test "station list: a list that cannot be read says why, and its events are not followed" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(h.respond("GET", SL_LIST, 500, "{\"error\":\"down\"}"), "refused")
+  match h.core.station_list_view("ws_1") {
+    Some(v) => debug_assert(!v.loading && v.error is Some(_), "says why")
+    None => debug_assert(false, "held")
+  }
+  debug_assert(!h.stream_open(SL_EVENTS), "no events")
+}
+
+test "station list: two holders keep it; its events stop only when the last lets go" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  h.cmd(CoreCmd::HoldStations("ws_1", "new_task", true))
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO) && sl_list_reads(h) == 1, "read once for both")
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", false))
+  debug_assert(h.stream_open(SL_EVENTS), "still followed")
+  h.cmd(CoreCmd::HoldStations("ws_1", "new_task", false))
+  debug_assert(!h.stream_open(SL_EVENTS), "let go")
+}
+
+fn sl_events_opened(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.path == SL_EVENTS {
+      n += 1
+    }
+  }
+  n
+}
+
+fn sl_kept_row(h : FakeHost, id : String) -> String {
+  for k in h.store.keys() {
+    if k.ends_with("station:ws_1/" + id) {
+      return h.store.get(k).unwrap_or("")
+    }
+  }
+  ""
+}
+
+fn sl_followed() -> FakeHost {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "new_task", true))
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO) && h.stream_accept(SL_EVENTS, 200, ""), "listed, its events followed")
+  h
+}
+
+test "station list: each event is taken in turn: a presence after a roster change applies once the list read for it is in (review probe 1)" {
+  let h = sl_followed()
+  debug_assert(h.stream_push(SL_EVENTS, "event: stations\ndata: {}\n\nevent: station\ndata: {\"id\":\"st_b\",\"online\":true,\"name\":\"new\",\"version\":\"2\"}\n\n"), "a roster change, then st_b's presence")
+  debug_assert(sl_shown(h) == "st_a:online,st_b:offline", "the presence waits for the list: " + sl_shown(h))
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO), "the list read again, st_b offline in it")
+  debug_assert(sl_shown(h) == "st_a:online,st_b:online", "then the presence: " + sl_shown(h))
+  let row = sl_kept_row(h, "st_b")
+  debug_assert(row.contains("\"name\":\"new\"") && row.contains("\"version\":\"2\"") && row.contains("\"online\":true"), "kept with its name and version: " + row)
+}
+
+test "station list: a list read again that fails ends the events' stream, says nothing, and the stream opens again after its pause (review probe 2)" {
+  let h = sl_followed()
+  debug_assert(h.stream_push(SL_EVENTS, "event: stations\ndata: {}\n\n"), "a roster change")
+  debug_assert(h.respond("GET", SL_LIST, 500, "{\"error\":\"down\"}"), "its read refused")
+  debug_assert(!h.stream_open(SL_EVENTS), "the stream closed")
+  match h.core.station_list_view("ws_1") {
+    Some(v) => debug_assert(v.error is None && sl_shown(h) == "st_a:online,st_b:offline", "no error shown, the list kept")
+    None => debug_assert(false, "held")
+  }
+  h.advance(1000L)
+  debug_assert(h.stream_open(SL_EVENTS) && sl_events_opened(h) == 2, "opened again: " + sl_events_opened(h).to_string())
+}
+
+test "station list: an event that is not a presence is ignored whole (review probe 3)" {
+  let h = sl_followed()
+  debug_assert(h.stream_push(SL_EVENTS, "event: station\ndata: {\"id\":\"st_b\",\"online\":true,\"name\":5}\n\n"), "a malformed presence")
+  debug_assert(sl_shown(h) == "st_a:online,st_b:offline", "unchanged: " + sl_shown(h))
+}
+
+test "station list: a holder holds on across an account change: the new account's list is read (review probe 4)" {
+  let h = sl_followed()
+  h.cmd(CoreCmd::SignOut)
+  h.cmd(CoreCmd::RequestEmailCode("second@example.test"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"c2\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, sa_session_json("s_2", "new-token", "u_2", "second@example.test"))
+  // (signed in again: the holder holds for the new account at once, before its other reads are answered)
+  debug_assert(sl_list_reads(h) == 2, "read again for the new account: " + sl_list_reads(h).to_string())
+}
+
+test "station list: a station named nothing is named by its id (named)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(h.respond("GET", SL_LIST, 200, "{\"stations\":[{\"id\":\"st_b\",\"name\":\"\",\"version\":\"1.0.0\",\"online\":false}]}"), "listed with no name")
+  match h.core.station_list_view("ws_1") {
+    Some(v) => debug_assert(v.stations.length() == 1 && v.stations[0].name == "st_b", "its id")
+    None => debug_assert(false, "held")
+  }
+}
+
+test "station list: a host that reaches no station holds none: nothing is read (stationMesh)" {
+  let h = signed_in_host()
+  h.core.set_station_mesh(false)
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(sl_list_reads(h) == 0 && h.core.station_list_view("ws_1") is None, "nothing read, nothing held")
+}
+
+test "station list: a workspace offers a person's own computers by its kind, and not before it is listed (localComputers)" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(!h.core.workspace_local_computers("ws_1"), "not before the workspaces are listed")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Own\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"},{\"group_id\":\"g_3\",\"id\":\"ws_3\",\"name\":\"Guest\",\"kind\":\"guest\",\"status\":\"ready\"},{\"group_id\":\"g_4\",\"id\":\"ws_4\",\"name\":\"Later\",\"kind\":\"enterprise\",\"status\":\"ready\"}]}"), "listed")
+  debug_assert(h.core.workspace_local_computers("ws_1") && h.core.workspace_local_computers("ws_2") && h.core.workspace_local_computers("ws_3"), "own (no kind said), team, guest")
+  debug_assert(!h.core.workspace_local_computers("ws_4") && !h.core.workspace_local_computers("ws_9"), "a kind it does not know, and one not listed")
+}
+
+/// Another session takes this one's place for the same user (a refused Task read, the session read again).
+fn sl_rotate(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "a Task read refused for the session")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, probe_json("s_2")), "the session read again: another one")
+  debug_assert(match h.core.lease() { Some(l) => l.session_id == "s_2"; None => false }, "the same Account, a new session")
+}
+
+fn sl_error(h : FakeHost) -> String {
+  match h.core.station_list_view("ws_1") {
+    Some(v) => (if v.loading { "loading " } else { "" }) + v.error.unwrap_or("none")
+    None => "not held"
+  }
+}
+
+test "station list: the first read answered for the session before, refused: why is said, no longer loading (review R2, Electron E2)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "dialog", true))
+  sl_rotate(h)
+  debug_assert(h.respond("GET", SL_LIST, 409, "{\"error\":\"session_changed\"}"), "the old read refused")
+  h.advance(31000L)
+  debug_assert(sl_error(h) == "session_changed" && !h.stream_open(SL_EVENTS), "said, and the chain stops: " + sl_error(h))
+}
+
+test "station list: the first read answered for the session before is taken, and its events followed (Electron E3)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "dialog", true))
+  sl_rotate(h)
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO), "the old read answered")
+  debug_assert(sl_shown(h) == "st_a:online,st_b:offline" && sl_error(h) == "none" && h.stream_open(SL_EVENTS), "taken: " + sl_shown(h))
+}
+
+test "station list: a roster read answered for the session before is taken, and the next event applies after it (review R2)" {
+  let h = sl_followed()
+  let _ = h.stream_push(SL_EVENTS, "event: stations\ndata: {}\n\n")
+  sl_rotate(h)
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO), "the old reread answered")
+  h.advance(2100L)
+  let _ = h.stream_push(SL_EVENTS, "event: station\ndata: {\"id\":\"st_b\",\"online\":true}\n\n")
+  debug_assert(sl_shown(h).ends_with("st_b:online"), sl_shown(h))
+}
+
+test "station list: a roster read refused for the session before ends the stream, says nothing, and the stream opens again (Electron E10)" {
+  let h = sl_followed()
+  let _ = h.stream_push(SL_EVENTS, "event: stations\ndata: {}\n\n")
+  sl_rotate(h)
+  debug_assert(h.respond("GET", SL_LIST, 409, "{\"error\":\"session_changed\"}"), "the old reread refused")
+  debug_assert(!h.stream_open(SL_EVENTS) && sl_error(h) == "none" && sl_shown(h) == "st_a:online,st_b:offline", "closed, kept, nothing said")
+  h.advance(1000L)
+  debug_assert(h.stream_open(SL_EVENTS) && sl_events_opened(h) == 2, "opened again")
+}
+
+test "station list: two roster changes, a presence and the end are taken in turn (review R2)" {
+  let h = sl_followed()
+  let _ = h.stream_push(SL_EVENTS, "event: stations\ndata: {}\n\nevent: stations\ndata: {}\n\nevent: station\ndata: {\"id\":\"st_b\",\"online\":true}\n\n")
+  let _ = h.stream_end(SL_EVENTS, None)
+  debug_assert(sl_list_reads(h) == 2, "the first in flight")
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO) && h.respond("GET", SL_LIST, 200, SL_TWO), "both read")
+  h.advance(1600L)
+  debug_assert(sl_list_reads(h) == 3 && sl_events_opened(h) == 2 && sl_shown(h).ends_with("st_b:online"), sl_shown(h))
+}
+
+test "station list: a roster replaced is kept whole or not at all: stopped after its first storage step, a restart shows the list before (review R2)" {
+  let h = sl_followed()
+  let _ = h.stream_push(SL_EVENTS, "event: stations\ndata: {}\n\n")
+  let req = match h.find("GET", SL_LIST) { Some(x) => x; None => abort("the reread") }
+  let effects = h.core.step(h.now, h.answered(req.id, HttpResult::Answered(200, [], "{\"stations\":[{\"id\":\"st_new\"}]}".to_bytes())))
+  let mut stores = 0
+  for e in effects {
+    match e {
+      Effect::StoreDelete(_) | Effect::StorePut(_, _) | Effect::StoreBatch(_) => stores = stores + 1
+      _ => ()
+    }
+  }
+  // (the process stops after the first storage step: only it reaches the device)
+  for e in effects {
+    match e {
+      Effect::StoreDelete(_) | Effect::StorePut(_, _) | Effect::StoreBatch(_) => {
+        h.run(e)
+        break
+      }
+      _ => ()
+    }
+  }
+  let reopened = sl_shown(r4_restart(h))
+  debug_assert(stores == 1 && reopened == "st_new:offline", "one step, the new list whole: " + reopened)
+}
+
+test "station list: the first read refused says the server's word, timed out says what took too long, and neither follows events (Electron E1, E9)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(h.respond("GET", SL_LIST, 500, "{\"error\":\"down\"}"), "refused")
+  debug_assert(sl_error(h) == "down" && !h.stream_open(SL_EVENTS), "E1: " + sl_error(h))
+  let t = signed_in_host()
+  t.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  t.advance(31000L)
+  debug_assert(sl_error(t) == "GET /v1/comma/workspaces/:id/stations took too long" && !t.stream_open(SL_EVENTS), "E9: " + sl_error(t))
+}
+
+test "station list: signed out while its read is out, the holder holds on: no one is signed in, nothing read (Electron E5)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 204, "")
+  let _ = h.respond("GET", SL_LIST, 200, SL_TWO)
+  debug_assert(sl_error(h) == "No one is signed in." && sl_shown(h) == "" && sl_list_reads(h) == 1, "E5: " + sl_error(h))
+}
+
+test "station list: let go while its read is out, the late list is kept nowhere and no events open (Electron E6)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  let first = match h.find("GET", SL_LIST) { Some(r) => r.id; None => abort("the read") }
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", false))
+  debug_assert(!h.has_request("GET", SL_LIST), "given up at the host")
+  h.inputs.push(Input::HttpDone(first, HttpResult::Answered(200, [], SL_TWO.to_bytes())))
+  h.pump()
+  debug_assert(h.core.station_list_view("ws_1") is None && sl_events_opened(h) == 0, "nothing kept, nothing followed")
+}
+
+test "station list: a frame that is no JSON ends the stream after the events before it; it opens again, nothing said (Electron E8)" {
+  let h = sl_followed()
+  debug_assert(h.stream_push(SL_EVENTS, "event: station\ndata: {\"id\":\"st_b\",\"online\":true}\n\nevent: station\ndata: {not json\n\n"), "a presence, then garbage")
+  debug_assert(!h.stream_open(SL_EVENTS) && sl_shown(h) == "st_a:online,st_b:online" && sl_error(h) == "none", "the presence first, then closed")
+  h.advance(1000L)
+  debug_assert(sl_events_opened(h) == 2, "opened again")
+}
+
+test "station list: A, then B, then A again: each Account reads its own list; what the first A and B asked reaches no one (Electron round trips)" {
+  let h = sl_followed()
+  let _ = h.stream_push(SL_EVENTS, "event: stations\ndata: {}\n\n")
+  let reread = match h.find("GET", SL_LIST) { Some(r) => r.id; None => abort("the first A's reread") }
+  // (another user, then the first one again, while the first A's reread is out)
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 204, "")
+  h.cmd(CoreCmd::RequestEmailCode("second@example.test"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"c2\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, sa_session_json("s_2", "token-2", "u_2", "second@example.test"))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 204, "")
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"c3\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_3", "bearer-3"))
+  debug_assert(h.core.account_key == "u_1", "the first user again")
+  // (the first A's reread and B's read were given up as each Account closed: only the second A's own read is out)
+  let mut n = 0
+  // (exactly the list's path: its events' stream, opened once the second A's list is in, is no list read)
+  while match h.find("GET", SL_LIST) { Some(r) => r.req.path == SL_LIST; None => false } {
+    n = n + 1
+    debug_assert(h.respond("GET", SL_LIST, 200, "{\"stations\":[{\"id\":\"st_" + n.to_string() + "\",\"online\":true}]}"), "answered")
+  }
+  debug_assert(n == 1 && sl_shown(h) == "st_1:online", "only the second A's own list: " + sl_shown(h) + " of " + n.to_string())
+  // (an answer to the first A's reread that still came would reach no one)
+  h.inputs.push(Input::HttpDone(reread, HttpResult::Answered(200, [], "{\"stations\":[{\"id\":\"st_old\",\"online\":true}]}".to_bytes())))
+  h.pump()
+  debug_assert(sl_shown(h) == "st_1:online", "the first A's answer reached no one: " + sl_shown(h))
+}
+
+test "station list: across a plain restart, a read out before it is answered to no one (the switch of API that takes effect at a restart, `SetDevApi`, is not driven here)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  let old = match h.find("GET", SL_LIST) { Some(x) => x.id; None => abort("the read") }
+  let next = r4_restart(h)
+  next.inputs.push(Input::HttpDone(old, HttpResult::Answered(200, [], SL_TWO.to_bytes())))
+  next.pump()
+  debug_assert(next.core.station_list_view("ws_1") is None, "nothing of it shown or kept")
+}
+
+test "station list: a reach not said stays unsaid, a malformed one is none; an enrolment time past what JavaScript holds rejects the list (stationSchema)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(h.respond("GET", SL_LIST, 200, "{\"stations\":[{\"id\":\"s\"},{\"id\":\"t\",\"home_relay\":5,\"addrs\":\"x\"}]}"), "listed")
+  let s = sl_kept_row(h, "s")
+  let t = sl_kept_row(h, "t")
+  debug_assert(!s.contains("home_relay") && !s.contains("addrs"), "unsaid: " + s)
+  debug_assert(t.contains("\"home_relay\":null") && t.contains("\"addrs\":null"), "malformed is none: " + t)
+  let u = signed_in_host()
+  u.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(u.respond("GET", SL_LIST, 200, "{\"stations\":[{\"id\":\"s\",\"enrolled_at\":9007199254740992}]}"), "listed")
+  debug_assert(sl_error(u) == "GET /v1/comma/workspaces/:id/stations: Invalid input: expected int, received number", "rejected: " + sl_error(u))
+}
+
+fn sl_probes(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.path == "/v1/comma/auth/session" {
+      n += 1
+    }
+  }
+  n
+}
+
+fn sl_session(h : FakeHost) -> String {
+  match h.core.lease() {
+    Some(l) => l.session_id
+    None => "none"
+  }
+}
+
+test "station list: let go, its read is given up: a refusal for the session coming after reaches neither the session nor the list (review R3)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "dialog", true))
+  h.cmd(CoreCmd::HoldStations("ws_1", "dialog", false))
+  let before = sl_probes(h)
+  // (the host stopped it: no answer can come; were one to, nothing waits for it)
+  debug_assert(!h.has_request("GET", SL_LIST), "given up at the host")
+  debug_assert(sl_probes(h) == before && sl_session(h) == "s_1", "the session untouched")
+}
+
+test "station list: events opened under a lease since replaced, refused 401: the session now is not told; the stream opens again after its pause (review R3)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "dialog", true))
+  debug_assert(h.respond("GET", SL_LIST, 200, SL_TWO), "listed")
+  sl_rotate(h)
+  debug_assert(sl_session(h) == "s_2", "another session")
+  debug_assert(h.stream_accept(SL_EVENTS, 401, ""), "the old stream refused")
+  debug_assert(sl_session(h) == "s_2", "the session now untouched: " + sl_session(h))
+  h.advance(1000L)
+  debug_assert(h.stream_open(SL_EVENTS) && sl_events_opened(h) == 2, "opened again under the session now")
+}
+
+test "station list: an enrolment time is a number by its value: 1000, 1000.0 and 1e3 alike (review R3)" {
+  for raw in ["1000", "1000.0", "1e3"] {
+    let h = signed_in_host()
+    h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+    debug_assert(h.respond("GET", SL_LIST, 200, "{\"stations\":[{\"id\":\"s\",\"enrolled_at\":" + raw + "}]}"), "listed")
+    debug_assert(sl_shown(h) == "s:offline" && sl_kept_row(h, "s").contains("\"enrolled_at\":1000"), raw + ": " + sl_error(h))
+  }
+}
+
+test "station list: a row whose id is a number says what was asked and what is wrong, as Electron does (review R3)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HoldStations("ws_1", "view", true))
+  debug_assert(h.respond("GET", SL_LIST, 200, "{\"stations\":[{\"id\":17}]}"), "listed")
+  debug_assert(sl_error(h) == "GET /v1/comma/workspaces/:id/stations: Invalid input: expected string, received number", sl_error(h))
+}

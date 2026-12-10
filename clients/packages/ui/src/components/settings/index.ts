@@ -32,6 +32,13 @@ export { DeviceSettings, DeviceSettingsRows } from "./DeviceSettings";
 export { CreatedSecretPanel } from "./CreatedSecretPanel";
 export { DeviceSetupStatus, DeviceSetupHelp } from "./DeviceSetupContent";
 export { NotchWidthSetting } from "./NotchWidthSetting";
+export { ProactiveFileCardPreview } from "./ProactiveFileCardPreview";
+export type {
+  ProactiveFileCardPreviewAnchor,
+  ProactiveFileCardPreviewKind,
+  ProactiveFileCardPreviewLabels,
+  ProactiveFileCardPreviewProps,
+} from "./ProactiveFileCardPreview";
 export { SettingsSliderField } from "./SettingsSliderField";
 export type {
   SettingsSliderFieldHandle,

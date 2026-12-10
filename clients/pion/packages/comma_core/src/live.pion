@@ -19,7 +19,8 @@ enum LiveReq {
   DriveTree(Int, String)
   // (load epoch, page)
   TaskFiles(Int, Int)
-  DriveRead(String)
+  // (file id, the read's number: an answer to a read since let go or asked again is dropped)
+  DriveRead(String, Int)
   // (operation key, file path)
   DrivePut(String, String)
   // (operation key, file id)
@@ -48,11 +49,13 @@ enum LiveReq {
   Dictation(String)
   // (suggestions' key, token)
   Suggestions(String, Int)
-  // (workspace, epoch)
-  RecRead(String, Int)
+  // (workspace, epoch, mutation_seq)
+  RecRead(String, Int, Int)
   RecRefresh(String, Int)
-  // (workspace)
-  RecDismiss(String)
+  // (workspace, source_id, source_url, handled)
+  RecDismiss(String, String, String, Bool)
+  // (workspace, group_id, epoch)
+  UpcomingMeetingsRead(String, String, Int)
   // (workspace, cursor)
   TasksMore(String, String)
   // (workspace, plugin)
@@ -65,8 +68,8 @@ enum LiveReq {
   PluginToolGroupSet(String, String, String)
   // (workspace, plugin)
   PluginPersonalSources(String, String)
-  // (workspace, plugin, connection)
-  PluginReauthorize(String, String, String)
+  // (workspace, plugin, connection, binding)
+  PluginReauthorize(String, String, String, String)
   // (workspace, plugin): an account of a source asked about, then confirmed; an attempt let go (nothing waits on it)
   PluginSourcesPrepare(String, String)
   PluginSourcesConfirm(String, String)
@@ -86,8 +89,8 @@ enum LiveReq {
   TaskOrderRead(String, Int)
   // (group, bucket, drops_generation)
   TaskOrderWrite(String, String, Int)
-  // (workspace)
-  TaskDevices(String)
+  // (workspace, stillfail_catalog_gen)
+  TaskDevices(String, Int)
   // Workspace-level Always-On keepalive (`workspace_keepalive.pion`): (workspace, keepalive_gen).
   WorkspaceKeepaliveRead(String, Int)
   WorkspaceKeepaliveRelease(String)
@@ -110,6 +113,8 @@ enum LiveReq {
 enum LiveTimer {
   // (lease generation, workspace)
   HomeRetry(Int, String)
+  // (epoch)
+  UpcomingMeetingsPoll(Int)
   // (feed key, incarnation)
   RequestsReconnect(String, Int)
   DynamicUiRetry(String)
@@ -241,6 +246,11 @@ struct DriveState {
   mut loading_tasks : Bool
   mut error : Option[String]
   reads : Map[String, DriveRead]
+  // The ids of `reads`, the least recently kept first (drive.pion `keep_read`); the number of the read each file
+  // waits on, and the next one's.
+  read_order : Array[String]
+  read_seq : Map[String, Int]
+  mut read_next : Int
   writes : Map[String, DriveWriteState]
   // Files sent into the workspace's files (drive_io.pion), by their key.
   uploads : Map[String, GroupUpload]
@@ -440,6 +450,9 @@ fn new_drive() -> DriveState {
     loading_tasks: false,
     error: None,
     reads: Map::new(),
+    read_order: [],
+    read_seq: Map::new(),
+    read_next: 0,
     writes: Map::new(),
     uploads: Map::new(),
     upload_progress: Map::new(),
@@ -609,6 +622,7 @@ fn Core::forget_live(self : Core) -> Unit {
   self.forget_extra()
   self.forget_suggestions()
   self.forget_recommendations()
+  self.forget_upcoming_meetings()
   self.forget_task_devices()
   self.forget_connectors()
   self.forget_chat_more()
@@ -698,7 +712,9 @@ fn Core::close_live_streams(self : Core) -> Unit {
   self.close_extra()
   self.close_suggestions()
   self.close_recommendations_reads()
+  self.close_upcoming_meetings_reads()
   self.devices.loading = false
+  self.devices.stillfail_catalog_gen = self.devices.stillfail_catalog_gen + 1
   self.close_connectors()
   self.close_chat_more()
   self.close_team()
@@ -726,6 +742,7 @@ fn Core::reopen_live(self : Core) -> Unit {
   self.reopen_mini_apps()
   self.reopen_suggestions()
   self.reopen_recommendations()
+  self.reopen_upcoming_meetings()
   self.reopen_connectors()
   self.reopen_worker_steps()
 }
@@ -741,6 +758,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::MarkInboxRead(ids) => self.mark_inbox_read(ids.to_array())
     CoreCmd::MarkInboxUnread(ids) => self.mark_inbox_unread(ids.to_array())
     CoreCmd::MarkAllInboxRead => self.mark_all_inbox_read()
+    CoreCmd::MarkTaskReviewSeen(conv) => self.mark_task_review_seen(conv)
     CoreCmd::DeleteInboxItems(ids) => self.delete_inbox_items(ids.to_array())
     CoreCmd::LoadMoreInbox => self.load_more_inbox()
     CoreCmd::AnswerCard(conv, question, picks, other, skipped) =>
@@ -766,6 +784,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     }
     CoreCmd::RefreshDrive => self.refresh_drive()
     CoreCmd::ReadDriveFile(id) => self.read_drive_file(id)
+    CoreCmd::ForgetDriveFile(id) => self.forget_drive_file(id)
     CoreCmd::UploadDriveFile(key, path, data, expected_etag) => self.upload_drive_file(key, path, data, expected_etag)
     CoreCmd::DeleteDriveFile(key, id, expected_etag) => self.delete_drive_file(key, id, expected_etag)
     CoreCmd::WatchSessionBrowser(ws, conv, part) => self.watch_session_browser(ws, conv, part)
@@ -829,12 +848,18 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::RefreshRecommendations => self.refresh_recommendations()
     CoreCmd::HandleRecommendation(src, url) => self.mark_recommendation(src, url, true)
     CoreCmd::DismissRecommendation(src, url) => self.mark_recommendation(src, url, false)
+    CoreCmd::OpenUpcomingMeetings(ws) => self.open_upcoming_meetings(ws)
+    CoreCmd::CloseUpcomingMeetings => self.close_upcoming_meetings()
+    CoreCmd::RefreshUpcomingMeetings => self.refresh_upcoming_meetings()
+    CoreCmd::DismissUpcomingMeeting(key) => self.dismiss_upcoming_meeting(key)
     CoreCmd::SetTaskFacets(labels, origins, clients) => self.set_task_facets(labels.to_array(), origins.to_array(), clients.to_array())
     CoreCmd::LoadMoreTasks => {
       self.live.tasks_more_failed = false
       self.load_more_tasks()
     }
     CoreCmd::StartTaskAt(key, ws, text, place) => self.start_task_at(key, ws, text, place)
+    CoreCmd::StartStationTask(key, ws, text, station, runtime, profile, model, effort, title) => self.start_station_task_cmd(key, ws, text, station, runtime, profile, model, effort, title~)
+    CoreCmd::ReadStationProfiles(ws, station) => self.read_station_profiles(if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, station)
     CoreCmd::ListTaskDevices(plugin) => self.list_task_devices(plugin)
     CoreCmd::ReadTaskModels => self.read_task_models()
     CoreCmd::SendTaskRequest(key, grant, text) => self.send_task_request(key, grant, text)
@@ -844,6 +869,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::MoreCodingRepos => self.more_coding_repos()
     CoreCmd::ReadCodingBranches(owner, name) => self.read_coding_branches(owner, name)
     CoreCmd::ReadTaskMachines => self.read_task_machines()
+    CoreCmd::HoldStations(ws, holder, on) => self.hold_stations(ws, holder, on)
     CoreCmd::SetReplyTo(conv, message) => self.set_reply_to(conv, message)
     _ => ()
   }
@@ -859,6 +885,7 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
       self.request_catalog()
     }
     LiveTimer::RecPoll(epoch) => self.on_rec_timer(epoch)
+    LiveTimer::UpcomingMeetingsPoll(epoch) => self.on_upcoming_meetings_timer(epoch)
     LiveTimer::StationsPoll(ws, plugin, gen) => self.on_stations_poll(ws, plugin, gen)
     LiveTimer::PluginCheck(number) => self.on_sign_in_timer(number)
     LiveTimer::QuickChatRetry(gen, crid, ws_id, group_id, conv, text) =>
@@ -880,7 +907,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::DynamicUi(key, attempt) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_dynamic_ui(key, attempt, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_dynamic_ui(key, attempt, Err(e)) })
     LiveReq::DriveTree(epoch, cursor) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_tree(epoch, cursor, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_tree(epoch, cursor, Err(e.code)) })
     LiveReq::TaskFiles(epoch, page) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_files(epoch, page, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_task_files(epoch, page, Err(e.code)) })
-    LiveReq::DriveRead(id) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_drive_read(id, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_drive_read(id, Err(e.code)) })
+    LiveReq::DriveRead(id, seq) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_drive_read(id, seq, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_drive_read(id, seq, Err(e.code)) })
     LiveReq::DrivePut(key, path) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_put(key, path, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_put(key, path, Err(e.code)) })
     LiveReq::DriveDelete(key, id) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_delete(key, id, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_delete(key, id, Err(e)) })
     LiveReq::SessionBrowsers(epoch) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_session_browsers(epoch, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_session_browsers(epoch, Err(e.code)) })
@@ -898,9 +925,10 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::StartTask(key) => self.on_start_task(gen, key, r, timed_out)
     LiveReq::StartCollaboration(key) => self.on_start_collaboration(gen, key, r, timed_out)
     LiveReq::Suggestions(key, token) => self.on_suggestions_http(gen, key, token, r, timed_out)
-    LiveReq::RecRead(ws, epoch) => self.on_rec_read(gen, ws, epoch, r, timed_out)
+    LiveReq::RecRead(ws, epoch, seq_before) => self.on_rec_read(gen, ws, epoch, seq_before, r, timed_out)
     LiveReq::RecRefresh(ws, epoch) => self.on_rec_refresh(gen, ws, epoch, r, timed_out)
-    LiveReq::RecDismiss(ws) => self.on_rec_dismiss(gen, ws, r, timed_out)
+    LiveReq::RecDismiss(ws, source_id, source_url, handled) => self.on_rec_dismiss(gen, ws, source_id, source_url, handled, r, timed_out)
+    LiveReq::UpcomingMeetingsRead(ws, group, epoch) => self.on_upcoming_meetings_read(gen, ws, group, epoch, r, timed_out)
     LiveReq::TasksMore(ws, cursor) => {
       // (a next page not read is said so until it is asked again; one read lets go of the failure the last left)
       if gen == self.lease_gen() {
@@ -916,7 +944,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::PluginToolGroups(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_tool_groups(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_tool_groups(ws, plugin, Err(e.code)) })
     LiveReq::PluginToolGroupSet(ws, plugin, grp) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_tool_group_set(ws, plugin, grp, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_tool_group_set(ws, plugin, grp, Err(e.code)) })
     LiveReq::PluginPersonalSources(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_personal_sources(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_personal_sources(ws, plugin, Err(e.code)) })
-    LiveReq::PluginReauthorize(ws, plugin, conn) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_reauthorized(ws, plugin, conn, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_reauthorized(ws, plugin, conn, Err(e)) })
+    LiveReq::PluginReauthorize(ws, plugin, conn, binding) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_reauthorized(ws, plugin, conn, binding, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_reauthorized(ws, plugin, conn, binding, Err(e)) })
     LiveReq::PluginSourcesPrepare(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_source_prepared(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_prepared(ws, plugin, Err(e.code)) })
     LiveReq::PluginSourcesConfirm(ws, plugin) => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_plugin_source_confirmed(ws, plugin, None) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_confirmed(ws, plugin, Some(e.code)) })
     LiveReq::PluginSourcesRemove(ws, plugin) => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_plugin_source_removed(ws, plugin, None) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_removed(ws, plugin, Some(e.code)) })
@@ -936,7 +964,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
       }
       self.on_task_order_write(gen, group, bucket, drops, r, timed_out)
     }
-    LiveReq::TaskDevices(ws) => self.on_task_devices(gen, ws, r, timed_out)
+    LiveReq::TaskDevices(ws, catalog_gen) => self.on_task_devices(gen, ws, catalog_gen, r, timed_out)
     LiveReq::TaskModels(ws, which) => self.on_task_models(gen, ws, which, r, timed_out)
     LiveReq::TaskRequest(key) => self.on_task_request(gen, key, r, timed_out)
     LiveReq::CodingRepos(ws, page, epoch) => self.on_coding_repos(gen, ws, page, epoch, r, timed_out)

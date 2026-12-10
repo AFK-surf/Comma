@@ -236,7 +236,32 @@ export function DrivePreviewPanel({
     });
   }, [file, messages]);
 
-  if (!file || !download) return null;
+  if (!file || !download) {
+    if (fileId.startsWith("system:")) {
+      const fallbackName =
+        fileId.slice("system:".length).split("/").pop() || "System file";
+      return (
+        <FilePreviewPanel
+          fileName={fallbackName}
+          download={{
+            fileName: fallbackName,
+            capability: {
+              execute: async () => ({
+                status: "error",
+                code: "unknown",
+                retryable: true,
+              }),
+            },
+          }}
+          panelId={panelId}
+          testId="drive-preview-panel"
+          onOpenBrowser={onOpenBrowser}
+          onAttachFiles={onAttachFiles}
+        />
+      );
+    }
+    return null;
+  }
 
   if (editing?.fileId === file.id)
     return (

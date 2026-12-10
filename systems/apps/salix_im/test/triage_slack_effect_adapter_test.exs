@@ -27,12 +27,12 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
              )
 
     assert operation_ref == claim.obligation_id
-    assert_receive {:lookup_reply, ^claim}
-    assert_receive {:freshness, ^claim}
-    assert_receive {:prepare_reply, ^claim}
-    assert_receive {:freshness, ^claim}
-    assert_receive {:deliver_reply, ^claim, %{operation_ref: ^operation_ref}}
-    refute_receive {:conversation_called, _operation}
+    assert_received {:lookup_reply, ^claim}
+    assert_received {:freshness, ^claim}
+    assert_received {:prepare_reply, ^claim}
+    assert_received {:freshness, ^claim}
+    assert_received {:deliver_reply, ^claim, %{operation_ref: ^operation_ref}}
+    refute_received {:conversation_called, _operation}
   end
 
   test "a provider-confirmed retry completes locally without freshness or a provider repost" do
@@ -56,11 +56,11 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
                port_opts: [test_pid: SystemsRuntime.Proc.self()]
              )
 
-    assert_receive {:lookup_reply, ^claim}
-    refute_receive {:freshness, _claim}
-    refute_receive {:prepare_reply, _claim}
-    refute_receive {:deliver_reply, _claim, _prepared}
-    refute_receive {:conversation_called, _operation}
+    assert_received {:lookup_reply, ^claim}
+    refute_received {:freshness, _claim}
+    refute_received {:prepare_reply, _claim}
+    refute_received {:deliver_reply, _claim, _prepared}
+    refute_received {:conversation_called, _operation}
   end
 
   test "a changed thread suppresses reply but still permits product settlement" do
@@ -83,10 +83,10 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
                port_opts: [test_pid: SystemsRuntime.Proc.self()]
              )
 
-    assert_receive {:lookup_reply, ^claim}
-    refute_receive {:prepare_reply, _claim}
-    refute_receive {:deliver_reply, _claim, _prepared}
-    refute_receive {:conversation_called, _operation}
+    assert_received {:lookup_reply, ^claim}
+    refute_received {:prepare_reply, _claim}
+    refute_received {:deliver_reply, _claim, _prepared}
+    refute_received {:conversation_called, _operation}
   end
 
   test "silence records no provider effect and needs no source read" do
@@ -104,7 +104,7 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
                port_opts: [test_pid: SystemsRuntime.Proc.self()]
              )
 
-    refute_receive _message
+    refute_received _message
   end
 
   test "reaction freshness-checks the exact decision target and uses one idempotent Slack write" do
@@ -128,8 +128,8 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
                port_opts: [test_pid: SystemsRuntime.Proc.self()]
              )
 
-    assert_receive {:freshness, ^claim}
-    assert_receive {:reaction, ^claim, "101.000001", "tada"}
+    assert_received {:freshness, ^claim}
+    assert_received {:reaction, ^claim, "101.000001", "tada"}
   end
 
   for {name, source_ref} <- [
@@ -150,8 +150,8 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
                  port_opts: [test_pid: SystemsRuntime.Proc.self()]
                )
 
-      refute_receive {:freshness, ^claim}
-      refute_receive {:reaction, _claim, _timestamp, _emoji}
+      refute_received {:freshness, ^claim}
+      refute_received {:reaction, _claim, _timestamp, _emoji}
     end
   end
 
@@ -273,15 +273,15 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
 
     assert elem(authority_ref, 0) == "generation-1"
 
-    assert_receive {:clickhouse_thread_request,
-                    %{
-                      scope: %{
-                        "tenant_id" => "tenant-1",
-                        "workspace_id" => "T1",
-                        "channel_id" => "C1"
-                      },
-                      root_ts: "100.000001"
-                    }}
+    assert_received {:clickhouse_thread_request,
+                     %{
+                       scope: %{
+                         "tenant_id" => "tenant-1",
+                         "workspace_id" => "T1",
+                         "channel_id" => "C1"
+                       },
+                       root_ts: "100.000001"
+                     }}
   end
 
   test "freshness suppresses a reply after any new human message or incomplete page" do
@@ -323,7 +323,7 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
       assert {:ok, %{status: :stale, reason: @reason}} =
                Freshness.check(claim("reply"), freshness_opts())
 
-      refute_receive {:clickhouse_thread_request, _request}
+      refute_received {:clickhouse_thread_request, _request}
     end
   end
 

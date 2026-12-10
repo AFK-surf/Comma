@@ -125,6 +125,10 @@ pub struct PluginPersonalSource {
   pub candidates : Array[String]
   pub mcp_ids : Array[String]
   pub missing_scopes : Array[String]
+  // A Colab account's (`metadata`, plugin_connections.ex `personal_source` for `oauth_code_paste`): its compute units
+  // left (`ccuBalance`, None unknown) and its VMs running (`activeVmCount`, 0 when not said).
+  pub ccu_balance : Option[Double]
+  pub active_vm_count : Int
 }
 
 pub fn decode_plugin_personal_sources(v : json::Json, path : String) -> Result[Array[PluginPersonalSource], DecodeError] {
@@ -154,6 +158,13 @@ pub fn decode_plugin_personal_sources(v : json::Json, path : String) -> Result[A
       }
       None => ()
     }
+    let (ccu_balance, active_vm_count) = match opt_obj(r, "metadata", p)? {
+      Some(md) => {
+        let mp = p + ".metadata"
+        (nullish_num(md, "ccuBalance", mp)?, opt_num(md, "activeVmCount", mp)?.unwrap_or(0.0).to_int())
+      }
+      None => (None, 0)
+    }
     out.push(PluginPersonalSource::{
       binding_id: nullish_str(r, "bindingId", p)?,
       connection_id: req_str(r, "connectionId", p)?,
@@ -166,6 +177,8 @@ pub fn decode_plugin_personal_sources(v : json::Json, path : String) -> Result[A
       candidates,
       mcp_ids: opt_str_array(r, "mcpIds", p)?.unwrap_or([]),
       missing_scopes: opt_str_array(r, "missingScopes", p)?.unwrap_or([]),
+      ccu_balance,
+      active_vm_count,
     })
   }
   Ok(out)
@@ -248,6 +261,23 @@ pub fn plugin_install_verify_body(state : String) -> json::Json {
 // `opts["registration"]`, plugin_connections.ex:584 and :945): the sealed token the last answer gave.
 pub fn plugin_install_scan_body(registration : String) -> json::Json {
   jobj([("contract", jstr("unified_v1")), ("registration", jstr(registration))])
+}
+
+// A reconnect sent back with the credential it asked for (pluginInstall.tsx:369 `plugin.reauthorize` with
+// `configValues`; plugins.ts:1160-1168): its connection, binding and attempt where it has them, and the value typed.
+pub fn plugin_reauthorize_config_body(connection_id : String, binding_id : String, key : String, value : String, attempt_id : String) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  if connection_id != "" {
+    pairs.push(("connection_id", jstr(connection_id)))
+  }
+  if binding_id != "" {
+    pairs.push(("binding_id", jstr(binding_id)))
+  }
+  if attempt_id != "" {
+    pairs.push(("attempt_id", jstr(attempt_id)))
+  }
+  pairs.push(("config_values", jobj([(key, jstr(value))])))
+  jobj(pairs)
 }
 
 // A reconnect's (plugins.ts:1158; plugin_connections.ex:599).

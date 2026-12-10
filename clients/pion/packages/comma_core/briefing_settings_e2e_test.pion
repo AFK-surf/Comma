@@ -92,3 +92,141 @@ test "briefing settings: nothing is saved before the settings were read; a refus
   debug_assert(match h.core.extra().failed { Some((k, _)) => k == "briefing:schedule"; None => false }, "the failed change kept for the page to say")
   debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/recommendations"), "the held settings read again")
 }
+
+test "briefing settings: the owner's proactive messages are read with the page and saved with a request id; another person's workspace hides them" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  debug_assert(!h.has_request("PUT", "/v1/comma/groups/g_1/proactive"), "nothing saved before it was read")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/proactive", 200, "{\"enabled\":true}"), "proactive read with the page")
+  debug_assert(h.core.extra().proactive == Some(true), "the saved switch shown")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  let body = wx_body(h, "PUT", "/v1/comma/groups/g_1/proactive")
+  debug_assert(body.contains("\"enabled\":false") && body.contains("\"request_id\":\""), "the server's body (enabled, request_id): \{body}")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/proactive", 200, "{\"enabled\":false}"), "saved")
+  debug_assert(h.core.extra().proactive == Some(false) && h.core.extra().failed == None, "the server's answer shown")
+  // (a member's view of the owner's workspace: 403, the row hidden)
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/proactive", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"forbidden\"}}"), "refused")
+  debug_assert(h.core.extra().proactive == None && h.core.extra().proactive_error == Some("owner_only"), "owner only")
+}
+
+// (the proactive switch as Electron's core keeps it: clients/packages/core/src/recommendations.ts at Cue 7040a49a72,
+// `proactive` start :152-172 (the kept value shown `ready`, then read), stop :173-176 (the read stopped, the value let
+// go), `#readProactive` :659-701 (what it reads shown as it comes, `ready` kept, 403 the owner's), `proactive.set`
+// :341-380 (only while `ready`; the answer kept and shown); no other order is kept between a read and a save)
+
+test "briefing settings: proactive, a read asked before a save and answered after it is shown as it came" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "initial read")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.has_request("GET", path), "read again")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  debug_assert(h.respond("PUT", path, 200, "{\"enabled\":false}"), "saved")
+  debug_assert(h.core.extra().proactive == Some(false), "the save's answer shown")
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "the older read answers")
+  debug_assert(h.core.extra().proactive == Some(true), "shown as it came (`#readProactive` sets it unconditionally)")
+}
+
+test "briefing settings: proactive, a save fails: the value read stays and the switch may be saved again" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "read")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  debug_assert(h.respond("PUT", path, 500, "{}"), "refused")
+  debug_assert(h.core.extra().proactive == Some(true) && !h.core.extra().busy.contains("proactive"), "the value read kept")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  debug_assert(h.has_request("PUT", path), "saved again")
+}
+
+test "briefing settings: proactive, the page left and opened again during a save: the kept value, the save, then the new read" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "initial read")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  h.cmd(wx(ExtraCmd::Close("briefing")))
+  debug_assert(h.core.extra().proactive == None, "stopped: let go")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.core.extra().proactive == Some(true) && h.has_request("GET", path), "started: the kept value shown, read again")
+  debug_assert(h.respond("PUT", path, 200, "{\"enabled\":false}"), "saved")
+  debug_assert(h.core.extra().proactive == Some(false), "the save's answer shown")
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "the read asked during the save answers with the value before it")
+  debug_assert(h.core.extra().proactive == Some(true), "shown as it came")
+}
+
+test "briefing settings: proactive, a read of a page left comes back to nothing" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  h.cmd(wx(ExtraCmd::Close("briefing")))
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "the stopped read answers")
+  debug_assert(h.core.extra().proactive == None && h.core.extra().proactive_error == None, "nothing shown")
+}
+
+test "briefing settings: proactive, a refusal after the page is opened again shows the kept value until the read says the owner's alone" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "read and kept")
+  h.cmd(wx(ExtraCmd::Close("briefing")))
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.core.extra().proactive == Some(true), "the kept value first")
+  debug_assert(h.respond("GET", path, 403, "{}"), "no longer the owner")
+  debug_assert(h.core.extra().proactive == None && h.core.extra().proactive_error == Some("owner_only"), "the owner's alone")
+  // (a 403 keeps the kept document: opened again, it shows first, then the read says the same)
+  h.cmd(wx(ExtraCmd::Close("briefing")))
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.core.extra().proactive == Some(true), "the kept value first again")
+  debug_assert(h.respond("GET", path, 403, "{}"), "refused again")
+  debug_assert(h.core.extra().proactive_error == Some("owner_only"), "the owner's alone again")
+}
+
+test "briefing settings: proactive, the switch's last known value is kept for the workspace and shown before it is read again" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "read")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  debug_assert(h.respond("PUT", path, 200, "{\"enabled\":false}"), "saved")
+  let kept : Array[(String, String)] = []
+  for k in h.store.keys() {
+    if k.ends_with(":proactive:g_1") {
+      kept.push((k, h.store.get(k).unwrap_or("")))
+    }
+  }
+  debug_assert(kept.length() == 1 && kept[0].1 == "false", "the saved value kept")
+  // (the next start: shown from what was kept while the read is under way)
+  let h2 = wx_host(kept~)
+  h2.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h2.core.extra().proactive == Some(false) && h2.has_request("GET", path), "kept value shown, read asked")
+  debug_assert(h2.respond("GET", path, 200, "{\"enabled\":true}"), "read")
+  debug_assert(h2.core.extra().proactive == Some(true), "the server's value replaces it")
+}
+
+test "briefing settings: proactive, a save of one workspace answering while another's is read leaves that one's read alone" {
+  let h = sd_host()
+  let a = "/v1/comma/groups/g_1/proactive"
+  let b = "/v1/comma/groups/g_2/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", a, 200, "{\"enabled\":true}"), "A read")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.core.extra().proactive is None && h.has_request("GET", b), "B starts with nothing kept, read")
+  debug_assert(h.respond("PUT", a, 200, "{\"enabled\":false}"), "A's save answers")
+  debug_assert(h.core.extra().proactive is None, "B still waits for its own read")
+  debug_assert(h.respond("GET", b, 200, "{\"enabled\":true}"), "B's read answers")
+  debug_assert(h.core.extra().proactive == Some(true), "B shows its own")
+  // (A's save was kept for A)
+  let mut kept_a = ""
+  for k in h.store.keys() {
+    if k.ends_with(":proactive:g_1") {
+      kept_a = h.store.get(k).unwrap_or("")
+    }
+  }
+  debug_assert(kept_a == "false", "A's answer kept for A")
+}

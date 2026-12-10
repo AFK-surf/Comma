@@ -129,4 +129,14 @@ defmodule SalixWeb.CollaborationWakeGateTest do
                groups_mod: FakeGroups
              )
   end
+
+  test "wakes without asking a model when a new line calls the Worker by name" do
+    request = Map.put(sample_request(), "addressed_by_name", true)
+
+    assert {:ok, :wake} =
+             CollaborationWakeGate.evaluate(request, sample_identity(),
+               decide_mod: FakeDecideUnconfigured,
+               groups_mod: FakeGroups
+             )
+  end
 end

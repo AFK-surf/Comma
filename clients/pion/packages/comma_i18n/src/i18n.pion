@@ -117,11 +117,29 @@ fn is_ident(c : Int, first : Bool) -> Bool {
   (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || c == 0x5F || (!first && c >= 0x30 && c <= 0x39)
 }
 
+fn sub_eq(s : String, start : Int, end : Int, other : String) -> Bool {
+  let len = end - start
+  if len != other.length() {
+    return false
+  }
+  let mut idx = 0
+  while idx < len {
+    if s.code_unit_at(start + idx) != other.code_unit_at(idx) {
+      return false
+    }
+    idx += 1
+  }
+  true
+}
+
 ///|
 /// `s` with each `{name}` that `args` gives replaced by its value; a parameter it does not give left as written.
 pub fn fill(s : String, args : Array[(String, String)]) -> String {
+  if args.is_empty() {
+    return s
+  }
   let n = s.length()
-  let out = StringBuilder::new()
+  let mut out : Option[StringBuilder] = None
   let mut from = 0
   let mut i = 0
   while i < n {
@@ -131,13 +149,20 @@ pub fn fill(s : String, args : Array[(String, String)]) -> String {
         j += 1
       }
       if j > i + 1 && j < n && s.code_unit_at(j) == 0x7D {
-        let name = s.view(i + 1, j).to_string()
         let mut k = 0
         while k < args.length() {
           let (an, av) = args[k]
-          if an == name {
-            out.write_substring(s, from, i)
-            out.write_string(av)
+          if sub_eq(s, i + 1, j, an) {
+            let sb = match out {
+              Some(b) => b
+              None => {
+                let b = StringBuilder::new()
+                out = Some(b)
+                b
+              }
+            }
+            sb.write_substring(s, from, i)
+            sb.write_string(av)
             from = j + 1
             break
           }
@@ -149,14 +174,24 @@ pub fn fill(s : String, args : Array[(String, String)]) -> String {
     }
     i += 1
   }
-  out.write_substring(s, from, n)
-  out.to_string()
+  match out {
+    Some(sb) => {
+      sb.write_substring(s, from, n)
+      sb.to_string()
+    }
+    None => s
+  }
 }
 
 ///|
 /// `key`'s message in `loc` with `args` filled in (`[("org", "Acme")]`).
 pub fn format(loc : Locale, key : Key, args : Array[(String, String)]) -> String {
-  fill(text(loc, key), args)
+  let s = text(loc, key)
+  if args.is_empty() {
+    s
+  } else {
+    fill(s, args)
+  }
 }
 
 ///|
@@ -186,7 +221,10 @@ pub fn plural(loc : Locale, key : Key, count : Int, args : Array[(String, String
       }
     }
   }
-  let all : Array[(String, String)] = []
+  if args.is_empty() {
+    return fill(s, [("count", "\{count}")])
+  }
+  let all : Array[(String, String)] = Array::with_capacity(args.length() + 1)
   for a in args {
     all.push(a)
   }

@@ -52,9 +52,9 @@ defmodule SalixIM.Triage.SourceSpeakerLabelsTest do
       )
 
     assert labels == ["Peng Xiao", "Peng Xiao", "Release Bot"]
-    assert_receive {:lookup, "U12345678"}
-    assert_receive {:lookup, "W87654321"}
-    refute_receive {:lookup, _duplicate}
+    assert_received {:lookup, "U12345678"}
+    assert_received {:lookup, "W87654321"}
+    refute_received {:lookup, _duplicate}
     refute inspect(labels) =~ "U12345678"
   end
 end

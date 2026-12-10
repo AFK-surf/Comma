@@ -20,11 +20,11 @@ test("archive hides a task everywhere and Settings restores its status", async (
       email: "archive@comma.local",
       token: "comma_sess_archive",
     });
-    // The icon rail holds no task list, so the Split rail row's own menu is
-    // where a task is archived from.
+    // The icon rail holds no task list, so the card's own menu is where a task
+    // is archived from.
     await page.goto("/#/tasks");
-    const row = page.getByTestId("tasks-inbox-row").first();
-    await expect(row).toBeVisible();
+    const card = page.locator('[data-slot="task-card"]').first();
+    await expect(card).toBeVisible();
     await page.goto(
       `/#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
     );
@@ -32,9 +32,9 @@ test("archive hides a task everywhere and Settings restores its status", async (
       page.getByText("This task is archived and read-only.", { exact: false })
     ).toHaveCount(0);
     await page.goto("/#/tasks");
-    await row.click({ button: "right" });
+    await card.click({ button: "right" });
     await page.getByRole("menuitem", { name: "Archive task", exact: true }).click();
-    await expect(page.getByTestId("tasks-inbox-row")).toHaveCount(0);
+    await expect(page.locator('[data-slot="task-card"]')).toHaveCount(0);
     await page.goto(
       `/#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
     );
@@ -63,7 +63,7 @@ test("archive hides a task everywhere and Settings restores its status", async (
       page.getByRole("button", { name: "Unarchive", exact: true })
     ).toHaveCount(0);
     await page.goto("/#/tasks");
-    await expect(page.getByTestId("tasks-inbox-row").first()).toBeVisible();
+    await expect(page.locator('[data-slot="task-card"]').first()).toBeVisible();
     const response = await page.request.get(
       `${stub.baseUrl}/v1/comma/groups/${chatSmokeWorkspace.group_id}/conversations/${chatSmokeTaskConversation.id}`
     );
@@ -85,9 +85,9 @@ test("running tasks hide Archive in the card menu", async ({ page }) => {
       token: "comma_sess_archive_running",
     });
     await page.goto("/#/tasks");
-    const row = page.getByTestId("tasks-inbox-row").first();
-    await expect(row).toBeVisible();
-    await row.click({ button: "right" });
+    const card = page.locator('[data-slot="task-card"]').first();
+    await expect(card).toBeVisible();
+    await card.click({ button: "right" });
     await expect(page.getByRole("menuitem", { name: /Archive task/ })).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Archive task", exact: true })

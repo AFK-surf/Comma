@@ -21,10 +21,10 @@ fn ux_assert_hover_visible(t : ui::Tester, rect : (Double, Double, Double, Doubl
   let (x, y, w, h) = rect
   debug_assert(w > 0.0 && h > 0.0, "hover target `\{name}` has non-zero rect: (\{x},\{y},\{w},\{h})")
   t.move_to(2.0, 2.0)
-  t.run_shown(220.0)
+  t.run_for(220.0)
   let before = ux_drawn_sig_in(t, x, y, w, h)
   t.move_to(x + w * 0.5, y + h * 0.5)
-  t.run_shown(220.0)
+  t.run_for(220.0)
   let after = ux_drawn_sig_in(t, x, y, w, h)
   let mut changed = before.length() != after.length()
   if !changed {
@@ -72,9 +72,9 @@ fn ux_word_rect(t : ui::Tester, needle : String) -> Option[(Double, Double, Doub
 }
 
 test "UX Gate 1: compact composer leaves visible padding between + button and text field" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let plus_btn = t.get(view::Role::Button, label=msg("ui_ai_add_attachment"))
   let field = t.get(view::Role::TextField, label=msg("chat_composer_placeholder"))
   let gap = field.rect.0 - (plus_btn.rect.0 + plus_btn.rect.2)
@@ -108,10 +108,10 @@ test "UX Gate 2: reply lines meet cards and bubbles at left+13 beside Home's Rou
     comma_app_state::ReplyLink::{ message: "u3", reply_to: "a3", thread_root: "a3" },
     comma_app_state::ReplyLink::{ message: "a4", reply_to: "a2", thread_root: "a1" },
   ]
-  let m_home = comma_app_state::AppModel::new(chat=msgs_home)
+  let m_home = comma_app_state::AppModel::new(chat=msgs_home, tasks=[])
   m_home.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links_home))))
   let t_home = page(m_home, h=1200.0)
-  t_home.run_shown(300.0)
+  t_home.run_for(300.0)
   let r_title = match ux_word_rect(t_home, "Send reply on Slack #hippo") { Some(r) => r; None => { debug_assert(false, "the card drawn"); (0.0, 0.0, 0.0, 0.0) } }
   // (the card as it is read out: `.comma-agent-card`, its group named by its title)
   let r_card = t_home.get(view::Role::Group, label="Send reply on Slack #hippo").rect
@@ -159,7 +159,7 @@ test "UX Gate 2: reply lines meet cards and bubbles at left+13 beside Home's Rou
   let m_task = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs_task)])
   m_task.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links_task))))
   let t_task = page(m_task)
-  t_task.run_shown(300.0)
+  t_task.run_for(300.0)
   let r_quote = match ux_word_rect(t_task, "Quoted release checklist header") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
   let r_ubub = match ux_word_rect(t_task, "Please verify the release bundle.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
   let r_work = match ux_word_rect(t_task, "Verified bundle and uploaded report.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
@@ -182,7 +182,7 @@ fn ux_lines_of(m : comma_app_state::AppModel, h~ : Double = 1200.0) -> (ui::Test
     lines.set(mid, (layer, x0, y0, x1, y1))
   })
   let t = page(m, h~)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   (t, UxLines::{ lines, })
 }
 
@@ -221,7 +221,7 @@ test "UX Gate 2d: beside Home's Router a code block is what a reply line meets, 
     comma_app_state::ReplyLink::{ message: "cu1", reply_to: "ca1", thread_root: "ca1" },
     comma_app_state::ReplyLink::{ message: "ca3", reply_to: "cu0", thread_root: "cu0" },
   ]
-  let m = comma_app_state::AppModel::new(chat=msgs)
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links))))
   let (t, lines) = ux_lines_of(m)
   reply_line_probe[0] = None
@@ -265,7 +265,7 @@ test "UX Gate 3: all right sidebars (Chat, Drive, Apps, Home deck) drag-resize a
   t.dispose()
 
   // 3b. Home "To decide" decision deck drag-to-resize (positive-coordinate gutter handle + homeDeckWidth persistence)
-  let mh = comma_app_state::AppModel::new()
+  let mh = comma_app_state::AppModel::new(tasks=[])
   let fxh = effects_of(mh)
   let th = page(mh)
   // Old: Home deck was fixed width; New: this test drags the deck splitter by 90px across live layout frames.
@@ -366,29 +366,29 @@ test "UX Gate 5: real pointer hover produces visible fill/ink changes across Hom
   // 5a. Home buttons + Window bar icon button + Composer + button
   let m = comma_app_state::AppModel::new()
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("settings_toggle_right_sidebar")).rect, "WindowBar PanelRightIcon")
   ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect, "Composer + button")
   // 5b. Settings sidebar rows
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("settings_appearance")).rect, "Settings sidebar Appearance row")
   m.act(comma_app_state::AppAction::CloseSettings)
-  t.run_shown(250.0)
+  t.run_for(250.0)
   // 5c. Command Palette non-active row + Close button
   m.act(comma_app_state::AppAction::OpenPalette)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let closes = t.all(view::Role::Button, label=msg("search_palette_close"))
   debug_assert(closes.length() >= 2, "Command Palette has scrim and close X button")
   ux_assert_hover_visible(t, closes[1].rect, "Command Palette close X")
   m.act(comma_app_state::AppAction::ClosePalette)
-  t.run_shown(250.0)
+  t.run_for(250.0)
   // 5d. Tasks New task button + Plugins View all
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("tasks_create_new")).rect, "Tasks New task button")
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("plugins_view_all_installed")).rect, "Plugins View all button")
   t.dispose()
   // (a Task's card: no part of Home's deck, drawn on its own)
@@ -407,7 +407,7 @@ test "UX Gate 6: Monoid installed plugin detail renders Stations, Skills, Tool G
     icon: "brand:stillfail",
     kind: comma_app_state::PluginKind::Mcp,
     category: "plugins_category_integrations",
-    status: comma_app_state::PluginStatus::Connected,
+    status: comma_app_state::PluginStatus::Connected, installed: true,
     tools: ["station_exec"],
     mcp_ids: [],
     skills: ["deploy-check"],
@@ -440,7 +440,7 @@ test "UX Gate 6: Monoid installed plugin detail renders Stations, Skills, Tool G
     tool_groups_error: "",
     tool_groups_busy: false,
     sources: [
-      comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", selected_account_id: "", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [] },
+      comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", selected_account_id: "", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [], ccu_balance: None, active_vm_count: 0 },
     ],
     sources_error: "",
     sources_busy: "",

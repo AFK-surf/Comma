@@ -200,6 +200,12 @@ struct TaskWorkState {
   // The changes reads on their way (`task\u{0}scope`).
   reads : Map[String, Bool]
   tasks_reading : Map[String, Bool]
+  // Each Task's revision (`updated_at`) as its conversation was last read (`GET …/conversations/:task`): what an open
+  // Task shows (useMarkLoadedTaskReviewSeen.ts `renderedUpdatedAt`).
+  read_revs : Map[String, Double]
+  // The Tasks asked to be read while a read of theirs was under way: read once more as it ends, so a read always
+  // begins after the ask.
+  reread_after : Map[String, Bool]
   mut tickets : Int
   folders : Map[String, FolderState]
   mut folders_kept : Array[String]
@@ -229,6 +235,8 @@ fn new_task_work() -> TaskWorkState {
     tracks: Map::new(),
     reads: Map::new(),
     tasks_reading: Map::new(),
+    read_revs: Map::new(),
+    reread_after: Map::new(),
     tickets: 0,
     folders: Map::new(),
     folders_kept: [],
@@ -737,6 +745,14 @@ fn Core::member_changed(self : Core, c : ChatState) -> Unit {
   }
 }
 
+// A Task the account joined said its participants' statuses: kept as the host's are, its line's among them (a snapshot
+// of another conversation or Group changes nothing).
+fn Core::member_statuses(self : Core, c : ChatState, v : json::Json) -> Unit {
+  if v.get_str("conversation_id") == Some(c.conversation_id) && v.get_str("group_id") == Some(c.group_id) {
+    self.took_participant_statuses(v)
+  }
+}
+
 // (a read of `c` ended: one it was asked for meanwhile)
 fn Core::member_read(self : Core, c : ChatState) -> Unit {
   if self.work.changed.contains(c.conversation_id) {
@@ -765,6 +781,20 @@ fn Core::hold_open(self : Core, group : String, conv : String) -> Bool {
   true
 }
 
+// A Task's conversation read (`GET …/conversations/:task`): one at a time; asked while one is under way, read once
+// more as it ends.
+fn Core::read_task(self : Core, task : String) -> Unit {
+  if self.work.tasks_reading.contains(task) {
+    self.work.reread_after.set(task, true)
+    return
+  }
+  // (a Task of the account's own list: a member reads only the conversation)
+  let group = match self.listed_task(task) { Some(t) => t.group_id; None => "" }
+  if group != "" && self.work_request("GET", comma_protocol::task_read_path(group, task), None, WorkReq::Task(task)) {
+    self.work.tasks_reading.set(task, true)
+  }
+}
+
 fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
   self.work_follow()
   let ws = self.work.workspace
@@ -773,11 +803,7 @@ fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
   }
   match cmd {
     TaskWorkCmd::ReadTask(task) => {
-      // (a Task of the account's own list: a member reads only the conversation)
-      let group = match self.listed_task(task) { Some(t) => t.group_id; None => "" }
-      if group != "" && !self.work.tasks_reading.contains(task) && self.work_request("GET", comma_protocol::task_read_path(group, task), None, WorkReq::Task(task)) {
-        self.work.tasks_reading.set(task, true)
-      }
+      self.read_task(task)
       if self.work.joined is None {
         self.read_memberships()
       }
@@ -849,6 +875,10 @@ fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
       }
     TaskWorkCmd::StoreFile(key, task, message, index) => {
       let group = self.work_group(task)
+      // (a station's file is never asked of the server's conversation (`comma_protocol::attachment_owner`))
+      if comma_protocol::attachment_owner(task) != comma_protocol::AttachmentOwner::CommaServer {
+        return self.work_done("store_file", task, key, false, code=comma_protocol::STATION_MESH_UNAVAILABLE)
+      }
       if group == "" || !self.work_request("POST", comma_protocol::workspace_file_path(group, task, message, index), Some(comma_protocol::jobj([])), WorkReq::Stored(key)) {
         self.work_done("store_file", task, key, false, code="signed_out")
       }
@@ -910,7 +940,12 @@ fn Core::on_work_http(self : Core, gen : Int, req : WorkReq, r : HttpResult, tim
   match req {
     WorkReq::Task(task) => {
       self.work.tasks_reading.remove(task)
-      done(fn(v : json::Json) { self.took_task_answer(task, v) }, fn(_e : comma_protocol::ApiError) { () })
+      done(fn(v : json::Json) { self.took_task_answer(task, v, read=true) }, fn(_e : comma_protocol::ApiError) { () })
+      // (asked again while this one was under way: one more read, begun now)
+      if self.work.reread_after.contains(task) {
+        self.work.reread_after.remove(task)
+        self.read_task(task)
+      }
     }
     WorkReq::Changes(task, of, ticket) => {
       self.work.reads.remove(task + "\u{0}" + of)

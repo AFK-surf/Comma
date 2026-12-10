@@ -10,17 +10,23 @@ import UIKit
     /// 16-byte-aligned uniform block matching `GenieUniforms` in the MSL source below.
     struct Uniforms {
         var stageSize: SIMD2<Float>
-        var shadowPad: Float
-        var clipTop: Float
+        /// The slit's middle in overlay coordinates.
+        var slitPoint: SIMD2<Float>
         var cardRect: SIMD4<Float>
+        /// Normalized rotation pivot inside the card's bounds (`(0, 0)` top-left, `(1, 0)` top-right).
+        var pivotAnchor: SIMD2<Float>
+        var shadowPad: Float
         var neckWidth: Float
         var slide: Float
         var pinch: Float
         var stretch: Float
         var opacity: Float
-        var _pad0: Float = 0
-        var _pad1: Float = 0
-        var _pad2: Float = 0
+        /// How far the card is turned while its top edge is in the slit, in radians clockwise.
+        var angle: Float
+        /// How far the card has turned upright, from 0 in the slit to 1 at rest.
+        var turn: Float
+        var pad0: Float = 0
+        var pad1: Float = 0
     }
 
     final class Compiled: @unchecked Sendable {
@@ -147,26 +153,31 @@ import UIKit
         return texture
     }
 
-    /// Warps the floating share card snapshot out of (or back into) the top anchor (Dynamic Island on iPhone, or top
-    /// screen edge on other layouts) with a smooth top-leads-bottom width taper, elastic vertical stretch, and 3-tap
-    /// horizontal pre-filtering so text stays crisp when compressed into the narrow island ribbon.
+    /// Warps the floating share card snapshot out of (or back into) its slit: the Dynamic Island on an iPhone, the
+    /// sensor housing on whichever edge an iPhone Duo has it, or the top screen edge elsewhere. The card's top edge
+    /// is the last out of the slit and the first back in: beside a right-edge housing the card turns about its
+    /// top-left corner (mirrored to top-right on a left-edge housing) so it swings downward into place without
+    /// clipping the top edge, with a smooth top-leads-bottom width taper, elastic stretch along the travel, and
+    /// 3-tap pre-filtering across it so text stays crisp in the narrow ribbon.
     private static let shaderSource = #"""
     #include <metal_stdlib>
     using namespace metal;
 
     struct GenieUniforms {
         float2 stageSize;
-        float shadowPad;
-        float clipTop;
+        float2 slitPoint;
         float4 cardRect;
+        float2 pivotAnchor;
+        float shadowPad;
         float neckWidth;
         float slide;
         float pinch;
         float stretch;
         float opacity;
-        float _pad0;
-        float _pad1;
-        float _pad2;
+        float angle;
+        float turn;
+        float pad0;
+        float pad1;
     };
 
     struct VertexOut {
@@ -182,49 +193,120 @@ import UIKit
         return out;
     }
 
+    // Turns a stage point about `pivot` by `angle` radians anticlockwise on the screen: into the frame of a card
+    // turned that far clockwise.
+    static float2 toCardFrame(float2 p, float2 pivot, float angle) {
+        float2 d = p - pivot;
+        float c = cos(angle);
+        float s = sin(angle);
+        return pivot + float2(c * d.x + s * d.y, c * d.y - s * d.x);
+    }
+
     fragment half4 shareCardGenieFragment(
         VertexOut in [[stage_in]],
         constant GenieUniforms &u [[buffer(0)]],
         texture2d<half, access::sample> snapshot [[texture(0)]]
     ) {
-        float2 position = in.uv * u.stageSize;
-
-        // Feather the emergence slit by 1 pt so the card and its baked shadow emerge cleanly from behind the island.
-        float topAlpha = smoothstep(u.clipTop - 0.5, u.clipTop + 0.5, position.y);
-        if (topAlpha <= 0.0001 || u.opacity <= 0.0001) {
+        if (u.opacity <= 0.0001) {
             return half4(0.0);
         }
 
-        float cardLeft = u.cardRect.x;
-        float cardTop = u.cardRect.y;
-        float cardW = max(u.cardRect.z, 1.0);
-        float cardH = max(u.cardRect.w, 1.0);
+        float2 stagePoint = in.uv * u.stageSize;
+        float2 cardMin = u.cardRect.xy;
+        float2 cardMax = u.cardRect.xy + u.cardRect.zw;
+        float cardLeft = min(cardMin.x, cardMax.x);
+        float cardTop = min(cardMin.y, cardMax.y);
+        float cardW = max(abs(cardMax.x - cardMin.x), 1.0);
+        float cardH = max(abs(cardMax.y - cardMin.y), 1.0);
         float cardBot = cardTop + cardH;
         float centerX = cardLeft + cardW * 0.5;
-
-        // Elastic vertical elongation (volume-conserving stretch as the card narrows into or shoots out of the island).
-        // At slide == 0, destBot == clipTop (completely tucked away); at slide == 1 and stretch == 0, exact identity.
         float stretchedH = cardH * (1.0 + 0.18 * max(u.stretch, 0.0));
-        float hiddenTop = u.clipTop - stretchedH;
-        float destTop = mix(hiddenTop, cardTop, u.slide);
-        float localY = (position.y - destTop) / max(stretchedH, 1.0);
-        float srcY = cardTop + localY * cardH;
+        float neckScale = clamp(u.neckWidth / cardW, 0.10, 1.0);
 
-        // Smooth top-leads-bottom width taper across the card's own height: bottom leads widening on open and lags
-        // narrowing on close, converging cleanly to a straight pill-width ribbon at pinch == 1.
-        float clampedY = clamp(localY, 0.0, 1.0);
-        float taper = 0.5 - 0.5 * cos(clampedY * M_PI_F);
-        float pinchTop = clamp(u.pinch * 1.22, 0.0, 1.0);
-        float pinchBot = clamp((u.pinch - 0.18) / 0.82, 0.0, 1.0);
-        float cardPinch = mix(pinchTop, pinchBot, taper);
+        float topAlpha;
+        float srcX;
+        float srcY;
+        float scaleX;
+        float blurPts = 0.0;
 
-        // Collar guard right under the Dynamic Island slit so pixels crossing the pill boundary never overhang its sides.
-        float slitProx = 1.0 - smoothstep(u.clipTop, u.clipTop + 32.0, position.y);
-        float effectivePinch = max(cardPinch, slitProx * clamp(u.pinch * 2.5, 0.0, 1.0));
+        if (abs(u.angle) <= 0.001) {
+            float clipTop = u.slitPoint.y;
+            float neckCenter = u.slitPoint.x;
+            // Feather the emergence slit by 1 pt so the card and its baked shadow emerge cleanly from behind the island.
+            topAlpha = smoothstep(clipTop - 0.5, clipTop + 0.5, stagePoint.y);
+            if (topAlpha <= 0.0001) {
+                return half4(0.0);
+            }
 
-        float neckScale = clamp(u.neckWidth / cardW, 0.22, 1.0);
-        float scaleX = mix(1.0, neckScale, effectivePinch);
-        float srcX = centerX + (position.x - centerX) / max(scaleX, 0.05);
+            // Elastic vertical elongation (volume-conserving stretch as the card narrows into or shoots out of the island).
+            // At slide == 0, destBot == clipTop (completely tucked away); at slide == 1 and stretch == 0, exact identity.
+            float hiddenTop = clipTop - stretchedH;
+            float destTop = mix(hiddenTop, cardTop, u.slide);
+            float localY = (stagePoint.y - destTop) / max(stretchedH, 1.0);
+            srcY = cardTop + localY * cardH;
+
+            // Smooth top-leads-bottom width taper across the card's own height: bottom leads widening on open and lags
+            // narrowing on close, converging cleanly to a straight pill-width ribbon at pinch == 1.
+            float clampedY = clamp(localY, 0.0, 1.0);
+            float taper = 0.5 - 0.5 * cos(clampedY * M_PI_F);
+            float pinchTop = clamp(u.pinch * 1.22, 0.0, 1.0);
+            float pinchBot = clamp((u.pinch - 0.18) / 0.82, 0.0, 1.0);
+            float cardPinch = mix(pinchTop, pinchBot, taper);
+
+            // Collar guard right under the Dynamic Island slit so pixels crossing the pill boundary never overhang its sides.
+            float slitProx = 1.0 - smoothstep(clipTop, clipTop + 32.0, stagePoint.y);
+            float effectivePinch = max(cardPinch, slitProx * clamp(u.pinch * 2.5, 0.0, 1.0));
+
+            scaleX = mix(1.0, neckScale, effectivePinch);
+            // The ribbon's middle runs from the slit's to the card's as it widens, so a card beside its slit bends to it.
+            float axisX = mix(centerX, neckCenter, effectivePinch);
+            srcX = centerX + (stagePoint.x - axisX) / max(scaleX, 0.05);
+        } else {
+            // Curved diagonal suction warp matching iOS on iPhone Duo: driven by a softly underdamped spring (`u.turn`)
+            // so launch, flight, and settle feel organic (allowing subtle spring overshoot past 1.0 without hard clamp).
+            float pRaw = max(u.turn, 0.0);
+            float p = clamp(pRaw, 0.0, 1.0);
+            if (p <= 0.0005) {
+                return half4(0.0);
+            }
+            float2 slitDir = float2(-sin(u.angle), cos(u.angle));
+            float slitDist = dot(stagePoint - u.slitPoint, slitDir);
+            float emergeAlpha = smoothstep(0.0, 0.10, p);
+            float slitAlpha = mix(smoothstep(-18.5, 0.5, slitDist), 1.0, smoothstep(0.35, 0.75, p));
+            topAlpha = emergeAlpha * slitAlpha;
+            if (topAlpha <= 0.0001) {
+                return half4(0.0);
+            }
+
+            // Anchor interpolation at the card's leading edge (`pivotAnchor`: top-center for side housings,
+            // bottom-center for bottom) so the card always hangs inside the screen and never overshoots the top.
+            float2 restAnchor = float2(cardLeft + u.pivotAnchor.x * cardW, cardTop + u.pivotAnchor.y * cardH);
+            float2 liveAnchor = mix(u.slitPoint, restAnchor, pRaw);
+            float cardScale = mix(0.04, 1.0, pow(p, 0.85)) + max(0.0, pRaw - 1.0);
+
+            // Gentle tilt toward the side housing (~26 deg max, mirrored for left vs right, 0 for bottom) with smooth
+            // spring follow-through past upright.
+            float side = abs(u.angle) > 2.5 ? 0.0 : (u.angle > 0.0 ? 1.0 : -1.0);
+            float tiltCurve = pRaw <= 1.0 ? pow(1.0 - pRaw, 1.15) : -(pRaw - 1.0) * 1.15;
+            float tilt = side * 0.46 * tiltCurve;
+            float2 rel = toCardFrame(stagePoint, liveAnchor, tilt) - liveAnchor;
+
+            float qx = rel.x / max(cardScale * cardW, 1.0);
+            float qy = rel.y / max(cardScale * cardH, 1.0) + u.pivotAnchor.y;
+
+            // Curved suction bend: leading edge bends toward the housing and tapers slightly narrower in mid-flight.
+            float bend = (1.0 - p) * smoothstep(0.0, 0.22, p);
+            float leadY = clamp(u.pivotAnchor.y < 0.5 ? (1.0 - qy) : qy, 0.0, 1.0);
+            float qxBent = qx - side * bend * 0.26 * (leadY * leadY);
+            float widthTaper = max(1.0 - bend * 0.30 * leadY, 0.25);
+            float uNorm = qxBent / widthTaper + u.pivotAnchor.x;
+
+            scaleX = clamp(cardScale * widthTaper, 0.05, 1.0);
+            // Progressive transition blur as the card shrinks into or emerges from the camera housing, matching iOS.
+            blurPts = pow(1.0 - p, 1.5) * 14.0;
+            srcX = cardLeft + uNorm * cardW;
+            srcY = cardTop + qy * cardH;
+        }
 
         float pad = max(u.shadowPad, 2.0);
         float minX = cardLeft - pad;
@@ -241,9 +323,23 @@ import UIKit
         float vCoord = (srcY - minY) / texH;
         constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_zero);
 
-        // 3-tap horizontal tent filter under heavy horizontal minification so fine text strokes do not shimmer.
+        // 9-tap Gaussian blur during Duo curved housing suction, or 3-tap horizontal tent filter under heavy
+        // horizontal minification on Dynamic Island so fine text strokes do not shimmer.
         half4 color;
-        if (scaleX < 0.85) {
+        if (blurPts > 0.25) {
+            float du = blurPts / texW;
+            float dv = blurPts / texH;
+            half4 c = snapshot.sample(s, float2(uCoord, vCoord)) * half(0.25);
+            c += (snapshot.sample(s, float2(uCoord - du, vCoord))
+                + snapshot.sample(s, float2(uCoord + du, vCoord))
+                + snapshot.sample(s, float2(uCoord, vCoord - dv))
+                + snapshot.sample(s, float2(uCoord, vCoord + dv))) * half(0.125);
+            c += (snapshot.sample(s, float2(uCoord - du, vCoord - dv))
+                + snapshot.sample(s, float2(uCoord + du, vCoord - dv))
+                + snapshot.sample(s, float2(uCoord - du, vCoord + dv))
+                + snapshot.sample(s, float2(uCoord + du, vCoord + dv))) * half(0.0625);
+            color = c;
+        } else if (scaleX < 0.85) {
             float du = (0.35 / max(scaleX, 0.2)) / texW;
             half4 c0 = snapshot.sample(s, float2(uCoord - du, vCoord));
             half4 c1 = snapshot.sample(s, float2(uCoord, vCoord));
@@ -348,16 +444,20 @@ import UIKit
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
         let frame = layout.cardFrame
+        let pose = layout.slit.pose(card: frame, in: stageSize)
         var uniforms = ShareCardGenieRenderer.Uniforms(
             stageSize: SIMD2(Float(stageSize.width), Float(stageSize.height)),
-            shadowPad: Float(shadowPad),
-            clipTop: Float(layout.clipTop),
+            slitPoint: SIMD2(Float(pose.slitPoint.x), Float(pose.slitPoint.y)),
             cardRect: SIMD4(Float(frame.minX), Float(frame.minY), Float(frame.width), Float(frame.height)),
+            pivotAnchor: SIMD2(Float(pose.pivotAnchor.x), Float(pose.pivotAnchor.y)),
+            shadowPad: Float(shadowPad),
             neckWidth: Float(layout.neckWidth),
             slide: Float(genie.slide),
             pinch: Float(genie.pinch),
             stretch: Float(genie.stretch),
-            opacity: Float(genie.opacity)
+            opacity: Float(genie.opacity),
+            angle: Float(pose.angle),
+            turn: Float(genie.turn)
         )
         encoder.setRenderPipelineState(compiled.pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShareCardGenieRenderer.Uniforms>.stride, index: 0)

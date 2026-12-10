@@ -1,5 +1,5 @@
 defmodule SalixAgent.Decide.Limits do
-  @moduledoc "Node-local per-Tenant/Group request budgets for decide callers. All callers share one budget, except the Condensed Workspace check, which has its own. DependencyAdmission bounds in-flight work."
+  @moduledoc "Node-local per-Tenant/Group request budgets for decide callers. All callers share one budget, except the Condensed Workspace check and the Proactive file recommendation, which each have their own. DependencyAdmission bounds in-flight work."
   use SystemsRuntime.Server
 
   def start_link(opts \\ []),
@@ -11,7 +11,7 @@ defmodule SalixAgent.Decide.Limits do
   Admits one request against a caller's own budget instead of the shared one.
   It never waits: an exhausted budget returns `{:error, :rate_limited}`.
   """
-  def admit_scope(tenant, group, :condensed_workspace = scope),
+  def admit_scope(tenant, group, scope) when scope in [:condensed_workspace, :proactive_file],
     do: request(tenant, group, nil, scope)
 
   # Wait before provider admission. No provider work, charge, or in-flight slot
@@ -104,6 +104,8 @@ defmodule SalixAgent.Decide.Limits do
 
   # A Group with several busy Sessions makes one check per tool round in each.
   defp limits(:condensed_workspace), do: {120, 8}
+  # A member's typing pauses: one recommendation per stable input, never queued.
+  defp limits(:proactive_file), do: {90, 6}
   defp limits(:shared), do: {60, 4}
 
   @impl true

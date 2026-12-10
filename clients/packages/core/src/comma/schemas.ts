@@ -1847,6 +1847,8 @@ export const modelCatalogSchema = lazySchema(() =>
           name: z.string(),
           family: z.string().optional(),
           vendor: z.string(),
+          release_date: z.string().optional(),
+          listed: z.boolean().optional(),
           efforts: z.array(z.string()).max(16),
           images: z.boolean().optional(),
           context_tokens: z.number().optional(),

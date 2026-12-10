@@ -1,8 +1,9 @@
 // The app's frame (packages/app AppLayout.tsx): the window ground (`bg-window pb-(--comma-window-gutter)
 // pr-(--comma-window-gutter)`, `--comma-window-gutter: var(--spacing-xs)` = 4px), the window bar on top
 // (WindowBar.tsx: back, forward, the search hint, Recent tasks and the right sidebar's toggle), the left rail beside
-// the content panel (`.comma-content`: main-panel-bg, its inner corner, shadow-sm and a 0.5px border-primary ring over
-// what it holds), and the page the route names in the panel; Settings a modal over all of it.
+// the content panel (`.comma-content-split`: the route's card and, while open, the Chat Sidebar's card beside it, each
+// main-panel-bg, its inner corner, shadow-xs and a 0.5px border-primary ring over what it holds, space-md apart), and
+// the page the route names in the route's card; Settings a modal over all of it.
 
 import "comma_app_state"
 import "comma_i18n"
@@ -22,9 +23,6 @@ fn rail_items(
   inbox_dot~ : () -> Bool = fn() { true },
   home_dot~ : () -> Bool = fn() { false },
   order~ : Array[comma_app_state::Nav] = rail_default_order(),
-  floating~ : Bool = false,
-  bell_hover? : (Bool) -> Unit,
-  bell_node? : (view::View) -> Unit,
 ) -> Array[(comma_app_state::Nav, comma_ui::RailItem)] {
   let no = fn() { false }
   let item = fn(n : comma_app_state::Nav, rest : String, filled : String, badge : () -> Bool) {
@@ -35,12 +33,7 @@ fn rail_items(
   for n in order {
     out.push(match n {
       comma_app_state::Nav::Home => item(n, "HomeIcon", "HomeFilledIcon", home_dot)
-      comma_app_state::Nav::Inbox =>
-        if floating {
-          (n, comma_ui::rail_item_by(fn() { msg("nav_notifications") }, ic("BellIcon"), badge=inbox_dot, filled=ic("BellFilledIcon"), on_hover?=bell_hover, on_node?=bell_node))
-        } else {
-          item(n, "InboxIcon", "InboxFilledIcon", inbox_dot)
-        }
+      comma_app_state::Nav::Inbox => item(n, "InboxIcon", "InboxFilledIcon", inbox_dot)
       comma_app_state::Nav::Tasks => item(n, "ListChecksIcon", "ListChecksFilledIcon", no)
       comma_app_state::Nav::Drive => item(n, "Folder2Icon", "Folder2FilledIcon", no)
       comma_app_state::Nav::Apps => item(n, "SquareGridCircleIcon", "SquareGridCircleIcon", no)
@@ -157,31 +150,60 @@ pub fn org_icon_of_key(key : String) -> Option[(String, String)] {
   Some((rest.slice(0, at), rest.slice(at + 1, rest.length())))
 }
 
-// (a picture's bytes by its media key (`key`, "" none), given to the host to draw once they are here, once a key;
-// asked for, while `at` stands, as long as they are not; read again only as whether they are here changes)
-fn face_picture(at : view::View, m : comma_app_state::AppModel, key : () -> String) -> () -> Option[String] {
-  at.reacts(fn() { let k = key(); if k != "" && m.media_of(k) is None { k } else { "" } }, fn(k : String) {
+// (an avatar's bytes by its media key (`key`, "" none) asked while `at` stands (useProfileAvatarUrl.ts `useAvatarUrl`):
+// one read for every face of it; a face made, or its key changed, reads anew one that failed (never its failure kept);
+// a face whose read failed for a while is read again as the window comes back to the front or the connection comes
+// back (`focus`, `online`), never for a refusal the next read would meet too (`avatar_read_retryable`); a face showing
+// it as another face's read comes is woken by it)
+fn ask_avatar(at : view::View, m : comma_app_state::AppModel, key : () -> String) -> Unit {
+  at.reacts(fn() { let k = key(); (k, k != "" && m.media_of(k) is None) }, fn(now : (String, Bool)) {
+    let k = now.0
     if k != "" {
-      more_do(m, comma_app_state::MoreCmd::LoadMedia(k))
+      match signals::untracked(fn() { m.media_of(k) }) {
+        None | Some(comma_app_state::MediaState::MediaRefused(_)) => more_do(m, comma_app_state::MoreCmd::LoadMedia(k))
+        _ => ()
+      }
     }
   })
+  let wake = fn() {
+    let k = signals::untracked(fn() { key() })
+    match signals::untracked(fn() { m.media_of(k) }) {
+      Some(comma_app_state::MediaState::MediaRefused(why)) if comma_app_state::avatar_read_retryable(why) =>
+        more_do(m, comma_app_state::MoreCmd::LoadMedia(k))
+      _ => ()
+    }
+  }
+  at.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) { if front { wake() } }, at_start=false)
+  at.reacts(fn() { m.more.connection_back.get() }, fn(_n : Int) { wake() }, at_start=false)
+}
+
+// (a picture's bytes by its media key (`key`, "" none), given to the host to draw once they are here, once a key;
+// asked for as `ask_avatar` asks; while a new key (a new revision) is read, the picture shown before stays until the
+// new one is here (useProfileAvatarUrl.ts), none once it is refused)
+fn face_picture(at : view::View, m : comma_app_state::AppModel, key : () -> String) -> () -> Option[String] {
+  ask_avatar(at, m, key)
   let given : signals::Ref[String] = signals::ref_new("")
+  let shown : signals::Ref[Option[String]] = signals::ref_new(None)
   at.memo_by(fn() -> Option[String] {
     let k = key()
-    if k == "" {
-      return None
-    }
-    match m.media_of(k) {
-      Some(comma_app_state::MediaState::MediaHere(bytes, _)) => {
-        let held = mem_key(k)
-        if given.v != held {
-          given.v = held
-          ui::add_image(held, bytes)
+    let now = if k == "" {
+      None
+    } else {
+      match m.media_of(k) {
+        Some(comma_app_state::MediaState::MediaHere(bytes, _)) => {
+          let held = mem_key(k)
+          if given.v != held {
+            given.v = held
+            ui::add_image(held, bytes)
+          }
+          Some(held)
         }
-        Some(held)
+        None | Some(comma_app_state::MediaState::MediaAsked) => shown.v
+        _ => None
       }
-      _ => None
     }
+    shown.v = now
+    now
   }, fn(a, b) { a == b })
 }
 
@@ -191,12 +213,14 @@ fn face_picture(at : view::View, m : comma_app_state::AppModel, key : () -> Stri
 /// rounded square (TeamWorkspaceAvatar.tsx): a team's org icon where it has one, else the initials of its
 /// organization's name (else its own), white on the colour that name takes (`workspace_tint`) for a team.
 pub fn workspace_face(parent : view::View, m : comma_app_state::AppModel, ws : () -> Option[comma_app_state::WorkspaceRef], size~ : comma_ui::AvatarSize = comma_ui::AvatarSize::AvatarSm) -> Unit {
+  // (made again only for another workspace or kind: a new org icon revision or name is the same face, its picture
+  // before kept while the new one is read)
   parent.switch_by(fn() {
     match ws() {
-      Some(w) if w.kind != "standard" && w.kind != "" => Some(w)
+      Some(w) if w.kind != "standard" && w.kind != "" => Some((w.id, w.kind))
       _ => None
     }
-  }, fn(slot : view::View, team : Option[comma_app_state::WorkspaceRef]) -> Unit {
+  }, fn(slot : view::View, team : Option[(String, String)]) -> Unit {
     match team {
       None => {
         // (UserAvatar: the picture being sent or saved (useProfileAvatarUrl.ts), else the name's initials)
@@ -208,11 +232,19 @@ pub fn workspace_face(parent : view::View, m : comma_app_state::AppModel, ws : (
           }
         })
       }
-      Some(w) => {
-        let name = if w.org_name != "" { w.org_name } else { w.name }
-        let team_kind = w.kind == "team"
-        let icon = face_picture(slot, m, fn() { if team_kind && w.icon_hash != "" { org_icon_key(w.id, w.icon_hash) } else { "" } })
-        let _ = comma_ui::avatar_node(slot, fn() { name }, size~, square=true, src=icon, tint=fn() { if team_kind { Some(comma_ui::workspace_tint(name)) } else { None } })
+      Some((id, kind)) => {
+        // (its name and org icon revision now, the last known kept while the workspace is not there)
+        let last : signals::Ref[(String, String)] = signals::ref_new(("", ""))
+        let now = slot.memo_by(fn() {
+          match ws() {
+            Some(w) if w.id == id => last.v = (if w.org_name != "" { w.org_name } else { w.name }, w.icon_hash)
+            _ => ()
+          }
+          last.v
+        }, fn(a, b) { a == b })
+        let team_kind = kind == "team"
+        let icon = face_picture(slot, m, fn() { let hash = now().1; if team_kind && hash != "" { org_icon_key(id, hash) } else { "" } })
+        let _ = comma_ui::avatar_node(slot, fn() { now().0 }, size~, square=true, src=icon, tint=fn() { if team_kind { Some(comma_ui::workspace_tint(now().0)) } else { None } })
       }
     }
   })
@@ -229,8 +261,39 @@ fn current_workspace(m : comma_app_state::AppModel) -> Option[comma_app_state::W
   None
 }
 
-// (the workspace switcher at the rail's foot: the workspace's face (`workspace_face`), opening the account menu: the
-// workspaces, each with its face, Settings and Sign out)
+// (a workspace's name in the account menu (contract.ts `workspaceLabel`): a team's its organization's (else its own),
+// a guest's its own, the person's own "Personal")
+fn workspace_label(w : comma_app_state::WorkspaceRef) -> String {
+  let personal = msg("workspace_personal_label")
+  if w.kind == "team" {
+    if w.org_name != "" { w.org_name } else if w.name != "" { w.name } else { personal }
+  } else if w.kind == "guest" {
+    if w.name != "" { w.name } else { personal }
+  } else {
+    personal
+  }
+}
+
+// (Settings' own shortcut in the account menu, as the person bound it (`appKeybindingKeycaps`): a chord's keys as one
+// run, a sequence's key by key)
+fn settings_keys(m : comma_app_state::AppModel) -> String {
+  let b = comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), comma_app_state::Shortcut::GoSettings)
+  let caps = comma_app_state::binding_caps(b, m.platform)
+  let sep = match b { comma_app_state::Binding::Sequence(_, _) => " "; _ => "" }
+  let mut out = ""
+  for i, c in caps {
+    out = if i == 0 { c } else { out + sep + c }
+  }
+  out
+}
+
+// (SidebarChrome.tsx `SidebarAccountMenu`: the account's item at the rail's foot (`workspace_face`, its dot while
+// invitations wait), opening its one menu (`menuCompactClasses min-w-56`, `placement="right bottom"`): Settings with its
+// shortcut, Invite and manage members (a Team Workspace's owner or admin: Settings at its Members), a separator, Switch
+// workspace (its dot while invitations wait) opening beside it (`min-w-64 max-w-80`, `placement="right bottom"
+// offset={0}`): under the account's email each workspace with its face (the one worked in ticked), the invitations to
+// review, then under Account the other accounts kept on this device, Create team workspace… and Add an account…; then
+// Sign out. A guest has only Settings and Sign out.)
 fn workspace_switcher(r : view::View, f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
@@ -243,6 +306,17 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
       create_team_dialog(f, creating)
     }
   })
+  // (the invitation whose details are open, chosen from the menu)
+  let reviewing : signals::Signal[Option[comma_app_state::TeamInvitationRow]] = signals::signal(None)
+  let reviewing_open = signals::signal(false)
+  let review_made = [false]
+  r.reacts(fn() { reviewing_open.get() }, fn(on : Bool) {
+    if on && !review_made[0] {
+      review_made[0] = true
+      invitation_dialog(f, reviewing, reviewing_open)
+    }
+  })
+  let inviting = fn() { !m.more.guest_session.get() && m.more.invitations.get().length() > 0 }
   let _ = r.box(fn(sw : view::View) -> Unit {
     // (SidebarChrome.tsx:169 / LeftRail.tsx:47-90 / comma_ui rail_item_node: foot has no extra bottom margin because
     // the row's `py-sm` (8) + icon slot's `py-xs` (4) already supply the 12px bottom inset)
@@ -258,33 +332,165 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
       .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
       .radius(view::Live::Is(comma_tokens::radius_lg))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      let _ = b.box(fn(slot : view::View) -> Unit {
-        let _ = slot
-        .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
-        .radius(view::Live::Is(comma_tokens::radius_sm))
-        .ground(view::Live::By(fn() { let c = comma_ui::colors(); if open.get() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(b)) } }))
-        workspace_face(slot, m, fn() { current_workspace(m) })
+      let _ = b.box(fn(host : view::View) -> Unit {
+        let _ = host.box(fn(slot : view::View) -> Unit {
+          let _ = slot
+          .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
+          .radius(view::Live::Is(comma_tokens::radius_sm))
+          .ground(view::Live::By(fn() { let c = comma_ui::colors(); if open.get() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(b)) } }))
+          workspace_face(slot, m, fn() { current_workspace(m) })
+        })
+        // (LeftRailItemControl's `badge`: the rail's unread dot while invitations wait)
+        host.show(inviting, at_once=true, fn(d : view::View) -> Unit {
+          let _ = d
+          .over(view::Live::Is(true), edges=(None, Some(comma_ui::tw(0.5)), Some(comma_ui::tw(1.0)), None))
+          .width(view::Live::Is(Some(7.2)))
+          .height(view::Live::Is(Some(7.2)))
+          .radius(view::Live::Is(3.6))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+          .ring(view::Live::By(fn() { (1.5, 0.0, comma_ui::colors().bg_window) }))
+        })
       })
     }, hover_ground=false)
     comma_ui::tooltip_node(f.layer, face, face_label, side=view::Side::Right, disabled=fn() { open.get() })
-    // (the account menu: the workspaces (the one worked in checked; another one switched to), Settings, then Sign out)
-    comma_ui::menu_node(f.layer, face, open, fn() {
-      let rows : Array[comma_ui::MenuRow] = []
+    // (its rows follow what they name while it is open (a role lost, an invitation answered); another workspace or
+    // account worked in closes it)
+    comma_ui::menu_node(f.layer, face, open, fn() { account_menu_rows(m, creating, reviewing, reviewing_open) }, label=msg("nav_account_menu"), width=comma_ui::tw(56.0), side=view::Side::Right, along=view::Along::End, live=true)
+    sw.reacts(fn() { (m.ui.workspace_id.get(), m.account.get().email) }, fn(_k : (String, String)) {
+      if signals::untracked(fn() { open.get() }) {
+        comma_ui::cause(fn() { open.set(false) })
+      }
+    }, at_start=false)
+  })
+}
+
+// (the account menu's rows, as SidebarChrome.tsx makes them)
+fn account_menu_rows(m : comma_app_state::AppModel, creating : signals::Signal[Bool], reviewing : signals::Signal[Option[comma_app_state::TeamInvitationRow]], reviewing_open : signals::Signal[Bool]) -> Array[comma_ui::MenuRow] {
+  let guest = m.more.guest_session.get()
+  // (a guest Session has only its Router chat: no workspace to switch to, create or be invited to)
+  let team_capable = !guest
+  let others = if m.can(comma_app_state::app_menu) { Some(m.settings_feed.get().other_accounts) } else { None }
+  let account = msg("nav_account_menu")
+  let rows : Array[comma_ui::MenuRow] = []
+  rows.push(comma_ui::menu_item(msg("nav_settings"), fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General)) }, shortcut=settings_keys(m)))
+  // (the modal opens on the team's Members over the page the person is on)
+  if team_capable && m.ui.manage_members.get() {
+    rows.push(comma_ui::menu_item(msg("nav_manage_members"), fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers)) }))
+  }
+  // (`<MenuSeparator />`: before what comes next)
+  let mut divided = true
+  if team_capable || others is Some(_) {
+    let sub : Array[comma_ui::MenuRow] = []
+    if team_capable {
+      let email = m.account.get().email
       let now = m.ui.workspace_id.get()
-      for w in m.ui.workspaces.get() {
+      let listed = m.ui.workspaces.get()
+      let shown = if listed.length() > 0 { listed } else { match current_workspace(m) { Some(w) => [w]; None => [] } }
+      // (none known yet: the account's email heads an empty list, as the React menu's section does)
+      if shown.length() == 0 {
+        sub.push(comma_ui::menu_heading(email))
+      }
+      // (each row keyed by its workspace and its icon's revision: a new icon drawn while the menu is open)
+      for w in shown {
         let id = w.id
         let face = w
-        rows.push(comma_ui::menu_item(w.name, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(id))) }, checked=id == now, leading=fn(v : view::View) { workspace_face(v, m, fn() { Some(face) }, size=comma_ui::AvatarSize::AvatarMenu) }))
+        sub.push(comma_ui::menu_item(workspace_label(w), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(id))) }, leading=fn(v : view::View) { workspace_face(v, m, fn() { Some(face) }, size=comma_ui::AvatarSize::AvatarMenu) }, end_icon?=(if id == now { Some(ic("CheckIcon")) } else { None }), section=email, key=id + ":" + w.icon_hash))
       }
-      // (Create team workspace…, where the account is in a personal workspace: SidebarChrome's `canCreateTeam`)
-      if !m.settings_feed.get().team {
-        rows.push(comma_ui::menu_item(msg("workspace_create_team"), fn() { comma_ui::cause(fn() { creating.set(true) }) }, divided=rows.length() > 0))
+      for inv in m.more.invitations.get() {
+        let row = inv
+        let org = inv.org_name
+        sub.push(comma_ui::menu_item(msg("workspace_invitation_title", args=[("orgName", org)]), fn() {
+          comma_ui::cause(fn() {
+            reviewing.set(Some(row))
+            reviewing_open.set(true)
+          })
+        }, leading=fn(v : view::View) { let _ = comma_ui::avatar_node(v, fn() { org }, size=comma_ui::AvatarSize::AvatarMenu, square=true, tint=fn() { Some(comma_ui::workspace_tint(org)) }) }, detail=if inv.invited_by != "" { msg("workspace_invitation_invited_by", args=[("inviter", inv.invited_by)]) } else { "" }, section=msg("workspace_invitation_section"), key=inv.binding_id + ":" + inv.binding_version.to_string()))
       }
-      rows.push(comma_ui::menu_item(msg("nav_settings"), fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General)) }, icon=ic("SettingsIcon"), divided=rows.length() > 0))
-      rows.push(comma_ui::menu_item(msg("nav_sign_out"), fn() { m.act(comma_app_state::AppAction::SignOut) }, divided=true))
-      rows
-    }, label=msg("nav_account_menu"), width=comma_ui::tw(52.0), side=view::Side::Right)
-  })
+    }
+    let can_create = team_capable && m.ui.can_create_team.get()
+    if others is Some(_) || can_create {
+      match others {
+        Some(list) => {
+          for a in list {
+            let (user, email) = a
+            sub.push(comma_ui::menu_item(email, fn() { act_do(m, comma_app_state::SettingsCmd::SwitchAccount(user)) }, leading=fn(v : view::View) { let _ = comma_ui::avatar_node(v, fn() { email }, size=comma_ui::AvatarSize::AvatarMenu) }, section=account, key=user))
+          }
+        }
+        None => ()
+      }
+      if can_create {
+        sub.push(comma_ui::menu_item(msg("workspace_create_team"), fn() { comma_ui::cause(fn() { creating.set(true) }) }, section=account))
+      }
+      if others is Some(_) {
+        sub.push(comma_ui::menu_item(msg("nav_add_account"), fn() { act_do(m, comma_app_state::SettingsCmd::AddAccount) }, section=account))
+      }
+    }
+    rows.push(comma_ui::menu_submenu(msg("nav_workspace_switcher"), sub, divided=true, dot=m.more.invitations.get().length() > 0 && team_capable, sub_width=(comma_ui::tw(64.0), comma_ui::tw(80.0)), sub_bottom=true))
+    divided = false
+  }
+  rows.push(comma_ui::menu_item(msg("nav_sign_out"), fn() { m.act(comma_app_state::AppAction::SignOut) }, divided~))
+  rows
+}
+
+// (the invitation chosen from the account menu, its details (Dialog `workspace_invitation_dialog_title`): whom the
+// account joins as, who invited it; Decline and Accept, neither twice while one is under way; answered, it closes (the
+// invitation gone from the list), a failure keeps it open to try again)
+fn invitation_dialog(f : Frame, reviewing : signals::Signal[Option[comma_app_state::TeamInvitationRow]], open : signals::Signal[Bool]) -> Unit {
+  let m = f.model
+  let busy = fn() { match reviewing.get() { Some(r) => m.more.busy.get().contains("invite:" + r.binding_id); None => false } }
+  f.layer.node().reacts(fn() {
+    match reviewing.get() {
+      Some(r) => {
+        let mut here = false
+        for i in m.more.invitations.get() {
+          if i.binding_id == r.binding_id {
+            here = true
+          }
+        }
+        !here
+      }
+      None => false
+    }
+  }, fn(gone : Bool) {
+    if gone {
+      comma_ui::cause(fn() {
+        open.set(false)
+        reviewing.set(None)
+      })
+    }
+  }, at_start=false)
+  let answer = fn(accept : Bool) {
+    match signals::untracked(fn() { reviewing.get() }) {
+      Some(r) =>
+        if !signals::untracked(busy) {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(if accept { comma_app_state::MoreCmd::AcceptInvitation(r.binding_id, r.binding_version) } else { comma_app_state::MoreCmd::DeclineInvitation(r.binding_id, r.binding_version) })))
+        }
+      None => ()
+    }
+  }
+  comma_ui::dialog_node(f.layer, open, fn() { msg("workspace_invitation_dialog_title") }, description=fn() {
+    match reviewing.get() {
+      Some(r) => msg("workspace_invitation_body", args=[("orgName", r.org_name), ("email", r.comma_email)])
+      None => ""
+    }
+  }, body=fn(b : view::View) {
+    // (`text-sm text-tertiary`: who invited, `name (email)` where both are known)
+    b.switch_by(fn() { reviewing.get() }, fn(v : view::View, k : Option[comma_app_state::TeamInvitationRow]) -> Unit {
+      match k {
+        Some(r) => {
+          let inviter = if r.invited_by != "" && r.invited_by_email != "" && r.invited_by != r.invited_by_email { r.invited_by + " (" + r.invited_by_email + ")" } else { r.invited_by }
+          if inviter != "" {
+            let _ = words_node(v, fn() { msg("workspace_invitation_invited_by", args=[("inviter", inviter)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          }
+        }
+        None => ()
+      }
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("workspace_invitation_decline") }, fn() { answer(false) }, disabled=busy)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("workspace_invitation_accept") }, fn() { answer(true) }, hierarchy=comma_ui::Hierarchy::Primary, disabled=busy)
+  }, dismiss_while=fn() { !busy() })
 }
 
 ///|
@@ -318,7 +524,6 @@ pub fn edit_menu_words() -> Array[String] {
 pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view::View, Frame) -> Unit, traffic_lights~ : Bool = false, layer? : comma_ui::Layer) -> Unit {
   let layer = own_layer(root, layer)
   let frame = Frame::{ layer, model: m }
-  let notif_host = NotificationsPopoverHost::new(root, m)
   // (the rail's order, this device's preference; a drag along the rail moves a place, the drop's slot shown meanwhile)
   let order = fn() { rail_order(m.pref(rail_order_pref, ""), people=m.people_enabled()) }
   let dragging : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
@@ -410,7 +615,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
       })
     })
     let rail_shown = signals::computed(fn(_) { m.rail_shown() })
-    let inbox_dot = signals::computed(fn(_) { m.inbox_badge_count() > 0 })
+    let inbox_dot = signals::computed(fn(_) { m.inbox_tab_unread() })
     let home_dot = signals::computed(fn(_) { !m.floating_router_on() && m.router_unread.get() > 0L })
     let _ = win.box(fn(body : view::View) -> Unit {
       // (AppLayout `.comma-content`: the window's `--comma-window-inset` (space-xs) on its right and foot, and on its
@@ -420,17 +625,9 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         let _ = rail.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
         // (made again only as the places move; a new unread or another language redraws just the pip or the names, so
         // the account menu open at its foot stays open)
-        rail.switch_by(fn() { (order(), m.floating_layout_enabled()) }, fn(rail : view::View, k : (Array[comma_app_state::Nav], Bool)) -> Unit {
-        let (places, floating) = k
+        rail.switch_by(order, fn(rail : view::View, places : Array[comma_app_state::Nav]) -> Unit {
         let _ = rail.row(view::Live::Is(true))
-        let items = rail_items(
-          inbox_dot=fn() { inbox_dot.get() },
-          home_dot=fn() { home_dot.get() },
-          order=places,
-          floating=floating,
-          bell_hover=fn(inside : Bool) { notif_host.bell_hover(inside, signals::untracked(fn() { dragging.get().is_some() })) },
-          bell_node=fn(v : view::View) { notif_host.set_bell(v) },
-        )
+        let items = rail_items(inbox_dot=fn() { inbox_dot.get() }, home_dot=fn() { home_dot.get() }, order=places)
         let rail_list : Array[comma_ui::RailItem] = []
         for e in items {
           rail_list.push(e.1)
@@ -438,20 +635,9 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         let r = comma_ui::left_rail_of(
           rail,
           rail_list,
+          fn(i : Int) { is_nav(items[i].0.message_key()) },
           fn(i : Int) {
-            if floating && items[i].0 == comma_app_state::Nav::Inbox {
-              is_nav(items[i].0.message_key()) || m.notifications_popover.get() != comma_app_state::NotificationsPopoverMode::Closed
-            } else {
-              is_nav(items[i].0.message_key())
-            }
-          },
-          fn(i : Int) {
-            if floating && items[i].0 == comma_app_state::Nav::Inbox {
-              notif_host.toggle_pinned()
-            } else {
-              notif_host.close()
-              m.act(comma_app_state::AppAction::Navigate(comma_app_state::route_of_nav(items[i].0, view=signals::untracked(fn() { m.tasks_view.get() }))))
-            }
+            m.act(comma_app_state::AppAction::Navigate(comma_app_state::route_of_nav(items[i].0, view=signals::untracked(fn() { m.tasks_view.get() }))))
           },
           foot=fn(r : view::View) {
             let _ = r.box(fn(col : view::View) -> Unit {
@@ -462,41 +648,47 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           },
           label=msg("nav_primary"),
         )
-        notif_host.set_rail(r)
         rail_drag(r, m, items.length(), dragging)
         })
       })
       let _ = body.box(fn(panel : view::View) -> Unit {
-        // (.comma-content: its inner corner (radius-xl less the window inset 0), shadow-sm, a 0.5px border-primary
-        // ring drawn over what it holds, main-panel-bg, clipped)
-        let corner = comma_tokens::radius_xl
-        let _ = panel.fill()
-        comma_ui::face(panel, fn() { corner }, fn() { comma_ui::colors().main_panel_bg }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
-        let _ = panel.box(fn(inner : view::View) -> Unit {
-          let _ = inner.fill().row(view::Live::Is(true)).radius(view::Live::Is(corner)).clips(view::Live::Is(true))
-          // (the route outlet, then the Chat Sidebar beside it while open: AppLayout's ChatSidebarSlot)
-          let _ = inner.box(fn(outlet : view::View) -> Unit {
-            let _ = outlet.fill()
-            page(outlet, frame)
+        // (`.comma-content.comma-content-split`: no ground, corner, shadow or clip of its own; the route outlet and the
+        // Chat Sidebar are two cards over the window's ground, `--comma-split-panel-gap` apart while the sidebar is
+        // open: AppLayout.tsx CommaContent, shell-layout.css)
+        let _ = panel.fill().row(view::Live::Is(true))
+        let _ = panel.box(fn(card : view::View) -> Unit {
+          // (`.comma-route-outlet`: `flex-1 overflow-clip bg-main-panel-bg`; its width steps at once as the sidebar
+          // takes its room or gives it back, the gap with it, all it holds laid out anew in that frame)
+          let _ = card.fill().lays_anew(view::Live::By(fn() {
+            let (w, _) = m.window.get()
+            let side = if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_app_state::split_panel_gap } else { 0.0 }
+            comma_app_state::route_width_for(w, rail_shown.get(), comma_tokens::space_xs) - side
+          }))
+          panel_card(card, fn(inner : view::View) {
+            let _ = inner.box(fn(outlet : view::View) -> Unit {
+              let _ = outlet.fill()
+              page(outlet, frame)
+            })
           })
-          // (it slides in from the panel's edge and out over the route, its room taken and given back at once:
-          // RightSidebar.tsx, right-sidebar-tabs.css)
-          comma_ui::side_panel_node(
-            inner,
-            fn() { m.right_sidebar_open.get() },
-            fn() { m.clamped_sidebar_width() },
-            fn(side : view::View) { chat_sidebar_node(side, frame) },
-            resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
-            tip=(layer, fn() { msg("shell_sidebar_drag_to_resize") }),
-          )
         })
-        let _ = panel.box(fn(ring : view::View) -> Unit {
-          let _ = ring
-          .over(view::Live::Is(true))
-          .points(view::Live::Is(false))
-          .radius(view::Live::Is(corner))
-          .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
-        })
+        // (`.comma-chat-sidebar`: it slides in from past the window's edge and out over the route, its room taken and
+        // given back at once: RightSidebar.tsx, right-sidebar-tabs.css; its surface the second card. On its way out it
+        // keeps the width it was last drawn at while open, as the surface keeps its box while it moves by transform)
+        let side_drawn = signals::ref_new(signals::untracked(fn() { m.clamped_sidebar_width() }))
+        comma_ui::side_panel_node(
+          panel,
+          fn() { m.right_sidebar_open.get() },
+          fn() {
+            if m.right_sidebar_open.get() {
+              side_drawn.v = m.clamped_sidebar_width()
+            }
+            side_drawn.v
+          },
+          fn(side : view::View) { panel_card(side, fn(inner : view::View) { chat_sidebar_node(inner, frame) }) },
+          resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
+          tip=(layer, fn() { msg("shell_sidebar_drag_to_resize") }),
+          split=true,
+        )
       })
     })
   })
@@ -506,7 +698,6 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
     let _ = over.over(view::Live::Is(true)).points(view::Live::By(fn() { m.more.route.get() != None }))
     web_route_page(over, frame)
   })
-  notifications_popover_node(frame.layer.node(), frame, notif_host)
   floating_agent_browser_overlay(frame)
   settings_modal(frame)
   palette_node(root, frame)
@@ -517,6 +708,27 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   lost_workspace_dialog(frame)
   onboarding_node(frame)
   notices_node(frame, owner=Some(root))
+}
+
+///|
+/// One of the content panel's cards in `card` (shell-layout.css `.comma-content-split > .comma-route-outlet` and
+/// `> .comma-chat-sidebar > .comma-chat-sidebar-surface`): `--comma-window-inner-corner-radius` (radius-xl less the
+/// window inset 0), main-panel-bg, `shadow-xs` and its 0.5px border-primary hairline, what `body` makes in it clipped
+/// to its corner.
+fn panel_card(card : view::View, body : (view::View) -> Unit) -> Unit {
+  let corner = comma_tokens::radius_xl
+  comma_ui::face(card, fn() { corner }, fn() { comma_ui::colors().main_panel_bg }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+  let _ = card.box(fn(inner : view::View) -> Unit {
+    let _ = inner.fill().radius(view::Live::Is(corner)).clips(view::Live::Is(true))
+    body(inner)
+  })
+  let _ = card.box(fn(ring : view::View) -> Unit {
+    let _ = ring
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .radius(view::Live::Is(corner))
+    .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+  })
 }
 
 // (a drag along the rail, `r`, moves the place it started on to where it is let go (kept in this device's
@@ -597,15 +809,21 @@ pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
   let m = f.model
   let host = owner.unwrap_or(f.layer.node())
   let toaster = comma_ui::Toaster::new()
+  let floating_vis = signals::computed(fn(_) { m.floating_router_visible() })
+  let is_login = signals::computed(fn(_) { m.route.get() == comma_app_state::Route::Login })
   comma_ui::toaster_node(f.layer, toaster, lives_with=Some(host), right_offset=fn() {
-    if m.floating_router_on() && m.router_open() {
+    if m.router_open() {
       if m.router_expanded() { 756.0 } else { 436.0 }
+    } else if !floating_vis.get() && due_upcoming_meetings(m).length() > 0 {
+      340.0
     } else {
       0.0
     }
   })
   let _ = host.owns(fn() { toaster.dismiss_all() })
-  host.reacts(fn() { m.route.get() == comma_app_state::Route::Login }, fn(login : Bool) {
+  // (AirDrop's transfers to this window's chat ride the same stack: nearby.pion)
+  airdrop_toasts(host, m, toaster)
+  host.reacts(fn() { is_login.get() }, fn(login : Bool) {
     if login {
       toaster.dismiss_all()
     }
@@ -634,6 +852,15 @@ pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
       m.ui.notice_queue.set([])
     }
   })
+  // (a toast that stays let go under its key: `AppModel::unsay`)
+  host.reacts(fn() { m.ui.notices_gone.get() }, fn(gone : Array[String]) {
+    for k in gone {
+      toaster.dismiss_key(k)
+    }
+    if gone.length() > 0 {
+      m.ui.notices_gone.set([])
+    }
+  })
 }
 
 ///|
@@ -655,6 +882,24 @@ pub fn search_keys(m : comma_app_state::AppModel) -> String {
   }
 }
 
+// (`comma_ui::page_enter` plus `chat_in_motion`: while a page or workspace fades in, overlays inside an embedded chat
+// such as Back to bottom wait until opacity settles so underlying thread text never bleeds through a translucent pill;
+// clears `entering` from the existing `.alpha` binding so enter transitions add zero extra frame-clock subscribers)
+fn page_enter_chat(parent : view::View, v : view::View, ms~ : Double = comma_tokens::ms_state_swap_enter) -> Unit {
+  let e = comma_ui::opening(v, fn() { true }, ms, ms, in_ease=comma_tokens::ease_surface_smooth_out)
+  let entering : signals::Signal[Bool] = signals::signal(!ui::reduced_motion())
+  let _ = v
+  .alpha(view::Live::By(fn() {
+    let s = e.shown(v)
+    if s >= 0.99 && signals::untracked(fn() { entering.get() }) {
+      entering.set(false)
+    }
+    s
+  }))
+  .offset(view::Live::By(fn() { (0.0, comma_tokens::motion_distance_menu_enter * (1.0 - e.shown(v))) }))
+  chat_in_motion.provide_by(v, fn() { chat_in_motion.get(parent) || entering.get() })
+}
+
 fn route_slot_id(r : comma_app_state::Route) -> Int {
   match r {
     comma_app_state::Route::Home => 0
@@ -668,32 +913,26 @@ fn route_slot_id(r : comma_app_state::Route) -> Int {
   }
 }
 
-// Lazily mount a route page on its first visit and retain its subtree behind `laid_nowhere` + `quiet_cycles`
-// when inactive so navigating between visited routes avoids destroying and rebuilding the whole page tree.
-// Driven by per-slot `mounted`/`active` signals demuxed once in `route_page` so `m.route` never fans out
-// across all retained slots.
-fn retained_route_slot(
-  inner : view::View,
-  layer : comma_ui::Layer,
-  mounted : signals::Signal[Bool],
-  active : signals::Signal[Bool],
-  build : (view::View) -> Unit,
-) -> Unit {
-  inner.show(fn() { mounted.get() }, fn(v : view::View) -> Unit {
-    let is_on = fn() { active.get() }
-    layer.scope_surface(v, is_on)
-    let _ = v
-      .fill()
-      .laid_nowhere(view::Live::By(fn() { !active.get() }))
-      .quiet_cycles(view::Live::By(fn() { !active.get() }))
-    comma_ui::page_enter_on(v, is_on)
-    build(v)
-  })
+// Build the route page for retained `EachKept` slot `id` inside `v`.
+fn build_route_slot(id : Int, v : view::View, f : Frame, is_on : () -> Bool) -> Unit {
+  let m = f.model
+  match id {
+    0 => home_page(v, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true, active=is_on)
+    1 => tasks_page(v, f, active=is_on)
+    2 => task_detail_page(v, f, dialogs=false)
+    3 => inbox_page(v, f, dialogs=false)
+    4 => drive_page(v, f)
+    5 => plugins_page(v, f)
+    6 => apps_page(v, f)
+    7 => people_page(v, f)
+    _ => ()
+  }
 }
 
 ///|
 /// The app's router in `inner`: the page the model's route names, coming in as it is chosen (`page_enter_on`: the page
-/// before hidden at once via `laid_nowhere`, this one entering over state-swap-enter while retaining visited pages).
+/// before parked at rest via `View::each(..., keeps=...)` with holds kept so layout caches survive and bindings rest
+/// while inactive, and this one entering over state-swap-enter).
 pub fn route_page(inner : view::View, f : Frame) -> Unit {
   let m = f.model
   set_chat_layer(f.layer)
@@ -704,39 +943,71 @@ pub fn route_page(inner : view::View, f : Frame) -> Unit {
     send_to_dialog(f.layer, m)
     share_dialog(f.layer, m)
   })
-  let init_slot = route_slot_id(signals::untracked(fn() { m.route.get() }))
+  // (derive route slot once; keep shell routes inactive/unmounted behind full-screen web routes)
+  let current_slot = fn() -> Int {
+    if m.more.route.get() != None {
+      -1
+    } else {
+      route_slot_id(m.route.get())
+    }
+  }
+  let init_slot = signals::untracked(current_slot)
+  let active_slot : signals::Signal[Int] = signals::signal(init_slot)
   let slot_active : Array[signals::Signal[Bool]] = []
-  let slot_mounted : Array[signals::Signal[Bool]] = []
   for i in 0..<8 {
-    let on = i == init_slot
-    slot_active.push(signals::signal(on))
-    slot_mounted.push(signals::signal(on))
+    slot_active.push(signals::signal(i == init_slot))
+  }
+  let visited : Array[Int] = []
+  if init_slot >= 0 && init_slot < 8 {
+    visited.push(init_slot)
   }
   let prev_slot = [init_slot]
-  inner.reacts(fn() { route_slot_id(m.route.get()) }, fn(next : Int) -> Unit {
+  inner.reacts(current_slot, fn(next : Int) -> Unit {
     let prev = prev_slot[0]
     if prev != next {
       reset_chat_dialogs()
-      if prev >= 0 && prev < 8 {
-        slot_active[prev].set(false)
-      }
-      if next >= 0 && next < 8 {
-        if !slot_mounted[next].untracked() {
-          slot_mounted[next].set(true)
-        }
-        slot_active[next].set(true)
-      }
       prev_slot[0] = next
+      signals::batch(fn() {
+        if prev >= 0 && prev < 8 {
+          slot_active[prev].set(false)
+        }
+        if next >= 0 && next < 8 {
+          if !visited.contains(next) {
+            visited.push(next)
+          }
+          slot_active[next].set(true)
+        }
+        active_slot.set(next)
+      })
     }
   }, at_start=false)
-  retained_route_slot(inner, f.layer, slot_mounted[0], slot_active[0], fn(v : view::View) -> Unit { home_page(v, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true) })
-  retained_route_slot(inner, f.layer, slot_mounted[1], slot_active[1], fn(v : view::View) -> Unit { tasks_page(v, f, active=fn() { slot_active[1].get() }) })
-  retained_route_slot(inner, f.layer, slot_mounted[2], slot_active[2], fn(v : view::View) -> Unit { task_detail_page(v, f, dialogs=false) })
-  retained_route_slot(inner, f.layer, slot_mounted[3], slot_active[3], fn(v : view::View) -> Unit { inbox_page(v, f, dialogs=false) })
-  retained_route_slot(inner, f.layer, slot_mounted[4], slot_active[4], fn(v : view::View) -> Unit { drive_page(v, f) })
-  retained_route_slot(inner, f.layer, slot_mounted[5], slot_active[5], fn(v : view::View) -> Unit { plugins_page(v, f) })
-  retained_route_slot(inner, f.layer, slot_mounted[6], slot_active[6], fn(v : view::View) -> Unit { apps_page(v, f) })
-  retained_route_slot(inner, f.layer, slot_mounted[7], slot_active[7], fn(v : view::View) -> Unit { people_page(v, f) })
+  inner.each(
+    fn() {
+      let a = active_slot.get()
+      if a >= 0 && a < 8 { [a] } else { [] }
+    },
+    fn(id : Int) { id },
+    fn(v : view::View, id_sig : signals::Signal[Int]) -> Unit {
+      let id = signals::untracked(fn() { id_sig.get() })
+      let is_on = fn() { slot_active[id].get() }
+      f.layer.scope_surface(v, is_on)
+      let _ = v.fill()
+      comma_ui::page_enter_on(v, is_on)
+      build_route_slot(id, v, f, is_on)
+    },
+    at_once=true,
+    keeps=fn() {
+      let a = active_slot.get()
+      let kept : Array[Int] = []
+      for k in visited {
+        if k != a {
+          kept.push(k)
+        }
+      }
+      kept
+    },
+    keeps_holds=fn(_) { true },
+  )
 }
 
 ///|
@@ -748,16 +1019,19 @@ pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights
   let _ = root.keymap(view::Live::Is(accept_suggestion_keys()))
   // (the layer in the window's root itself: `over_all` puts it over the rest only there)
   let layer = own_layer(root, None)
-  root.show(fn() { m.route.get() == comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
+  let is_login = signals::computed(fn(_) { m.route.get() == comma_app_state::Route::Login })
+  root.show(fn() { is_login.get() }, fn(v : view::View) -> Unit {
     let _ = v.fill()
     login_page(v, m, layer~)
   })
-  root.show(fn() { m.route.get() != comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
+  root.show(fn() { !is_login.get() }, fn(v : view::View) -> Unit {
     let _ = v.fill()
     // (signed in, the workspace comes in as the iOS app's does (CommaApp.swift: `CommaMotion.stageExit`, the login
     // stage's exit on surface-smooth-out))
-    comma_ui::page_enter(v, ms=comma_tokens::ms_login_stage_exit)
+    page_enter_chat(root, v, ms=comma_tokens::ms_login_stage_exit)
     app_frame(v, m, route_page, traffic_lights~, layer~)
+    // (someone nearby asked to connect: the connect card, nearby.pion)
+    nearby_card_node(layer, m)
   })
 }
 

@@ -1,0 +1,14 @@
+// The Chat Sidebar's web views' ground (browser_host.pion).
+
+import "comma_ui"
+
+test "browser_background: a sidebar web view shows the sidebar's opaque main-panel-bg, light and dark, never clear" {
+  comma_ui::set_dark(Some(false))
+  let light = browser_background()
+  comma_ui::set_dark(Some(true))
+  let dark = browser_background()
+  comma_ui::set_dark(Some(false))
+  debug_assert(light == comma_ui::colors().main_panel_bg, "light: main-panel-bg \{light}")
+  debug_assert((light & 0xFFL) == 0xFFL && (dark & 0xFFL) == 0xFFL, "opaque in both: \{light} \{dark}")
+  debug_assert(light != dark, "it follows the theme: \{light} \{dark}")
+}

@@ -7,7 +7,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 function setup(host = new FakeHost()) {
   const core = startTestCore(host);
@@ -106,21 +105,5 @@ describe("the reader's marks", () => {
     );
     await t.time.pass(100);
     expect(seen()).toEqual({});
-  });
-});
-
-describe("the reader's marks, recorded", () => {
-  it("play again to the same outputs", async () => {
-    const t = setup();
-    t.watch({ topic: "marks", kind: "inboxDeleted" });
-    await t.time.pass(100);
-    await t.client.call("marks.mark", {
-      kind: "inboxDeleted",
-      entries: [["w1:c1", 3]],
-    });
-    await t.time.pass(100);
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });

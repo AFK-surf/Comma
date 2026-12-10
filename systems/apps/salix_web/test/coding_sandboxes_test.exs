@@ -5468,23 +5468,26 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert w.spec["created"] == true
   end
 
-  test "a woken sandbox still pending on its disk after 150 s is made again on a new disk, and the Task is told",
+  test "a woken sandbox still pending on its disk after 480 s is made again on a new disk, and the Task is told",
        %{reservation: r} do
     stopped!(r)
     name = CodingSandboxes.sandbox_name("cnv_code", 1)
     sandbox = sandbox_path(r)
     # The node that holds its disk is draining: L4ES accepts the start and
-    # holds the sandbox for that node for 900 s, longer than the start budget.
+    # holds the sandbox for that node for 900 s.
     pinned = %{"state" => "pending", "data_status" => "retained"}
-    for _ <- 1..6, do: Answers.push({"GET", sandbox}, 200, pinned)
+    for _ <- 1..17, do: Answers.push({"GET", sandbox}, 200, pinned)
     w = due!(r)
     assert_received {:l4es, "POST", _, _, %{"name" => ^name}}
     assert w.spec["created"] == true
 
-    # Within L4ES's own 120 s failover grace, the sandbox is left to it.
-    for _ <- 1..4 do
+    # Until L4ES would have stopped a start that no node has room for (420 s),
+    # the sandbox is left to it, past the 5-minute start budget too.
+    for _ <- 1..15 do
       SystemsClock.advance(30_000)
-      assert due!(r).spec["created"] == true
+      w = due!(r)
+      assert w.spec["state"] == "starting"
+      assert w.spec["created"] == true
     end
 
     refute_received {:l4es, "DELETE", _, _, _}
@@ -5496,7 +5499,7 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert path =~ name
     assert w.spec["state"] == "starting"
     assert w.spec["created"] == false
-    assert w.spec["reason"] =~ "no node took it within 150 s"
+    assert w.spec["reason"] =~ "no node took it within 480 s"
     assert is_binary(w.spec["remade_at"])
     assert [%{"content" => told}] = Task.messages()
     assert told =~ "made again on a new disk"
@@ -5505,7 +5508,7 @@ defmodule SalixWeb.CodingSandboxesTest do
     # The draining node keeps the old name until it confirms the destroy, which
     # a node down for maintenance does not do for hours: the new sandbox takes
     # a name of its own, which any node takes. Its start budget runs from the
-    # remake: 330 s after the wake it is still starting.
+    # remake: 630 s after the wake it is still starting.
     remade = CodingSandboxes.sandbox_name("cnv_code", w.generation) <> "-r1"
     SystemsClock.advance(30_000)
     w = due!(r)
@@ -5528,16 +5531,79 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert length(Task.messages()) == 1
   end
 
-  test "a woken sandbox whose delete L4ES refuses keeps its disk, and its Task is not told",
+  test "a woken sandbox that no node has room for keeps its disk, and a reply starts it from that disk",
+       %{reservation: r} do
+    stopped!(r)
+    name = CodingSandboxes.sandbox_name("cnv_code", 1)
+    sandbox = sandbox_path(r)
+    # Every node is full. L4ES's read answers as for a draining node until
+    # L4ES gives the start up, 420 s after it, and keeps the disk.
+    pinned = %{"state" => "pending", "data_status" => "retained"}
+    for _ <- 1..13, do: Answers.push({"GET", sandbox}, 200, pinned)
+    due!(r)
+    assert_received {:l4es, "POST", _, _, %{"name" => ^name}}
+
+    for _ <- 1..13 do
+      SystemsClock.advance(30_000)
+      assert due!(r).spec["state"] == "starting"
+    end
+
+    Answers.push({"GET", sandbox}, 200, %{
+      "state" => "stopped",
+      "data_status" => "retained",
+      "failure" => "no capacity"
+    })
+
+    SystemsClock.advance(30_000)
+    w = due!(r)
+    assert w.spec["state"] == "failed"
+    assert w.spec["remade_at"] == nil
+    refute_received {:l4es, "DELETE", _, _, _}
+    assert [%{"content" => told}] = Task.messages()
+
+    assert told ==
+             "The sandbox could not run: the sandbox stopped: no capacity. Reply to try again."
+
+    reply!(r)
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    due!(r)
+    assert_received {:l4es, "POST", _, _, %{"name" => ^name}}
+    refute_received {:l4es, "DELETE", _, _, _}
+  end
+
+  test "a woken sandbox placed after the start budget has 5 minutes more to connect",
        %{reservation: r} do
     stopped!(r)
     sandbox = sandbox_path(r)
     pinned = %{"state" => "pending", "data_status" => "retained"}
-    for _ <- 1..6, do: Answers.push({"GET", sandbox}, 200, pinned)
+    for _ <- 1..11, do: Answers.push({"GET", sandbox}, 200, pinned)
+    due!(r)
+
+    for _ <- 1..11 do
+      SystemsClock.advance(30_000)
+      due!(r)
+    end
+
+    # Its node has room again 360 s after the wake and takes it, with its disk.
+    Answers.push({"GET", sandbox}, 200, %{"state" => "scheduled", "data_status" => "retained"})
+    SystemsClock.advance(30_000)
+    assert due!(r).spec["state"] == "starting"
+    connect!(r)
+    assert workload(r).spec["state"] == "ready"
+    refute_received {:l4es, "DELETE", _, _, _}
+    assert Task.messages() == []
+  end
+
+  test "a woken sandbox whose delete L4ES refuses keeps its disk, and its start fails",
+       %{reservation: r} do
+    stopped!(r)
+    sandbox = sandbox_path(r)
+    pinned = %{"state" => "pending", "data_status" => "retained"}
+    for _ <- 1..17, do: Answers.push({"GET", sandbox}, 200, pinned)
     Answers.push("DELETE", 503, %{"error" => "unavailable"})
     due!(r)
 
-    for _ <- 1..5 do
+    for _ <- 1..16 do
       SystemsClock.advance(30_000)
       due!(r)
     end
@@ -5548,10 +5614,13 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert w.spec["remade_at"] == nil
     assert Task.messages() == []
 
-    # The create is asked again; the old sandbox answers it, from its disk.
+    # The delete is not asked again: the start is given up, with the disk.
     SystemsClock.advance(30_000)
-    assert due!(r).spec["created"] == true
-    assert Task.messages() == []
+    assert due!(r).spec["state"] == "failed"
+    refute_received {:l4es, "DELETE", _, _, _}
+    assert [%{"content" => told}] = Task.messages()
+    assert told =~ "the sandbox did not start after it waited for its disk's node"
+    refute told =~ "made again"
   end
 
   test "a woken sandbox whose node is dead is left to L4ES, which moves it within the start budget",
@@ -5576,17 +5645,23 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert Task.messages() == []
   end
 
-  test "a new sandbox still pending after 150 s waits for capacity within the start budget",
+  test "a new sandbox that no node has room for fails at the start budget, and nothing is deleted",
        %{reservation: r} do
     :ok = CodingSandboxes.reserve(r)
     due!(r)
     sandbox = sandbox_path(r)
-    Answers.push({"GET", sandbox}, 200, %{"state" => "pending", "data_status" => "unknown"})
-    SystemsClock.advance(151_000)
-    w = due!(r)
-    assert w.spec["state"] == "starting"
-    assert w.spec["created"] == true
+    # No disk of its own waits on a node (`unknown`): only the start budget
+    # bounds the wait, not the remake.
+    waiting = %{"state" => "pending", "data_status" => "unknown"}
+    for _ <- 1..2, do: Answers.push({"GET", sandbox}, 200, waiting)
+    SystemsClock.advance(290_000)
+    assert due!(r).spec["state"] == "starting"
+
+    SystemsClock.advance(20_000)
+    assert due!(r).spec["state"] == "failed"
     refute_received {:l4es, "DELETE", _, _, _}
+    assert [%{"content" => told}] = Task.messages()
+    assert told =~ "did not start within 5 minutes (no L4ES node had room for it)"
   end
 
   test "a start that runs out of its budget says what it waited for", %{reservation: r} do

@@ -34,6 +34,7 @@ import type { SitePermissionMenuProvider } from "../site-permission-menu-window"
 import type { LocalFilePickerProvider } from "../modules/local-files/picker";
 import type { AudioCaptureProvider } from "../modules/audio-capture/index";
 import type { MeetingPresenceProvider } from "../modules/meeting-presence/index";
+import type { ProactivityProvider } from "../proactivity/proactivity-service";
 import type { MeetingRecorderWindowProvider } from "../modules/meeting-recorder/index";
 import type { AirDropReceptionProvider } from "../modules/airdrop/reception";
 import type { NearbyProvider } from "../modules/airdrop/nearby";
@@ -84,6 +85,7 @@ export type NativeCapabilityProviderMap = {
   audioCapture: AudioCaptureProvider;
   voiceCall: VoiceCallProvider;
   meetingPresence: MeetingPresenceProvider;
+  proactivity: ProactivityProvider;
   meetingRecorder: MeetingRecorderWindowProvider;
   airDrop: AirDropReceptionProvider;
   nearby: NearbyProvider;
@@ -210,6 +212,13 @@ export type NativeCapabilityHandlerTypeMap = {
   "audioCapture.openRecordingsFolder": AudioCaptureProvider["openRecordingsFolder"];
   "meetingPresence.state": MeetingPresenceProvider["state"];
   "meetingPresence.icon": MeetingPresenceProvider["icon"];
+  "proactivity.state": ProactivityProvider["state"];
+  "proactivity.unmuteApp": ProactivityProvider["unmuteApp"];
+  "proactivity.resetCooldowns": ProactivityProvider["resetCooldowns"];
+  "proactivity.openAccessibilityPermission": ProactivityProvider["openAccessibilityPermission"];
+  "proactivity.previewFileCard": ProactivityProvider["previewFileCard"];
+  "proactivity.pickExcludedApp": ProactivityProvider["pickExcludedApp"];
+  "proactivity.setPaused": ProactivityProvider["setPaused"];
   "meetingRecorder.setInteractive": MeetingRecorderWindowProvider["setInteractive"];
   "meetingRecorder.layoutWindow": MeetingRecorderWindowProvider["layoutWindow"];
   "meetingRecorder.dragWindow": MeetingRecorderWindowProvider["dragWindow"];
@@ -423,6 +432,17 @@ export function registerGeneratedNativeMainBindings({
       providers.audioCapture.openRecordingsFolder(input),
     "meetingPresence.state": async (input) => providers.meetingPresence.state(input),
     "meetingPresence.icon": async (input) => providers.meetingPresence.icon(input),
+    "proactivity.state": async (input) => providers.proactivity.state(input),
+    "proactivity.unmuteApp": async (input) => providers.proactivity.unmuteApp(input),
+    "proactivity.resetCooldowns": async (input) =>
+      providers.proactivity.resetCooldowns(input),
+    "proactivity.openAccessibilityPermission": async (input) =>
+      providers.proactivity.openAccessibilityPermission(input),
+    "proactivity.previewFileCard": async (input) =>
+      providers.proactivity.previewFileCard(input),
+    "proactivity.pickExcludedApp": async (input) =>
+      providers.proactivity.pickExcludedApp(input),
+    "proactivity.setPaused": async (input) => providers.proactivity.setPaused(input),
     "meetingRecorder.setInteractive": async (input) =>
       providers.meetingRecorder.setInteractive(input),
     "meetingRecorder.layoutWindow": async (input) =>

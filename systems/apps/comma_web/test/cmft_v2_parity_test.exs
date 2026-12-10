@@ -1588,8 +1588,11 @@ defmodule CommaWeb.CmftV2ParityTest do
     # Another Swarm's Worker is not this station's to report.
     foreign = insert_worker!(org, other_project, "Foreign")
 
+    st_row_x = SalixStore.Repo.get!(SalixStore.Stations.Station, station.id)
+    st_us_x = DateTime.to_unix(st_row_x.enrolled_at, :microsecond)
+
     assert {:error, :cross_project_report} =
-             CmftRuntimeEvents.usage({:station, station.id}, %{
+             CmftRuntimeEvents.usage({:station, station.id, st_us_x}, %{
                "id" => "turn_x",
                "agent_id" => foreign,
                "role" => "worker"

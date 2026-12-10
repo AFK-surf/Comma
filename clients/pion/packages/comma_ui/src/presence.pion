@@ -37,7 +37,11 @@ pub let side_panel_max_width : Double = 720.0
 /// the row's trailing edge over `--motion-duration-panel-enter` on surface-smooth-out, and out the same way over what
 /// the row holds while its room is given back at once (RightSidebar.tsx:277-278, right-sidebar-tabs.css: the aside
 /// takes its width in one step, the surface moves by transform). The row clips it. `resize`: its divider, told how wide
-/// it is wanted (`panel_divider`); `tip` what the divider says by the pointer, in which layer.
+/// it is wanted (`panel_divider`); `tip` what the divider says by the pointer, in which layer. `split`: the row is the
+/// shell's `.comma-content-split` (shell-layout.css), which clips nothing: the panel is a card of its own beside the
+/// route's, `--comma-split-panel-gap` (space-md) after it while open (`margin-inline-start`), sliding out past the
+/// window's edge (`translateX(calc(100% + var(--comma-window-gutter) + 4px))`), its divider's line in the middle of
+/// that gap (`.comma-chat-sidebar-resize-handle::after { left: 50% }`).
 pub fn side_panel_node(
   row : view::View,
   open : () -> Bool,
@@ -45,11 +49,16 @@ pub fn side_panel_node(
   body : (view::View) -> Unit,
   resize? : (Double) -> Unit,
   tip? : (Layer, () -> String),
+  split~ : Bool = false,
 ) -> Unit {
   let ms = comma_tokens::ms_panel_enter
+  let gap = if split { split_panel_gap } else { 0.0 }
+  // (how far past its place it is when out: its width, and with `split` the window's gutter and 4 more, so its
+  // shadow goes too)
+  let beyond = if split { comma_tokens::space_xs + 4.0 } else { 0.0 }
   // (its room in the row: there while it is open, given back as it closes)
   row.show(open, fn(room : view::View) -> Unit {
-    let _ = room.shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).width(view::Live::By(fn() { Some(width()) }))
+    let _ = room.shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).width(view::Live::By(fn() { Some(width() + gap) }))
   })
   // (the panel over the row's trailing edge, its own way in and out: made in a holder over all of the row, which
   // keeps it as it leaves)
@@ -60,12 +69,12 @@ pub fn side_panel_node(
       let _ = s
       .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
       .width(view::Live::By(fn() { Some(width()) }))
-      .offset(view::Live::By(fn() { (width() * (1.0 - e.shown(s)), 0.0) }))
+      .offset(view::Live::By(fn() { ((width() + beyond) * (1.0 - e.shown(s)), 0.0) }))
       .points(view::Live::By(open))
       body(s)
     })
     match resize {
-      Some(on_resize) => holder.show(open, fn(wrap : view::View) -> Unit { panel_divider(wrap, width, on_resize, tip?=tip) })
+      Some(on_resize) => holder.show(open, fn(wrap : view::View) -> Unit { panel_divider(wrap, width, on_resize, tip?=tip, split~) })
       None => ()
     }
   })
@@ -97,7 +106,7 @@ fn turning(n : view::View, open : () -> Bool, ms : Double, ease : comma_tokens::
 // press goes back to 440; with the keys on it ← and → step by 16, Home and End go to the bounds. Its 1px line on the
 // edge shows while the pointer or the keys are on it or it is dragged (`.comma-chat-sidebar-resize-handle::after`: clear
 // at 10% and 90% of its height, fg-quinary-hover at its middle, 140ms ease))
-fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -> Unit, tip? : (Layer, () -> String)) -> Unit {
+fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -> Unit, tip? : (Layer, () -> String), split~ : Bool = false) -> Unit {
   let _ = wrap.over(view::Live::Is(true)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).points(view::Live::Is(false))
   let words = fn() -> String { match tip { Some((_, w)) => w(); None => "Resize" } }
   let inside = comma_tokens::space_xs
@@ -162,9 +171,12 @@ fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -
       true
     })
     let seen = eased_by(h, fn() { h.pointed() || h.pressed() || h.focus_shown() }, 140.0, css_ease)
+    // (its 1px line centred (`translateX(-50%)`) at 75% of the handle, on the panel's edge; with `split` at 50%, in the
+    // middle of the gap between the two cards)
+    let line_at = if split { comma_tokens::space_xl * 0.5 } else { comma_tokens::space_xl - inside }
     let _ = h.box(fn(line : view::View) -> Unit {
       let _ = line
-      .over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl - inside - 0.5), Some(comma_tokens::radius_xl), None, Some(comma_tokens::radius_xl)))
+      .over(view::Live::Is(true), edges=(Some(line_at - 0.5), Some(comma_tokens::radius_xl), None, Some(comma_tokens::radius_xl)))
       .width(view::Live::Is(Some(1.0)))
       .points(view::Live::Is(false))
       .alpha(view::Live::By(fn() { seen.shown(h) }))
@@ -188,6 +200,11 @@ fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -
     .points(view::Live::Is(false))
   })
 }
+
+///|
+/// shell-layout.css `--comma-split-panel-gap: var(--spacing-md)`: the clear gap between the route's card and the Chat
+/// Sidebar's while it is open, the window's ground showing through it.
+pub let split_panel_gap : Double = comma_tokens::space_md
 
 // (RightSidebar.tsx handleResizeKeyDown's step)
 let divider_key_step : Double = 16.0

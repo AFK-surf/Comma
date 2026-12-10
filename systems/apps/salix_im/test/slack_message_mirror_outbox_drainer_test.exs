@@ -60,7 +60,7 @@ defmodule SalixIM.SlackMessageMirrorOutboxDrainerTest do
 
     assert :idle = OutboxDrainer.drain_once(writer: ScriptedWriter, batch_size: 10)
 
-    assert_receive {:write, _from, rows}
+    assert_received {:write, _from, rows}
     assert Enum.map(rows, & &1["text"]) == ["row 1", "row 2", "row 3"]
     assert pending() == 0
   end
@@ -94,16 +94,16 @@ defmodule SalixIM.SlackMessageMirrorOutboxDrainerTest do
 
     assert {:error, :clickhouse_down} = SystemsRuntime.Task.await(task, :infinity)
     SystemsRuntime.put_env(:salix_im, :outbox_drainer_test_scripted, false)
-    assert_receive {:batch, %{count: 2}, %{outcome: :failed}}
+    assert_received {:batch, %{count: 2}, %{outcome: :failed}}
     assert pending() == 2
 
     # Held back: attempts 0 -> backoff of one drain interval.
     assert :idle = OutboxDrainer.drain_once(writer: ScriptedWriter, batch_size: 10, drain_ms: 100)
-    refute_receive {:write, _from, _rows}, 50
+    refute_received {:write, _from, _rows}
 
     SystemsRuntime.Proc.sleep(250)
     assert :idle = OutboxDrainer.drain_once(writer: ScriptedWriter, batch_size: 10, drain_ms: 100)
-    assert_receive {:write, _from, rows}
+    assert_received {:write, _from, rows}
     assert length(rows) == 2
     assert pending() == 0
   end

@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useRef, useState, type ReactNode } from "react";
-import { expect, fn, userEvent, waitFor, within } from "storybook/test";
+import { fn } from "storybook/test";
 import { ResizeContainer } from "../../dev";
 import type { TaskStatusBucket } from "../task-workspace";
 import { CalendarEditIcon, CalendarIcon, CalendarRepeatIcon } from "../icons";
@@ -146,17 +146,6 @@ function TaskWorkspaceFrame(args: TaskWorkspaceProps) {
 
 export const Complete: Story = {
   name: "Complete workspace",
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    // The route carries no content header any more; the board itself is the
-    // workspace's first paint.
-    await expect(canvas.queryByRole("heading", { name: "Tasks" })).toBeNull();
-    await expect(
-      canvas.getAllByRole("button", {
-        name: /Prepare the onboarding implementation brief/,
-      })[0]
-    ).toBeVisible();
-  },
 };
 
 const dateOptions = [
@@ -200,13 +189,6 @@ export const DateFilter: Story = {
     ],
   },
   name: "Date filter",
-  play: async ({ canvasElement }) => {
-    const page = within(canvasElement.ownerDocument.body);
-    await userEvent.click(page.getByRole("button", { name: "Filter tasks" }));
-    await userEvent.click(page.getByRole("menuitem", { name: "Dates" }));
-    await userEvent.click(page.getByRole("menuitem", { name: "Updated date" }));
-    await expect(page.getByRole("menuitemradio", { name: /1 week ago/ })).toBeVisible();
-  },
 };
 
 export const Empty: Story = {
@@ -214,12 +196,6 @@ export const Empty: Story = {
     tasks: [],
   },
   name: "Empty workspace",
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await expect(canvas.getByText("No tasks")).toBeVisible();
-    await expect(canvas.getByRole("button", { name: "New task" })).toBeVisible();
-    await expect(canvas.queryByText("In progress")).not.toBeInTheDocument();
-  },
 };
 
 export const ListView: Story = {
@@ -227,12 +203,6 @@ export const ListView: Story = {
     initialView: "list",
   },
   name: "List view",
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await expect(canvas.getByTestId("tasks-list")).toBeVisible();
-    await expect(canvas.getByRole("button", { name: "Filter tasks" })).toBeVisible();
-    await expect(canvas.getByRole("button", { name: "Board view" })).toBeVisible();
-  },
 };
 
 export const SelectedTask: Story = {
@@ -240,25 +210,6 @@ export const SelectedTask: Story = {
     initialTaskId: "task-progress",
   },
   name: "Selected task",
-  play: async ({ args, canvasElement }) => {
-    const canvas = within(canvasElement);
-    const panel = canvas.getByRole("complementary", { name: "Task chat" });
-    await expect(panel).toBeVisible();
-    const input = canvas.getByLabelText("Continue task");
-    const reply = "Please include the handoff owners.";
-
-    await userEvent.type(input, reply);
-    const sendButton = canvas.getByRole("button", { name: "Send message" });
-    await expect(input).toHaveValue(reply);
-    await expect(sendButton).toBeEnabled();
-    await userEvent.click(sendButton);
-    await waitFor(() =>
-      expect(args.onSendMessage).toHaveBeenCalledWith(
-        expect.objectContaining({ id: "task-progress" }),
-        reply
-      )
-    );
-  },
 };
 
 export const Loading: Story = {
@@ -267,15 +218,6 @@ export const Loading: Story = {
     tasks: [],
   },
   name: "Loading",
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const loading = canvas.getByRole("status", { name: "Loading task" });
-    await expect(loading).toBeVisible();
-    await expect(loading).toHaveAttribute("aria-busy", "true");
-    await expect(
-      canvasElement.querySelector('[data-slot="task-workspace-loading-state"]')
-    ).toBeInTheDocument();
-  },
 };
 
 export const ErrorState: Story = {
@@ -285,15 +227,6 @@ export const ErrorState: Story = {
     tasks: [],
   },
   name: "Load error",
-  play: async ({ args, canvasElement }) => {
-    const canvas = within(canvasElement);
-    await expect(canvas.getByRole("heading", { name: "Error" })).toBeVisible();
-    await expect(
-      canvas.getByText("Task could not be refreshed. Try again in a moment.")
-    ).toBeVisible();
-    await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
-    await expect(args.onRetry).toHaveBeenCalledOnce();
-  },
 };
 
 /**

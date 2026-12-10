@@ -842,7 +842,7 @@ defmodule SalixLlm.AudioChunkerTest do
         chunk
       end)
 
-    started_at = System.monotonic_time(:millisecond)
+    started_at = SystemsClock.monotonic_time(:millisecond)
 
     assert {:error, :asr_batch_timeout} =
              AudioChunker.with_mp3_chunks_stream(
@@ -856,7 +856,7 @@ defmodule SalixLlm.AudioChunkerTest do
                timeout_ms: 30_000
              )
 
-    assert System.monotonic_time(:millisecond) - started_at < 500
+    assert SystemsClock.monotonic_time(:millisecond) - started_at < 500
 
     after_dirs = MapSet.new(Path.wildcard(Path.join(System.tmp_dir!(), "salix-meeting-audio-*")))
     assert after_dirs == before_dirs

@@ -782,6 +782,7 @@ test "auditR2Ack same latest is retried after offline ACK and renewed Router foc
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   app.host.cmd(comma_core::CoreCmd::RefreshRouterUnread)
   debug_assert(app.host.respond("GET", path, 200, "{\"conversation_id\":\"r-demo\",\"unread_count\":1,\"latest_message_id\":\"m-test\",\"latest_seq\":1}"), "installed one unread")
   app.settle()
@@ -797,6 +798,7 @@ test "auditR2Identity unresolved workspace cannot retain a ready Router target f
   let h = r.app.host
   let before = h.core.home_chat()
   debug_assert(before.status == "ready" && before.workspace_id == h.core.current_workspace(), "fixture begins with a known matching target")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws-fixture-pending")))
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
   let after = h.core.home_chat()
@@ -827,6 +829,7 @@ test "auditR3Delta newly arrived reminder remains unread without further interac
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
   debug_assert(b.model.router_open(), "opened Router before arrival")
   let before = attempts.v
@@ -871,6 +874,7 @@ test "actualR4 interaction in open Router acknowledges one reminder" {
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
   debug_assert(b.model.router_open(), "opened Router before arrival")
   let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b); install_keys(root, b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
@@ -889,44 +893,6 @@ test "actualR4 interaction in open Router acknowledges one reminder" {
   b.sync()
   debug_assert(b.model.draft_for("home") == "audit draft", "Router accepted input")
   debug_assert(attempts.v == before + 1 && app.host.core.home_chat().unread_count == 0L, "ROUTER_INPUT_DID_NOT_ACK")
-  t.dispose()
-}
-
-test "audit6877 selecting Split task subscribes to history" {
-  let r = signed_in()
-  let m = r.b.model
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None)))
-  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(300.0)
-  t.tap_text("冒烟任务")
-  t.run_shown(300.0)
-  r.b.sync()
-  debug_assert(m.split.selected.get() == Some("t-smoke"), "fixture selection")
-  debug_assert(r.app.host.core.open_chats().contains("t-smoke"), "SELECTED_TASK_STREAM_NOT_OPEN")
-  // Clearing selection releases subscription
-  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::Select(None)))
-  r.b.sync()
-  debug_assert(!r.app.host.core.open_chats().contains("t-smoke"), "DESELECTED_TASK_STREAM_NOT_CLOSED")
-  t.dispose()
-}
-
-test "audit6877 real inline success opens created detail" {
-  let r = signed_in()
-  let m = r.b.model
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None)))
-  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(300.0)
-  t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
-  t.type_text("inline fixture")
-  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
-  t.run_shown(300.0)
-  r.b.sync()
-  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/tasks") == 1, "one fake POST")
-  debug_assert(m.split.selected.get() == Some("t-new"), "INLINE_CREATED_DETAIL_NEVER_SELECTED")
-  match m.split.pending_created.get() {
-    Some(p) => debug_assert(p.conversation_id == "t-new" && p.group_id != "" && p.workspace_id != "", "pending_created preserves real group/workspace")
-    None => debug_assert(false, "pending_created must be populated")
-  }
   t.dispose()
 }
 

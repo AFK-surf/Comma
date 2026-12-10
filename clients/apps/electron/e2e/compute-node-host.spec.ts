@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { request as httpRequest } from "node:http";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
 import { startSessionProjectionStub } from "../../../e2e/helpers/session-fixture";
 import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
 import { closeElectronTestApp } from "./close-electron-test-app";
+import { waitForFileCondition } from "./e2e-wait-helpers";
 
 const configPath = process.env.COMMA_COMPUTE_HOST_CONFIG;
 test.skip(!configPath, "requires the isolated CommaWeb/Host fixture");
@@ -174,12 +174,16 @@ let stdin = ''; process.stdin.on('data', chunk => stdin += chunk); process.stdin
         .toBe(2);
       const shells = (await projection()).workloads.filter((w) => w.kind === "shell");
       const deleteTarget = shells.find((w) => w.name === "Delete target")!;
-      for (const shell of shells)
-        await expect
-          .poll(() =>
-            readFile(configPath! + ".written-" + shell.id, "utf8").catch(() => "")
+      for (const shell of shells) {
+        const markerPath = configPath! + ".written-" + shell.id;
+        expect(
+          await waitForFileCondition(
+            markerPath,
+            () => readFile(markerPath, "utf8").catch(() => ""),
+            (text) => text === "written"
           )
-          .toBe("written");
+        ).toBe("written");
+      }
       await native("fixture-disconnect");
       // Delete the named target from its own page, independent of row order.
       await panel
@@ -219,7 +223,7 @@ let stdin = ''; process.stdin.on('data', chunk => stdin += chunk); process.stdin
       expect(
         (await projection()).workloads.find((w) => w.name === "Keep neighbor")?.deletion
       ).toBeNull();
-      await writeFile(configPath! + ".ui-complete", randomUUID());
+      await writeFile(configPath! + ".ui-complete", "complete");
     } finally {
       await closeElectronTestApp(app);
       await session.close();

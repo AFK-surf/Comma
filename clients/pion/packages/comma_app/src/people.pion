@@ -10,8 +10,8 @@
 // Add (`useAddPeople`, a personal workspace's only: a Team workspace's people are its colleagues): a new invite link
 // copied (`taskRequests.createInvite`, its `inviteUrl` on the clipboard, said); an invite link someone gave pasted and
 // read (`taskRequests.invitePreview`: whose it is, or that it is gone, not read, or the person's own) and accepted
-// (`taskRequests.acceptInvite`: the inviter joins People); a Task together by email. Someone nearby needs the desktop's
-// nearby asks, which this app has not: it is not offered (`nearby.available` false).
+// (`taskRequests.acceptInvite`: the inviter joins People); a Task together by email; someone nearby, where this computer
+// can look (nearby.pion: the desktop's nearby asks; elsewhere `nearby.available` is false and it is not offered).
 //
 // Collaborate opens a Task together on the right (StartTogether): who it is with (more checked from People, people not
 // yet on Comma by email in a personal workspace), its first message, Start (`collaborations.start` with `people` and
@@ -29,6 +29,7 @@ import "comma_ui"
 import "signals"
 import "text"
 import "ui"
+import "utf16"
 import "view"
 
 ///|
@@ -42,12 +43,225 @@ pub fn people_of(m : comma_app_state::AppModel) -> Array[comma_app_state::Person
       let out : Array[comma_app_state::PersonRow] = []
       for p in m.known_people {
         if p.email != me {
-          out.push(comma_app_state::PersonRow::{ id: p.id, name: p.name, email: p.email, sends: None, receives: "", blocked: false })
+          out.push(comma_app_state::PersonRow::{ id: p.id, name: p.name, email: p.email, sends: None, receives: "", blocked: false, avatar: "" })
         }
       }
       out
     }
   }
+}
+
+///|
+/// The people as People lists them (PeopleRoute.tsx `sorted`): by the name shown (`name || email`), as
+/// `localeCompare` orders them: letters in any case together, then as written.
+pub fn people_sorted(m : comma_app_state::AppModel) -> Array[comma_app_state::PersonRow] {
+  let out : Array[comma_app_state::PersonRow] = []
+  for p in people_of(m) {
+    out.push(p)
+    let mut i = out.length() - 1
+    while i > 0 && name_after(out[i - 1], out[i]) {
+      let x = out[i - 1]
+      out[i - 1] = out[i]
+      out[i] = x
+      i -= 1
+    }
+  }
+  out
+}
+
+// (whether `a` comes after `b` by the name shown. Electron sorts with `localeCompare()` and no arguments, so the
+// runtime's default locale decides; this weight table is a stopgap that approximates it until a host collation
+// primitive lands. As approximated here: by its
+// letters with no accent and in any case first (`Émile` with the `e`s), then by its accents (`e` before `é`), then by
+// its case (lower before upper: `alice` before `Alice`, `émile` before `Émile`); a name written decomposed (`E` +
+// U+0301) is the composed one, so two such names keep the order they came in)
+fn name_after(a : comma_app_state::PersonRow, b : comma_app_state::PersonRow) -> Bool {
+  let x = sort_units(sort_name(a))
+  let y = sort_units(sort_name(b))
+  for level in 0..<3 {
+    let n = if x.length() < y.length() { x.length() } else { y.length() }
+    for i in 0..<n {
+      let (p, q) = (sort_weight(x[i], level), sort_weight(y[i], level))
+      if p != q {
+        return p > q
+      }
+    }
+    if x.length() != y.length() {
+      return x.length() > y.length()
+    }
+  }
+  false
+}
+
+// (a name's UTF-16 units, a base letter and the combining mark after it as the one composed letter)
+fn sort_units(s : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let n = utf16::len(s)
+  let mut i = 0
+  while i < n {
+    let u = utf16::code_unit_at(s, i)
+    let mut made = -1
+    if i + 1 < n {
+      let mark = utf16::code_unit_at(s, i + 1)
+      if mark >= 0x300 && mark <= 0x36F {
+        for j in 0..<sort_comp_into.length() {
+          if sort_comp_base[j] == u && sort_comp_mark[j] == mark {
+            made = sort_comp_into[j]
+            break
+          }
+        }
+      }
+    }
+    if made >= 0 {
+      out.push(made)
+      i += 2
+    } else {
+      out.push(u)
+      i += 1
+    }
+  }
+  out
+}
+
+// (a unit's weight at `level`: 0 its base letter in lower case, 1 itself in lower case (its accent), 2 its case,
+// lower before upper)
+fn sort_weight(u : Int, level : Int) -> Int {
+  let upper_ascii = u >= 0x41 && u <= 0x5A
+  let mut at = -1
+  if u >= 0xC0 {
+    for j in 0..<sort_accented.length() {
+      if sort_accented[j] == u {
+        at = j
+        break
+      }
+    }
+  }
+  match level {
+    0 => if upper_ascii { u + 0x20 } else if at >= 0 { sort_bases[at] } else { u }
+    1 => if upper_ascii { u + 0x20 } else if at >= 0 { sort_lowered[at] } else { u }
+    _ => if upper_ascii || (at >= 0 && sort_lowered[at] != u) { 1 } else { 0 }
+  }
+}
+
+// (the Latin letters with an accent `localeCompare` sorts with their base letter (UTF-16 units), each one's base
+// letter in lower case and itself in lower case; then each composed with a combining mark from a base letter, so a
+// name written decomposed (`E` + U+0301) sorts as the composed one does)
+let sort_accented : Array[Int] = [
+  0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF, 0xD1, 0xD2, 0xD3, 0xD4,
+  0xD5, 0xD6, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC,
+  0xED, 0xEE, 0xEF, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFF, 0x100, 0x101, 0x102,
+  0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x109, 0x10A, 0x10B, 0x10C, 0x10D, 0x10E, 0x10F, 0x112, 0x113, 0x114,
+  0x115, 0x116, 0x117, 0x118, 0x119, 0x11A, 0x11B, 0x11C, 0x11D, 0x11E, 0x11F, 0x120, 0x121, 0x122, 0x123, 0x124,
+  0x125, 0x128, 0x129, 0x12A, 0x12B, 0x12C, 0x12D, 0x12E, 0x12F, 0x134, 0x135, 0x136, 0x137, 0x139, 0x13A, 0x13B,
+  0x13C, 0x13D, 0x13E, 0x143, 0x144, 0x145, 0x146, 0x147, 0x148, 0x14C, 0x14D, 0x14E, 0x14F, 0x150, 0x151, 0x154,
+  0x155, 0x156, 0x157, 0x158, 0x159, 0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F, 0x160, 0x161, 0x162, 0x163, 0x164,
+  0x165, 0x168, 0x169, 0x16A, 0x16B, 0x16C, 0x16D, 0x16E, 0x16F, 0x170, 0x171, 0x172, 0x173, 0x174, 0x175, 0x176,
+  0x177, 0x178, 0x179, 0x17A, 0x17B, 0x17C, 0x17D, 0x17E, 0xD8, 0xF8, 0x110, 0x111, 0x141, 0x142,
+]
+let sort_bases : Array[Int] = [
+  0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x63, 0x65, 0x65, 0x65, 0x65, 0x69, 0x69, 0x69, 0x69, 0x6E, 0x6F, 0x6F, 0x6F,
+  0x6F, 0x6F, 0x75, 0x75, 0x75, 0x75, 0x79, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x63, 0x65, 0x65, 0x65, 0x65, 0x69,
+  0x69, 0x69, 0x69, 0x6E, 0x6F, 0x6F, 0x6F, 0x6F, 0x6F, 0x75, 0x75, 0x75, 0x75, 0x79, 0x79, 0x61, 0x61, 0x61, 0x61,
+  0x61, 0x61, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x64, 0x64, 0x65, 0x65, 0x65, 0x65, 0x65, 0x65, 0x65,
+  0x65, 0x65, 0x65, 0x67, 0x67, 0x67, 0x67, 0x67, 0x67, 0x67, 0x67, 0x68, 0x68, 0x69, 0x69, 0x69, 0x69, 0x69, 0x69,
+  0x69, 0x69, 0x6A, 0x6A, 0x6B, 0x6B, 0x6C, 0x6C, 0x6C, 0x6C, 0x6C, 0x6C, 0x6E, 0x6E, 0x6E, 0x6E, 0x6E, 0x6E, 0x6F,
+  0x6F, 0x6F, 0x6F, 0x6F, 0x6F, 0x72, 0x72, 0x72, 0x72, 0x72, 0x72, 0x73, 0x73, 0x73, 0x73, 0x73, 0x73, 0x73, 0x73,
+  0x74, 0x74, 0x74, 0x74, 0x75, 0x75, 0x75, 0x75, 0x75, 0x75, 0x75, 0x75, 0x75, 0x75, 0x75, 0x75, 0x77, 0x77, 0x79,
+  0x79, 0x79, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x6F, 0x6F, 0x64, 0x64, 0x6C, 0x6C,
+]
+let sort_lowered : Array[Int] = [
+  0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF1, 0xF2, 0xF3, 0xF4,
+  0xF5, 0xF6, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC,
+  0xED, 0xEE, 0xEF, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFF, 0x101, 0x101, 0x103,
+  0x103, 0x105, 0x105, 0x107, 0x107, 0x109, 0x109, 0x10B, 0x10B, 0x10D, 0x10D, 0x10F, 0x10F, 0x113, 0x113, 0x115,
+  0x115, 0x117, 0x117, 0x119, 0x119, 0x11B, 0x11B, 0x11D, 0x11D, 0x11F, 0x11F, 0x121, 0x121, 0x123, 0x123, 0x125,
+  0x125, 0x129, 0x129, 0x12B, 0x12B, 0x12D, 0x12D, 0x12F, 0x12F, 0x135, 0x135, 0x137, 0x137, 0x13A, 0x13A, 0x13C,
+  0x13C, 0x13E, 0x13E, 0x144, 0x144, 0x146, 0x146, 0x148, 0x148, 0x14D, 0x14D, 0x14F, 0x14F, 0x151, 0x151, 0x155,
+  0x155, 0x157, 0x157, 0x159, 0x159, 0x15B, 0x15B, 0x15D, 0x15D, 0x15F, 0x15F, 0x161, 0x161, 0x163, 0x163, 0x165,
+  0x165, 0x169, 0x169, 0x16B, 0x16B, 0x16D, 0x16D, 0x16F, 0x16F, 0x171, 0x171, 0x173, 0x173, 0x175, 0x175, 0x177,
+  0x177, 0xFF, 0x17A, 0x17A, 0x17C, 0x17C, 0x17E, 0x17E, 0xF8, 0xF8, 0x111, 0x111, 0x142, 0x142,
+]
+let sort_comp_base : Array[Int] = [
+  0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x43, 0x45, 0x45, 0x45, 0x45, 0x49, 0x49, 0x49, 0x49, 0x4E, 0x4F, 0x4F, 0x4F,
+  0x4F, 0x4F, 0x55, 0x55, 0x55, 0x55, 0x59, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x63, 0x65, 0x65, 0x65, 0x65, 0x69,
+  0x69, 0x69, 0x69, 0x6E, 0x6F, 0x6F, 0x6F, 0x6F, 0x6F, 0x75, 0x75, 0x75, 0x75, 0x79, 0x79, 0x41, 0x61, 0x41, 0x61,
+  0x41, 0x61, 0x43, 0x63, 0x43, 0x63, 0x43, 0x63, 0x43, 0x63, 0x44, 0x64, 0x45, 0x65, 0x45, 0x65, 0x45, 0x65, 0x45,
+  0x65, 0x45, 0x65, 0x47, 0x67, 0x47, 0x67, 0x47, 0x67, 0x47, 0x67, 0x48, 0x68, 0x49, 0x69, 0x49, 0x69, 0x49, 0x69,
+  0x49, 0x69, 0x4A, 0x6A, 0x4B, 0x6B, 0x4C, 0x6C, 0x4C, 0x6C, 0x4C, 0x6C, 0x4E, 0x6E, 0x4E, 0x6E, 0x4E, 0x6E, 0x4F,
+  0x6F, 0x4F, 0x6F, 0x4F, 0x6F, 0x52, 0x72, 0x52, 0x72, 0x52, 0x72, 0x53, 0x73, 0x53, 0x73, 0x53, 0x73, 0x53, 0x73,
+  0x54, 0x74, 0x54, 0x74, 0x55, 0x75, 0x55, 0x75, 0x55, 0x75, 0x55, 0x75, 0x55, 0x75, 0x55, 0x75, 0x57, 0x77, 0x59,
+  0x79, 0x59, 0x5A, 0x7A, 0x5A, 0x7A, 0x5A, 0x7A,
+]
+let sort_comp_mark : Array[Int] = [
+  0x300, 0x301, 0x302, 0x303, 0x308, 0x30A, 0x327, 0x300, 0x301, 0x302, 0x308, 0x300, 0x301, 0x302, 0x308, 0x303,
+  0x300, 0x301, 0x302, 0x303, 0x308, 0x300, 0x301, 0x302, 0x308, 0x301, 0x300, 0x301, 0x302, 0x303, 0x308, 0x30A,
+  0x327, 0x300, 0x301, 0x302, 0x308, 0x300, 0x301, 0x302, 0x308, 0x303, 0x300, 0x301, 0x302, 0x303, 0x308, 0x300,
+  0x301, 0x302, 0x308, 0x301, 0x308, 0x304, 0x304, 0x306, 0x306, 0x328, 0x328, 0x301, 0x301, 0x302, 0x302, 0x307,
+  0x307, 0x30C, 0x30C, 0x30C, 0x30C, 0x304, 0x304, 0x306, 0x306, 0x307, 0x307, 0x328, 0x328, 0x30C, 0x30C, 0x302,
+  0x302, 0x306, 0x306, 0x307, 0x307, 0x327, 0x327, 0x302, 0x302, 0x303, 0x303, 0x304, 0x304, 0x306, 0x306, 0x328,
+  0x328, 0x302, 0x302, 0x327, 0x327, 0x301, 0x301, 0x327, 0x327, 0x30C, 0x30C, 0x301, 0x301, 0x327, 0x327, 0x30C,
+  0x30C, 0x304, 0x304, 0x306, 0x306, 0x30B, 0x30B, 0x301, 0x301, 0x327, 0x327, 0x30C, 0x30C, 0x301, 0x301, 0x302,
+  0x302, 0x327, 0x327, 0x30C, 0x30C, 0x327, 0x327, 0x30C, 0x30C, 0x303, 0x303, 0x304, 0x304, 0x306, 0x306, 0x30A,
+  0x30A, 0x30B, 0x30B, 0x328, 0x328, 0x302, 0x302, 0x302, 0x302, 0x308, 0x301, 0x301, 0x307, 0x307, 0x30C, 0x30C,
+]
+let sort_comp_into : Array[Int] = [
+  0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF, 0xD1, 0xD2, 0xD3, 0xD4,
+  0xD5, 0xD6, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC,
+  0xED, 0xEE, 0xEF, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFF, 0x100, 0x101, 0x102,
+  0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x109, 0x10A, 0x10B, 0x10C, 0x10D, 0x10E, 0x10F, 0x112, 0x113, 0x114,
+  0x115, 0x116, 0x117, 0x118, 0x119, 0x11A, 0x11B, 0x11C, 0x11D, 0x11E, 0x11F, 0x120, 0x121, 0x122, 0x123, 0x124,
+  0x125, 0x128, 0x129, 0x12A, 0x12B, 0x12C, 0x12D, 0x12E, 0x12F, 0x134, 0x135, 0x136, 0x137, 0x139, 0x13A, 0x13B,
+  0x13C, 0x13D, 0x13E, 0x143, 0x144, 0x145, 0x146, 0x147, 0x148, 0x14C, 0x14D, 0x14E, 0x14F, 0x150, 0x151, 0x154,
+  0x155, 0x156, 0x157, 0x158, 0x159, 0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F, 0x160, 0x161, 0x162, 0x163, 0x164,
+  0x165, 0x168, 0x169, 0x16A, 0x16B, 0x16C, 0x16D, 0x16E, 0x16F, 0x170, 0x171, 0x172, 0x173, 0x174, 0x175, 0x176,
+  0x177, 0x178, 0x179, 0x17A, 0x17B, 0x17C, 0x17D, 0x17E,
+]
+
+// (`nameOf`: the name, else the email, else nothing)
+fn sort_name(p : comma_app_state::PersonRow) -> String {
+  if p.name != "" { p.name } else { p.email }
+}
+
+///|
+/// The media key of a person's face in People at `revision` (their avatar, read through the source the core names for
+/// them: a target's or a grant's, `TaskRequestContact.avatar`).
+pub fn person_avatar_key(person : String, revision : String) -> String {
+  "person-avatar:" + person + ":" + revision
+}
+
+///|
+/// The person and revision a `person_avatar_key` names; None for another key.
+pub fn person_avatar_of_key(key : String) -> Option[(String, String)] {
+  if !key.starts_with("person-avatar:") {
+    return None
+  }
+  let rest = key.slice(14, key.length())
+  let at = rest.index_of(":")
+  if at <= 0 || at + 1 >= rest.length() {
+    return None
+  }
+  Some((rest.slice(0, at), rest.slice(at + 1, rest.length())))
+}
+
+// (UserAvatar of a person of People in `parent`: their picture once its bytes are here (useAvatarUrl), their initials
+// until then or without one)
+fn people_face(parent : view::View, m : comma_app_state::AppModel, p : comma_app_state::PersonRow, size : comma_ui::AvatarSize) -> Unit {
+  let name = shown_name(p)
+  let key = p.avatar
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.shrink(view::Live::Is(0.0))
+    let picture = face_picture(slot, m, fn() { key })
+    // (People's page is kept while another shows: shown again, a face whose read failed reads anew, as the React
+    // page mounted again does (useProfileAvatarUrl.ts: its failed read let go with the faces that showed it))
+    if key != "" {
+      slot.reacts(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People) }, fn(shown : Bool) {
+        if shown && signals::untracked(fn() { m.media_of(key) }) is Some(comma_app_state::MediaState::MediaRefused(_)) {
+          more_do(m, comma_app_state::MoreCmd::LoadMedia(key))
+        }
+      }, at_start=false)
+    }
+    let _ = comma_ui::avatar_node(slot, fn() { name }, size~, src=picture)
+  })
 }
 
 fn person_of(m : comma_app_state::AppModel, id : String) -> Option[comma_app_state::PersonRow] {
@@ -80,10 +294,11 @@ struct AddPeople {
   // The invite made as it was when Copy invite link was pressed (None: not asked): a new one goes to the clipboard.
   copying : signals::Ref[Option[Option[(String, Int64)]]]
   entering : signals::Signal[Bool]
+  nearby : NearbyPeople
 }
 
 fn AddPeople::new() -> AddPeople {
-  AddPeople::{ copying: signals::ref_new(None), entering: signals::signal(false) }
+  AddPeople::{ copying: signals::ref_new(None), entering: signals::signal(false), nearby: NearbyPeople::new() }
 }
 
 // (Copy invite link: a new invite in `review` mode (Settings › Task requests' own `CreateInvite`), its link copied once
@@ -96,15 +311,20 @@ fn AddPeople::create_invite(self : AddPeople, m : comma_app_state::AppModel) -> 
   act_do(m, comma_app_state::SettingsCmd::CreateInvite)
 }
 
-// (Add's menu: someone nearby is not offered here; a new link to copy; a link someone gave; apart from adding someone,
-// a Task together by email, PeopleRoute.tsx AddMenu)
+// (Add's menu: someone nearby, where this computer can look; a new link to copy; a link someone gave; apart from adding
+// someone, a Task together by email, PeopleRoute.tsx AddMenu)
 fn add_menu_items(m : comma_app_state::AppModel, add : AddPeople) -> Array[comma_ui::MenuRow] {
   let no_ws = signals::untracked(fn() { people_ws(m) }) == ""
-  [
+  let rows : Array[comma_ui::MenuRow] = []
+  if signals::untracked(fn() { nearby_available(m) }) {
+    rows.push(comma_ui::menu_item(msg("nearby_dialog_title"), fn() { add.nearby.show(m) }))
+  }
+  rows.extend([
     comma_ui::menu_item(msg("people_add_link"), fn() { add.create_invite(m) }, disabled=no_ws),
     comma_ui::menu_item(msg("people_add_enter"), fn() { comma_ui::cause(fn() { add.entering.set(true) }) }),
     comma_ui::menu_item(msg("people_start_by_email"), fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen([], true))) }, divided=true, disabled=no_ws),
-  ]
+  ])
+  rows
 }
 
 // (the copied link said, or that it failed: `task_requests_invite_copied` / `task_requests_failed`)
@@ -241,6 +461,9 @@ fn add_buttons(parent : view::View, m : comma_app_state::AppModel, add : AddPeop
     let _ = col.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
     let _ = col.box(fn(row : view::View) -> Unit {
       let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      row.show(fn() { nearby_available(m) }, at_once=true, fn(n : view::View) -> Unit {
+        let _ = comma_ui::button_node(n, fn() { msg("nearby_dialog_title") }, fn() { add.nearby.show(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      })
       let _ = comma_ui::button_node(row, fn() { msg("people_add_link") }, fn() { add.create_invite(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { people_ws(m) == "" })
       let _ = comma_ui::button_node(row, fn() { msg("people_add_enter") }, fn() { comma_ui::cause(fn() { add.entering.set(true) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
     })
@@ -278,7 +501,7 @@ fn person_rail(parent : view::View, f : Frame, add : AddPeople) -> Unit {
     let _ = rail.box(fn(l : view::View) -> Unit {
       let _ = l.fill()
       let _ = comma_ui::scroll_area_node(l, fn(s : view::View) {
-        s.switch_by(fn() { let f0 = m.settings_feed.get(); (people_of(m), f0.people_failed, f0.people is None) }, fn(list : view::View, k : (Array[comma_app_state::PersonRow], String, Bool)) -> Unit {
+        s.switch_by(fn() { let f0 = m.settings_feed.get(); (people_sorted(m), f0.people_failed, f0.people is None) }, fn(list : view::View, k : (Array[comma_app_state::PersonRow], String, Bool)) -> Unit {
           let (ps, failed, reading) = k
           let _ = list.gap(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
           if ps.length() == 0 {
@@ -306,7 +529,7 @@ fn person_rail(parent : view::View, f : Frame, add : AddPeople) -> Unit {
               let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
               let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).min_width(view::Live::Is(Some(0.0)))
               .ground(view::Live::By(fn() { let c = comma_ui::colors(); if chosen() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(r)) } }))
-              let _ = comma_ui::avatar_node(r, fn() { name }, size=comma_ui::AvatarSize::AvatarXs)
+              people_face(r, m, p, comma_ui::AvatarSize::AvatarXs)
               // (`truncate text-sm text-primary`: a long name ends in "…" inside the row's padding)
               let _ = words_node(r, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true, max_lines=1)
             })
@@ -322,8 +545,9 @@ fn person_rail(parent : view::View, f : Frame, add : AddPeople) -> Unit {
 
 // --- A person -------------------------------------------------------------------------------------------------------
 
-// (PersonMenu: the Tasks their requests made (Tasks narrowed to `from:<them>`); how their requests are taken, while they
-// hold a grant; stop them, or in a Team workspace block or unblock them)
+// (PersonMenu: the Tasks their requests made (Tasks narrowed to `from:<them>`); how their requests are taken, under
+// Their requests (`MenuSection`'s `Header`), while they hold a grant; then a separator and stop them, or in a Team
+// workspace block or unblock them)
 fn person_menu_items(m : comma_app_state::AppModel, p : comma_app_state::PersonRow) -> Array[comma_ui::MenuRow] {
   let name = shown_name(p)
   let id = p.id
@@ -332,8 +556,8 @@ fn person_menu_items(m : comma_app_state::AppModel, p : comma_app_state::PersonR
   ]
   match p.sends {
     Some((grant, auto)) => {
-      rows.push(comma_ui::menu_item(msg("task_requests_mode_review"), fn() { if auto { act_do(m, comma_app_state::SettingsCmd::SetRequestMode(grant, false)) } }, checked=!auto, divided=true))
-      rows.push(comma_ui::menu_item(msg("task_requests_mode_auto"), fn() { if !auto { act_do(m, comma_app_state::SettingsCmd::SetRequestMode(grant, true)) } }, checked=auto))
+      rows.push(comma_ui::menu_item(msg("task_requests_mode_review"), fn() { if auto { act_do(m, comma_app_state::SettingsCmd::SetRequestMode(grant, false)) } }, checked=!auto, divided=true, section=msg("people_their_requests")))
+      rows.push(comma_ui::menu_item(msg("task_requests_mode_auto"), fn() { if !auto { act_do(m, comma_app_state::SettingsCmd::SetRequestMode(grant, true)) } }, checked=auto, section=msg("people_their_requests")))
     }
     None => ()
   }
@@ -393,8 +617,9 @@ fn invite_mark(slot : view::View, waiting : Bool) -> Unit {
 }
 
 // (AvatarStack: faces side by side, each overlapping the one before by xxs and cut out of it by a ring of the surface
-// behind (`ring-2`); past `max` the last is a count of the rest (`bg-secondary font-medium text-secondary`))
-fn face_stack(parent : view::View, names : Array[String], size~ : comma_ui::AvatarSize = comma_ui::AvatarSize::AvatarXs, surface~ : () -> Int64 = fn() { comma_ui::colors().main_panel_bg }, max~ : Int = 6) -> view::View {
+// behind (`ring-2`); past `max` the last is a count of the rest (`bg-secondary font-medium text-secondary`); each its
+// picture where `pictures` names its avatar's media key (`Face.avatar`, "" none) and `model` reads it)
+fn face_stack(parent : view::View, names : Array[String], size~ : comma_ui::AvatarSize = comma_ui::AvatarSize::AvatarXs, surface~ : () -> Int64 = fn() { comma_ui::colors().main_panel_bg }, max~ : Int = 6, pictures~ : Array[String] = [], model? : comma_app_state::AppModel) -> view::View {
   parent.box(fn(s : view::View) -> Unit {
     let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
     let shown = if names.length() > max { first_names(names, max - 1) } else { names }
@@ -404,7 +629,14 @@ fn face_stack(parent : view::View, names : Array[String], size~ : comma_ui::Avat
       let _ = s.box(fn(c : view::View) -> Unit {
         let _ = c.padding(view::Live::Is((ring, ring, ring, ring))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(surface)).shrink(view::Live::Is(0.0))
         .margin(view::Live::Is((if i == 0 { -ring } else { -comma_tokens::space_xxs - 2.0 * ring }, -ring, 0.0, -ring)))
-        let _ = comma_ui::avatar_node(c, fn() { who }, size=size)
+        let key = if i < pictures.length() { pictures[i] } else { "" }
+        match model {
+          Some(m) if key != "" => {
+            let picture = face_picture(c, m, fn() { key })
+            let _ = comma_ui::avatar_node(c, fn() { who }, size=size, src=picture)
+          }
+          _ => { let _ = comma_ui::avatar_node(c, fn() { who }, size=size) }
+        }
       })
     }
     let rest = names.length() - shown.length()
@@ -608,7 +840,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                 let _ = b.box(fn(bs : view::View) -> Unit {
                   let _ = bs.width(view::Live::Is(Some(comma_ui::tw(16.0)))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle)))
                   // (`size="compact" surface="row"`, #6804: 20px faces ringed in the row's own fill)
-                  let _ = face_stack(bs, [name], size=comma_ui::AvatarSize::AvatarCompact, surface=ring, max=3)
+                  let _ = face_stack(bs, [name], size=comma_ui::AvatarSize::AvatarCompact, surface=ring, max=3, pictures=[p.avatar], model=m)
                 })
               }, fn(tl : view::View) {
                 let _ = tl.box(fn(w : view::View) -> Unit {
@@ -710,13 +942,14 @@ fn person_detail(parent : view::View, f : Frame, id : String) -> Unit {
       let _ = col.width(view::Live::Is(Some(comma_tokens::width_xl))).max_width(view::Live::Is(Some(comma_tokens::width_xl)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_3xl)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_6xl, comma_tokens::space_xl, comma_tokens::space_3xl)))
       let _ = col.box(fn(top : view::View) -> Unit {
         let _ = top.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
-        let _ = comma_ui::avatar_node(top, fn() { name }, size=comma_ui::AvatarSize::Avatar2xl)
+        people_face(top, m, p, comma_ui::AvatarSize::Avatar2xl)
         let _ = top.box(fn(n : view::View) -> Unit {
           let _ = n.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
           let _ = words_node(n, fn() { name }, comma_tokens::type_large, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
           let _ = words_node(n, fn() { if p.email != "" && p.email != name { p.email } else { "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
           if p.blocked {
-            let _ = words_node(n, fn() { msg("people_blocked_note", args=[("name", name)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+            // (`text-sm text-tertiary` in the detail's `text-center`: each line of it in the middle)
+            let _ = words_node(n, fn() { msg("people_blocked_note", args=[("name", name)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true).words_centered(view::Live::Is(true))
           }
         })
         let _ = top.box(fn(acts : view::View) -> Unit {
@@ -793,9 +1026,10 @@ fn together_words(names : Array[String]) -> String {
 
 // (PeoplePicker: who it is with as their faces, then a dashed plus (`size-5 rounded-full border-[0.5px] border-dashed
 // border-primary text-tertiary`), on `h-7 gap-sm rounded-full ps-xxs pe-sm` lit `bg-sidebar-bg-item`; pressed, everyone
-// in People to check or uncheck, then the addresses invited (checked: unchecking one takes it off), MenuPopover
+// in People to check or uncheck, each with their face (PickerAvatar, compact), then the addresses invited ("@";
+// checked: unchecking one takes it off), MenuPopover
 // `placement="top start"`, `min-w-60`)
-fn people_picker(parent : view::View, f : Frame, everyone : Array[comma_app_state::PersonRow], faces : Array[String]) -> Unit {
+fn people_picker(parent : view::View, f : Frame, everyone : Array[comma_app_state::PersonRow], faces : Array[String], pictures : Array[String]) -> Unit {
   let m = f.model
   let open = signals::signal(false)
   let b = plain_button(parent, fn() { msg("people_add_people") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(v : view::View) {
@@ -803,7 +1037,7 @@ fn people_picker(parent : view::View, f : Frame, everyone : Array[comma_app_stat
     let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(7.0)))).radius(view::Live::Is(comma_tokens::radius_full)).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_sm, 0.0))).shrink(view::Live::Is(0.0))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(v)) }))
     if faces.length() > 0 {
-      let _ = face_stack(v, faces, surface=fn() { comma_ui::colors().bg_popup_primary })
+      let _ = face_stack(v, faces, surface=fn() { comma_ui::colors().bg_popup_primary }, pictures~, model=m)
     }
     let _ = v.box(fn(plus : view::View) -> Unit {
       let _ = plus.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).radius(view::Live::Is(comma_tokens::radius_full)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
@@ -825,7 +1059,7 @@ fn people_picker(parent : view::View, f : Frame, everyone : Array[comma_app_stat
         }
         if !on { next.push(pid) }
         m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherWith(next, emails)))
-      }, checked=on))
+      }, checked=on, leading=fn(v : view::View) { people_face(v, m, p, comma_ui::AvatarSize::AvatarCompact) }))
     }
     for e in emails {
       let address = e
@@ -835,7 +1069,7 @@ fn people_picker(parent : view::View, f : Frame, everyone : Array[comma_app_stat
           if x != address { left.push(x) }
         }
         m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherWith(with, left)))
-      }, checked=true))
+      }, checked=true, leading=fn(v : view::View) { let _ = comma_ui::avatar_node(v, fn() { "@" }, size=comma_ui::AvatarSize::AvatarCompact) }))
     }
     rows
   }, label=msg("people_add_people"), width=comma_ui::tw(60.0), side=view::Side::Top, ground_first=true)
@@ -886,7 +1120,7 @@ fn invite_email_dialog(f : Frame) -> Unit {
 fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDraft) -> Unit {
   let m = f.model
   let team = signals::untracked(fn() { m.settings_feed.get().team })
-  let all = signals::untracked(fn() { people_of(m) })
+  let all = signals::untracked(fn() { people_sorted(m) })
   // (someone who left People or is blocked leaves the Task being written with them)
   let everyone : Array[comma_app_state::PersonRow] = []
   for p in all {
@@ -904,8 +1138,9 @@ fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDr
   for e in emails { names.push(e) }
   // (someone not yet on Comma shows as an address: "@")
   let faces : Array[String] = []
-  for p in with { faces.push(shown_name(p)) }
-  for _e in emails { faces.push("@") }
+  let pictures : Array[String] = []
+  for p in with { faces.push(shown_name(p)); pictures.push(p.avatar) }
+  for _e in emails { faces.push("@"); pictures.push("") }
   let nobody = with.length() == 0 && emails.length() == 0
   let starting = d.stage == comma_app_state::TogetherStage::TogetherStarting
   let words = ui::Field::new()
@@ -923,12 +1158,13 @@ fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDr
     let _ = page.box(fn(mid : view::View) -> Unit {
       let _ = mid.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
       if faces.length() > 0 {
-        let _ = face_stack(mid, faces, size=comma_ui::AvatarSize::AvatarSm)
+        let _ = face_stack(mid, faces, size=comma_ui::AvatarSize::AvatarSm, pictures~, model=m)
       }
       let line = fn(words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64) {
         let _ = mid.box(fn(w : view::View) -> Unit {
-          let _ = w.max_width(view::Live::Is(Some(comma_tokens::width_sm)), within=true)
-          let _ = words_node(w, words, role, ink, wrap=true)
+          // (`m-0 max-w-(--container-sm) text-balance` in the pane's `text-center`: each line of it in the middle)
+          let _ = w.max_width(view::Live::Is(Some(comma_tokens::width_sm)), within=true).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = words_node(w, words, role, ink, wrap=true).words_centered(view::Live::Is(true))
         })
       }
       line(fn() { together_words(names) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
@@ -973,7 +1209,7 @@ fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDr
           })
           let _ = box_.box(fn(row : view::View) -> Unit {
             let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-            people_picker(row, f, everyone, faces)
+            people_picker(row, f, everyone, faces, pictures)
             if !team {
               let inv = comma_ui::icon_button_node(row, ic("EmailPlusIcon"), fn() { msg("people_invite_email") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherInviting(true))) }, size=comma_ui::Size::Xs)
               comma_ui::tooltip_node(f.layer, inv, fn() { msg("people_invite_email") })
@@ -1039,5 +1275,6 @@ pub fn people_page(parent : view::View, f : Frame) -> Unit {
     })
   })
   accept_invite_dialog(f, add)
+  nearby_people_node(f, add.nearby)
   invite_email_dialog(f)
 }

@@ -150,6 +150,9 @@ defmodule CommaWeb.ProactiveExecution do
     relationship = item["relationship"]
 
     cond do
+      CommaWeb.ProactiveTrust.untrusted?(item) ->
+        false
+
       code?(item) ->
         false
 

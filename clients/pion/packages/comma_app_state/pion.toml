@@ -10,3 +10,4 @@ signals = { workspace = true }
 comma_tokens = { workspace = true }
 dmath = { workspace = true }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.3", subdir = "packages/url" }

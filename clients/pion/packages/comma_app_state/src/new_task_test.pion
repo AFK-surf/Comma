@@ -137,15 +137,36 @@ test "new task state: the choice put back on opening; a station of a device no l
   }
 }
 
-test "new task state: a Comma Station chosen asks nothing (it is reached only over the device mesh)" {
+test "new task state: a computer chosen asks nothing until its station said its runs, then makes the Task on the run chosen" {
   let m = nt_model()
   let _ = m.dispatch(AppAction::NewTaskType("Run the tests"))
   let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_lab")))
-  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "nothing asked")
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "nothing asked before its runs")
   match m.new_task.get() {
     Some(d) => debug_assert(d.stage == NewTaskStage::NewTaskEditing && d.target == NewTaskTarget::TargetComputer("st_lab"), "the window stays as it is")
     None => debug_assert(false, "open")
   }
+  // (another computer's runs are not this one's)
+  let r1 = NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet" }
+  let r2 = NewTaskComputerRun::{ key: "codex\t", profile: "codex", profile_name: "Codex", runtime: "codex", model: "" }
+  let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_other", loading: false, failed: "", runs: [r1] }))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "another computer's runs make nothing here")
+  let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs: [r1, r2] }))
+  debug_assert(m.new_task_computer_run_now("st_lab") == Some(r1), "the first run by default")
+  let _ = m.dispatch(AppAction::NewTaskComputerRun("codex\t"))
+  let made = m.dispatch(AppAction::NewTaskSubmit)
+  debug_assert(made.length() == 1, "one Task made on the computer")
+  match made[0] {
+    Effect::StartComputerTask(_, words, station, runtime, profile, model) => debug_assert(words == "Run the tests" && station == "st_lab" && runtime == "codex" && profile == "codex" && model == "", "on the run chosen")
+    _ => debug_assert(false, "StartComputerTask")
+  }
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.stage == NewTaskStage::NewTaskStarting, "starting")
+    None => debug_assert(false, "open")
+  }
+  let _ = m.dispatch(AppAction::CloseNewTask)
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_lab")))
   let _ = m.dispatch(AppAction::NewTaskRestore("station:st_mini", ""))
   match m.new_task.get() {
     Some(d) => debug_assert(d.target == NewTaskTarget::TargetComputer("st_mini"), "put back by its code")
@@ -175,4 +196,38 @@ test "new task state: empty cloud models blocks TargetCloud submit; still.fail r
   debug_assert(m.stillfail_run_now("dev_sf") == ("codex", "gpt-a"), "workspace switch clears active in-memory still.fail pick until restored for target workspace")
   let _ = m.dispatch(AppAction::NewTaskStillfailRunsRestore([("dev_sf", "codex", "claude-b")]))
   debug_assert(m.stillfail_run_now("dev_sf") == ("codex", "claude-b"), "NewTaskStillfailRunsRestore restores persisted per-device pick")
+}
+
+fn review_stale_run(loading : Bool, failed : String) -> Unit {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskType("Run the tests"))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("mac")))
+  let run = NewTaskComputerRun::{ key: "p", profile: "p", profile_name: "p", runtime: "codex", model: "" }
+  let _ = m.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "mac", loading, failed, runs: [run] }))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "Create submitted a run its station has not said again")
+}
+
+test "new task state: Create waits while a computer's runs are read again" {
+  review_stale_run(true, "")
+}
+
+test "new task state: Create waits once the computer's station went offline" {
+  review_stale_run(false, "machine_offline")
+}
+
+test "new task state: a Team Workspace's computer makes a cloud Task bound to it, on the cloud's model (#7034)" {
+  let m = nt_model()
+  m.workspace_team.set(true)
+  let _ = m.dispatch(AppAction::NewTaskType("Run the tests"))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_lab")))
+  let _ = m.dispatch(AppAction::NewTaskModelsLoaded([NewTaskModel::{ id: "", name: "Comma", vendor: "", family: "", efforts: [], explicit: false, default: true }]))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "its device not known: nothing")
+  let _ = m.dispatch(AppAction::NewTaskComputerDevices([("st_lab", "dev_lab")]))
+  let made = m.dispatch(AppAction::NewTaskSubmit)
+  debug_assert(made.length() == 1, "one Task")
+  match made[0] {
+    Effect::StartWorkDeviceTask(_, words, device, model, _) => debug_assert(words == "Run the tests" && device == "dev_lab" && model == "", "bound to the computer's device, on the workspace's model")
+    _ => debug_assert(false, "a cloud Task on the computer")
+  }
+  debug_assert(m.new_task_work_device("work-device:dev_air") == Some("dev_air"), "a computer with no station named by its device")
 }

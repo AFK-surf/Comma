@@ -151,11 +151,10 @@ defmodule Comma.Workspaces do
 
   @doc """
   Whether an exact Salix Group is a Team Workspace's (`kind == "team"`). A Team
-  Workspace runs only in the cloud (in-Salix and L4ES sandboxes): it never
-  connects a member's own computer, so no Station enrollment, Connector
-  credential, Agent VMM Host or Task placement on one
-  (docs/architecture/DOMAIN_CONCEPTS.md, "Team Workspaces run only in the
-  cloud"). One read of the unique `salix_group_id` index. Grants no authority.
+  Workspace has no legacy Cloud VM (its cloud machine work runs in L4ES
+  sandboxes) while allowing a member to connect their own computers
+  (`:local_computers`). One read of the unique `salix_group_id` index. Grants no
+  authority.
   """
   def team_group?(group_id) when is_binary(group_id) and group_id != "" do
     Repo.exists?(
@@ -324,7 +323,7 @@ defmodule Comma.Workspaces do
     end
   end
 
-  @doc "Authorizes a personal Workspace for the still.fail station install adapter."
+  @doc "Authorizes a Workspace with `:local_computers` for the still.fail station install adapter."
   def authorize_standard(user, session, workspace_id) do
     authorize_capability(user, session, workspace_id, :local_computers)
   end
@@ -612,6 +611,19 @@ defmodule Comma.Workspaces do
           role: "owner",
           status: "active"
         })
+      end)
+      |> Multi.run(:group_ownership_marker, fn _repo, %{workspace: stored} ->
+        kind = if stored.kind == "team", do: "team", else: "non_team"
+
+        case Comma.TeamWorkspaces.record_group_ownership_marker(
+               stored.salix_tenant_id,
+               stored.salix_group_id,
+               kind,
+               stored.id
+             ) do
+          :ok -> {:ok, :recorded}
+          {:error, reason} -> {:error, reason}
+        end
       end)
       |> Operations.create_with_job(
         convergence_operation_attrs(workspace["id"], 1),

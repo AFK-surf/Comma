@@ -1,9 +1,12 @@
 defmodule CommaWeb.CommaReleaseTest do
   use SystemsClock.Case, async: false
+  import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
 
   # The `mix run` probes below boot a fresh VM from the build `mix test` just
   # compiled, so they skip Mix's compile and deps checks, which took more than
-  # half of each probe's time.
+  # half of each probe's time. Pure `config/runtime.exs` validation probes run
+  # in-process with isolated OS env save/restore to avoid unnecessary VM boots.
 
   setup do
     previous_secret = SystemsRuntime.get_env(:billing_stripe, :secret_key)
@@ -76,42 +79,32 @@ defmodule CommaWeb.CommaReleaseTest do
 
   test "provider release sync starts the Stripe transport without started apps" do
     {output, status} =
-      System.cmd(
-        "mix",
-        [
-          "run",
-          "--no-start",
-          "--no-compile",
-          "--no-deps-check",
-          "-e",
-          """
-          defmodule StripeTransportProbe do
-            def list_prices(_params, _opts) do
-              if :ets.whereis(:hackney_pool) == :undefined do
-                raise "Stripe transport pool was not started"
-              end
-
-              {:ok, %{data: []}}
+      run_mix_probe(
+        """
+        defmodule StripeTransportProbe do
+          def list_prices(_params, _opts) do
+            if :ets.whereis(:hackney_pool) == :undefined do
+              raise "Stripe transport pool was not started"
             end
+
+            {:ok, %{data: []}}
           end
+        end
 
-          Application.put_env(:billing_stripe, :secret_key, "sk_test_release")
-          Application.put_env(:billing_stripe, :stripe_api, StripeTransportProbe)
+        Application.put_env(:billing_stripe, :secret_key, "sk_test_release")
+        Application.put_env(:billing_stripe, :stripe_api, StripeTransportProbe)
 
-          [summary] =
-            Comma.Release.sync_billing_provider_catalog(
-              dry_run: true,
-              require_provider: true
-            )
+        [summary] =
+          Comma.Release.sync_billing_provider_catalog(
+            dry_run: true,
+            require_provider: true
+          )
 
-          IO.puts("stripe-transport-started=\#{:ets.whereis(:hackney_pool) != :undefined}")
-          IO.puts("billing-stripe-started=\#{Application.started_applications() |> Enum.any?(&(elem(&1, 0) == :billing_stripe))}")
-          IO.puts("provider-plan-size=\#{length(summary.provider_plan)}")
-          """
-        ],
-        cd: umbrella_root(),
-        env: release_env(),
-        stderr_to_stdout: true
+        IO.puts("stripe-transport-started=\#{:ets.whereis(:hackney_pool) != :undefined}")
+        IO.puts("billing-stripe-started=\#{Application.started_applications() |> Enum.any?(&(elem(&1, 0) == :billing_stripe))}")
+        IO.puts("provider-plan-size=\#{length(summary.provider_plan)}")
+        """,
+        release_env()
       )
 
     assert status == 0, output
@@ -121,35 +114,16 @@ defmodule CommaWeb.CommaReleaseTest do
   end
 
   test "release artifact validation can load production config without a serving subsystem" do
-    {output, status} =
-      System.cmd(
-        "mix",
-        [
-          "run",
-          "--no-start",
-          "--no-compile",
-          "--no-deps-check",
-          "-e",
-          """
-          config = Config.Reader.read!("config/runtime.exs", env: :prod, target: :host)
-          comma = Keyword.fetch!(config, :comma)
-          IO.inspect(Keyword.fetch!(comma, :enabled_subsystems), label: "enabled-subsystems")
-          """
-        ],
-        cd: umbrella_root(),
-        env:
-          release_env() ++
-            [
-              {"COMMA_RELEASE_JOB", "1"},
-              {"COMMA_SUBSYSTEMS", ""},
-              {"REDIS_URL", nil},
-              {"COMMA_REDIS_URL", nil}
-            ],
-        stderr_to_stdout: true
-      )
+    config =
+      read_prod_runtime_config!([
+        {"COMMA_RELEASE_JOB", "1"},
+        {"COMMA_SUBSYSTEMS", ""},
+        {"REDIS_URL", nil},
+        {"COMMA_REDIS_URL", nil}
+      ])
 
-    assert status == 0, output
-    assert output =~ "enabled-subsystems: []"
+    comma = Keyword.fetch!(config, :comma)
+    assert Keyword.fetch!(comma, :enabled_subsystems) == []
   end
 
   test "alert-router-only runtime needs neither Redis nor another Comma subsystem" do
@@ -182,50 +156,26 @@ defmodule CommaWeb.CommaReleaseTest do
       })
     )
 
-    {output, status} =
-      System.cmd(
-        "mix",
-        [
-          "run",
-          "--no-start",
-          "--no-compile",
-          "--no-deps-check",
-          "-e",
-          """
-          config = Config.Reader.read!("config/runtime.exs", env: :prod, target: :host)
-          alert_router = Keyword.fetch!(config, :alert_router)
-          IO.inspect(get_in(config, [:comma, :enabled_subsystems]), label: "enabled-subsystems")
-          IO.inspect(Keyword.fetch!(alert_router, :mode), label: "mode")
-          IO.inspect(Keyword.fetch!(alert_router, :start_oban), label: "start-oban")
-          IO.inspect(Keyword.fetch!(alert_router, :start_http), label: "start-http")
-          IO.inspect(get_in(alert_router, [AlertRouter.Repo, :pool_size]), label: "pool-size")
-          IO.inspect(get_in(alert_router, [:slack, :routes]), label: "routes")
-          IO.inspect(get_in(alert_router, [:gcp_push, :oidc_provider_enabled]), label: "oidc")
-          IO.puts("token-bound=" <> to_string(is_binary(get_in(alert_router, [:slack, :bot_token]))))
-          """
-        ],
-        cd: umbrella_root(),
-        env:
-          release_env() ++
-            [
-              {"COMMA_SUBSYSTEMS", "alert_router"},
-              {"COMMA_ENVIRONMENT", "staging"},
-              {"SALIX_CONFIG_PATH", config_path},
-              {"REDIS_URL", nil},
-              {"COMMA_REDIS_URL", nil}
-            ],
-        stderr_to_stdout: true
-      )
+    {config, io, log} =
+      capture_prod_runtime_config!([
+        {"COMMA_SUBSYSTEMS", "alert_router"},
+        {"COMMA_ENVIRONMENT", "staging"},
+        {"SALIX_CONFIG_PATH", config_path},
+        {"REDIS_URL", nil},
+        {"COMMA_REDIS_URL", nil}
+      ])
 
-    assert status == 0, output
-    assert output =~ "enabled-subsystems: [:alert_router]"
-    assert output =~ "mode: :shadow"
-    assert output =~ "start-oban: true"
-    assert output =~ "start-http: true"
-    assert output =~ "pool-size: 6"
-    assert output =~ ~s(routes: %{"shadow" => "C-alert-router-shadow"})
-    assert output =~ "oidc: true"
-    assert output =~ "token-bound=true"
+    alert_router = Keyword.fetch!(config, :alert_router)
+    assert get_in(config, [:comma, :enabled_subsystems]) == [:alert_router]
+    assert Keyword.fetch!(alert_router, :mode) == :shadow
+    assert Keyword.fetch!(alert_router, :start_oban) == true
+    assert Keyword.fetch!(alert_router, :start_http) == true
+    assert get_in(alert_router, [AlertRouter.Repo, :pool_size]) == 6
+    assert get_in(alert_router, [:slack, :routes]) == %{"shadow" => "C-alert-router-shadow"}
+    assert get_in(alert_router, [:gcp_push, :oidc_provider_enabled]) == true
+    assert is_binary(get_in(alert_router, [:slack, :bot_token]))
+
+    output = io <> log
     refute output =~ "xoxb-alert-router-runtime-test"
     refute output =~ "grafana-runtime-test-secret"
     refute output =~ "github-runtime-test-secret"
@@ -244,53 +194,28 @@ defmodule CommaWeb.CommaReleaseTest do
       })
     )
 
-    {output, status} =
-      System.cmd(
-        "mix",
-        [
-          "run",
-          "--no-start",
-          "--no-compile",
-          "--no-deps-check",
-          "-e",
-          ~s|Config.Reader.read!("config/runtime.exs", env: :prod)|
-        ],
-        cd: umbrella_root(),
-        env:
-          release_env() ++
-            [
-              {"COMMA_SUBSYSTEMS", "alert_router"},
-              {"SALIX_CONFIG_PATH", config_path},
-              {"REDIS_URL", nil},
-              {"COMMA_REDIS_URL", nil}
-            ],
-        stderr_to_stdout: true
-      )
-
-    assert status != 0
-    assert output =~ "alert_router.slack.bot_token is required when alert_router.mode=shadow"
+    assert_raise RuntimeError,
+                 ~r/alert_router\.slack\.bot_token is required when alert_router\.mode=shadow/,
+                 fn ->
+                   read_prod_runtime_config!([
+                     {"COMMA_SUBSYSTEMS", "alert_router"},
+                     {"SALIX_CONFIG_PATH", config_path},
+                     {"REDIS_URL", nil},
+                     {"COMMA_REDIS_URL", nil}
+                   ])
+                 end
   end
 
   test "aggregate release migrate supports BFT-only without Stripe config" do
     {output, status} =
-      System.cmd(
-        "mix",
-        [
-          "run",
-          "--no-start",
-          "--no-compile",
-          "--no-deps-check",
-          "-e",
-          """
-          Application.put_env(:comma, :enabled_subsystems, [:bridge_for_teams])
-          Application.delete_env(:billing_stripe, :secret_key)
-          :ok = Comma.Release.migrate()
-          IO.puts("bft-only-migrate-ok")
-          """
-        ],
-        cd: umbrella_root(),
-        env: release_env(),
-        stderr_to_stdout: true
+      run_mix_probe(
+        """
+        Application.put_env(:comma, :enabled_subsystems, [:bridge_for_teams])
+        Application.delete_env(:billing_stripe, :secret_key)
+        :ok = Comma.Release.migrate()
+        IO.puts("bft-only-migrate-ok")
+        """,
+        release_env()
       )
 
     assert status == 0, output
@@ -299,30 +224,18 @@ defmodule CommaWeb.CommaReleaseTest do
 
   test "aggregate release migrate supports alert-router-only without Billing" do
     {output, status} =
-      System.cmd(
-        "mix",
-        [
-          "run",
-          "--no-start",
-          "--no-compile",
-          "--no-deps-check",
-          "-e",
-          """
-          Application.put_env(:comma, :enabled_subsystems, [:alert_router])
-          Application.put_env(:billing_core, :ecto_repos, [:billing_must_not_start])
-          :ok = Comma.Release.migrate()
-          IO.puts("alert-router-only-migrate-ok")
-          """
-        ],
-        cd: umbrella_root(),
-        env:
-          release_env() ++
-            [
-              {"ALERT_ROUTER_TEST_DB_PORT", System.get_env("ALERT_ROUTER_TEST_DB_PORT", "5432")},
-              {"ALERT_ROUTER_TEST_DB",
-               System.get_env("ALERT_ROUTER_TEST_DB", "alert_router_test")}
-            ],
-        stderr_to_stdout: true
+      run_mix_probe(
+        """
+        Application.put_env(:comma, :enabled_subsystems, [:alert_router])
+        Application.put_env(:billing_core, :ecto_repos, [:billing_must_not_start])
+        :ok = Comma.Release.migrate()
+        IO.puts("alert-router-only-migrate-ok")
+        """,
+        release_env() ++
+          [
+            {"ALERT_ROUTER_TEST_DB_PORT", System.get_env("ALERT_ROUTER_TEST_DB_PORT", "5432")},
+            {"ALERT_ROUTER_TEST_DB", System.get_env("ALERT_ROUTER_TEST_DB", "alert_router_test")}
+          ]
       )
 
     assert status == 0, output
@@ -336,24 +249,14 @@ defmodule CommaWeb.CommaReleaseTest do
     salix_db = fresh_salix_database!("salix_store_release_test")
 
     {output, status} =
-      System.cmd(
-        "mix",
-        [
-          "run",
-          "--no-start",
-          "--no-compile",
-          "--no-deps-check",
-          "-e",
-          """
-          Application.put_env(:comma, :enabled_subsystems, [:comma_product, :salix])
-          Application.delete_env(:billing_stripe, :secret_key)
-          :ok = Comma.Release.migrate()
-          IO.puts("comma-salix-migrate-ok")
-          """
-        ],
-        cd: umbrella_root(),
-        env: release_env() ++ [{"SALIX_TEST_DB", salix_db}],
-        stderr_to_stdout: true
+      run_mix_probe(
+        """
+        Application.put_env(:comma, :enabled_subsystems, [:comma_product, :salix])
+        Application.delete_env(:billing_stripe, :secret_key)
+        :ok = Comma.Release.migrate()
+        IO.puts("comma-salix-migrate-ok")
+        """,
+        release_env() ++ [{"SALIX_TEST_DB", salix_db}]
       )
 
     assert status == 0, output
@@ -456,6 +359,81 @@ defmodule CommaWeb.CommaReleaseTest do
     :ok = Ecto.Adapters.Postgres.storage_up(config)
     on_exit(fn -> Ecto.Adapters.Postgres.storage_down(config) end)
     base_name
+  end
+
+  defp run_mix_probe(code, env) do
+    System.cmd(
+      "mix",
+      ["run", "--no-start", "--no-compile", "--no-deps-check", "-e", code],
+      cd: umbrella_root(),
+      env: env,
+      stderr_to_stdout: true
+    )
+  end
+
+  defp read_prod_runtime_config!(overrides) do
+    with_system_env(overrides, fn ->
+      Config.Reader.read!(Path.join(umbrella_root(), "config/runtime.exs"),
+        env: :prod,
+        target: :host
+      )
+    end)
+  end
+
+  defp capture_prod_runtime_config!(overrides) do
+    holder = :ets.new(:runtime_config_holder, [:set, :private])
+
+    try do
+      log =
+        capture_log(fn ->
+          io =
+            capture_io(fn ->
+              config = read_prod_runtime_config!(overrides)
+              :ets.insert(holder, {:config, config})
+            end)
+
+          :ets.insert(holder, {:io, io})
+        end)
+
+      [{:config, config}] = :ets.lookup(holder, :config)
+      [{:io, io}] = :ets.lookup(holder, :io)
+      {config, io, log}
+    after
+      :ets.delete(holder)
+    end
+  end
+
+  defp with_system_env(overrides, fun) do
+    # Clear release-config env keys not set by this probe so the in-process
+    # `Config.Reader.read!` sees the same clean baseline as a subprocess.
+    baseline_keys = [
+      "COMMA_RELEASE_JOB",
+      "COMMA_SUBSYSTEMS",
+      "COMMA_ENVIRONMENT",
+      "SALIX_CONFIG_PATH",
+      "REDIS_URL",
+      "COMMA_REDIS_URL"
+    ]
+
+    override_map = Map.new(overrides)
+    touched_keys = Enum.uniq(baseline_keys ++ Map.keys(override_map))
+    previous = Map.new(touched_keys, &{&1, System.get_env(&1)})
+
+    try do
+      Enum.each(touched_keys, fn key ->
+        case Map.get(override_map, key) do
+          nil -> System.delete_env(key)
+          value -> System.put_env(key, value)
+        end
+      end)
+
+      fun.()
+    after
+      Enum.each(previous, fn
+        {key, nil} -> System.delete_env(key)
+        {key, value} -> System.put_env(key, value)
+      end)
+    end
   end
 
   defp umbrella_root do

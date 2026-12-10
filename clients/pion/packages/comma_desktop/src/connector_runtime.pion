@@ -1,0 +1,704 @@
+// Thin desktop Connector Runtime boundary (`WorkspaceConnectorRuntime` & system proxy helpers):
+// 1:1 with `clients/apps/electron/src/main/modules/connector-runtime/index.ts` and
+// `clients/apps/electron/src/main/modules/connector-runtime/system-proxy.ts`.
+//
+// Manages per-workspace Connector instance config files (`ws-<dir>.json`), `device.json` stable identity,
+// `scope.json` fail-closed access policy, 75% TTL token renewal, 3-workspace LRU eviction, leftover retirement,
+// and `.status.json` readiness/scope acknowledgement polling — with ZERO daemon business logic in Pion.
+
+import "comma_net"
+import "comma_protocol"
+import "json"
+
+pub let CONNECTOR_READY_TIMEOUT_MS : Int64 = 12000L
+pub let CONNECTOR_STATUS_POLL_MS : Int64 = 150L
+pub let MAX_CONCURRENT_WORKSPACE_CONNECTORS : Int = 3
+pub let CONNECTOR_TOKEN_TTL_SECONDS : Int64 = 7200L
+pub let RENEW_AT_LIFE_FRACTION : Double = 0.75
+pub let CONNECTOR_REVOKE_TIMEOUT_MS : Int64 = 5000L
+pub let CREDENTIAL_WATCH_MS : Int64 = 2000L
+pub let SYSTEM_PROXY_TIMEOUT_MS : Int64 = 3000L
+pub let MINT_RETRY_MS : ImmArray[Int64] = ImmArray::from_array([500L, 2000L, 8000L, 30000L])
+
+// --- System proxy rules (`system-proxy.ts`) --------------------------------------------------------------------------
+
+///|
+/// Rewrites a WebSocket server URL (`ws://` / `wss://`) to `http://` / `https://` for system proxy resolution.
+pub fn proxy_query_url(server_url : String) -> String {
+  if server_url.starts_with("wss://") {
+    "https://" + server_url.slice(6, server_url.length())
+  } else if server_url.starts_with("ws://") {
+    "http://" + server_url.slice(5, server_url.length())
+  } else {
+    server_url
+  }
+}
+
+///|
+/// Parses a Chromium/Electron `resolveProxy` rule string (`DIRECT`, `PROXY h:p`, `HTTPS h:p`, `SOCKS5 h:p`, `HTTP h:p`)
+/// into the single URL that `comma-station` expects, or `None` for direct/empty/unsupported rules (`system-proxy.ts`).
+pub fn station_proxy(rule : String) -> Option[String] {
+  for raw in rule.split(";") {
+    let part = raw.trim(" \t\r\n").to_string()
+    if part == "" {
+      continue
+    }
+    let upper = comma_protocol::ascii_upper(part)
+    if upper == "DIRECT" {
+      return None
+    }
+    let sp = part.index_of(" ")
+    if sp < 0 {
+      continue
+    }
+    let scheme = comma_protocol::ascii_upper(part.slice(0, sp).trim(" \t").to_string())
+    let host = part.slice(sp + 1, part.length()).trim(" \t").to_string()
+    if host == "" {
+      continue
+    }
+    if scheme == "PROXY" || scheme == "HTTP" {
+      return Some("http://" + host)
+    }
+    if scheme == "HTTPS" {
+      return Some("https://" + host)
+    }
+    if scheme == "SOCKS5" || scheme == "SOCKS" {
+      return Some("socks5://" + host)
+    }
+  }
+  None
+}
+
+// --- Connector status & device/scope state files ---------------------------------------------------------------------
+
+#derive(Eq, Debug)
+pub struct ConnectorStatus {
+  pub connector_run_id : String
+  pub device_id : String
+  pub access_scope : String
+  pub has_valid_scope : Bool
+  pub local_file_index_version : Int
+  pub state : String
+  pub updated_at : Int64
+}
+
+pub fn decode_connector_status(text : String) -> Option[ConnectorStatus] {
+  match json::parse(text) {
+    Ok(v) =>
+      match v {
+        json::Json::Object(_) => {
+          let (access_scope, has_valid_scope) = match v.get("scope") {
+            Some(json::Json::Str(s)) if s == "" || s == comma_protocol::LOCAL_FILE_READ_SCOPE => (s, true)
+            _ => ("", false)
+          }
+          let lfi_ver = match v.get("local_file_index_version") {
+            Some(json::Json::Int(n)) => n.to_int()
+            Some(json::Json::Float(n)) => n.to_int()
+            _ => 0
+          }
+          Some(ConnectorStatus::{
+            connector_run_id: v.get_str("connector_run_id").unwrap_or(""),
+            device_id: v.get_str("device_id").unwrap_or(""),
+            access_scope,
+            has_valid_scope,
+            local_file_index_version: lfi_ver,
+            state: v.get_str("state").unwrap_or(""),
+            updated_at: match v.get("updated_at") {
+              Some(json::Json::Int(n)) => n
+              Some(json::Json::Float(n)) => n.to_int64()
+              _ => 0L
+            },
+          })
+        }
+        _ => None
+      }
+    Err(_) => None
+  }
+}
+
+pub fn connector_workspace_state_dir(data_dir : String, workspace_id : String) -> String {
+  data_dir + "/connectors/" + connector_workspace_dir_name(workspace_id)
+}
+
+pub fn connector_instances_dir(station_data_dir : String) -> String {
+  station_data_dir + "/connector/instances"
+}
+
+pub fn connector_instance_config_path(station_data_dir : String, workspace_id : String) -> String {
+  connector_instances_dir(station_data_dir) + "/ws-" + connector_workspace_dir_name(workspace_id) + ".json"
+}
+
+pub fn connector_instance_status_path(station_data_dir : String, workspace_id : String) -> String {
+  connector_instance_config_path(station_data_dir, workspace_id) + ".status.json"
+}
+
+///|
+/// Reads persisted `scope.json` for `workspace_id`.
+/// Missing file defaults to `""` (Full access); null, missing key, unknown value, or corrupt JSON all fail closed
+/// to `"local_file_read"` (`connector-runtime/index.ts:945-954`).
+pub fn read_workspace_scope(data_dir : String, workspace_id : String) -> String {
+  let path = connector_workspace_state_dir(data_dir, workspace_id) + "/scope.json"
+  if !ls_fs_exists(path) {
+    return ""
+  }
+  match ls_fs_read_text(path) {
+    Some(text) =>
+      match json::parse(text) {
+        Ok(v) =>
+          match v.get("scope") {
+            Some(json::Json::Str(s)) =>
+              if s == "" || s == comma_protocol::LOCAL_FILE_READ_SCOPE {
+                s
+              } else {
+                comma_protocol::LOCAL_FILE_READ_SCOPE
+              }
+            _ => comma_protocol::LOCAL_FILE_READ_SCOPE
+          }
+        Err(_) => comma_protocol::LOCAL_FILE_READ_SCOPE
+      }
+    None => comma_protocol::LOCAL_FILE_READ_SCOPE
+  }
+}
+
+pub fn write_workspace_scope(data_dir : String, workspace_id : String, access_scope : String) -> Bool {
+  let dir = connector_workspace_state_dir(data_dir, workspace_id)
+  let _ = fs_mkdir_private(dir)
+  let norm = if access_scope == comma_protocol::LOCAL_FILE_READ_SCOPE { comma_protocol::LOCAL_FILE_READ_SCOPE } else { "" }
+  let body = comma_protocol::encode(comma_protocol::jobj([("scope", comma_protocol::jstr(norm))]))
+  fs_write_atomic(dir + "/scope.json", body, mode_0600=true)
+}
+
+pub fn read_stable_device_id(data_dir : String, workspace_id : String) -> Option[String] {
+  let path = connector_workspace_state_dir(data_dir, workspace_id) + "/device.json"
+  match ls_fs_read_text(path) {
+    Some(text) =>
+      match json::parse(text) {
+        Ok(v) =>
+          match v.get_str("stable_device_id") {
+            Some(id) if id != "" => Some(id)
+            _ =>
+              match v.get_str("device_id") {
+                Some(id) if id != "" => Some(id)
+                _ => None
+              }
+          }
+        Err(_) => None
+      }
+    None => None
+  }
+}
+
+pub fn write_stable_device_id(data_dir : String, workspace_id : String, device_id : String) -> Bool {
+  let dir = connector_workspace_state_dir(data_dir, workspace_id)
+  let _ = fs_mkdir_private(dir)
+  let body = comma_protocol::encode(comma_protocol::jobj([("stable_device_id", comma_protocol::jstr(device_id))]))
+  fs_write_atomic(dir + "/device.json", body, mode_0600=true)
+}
+
+pub fn drop_stable_device_id(data_dir : String, workspace_id : String) -> Unit {
+  let path = connector_workspace_state_dir(data_dir, workspace_id) + "/device.json"
+  if ls_fs_exists(path) {
+    let _ = ls_fs_remove(path)
+  }
+}
+
+///|
+/// Resolves the bundled Computer Use helper path for `comma-station`'s `electron.computer_use_helper_app` config
+/// (`systems/station/src/connector/config.ts`). On Windows, Station launches via `resources/node/node.exe` so its
+/// default relative lookup does not see `resources/native/win32/x64/cua-driver.exe`; passing the discovered path
+/// explicitly keeps Computer Use working out of the box.
+pub fn resolve_bundled_computer_use_helper(
+  app_dir : String,
+  os : DesktopOs,
+  exists : (String) -> Bool,
+  env_override~ : String = "",
+) -> String {
+  if os != DesktopOs::Windows || (app_dir == "" && env_override == "") {
+    return ""
+  }
+  let cands = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, env_override, app_dir, "", "")
+  match probe_helper(Helper::ComputerUse, DesktopOs::Windows, cands, exists) {
+    HelperState::Found(p) => p
+    HelperState::Missing(_) => ""
+  }
+}
+
+///|
+/// Builds the exact `ws-<dir>.json` instance configuration file consumed by `comma-station` (`connector-runtime/index.ts`).
+pub fn build_instance_config_json(
+  workspace_id : String,
+  token : comma_protocol::ConnectorToken,
+  access_scope : String,
+  device_state_root : String,
+  local_file_index_root : String,
+  bin_dir : String,
+  root_dir : String,
+  proxy : Option[String],
+  computer_use_helper_app~ : String = "",
+) -> String {
+  let effective_scope = if token.station_device_cutover {
+    comma_protocol::LOCAL_FILE_READ_SCOPE
+  } else if access_scope != "" {
+    access_scope
+  } else {
+    token.access_scope.unwrap_or("")
+  }
+  let conn_pairs : Array[(String, json::Json)] = [
+    ("alias", comma_protocol::jstr(token.alias.unwrap_or(token.name.unwrap_or("desktop")))),
+    ("connector_token", comma_protocol::jstr(token.token)),
+    ("name", comma_protocol::jstr(token.name.unwrap_or("This computer"))),
+    ("reconnect", json::Json::Bool(true)),
+    ("root", comma_protocol::jstr(root_dir)),
+    ("scope", comma_protocol::jstr(effective_scope)),
+    ("device", json::Json::Bool(true)),
+    ("device_state_root", comma_protocol::jstr(device_state_root)),
+    ("workspace_id", comma_protocol::jstr(workspace_id)),
+    ("server", comma_protocol::jstr(token.server)),
+  ]
+  match proxy {
+    Some(p) if p != "" => conn_pairs.push(("proxy", comma_protocol::jstr(p)))
+    _ => ()
+  }
+  // (what the station adds to every command an Agent runs here: only the app's own keys, as Electron writes them
+  // (`COMMA_CLIENT_CONTROL_*`, `SYNCH_DATA_DIR`; neither carried yet). The mint answer's `env` (`SALIX_SERVER`,
+  // `SALIX_CONNECTOR_TOKEN`) never goes here: the station connects with `connector.server` and
+  // `connector.connector_token`, and this device's credential is no command's to read)
+  let env_pairs : Array[(String, json::Json)] = []
+  let elec_pairs : Array[(String, json::Json)] = [
+    ("local_file_index_root", comma_protocol::jstr(local_file_index_root)),
+    ("bin_dir", comma_protocol::jstr(bin_dir)),
+    ("env", comma_protocol::jobj(env_pairs)),
+  ]
+  if computer_use_helper_app != "" {
+    elec_pairs.push(("computer_use_helper_app", comma_protocol::jstr(computer_use_helper_app)))
+  }
+  comma_protocol::encode(comma_protocol::jobj([
+    ("comma", comma_protocol::jobj([("workspace_id", comma_protocol::jstr(workspace_id))])),
+    ("connector", comma_protocol::jobj(conn_pairs)),
+    ("electron", comma_protocol::jobj(elec_pairs)),
+  ]))
+}
+
+// --- WorkspaceConnectorRuntime state machine -------------------------------------------------------------------------
+
+pub struct WorkspaceSlot {
+  pub workspace_id : String
+  pub mut token : Option[comma_protocol::ConnectorToken]
+  pub mut access_scope : String
+  pub mut stable_device_id : String
+  pub mut last_used_ms : Int64
+  pub mut renew_at_ms : Int64
+  pub mut retry_index : Int
+  pub mut next_retry_ms : Int64
+  pub mut dropped_device_once : Bool
+  pub mut proxy : Option[String]
+  // Replaced credentials kept until expiry or shutdown (`connector-runtime/index.ts:749,799-800`)
+  pub retiring : Array[(String, Int64)]
+}
+
+pub struct WorkspaceConnectorRuntime {
+  pub data_dir : String
+  pub station_data_dir : String
+  pub local_file_index_root : String
+  pub bin_dir : String
+  pub root_dir : String
+  pub computer_use_helper_app : String
+  pub device_name : String
+  pub max_concurrent : Int
+  pub slots : Map[String, WorkspaceSlot]
+  pub mut active_workspace : String
+  pub mut session_id : String
+}
+
+pub fn WorkspaceConnectorRuntime::new(
+  data_dir : String,
+  station_data_dir : String,
+  bin_dir : String,
+  root_dir : String,
+  device_name~ : String = "This computer",
+  max_concurrent~ : Int = MAX_CONCURRENT_WORKSPACE_CONNECTORS,
+  computer_use_helper_app~ : String = "",
+) -> WorkspaceConnectorRuntime {
+  WorkspaceConnectorRuntime::{
+    data_dir,
+    station_data_dir,
+    local_file_index_root: data_dir + "/local-file-index",
+    bin_dir,
+    root_dir,
+    computer_use_helper_app,
+    device_name,
+    max_concurrent,
+    slots: Map::new(),
+    active_workspace: "",
+    session_id: "",
+  }
+}
+
+///|
+/// Parses any leftover `(workspace_id, connector_token)` credentials from stale `ws-*.json` instance files left
+/// over from a prior crash/run and removes the files (`connector-runtime/index.ts:820-845`).
+/// Callers must revoke every returned `(workspace_id, token)` pair best-effort.
+pub fn WorkspaceConnectorRuntime::retire_leftovers(self : WorkspaceConnectorRuntime) -> Array[(String, String)] {
+  let dir = connector_instances_dir(self.station_data_dir)
+  if !ls_fs_exists(dir) {
+    return []
+  }
+  let revocations : Array[(String, String)] = []
+  for name in ls_fs_list_dir(dir) {
+    if name.starts_with("ws-") && name.ends_with(".json") && !name.ends_with(".status.json") {
+      let full = dir + "/" + name
+      match ls_fs_read_text(full) {
+        Some(raw) =>
+          match json::parse(raw) {
+            Ok(v) => {
+              let ws_id = match v.get("comma") {
+                Some(c) => c.get_str("workspace_id").unwrap_or("")
+                None => ""
+              }
+              let tok = match v.get("connector") {
+                Some(c) => c.get_str("connector_token").unwrap_or("")
+                None => ""
+              }
+              if ws_id != "" && tok != "" {
+                revocations.push((ws_id, tok))
+              }
+            }
+            Err(_) => ()
+          }
+        None => ()
+      }
+      let _ = ls_fs_remove(full)
+      let status_p = full + ".status.json"
+      if ls_fs_exists(status_p) {
+        let _ = ls_fs_remove(status_p)
+      }
+    }
+  }
+  revocations
+}
+
+///|
+/// Computes the renewal timestamp at 75% of the token's lifetime (`RENEW_AT_LIFE_FRACTION = 0.75`).
+pub fn compute_renew_at_ms(now_ms : Int64, expires_at_s : Option[Int64]) -> Int64 {
+  match expires_at_s {
+    Some(exp_s) if exp_s > 0L => {
+      let exp_ms = if exp_s > 100000000000L { exp_s } else { exp_s * 1000L }
+      let life = exp_ms - now_ms
+      if life <= 0L {
+        now_ms + 1000L
+      } else {
+        now_ms + (life.to_double() * RENEW_AT_LIFE_FRACTION).to_int64()
+      }
+    }
+    _ => now_ms + ((CONNECTOR_TOKEN_TTL_SECONDS * 1000L).to_double() * RENEW_AT_LIFE_FRACTION).to_int64()
+  }
+}
+
+///|
+/// Ensures `workspace_id` has a slot (refusing Team Workspaces) and evicts the least-recently-used non-active slot
+/// when exceeding `max_concurrent` (default 3). Returns `(evicted_workspace_id, evicted_token)` if a slot was evicted.
+pub fn WorkspaceConnectorRuntime::admit_workspace(
+  self : WorkspaceConnectorRuntime,
+  workspace_id : String,
+  is_team : Bool,
+  now_ms : Int64,
+) -> Result[Array[(String, String)], String] {
+  if workspace_id == "" || is_team {
+    return Err("team_workspace_refused")
+  }
+  self.active_workspace = workspace_id
+  match self.slots.get(workspace_id) {
+    Some(slot) => {
+      slot.last_used_ms = now_ms
+      return Ok([])
+    }
+    None => ()
+  }
+  let mut evicted : Array[(String, String)] = []
+  if self.slots.length() >= self.max_concurrent {
+    let mut victim_ws = ""
+    let mut oldest = 9223372036854775807L
+    for k in self.slots.keys() {
+      if k == workspace_id {
+        continue
+      }
+      match self.slots.get(k) {
+        Some(s) =>
+          if s.last_used_ms < oldest {
+            oldest = s.last_used_ms
+            victim_ws = k
+          }
+        None => ()
+      }
+    }
+    if victim_ws != "" {
+      evicted = self.remove_slot(victim_ws)
+    }
+  }
+  let access_scope = read_workspace_scope(self.data_dir, workspace_id)
+  let stable_id = read_stable_device_id(self.data_dir, workspace_id).unwrap_or("")
+  self.slots.set(workspace_id, WorkspaceSlot::{
+    workspace_id,
+    token: None,
+    access_scope,
+    stable_device_id: stable_id,
+    last_used_ms: now_ms,
+    renew_at_ms: 0L,
+    retry_index: 0,
+    next_retry_ms: 0L,
+    dropped_device_once: false,
+    proxy: None,
+    retiring: [],
+  })
+  Ok(evicted)
+}
+
+///|
+/// Removes a workspace slot and deletes its `ws-<dir>.json` config file, returning all `(ws, token)` pairs
+/// (both the current credential and every replaced retiring credential) for best-effort revocation.
+pub fn WorkspaceConnectorRuntime::remove_slot(self : WorkspaceConnectorRuntime, workspace_id : String) -> Array[(String, String)] {
+  let revoke : Array[(String, String)] = []
+  match self.slots.get(workspace_id) {
+    Some(s) => {
+      match s.token {
+        Some(t) if t.token != "" => revoke.push((workspace_id, t.token))
+        _ => ()
+      }
+      for old in s.retiring {
+        if old.0 != "" {
+          revoke.push((workspace_id, old.0))
+        }
+      }
+    }
+    None => ()
+  }
+  self.slots.remove(workspace_id)
+  let cfg = connector_instance_config_path(self.station_data_dir, workspace_id)
+  if ls_fs_exists(cfg) {
+    let _ = ls_fs_remove(cfg)
+  }
+  let st = connector_instance_status_path(self.station_data_dir, workspace_id)
+  if ls_fs_exists(st) {
+    let _ = ls_fs_remove(st)
+  }
+  revoke
+}
+
+///|
+/// Applies a newly minted `ConnectorToken` for `workspace_id`, retires any previous token for later revocation,
+/// persists `device.json`, and atomically writes `<station_data_dir>/connector/instances/ws-<dir>.json` (`0600`).
+pub fn WorkspaceConnectorRuntime::apply_token(
+  self : WorkspaceConnectorRuntime,
+  workspace_id : String,
+  tok : comma_protocol::ConnectorToken,
+  now_ms : Int64,
+  proxy~ : Option[String] = None,
+) -> Result[String, String] {
+  let slot = match self.slots.get(workspace_id) {
+    Some(s) => s
+    None => return Err("workspace_not_admitted")
+  }
+  match tok.device_id {
+    Some(did) if did != "" => {
+      slot.stable_device_id = did
+      let _ = write_stable_device_id(self.data_dir, workspace_id, did)
+    }
+    _ => ()
+  }
+  match slot.token {
+    Some(prev) if prev.token != "" && prev.token != tok.token => {
+      let prev_exp = match prev.expires_at {
+        Some(e) if e > 100000000000L => e
+        Some(e) if e > 0L => e * 1000L
+        _ => now_ms + CONNECTOR_TOKEN_TTL_SECONDS * 1000L
+      }
+      slot.retiring.push((prev.token, prev_exp))
+    }
+    _ => ()
+  }
+  slot.token = Some(tok)
+  slot.proxy = proxy
+  slot.renew_at_ms = compute_renew_at_ms(now_ms, tok.expires_at)
+  slot.retry_index = 0
+  slot.next_retry_ms = 0L
+  slot.dropped_device_once = false
+  let conn_dir = connector_instances_dir(self.station_data_dir)
+  let _ = fs_mkdir_private(conn_dir)
+  let cfg_path = connector_instance_config_path(self.station_data_dir, workspace_id)
+  let dev_root = connector_workspace_state_dir(self.data_dir, workspace_id)
+  let json_text = build_instance_config_json(
+    workspace_id,
+    tok,
+    slot.access_scope,
+    dev_root,
+    self.local_file_index_root,
+    self.bin_dir,
+    self.root_dir,
+    proxy,
+    computer_use_helper_app=self.computer_use_helper_app,
+  )
+  if !fs_write_atomic(cfg_path, json_text, mode_0600=true) {
+    return Err("write_instance_config_failed")
+  }
+  Ok(cfg_path)
+}
+
+///|
+/// Handles a token mint failure (`403 stable_device_unavailable` drops `device.json` once and signals immediate retry;
+/// other errors schedule retry backoff `[500, 2000, 8000, 30000]` ms). Returns `true` if caller should retry immediately.
+pub fn WorkspaceConnectorRuntime::on_mint_error(
+  self : WorkspaceConnectorRuntime,
+  workspace_id : String,
+  status : Int,
+  code : String,
+  now_ms : Int64,
+) -> Bool {
+  let slot = match self.slots.get(workspace_id) {
+    Some(s) => s
+    None => return false
+  }
+  if status == 403 && code.contains("stable_device_unavailable") && !slot.dropped_device_once {
+    slot.dropped_device_once = true
+    slot.stable_device_id = ""
+    drop_stable_device_id(self.data_dir, workspace_id)
+    return true
+  }
+  let idx = if slot.retry_index < MINT_RETRY_MS.length() { slot.retry_index } else { MINT_RETRY_MS.length() - 1 }
+  slot.next_retry_ms = now_ms + MINT_RETRY_MS[idx]
+  if slot.retry_index + 1 < MINT_RETRY_MS.length() {
+    slot.retry_index = slot.retry_index + 1
+  }
+  false
+}
+
+///|
+/// Reads the current `.status.json` for `workspace_id`, if present and valid.
+pub fn WorkspaceConnectorRuntime::read_status(self : WorkspaceConnectorRuntime, workspace_id : String) -> Option[ConnectorStatus] {
+  let p = connector_instance_status_path(self.station_data_dir, workspace_id)
+  match ls_fs_read_text(p) {
+    Some(text) => decode_connector_status(text)
+    None => None
+  }
+}
+
+///|
+/// Persists `scope` (`""` for Full or `"local_file_read"` for Read) to `scope.json`, rewrites the active instance
+/// config if running, and waits up to `timeout_ms` (default 12 s) polling `.status.json` every `poll_ms` (default
+/// 150 ms) until the station acknowledges the new scope (`connector-runtime/index.ts` `setScope`).
+pub fn WorkspaceConnectorRuntime::set_scope(
+  self : WorkspaceConnectorRuntime,
+  workspace_id : String,
+  access_scope : String,
+  timeout_ms~ : Int64 = CONNECTOR_READY_TIMEOUT_MS,
+  poll_ms~ : Int64 = CONNECTOR_STATUS_POLL_MS,
+) -> Result[Unit, String] {
+  if workspace_id == "" {
+    return Err("workspace_missing")
+  }
+  let norm = if access_scope == comma_protocol::LOCAL_FILE_READ_SCOPE { comma_protocol::LOCAL_FILE_READ_SCOPE } else { "" }
+  if !write_workspace_scope(self.data_dir, workspace_id, norm) {
+    return Err("scope_persist_failed")
+  }
+  match self.slots.get(workspace_id) {
+    Some(slot) => {
+      slot.access_scope = norm
+      match slot.token {
+        Some(tok) => {
+          let cfg_path = connector_instance_config_path(self.station_data_dir, workspace_id)
+          let dev_root = connector_workspace_state_dir(self.data_dir, workspace_id)
+          let json_text = build_instance_config_json(
+            workspace_id,
+            tok,
+            norm,
+            dev_root,
+            self.local_file_index_root,
+            self.bin_dir,
+            self.root_dir,
+            slot.proxy,
+            computer_use_helper_app=self.computer_use_helper_app,
+          )
+          if !fs_write_atomic(cfg_path, json_text, mode_0600=true) {
+            return Err("write_instance_config_failed")
+          }
+          let deadline = ls_clock_now_ms() + timeout_ms
+          while true {
+            match self.read_status(workspace_id) {
+              Some(st) if st.state == "connected" && st.has_valid_scope && st.access_scope == norm => return Ok(())
+              _ => ()
+            }
+            if ls_clock_now_ms() >= deadline {
+              return Err("connector_scope_timeout")
+            }
+            ls_sleep_ms(poll_ms.to_int())
+          }
+          Err("connector_scope_timeout")
+        }
+        None => Ok(())
+      }
+    }
+    None => Ok(())
+  }
+}
+
+///|
+/// Returns workspaces whose token needs renewal (at 75% TTL) or whose mint retry timer has fired.
+pub fn WorkspaceConnectorRuntime::due_mints(self : WorkspaceConnectorRuntime, now_ms : Int64) -> Array[String] {
+  let out : Array[String] = []
+  for k in self.slots.keys() {
+    match self.slots.get(k) {
+      Some(s) =>
+        if s.token.is_some() && s.renew_at_ms > 0L && now_ms >= s.renew_at_ms {
+          out.push(k)
+        } else if s.token.is_none() && s.next_retry_ms > 0L && now_ms >= s.next_retry_ms {
+          s.next_retry_ms = 0L
+          out.push(k)
+        }
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// Drains replaced credentials whose expiry has elapsed so they can be revoked best-effort (`#revokeRetiring`).
+pub fn WorkspaceConnectorRuntime::drain_expired_retiring(self : WorkspaceConnectorRuntime, now_ms : Int64) -> Array[(String, String)] {
+  let due : Array[(String, String)] = []
+  for k in self.slots.keys() {
+    match self.slots.get(k) {
+      Some(s) => {
+        let keep : Array[(String, Int64)] = []
+        for item in s.retiring {
+          if item.1 <= now_ms {
+            due.push((k, item.0))
+          } else {
+            keep.push(item)
+          }
+        }
+        s.retiring.clear()
+        for item in keep {
+          s.retiring.push(item)
+        }
+      }
+      None => ()
+    }
+  }
+  due
+}
+
+///|
+/// Shuts down all active workspace connectors (sign-out / app quit): removes all instance config files and returns
+/// all `(workspace_id, token)` pairs (current and retiring) for best-effort revocation.
+pub fn WorkspaceConnectorRuntime::shutdown_all(self : WorkspaceConnectorRuntime) -> Array[(String, String)] {
+  let keys : Array[String] = []
+  for k in self.slots.keys() {
+    keys.push(k)
+  }
+  let to_revoke : Array[(String, String)] = []
+  for k in keys {
+    for pair in self.remove_slot(k) {
+      to_revoke.push(pair)
+    }
+  }
+  self.active_workspace = ""
+  to_revoke
+}

@@ -159,6 +159,30 @@ describe("CollabGuestApp & error mappings", () => {
     FakeEventSource.instances = [];
   });
 
+  it("shows the masked invited email read-only without an email input, sends the code in one click, and omits Use a different email", async () => {
+    const client = makeMockClient();
+
+    render(<CollabGuestApp client={client} inviteToken="tok_otp" />);
+
+    const otpGate = await screen.findByTestId("collab-guest-otp-gate");
+    expect(otpGate.querySelector('input[type="email"]')).toBeNull();
+    expect(within(otpGate).getByTestId("login-fixed-email")).toHaveTextContent(
+      "a***@partner.io"
+    );
+    const submit = within(otpGate).getByRole("button", {
+      name: "Send verification code",
+    });
+    expect(submit).toBeEnabled();
+    fireEvent.submit(submit.closest("form")!);
+
+    expect(await screen.findByText("Check your email")).toBeVisible();
+    expect(screen.getByText("Enter the code sent to a***@partner.io")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Use a different email" })
+    ).not.toBeInTheDocument();
+    expect(client.requestOtp).toHaveBeenCalledWith(undefined);
+  });
+
   it("completes OTP verification with display name, renders Mini App link, enforces member privacy, and sends @Comma message", async () => {
     const client = makeMockClient();
 
@@ -168,17 +192,16 @@ describe("CollabGuestApp & error mappings", () => {
     expect(otpGate).toBeVisible();
     expect(within(otpGate).getByText("Q4 Launch Coordination")).toBeVisible();
 
-    const emailInput = otpGate.querySelector<HTMLInputElement>('input[type="email"]')!;
-    fireEvent.change(emailInput, {
-      target: { value: "alex@partner.io" },
-    });
-    fireEvent.change(otpGate.querySelector('input[autocomplete="name"]')!, {
+    const nameInput = otpGate.querySelector<HTMLInputElement>(
+      'input[autocomplete="name"]'
+    )!;
+    fireEvent.change(nameInput, {
       target: { value: "Alex Chen" },
     });
-    fireEvent.submit(emailInput.closest("form")!);
+    fireEvent.submit(nameInput.closest("form")!);
 
     expect(await screen.findByText("Check your email")).toBeVisible();
-    expect(client.requestOtp).toHaveBeenCalledWith("alex@partner.io");
+    expect(client.requestOtp).toHaveBeenCalledWith(undefined);
 
     // The sixth digit verifies, as the app's own sign-in does.
     fireEvent.change(document.querySelector('input[autocomplete="one-time-code"]')!, {

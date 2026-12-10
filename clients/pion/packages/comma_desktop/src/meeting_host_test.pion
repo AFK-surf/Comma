@@ -873,7 +873,7 @@ test "AudioHost dual-track degradation: SystemAudioDegraded notifies honestly an
   t.dispose()
 }
 
-test "MeetingPresence: matches cross-platform meeting apps + Google Meet URLs; 3 modes (auto/ask/manual), dismiss-no-reprompt, 5s ending grace, and #6896 finalize E2E" {
+test "MeetingPresence: matches cross-platform meeting apps + Google Meet URLs; 2 modes (auto/ask) and a manual start, dismiss-no-reprompt, 5s ending grace, and #6896 finalize E2E" {
   // 1. Cross-platform meeting app & helper process matching + Google Meet URL
   let samples : Array[(String, String, String)] = [
     ("us.zoom.xos.helper", "", "Zoom"),
@@ -989,13 +989,10 @@ test "MeetingPresence: matches cross-platform meeting apps + Google Meet URLs; 3
   mh.observe_processes(92000L, teams_on)
   debug_assert(!mh.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "auto mode does not re-start an answered Teams call")
 
-  // 4. Manual mode: new Feishu call ignored; manual start works, is NOT auto-stopped by presence, and honors meetingSmartSummary=false on finalize
-  let feishu_on = [ActiveAudioProcess::{ pid: 6003, identifier: "com.electron.lark", name: "Feishu", mic_active: true }]
-  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "manual"))))
+  // 4. A manual start (the menu's Start recording) works, is NOT auto-stopped by presence, and honors
+  // meetingSmartSummary=false on finalize
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingSmartSummary", "false"))))
   b.act(comma_app_state::AppAction::Clock(100000L))
-  mh.observe_processes(100000L, feishu_on)
-  debug_assert(!mh.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "manual mode ignores Feishu presence")
   mh.start_manual()
   audio.heard(AudioEv::Started(16000, 1))
   let wav_man = audio.active_path
@@ -1051,7 +1048,7 @@ test "Meeting recorder Part 2B offscreen 2x light & dark screenshots (when COMMA
     let ok1 = film::picture(fn(root : view::View) { comma_app::app_root(root, m1) }, path=out_dir + "/e24d-detected-" + mode + ".png", w=1440.0, h=900.0, scale=2.0, dark=dark, at=1500.0, theme=comma_ui::ui_theme)
     debug_assert(ok1, "rendered detected shot " + mode)
 
-    // Shot 2: Settings › Meeting (3 preference rows + live recording controls) + floating recording bar with waveform
+    // Shot 2: Settings › Meeting (its 3 preference rows) + floating recording bar with waveform
     comma_app::set_locale(comma_i18n::Locale::En)
     comma_ui::set_dark(Some(dark))
     let m2 = comma_app_state::AppModel::new(w=1440.0, h=900.0, platform=comma_app_state::Platform::MacOS)
@@ -1754,4 +1751,82 @@ test "R5 P1 (Astra adversarial): Two-session partial probe (Session 0 Zoom + Ses
   mh.observe_processes(22000L, teams_and_incomplete, partial_failure=true)
   debug_assert(mh.meeting && !mh.stopping, "tracked Zoom stays recording when its session read fails alongside another readable app")
   t.dispose()
+}
+
+test "POST /personal-meetings/join 200 joining immediately suppresses desktop auto-recording without waiting for list GET" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, _audio, mh, _, t) = lane_rig(files, written, answer_cloud_bot=false)
+  let prefix = "/v1/comma/groups/g_demo/personal-meetings"
+  let meet_url = "https://meet.google.com/abc-defg-hij"
+  let zoom_on = [ActiveAudioProcess::{ pid: 9012, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+
+  // Initial sync: prefer_local=false, enabled=true, and empty active sessions -> Allowed before join.
+  debug_assert(app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1,\"prefer_local_when_desktop_active\":false}"), "initial settings responded")
+  debug_assert(app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}"), "initial empty list responded")
+  mh.sync_lane()
+  debug_assert(!b.ports.core.meeting_cloud_bot_suppresses(), "not suppressed while active sessions empty")
+
+  // User clicks Send bot -> POST /join returns 200 joining (NO subsequent list GET yet!).
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(meet_url, "Immediate suppress")))
+  debug_assert(app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"pm-now\",\"status\":\"joining\",\"meet_url\":\"https://meet.google.com/abc-defg-hij\"}"), "join 200 joining")
+  mh.sync_lane()
+  debug_assert(b.ports.core.meeting_cloud_bot_suppresses(), "POST /join 200 joining immediately sets cloud_bot_suppressing")
+
+  // Desktop presence tick right after join (0ms elapsed, no 5s list poll) -> auto-recording MUST be suppressed!
+  b.act(comma_app_state::AppAction::Clock(10000L))
+  mh.observe_processes(10000L, zoom_on)
+  debug_assert(!mh.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "desktop auto-recording suppressed immediately after POST /join 200 joining")
+  t.dispose()
+}
+
+test "R19 dual-track silence: mic audio with silent system track still triggers suspected_denied + Open Settings, while system audio latches saw_signal" {
+  // 1. Dual-track recording: system track is 0.0 throughout, mic is loud (0.45) for 100ms, then 4.5s both silent ->
+  //    suspected_denied MUST trigger and Open Settings MUST be visible (mic speech must not latch system saw_signal).
+  let files1 : Map[String, Int64] = Map::new()
+  let written1 : Array[String] = []
+  let (_, b1, audio1, _, _, t1) = lane_rig(files1, written1)
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let ui_t1 = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b1) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b1.act(comma_app_state::AppAction::Clock(10000L))
+  b1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(10000L))))
+  audio1.heard(AudioEv::Started(48000, 2))
+  ui_t1.run_shown(300.0)
+  // 100ms mic audio with 0.0 system audio
+  audio1.heard(AudioEv::MeetingLevels(0.45, 0.0))
+  // 4.5s (45 beats) of silence on both tracks
+  for _ in 0..<45 {
+    audio1.heard(AudioEv::MeetingLevels(0.0, 0.0))
+  }
+  ui_t1.run_shown(300.0)
+  debug_assert(b1.model.more.meeting_silent_denied.get(), "mic-only audio must NOT suppress system-audio suspected_denied")
+  debug_assert(ui_t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_some(), "Open Settings visible when system track stayed silent despite mic speech")
+  comma_app::meeting_level_unwired()
+  ui_t1.dispose()
+  t1.dispose()
+
+  // 2. Control group: move the exact same 100ms audio to the system track (0.45), then 4.5s both silent ->
+  //    saw_signal latches true and suspected_denied MUST NOT trigger.
+  let files2 : Map[String, Int64] = Map::new()
+  let written2 : Array[String] = []
+  let (_, b2, audio2, _, _, t2) = lane_rig(files2, written2)
+  let ui_t2 = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b2) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b2.act(comma_app_state::AppAction::Clock(20000L))
+  b2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(20000L))))
+  audio2.heard(AudioEv::Started(48000, 2))
+  ui_t2.run_shown(300.0)
+  // 100ms system audio
+  audio2.heard(AudioEv::MeetingLevels(0.45, 0.45))
+  // 4.5s (45 beats) of silence on both tracks
+  for _ in 0..<45 {
+    audio2.heard(AudioEv::MeetingLevels(0.0, 0.0))
+  }
+  ui_t2.run_shown(300.0)
+  debug_assert(!b2.model.more.meeting_silent_denied.get(), "valid system-track audio latches saw_signal and prevents suspected_denied")
+  debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_none(), "Open Settings stays hidden after valid system-track audio")
+  comma_app::meeting_level_unwired()
+  ui_t2.dispose()
+  t2.dispose()
 }

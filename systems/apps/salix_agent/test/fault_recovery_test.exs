@@ -79,6 +79,7 @@ defmodule SalixAgent.FaultRecoveryTest do
 
     {:ok, activity} = SalixAgent.InternalAgentRuntime.get_session_activity(run.agent, run.session)
     assert activity["state"] == "error"
+    assert activity["issue"] == "model_connection_failed"
 
     asked = length(Proxy.calls(run.proxy))
     settle_after(60_000)

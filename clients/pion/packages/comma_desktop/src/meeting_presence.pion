@@ -496,20 +496,17 @@ pub fn MeetingPresenceTracker::observe(
 ///|
 /// Start recording preference mode (`P1-264`):
 /// - `StartAuto` (`"auto"`): start recording automatically when a meeting is detected;
-/// - `StartAsk` (`"reminder"` / `"ask"`): prompt the user to start or dismiss once per meeting;
-/// - `StartManual` (`"manual"`): never prompt or auto-start; manual recording only.
+/// - `StartAsk` (`"reminder"`, any other): prompt the user to start or dismiss once per meeting (AppSettingsRoute's
+///   Start recording offers Reminder and Auto only).
 #derive(Eq, Debug)
 pub enum MeetingStartMode {
   StartAuto
   StartAsk
-  StartManual
 }
 
 pub fn meeting_start_mode(pref : String) -> MeetingStartMode {
   if pref == "auto" {
     MeetingStartMode::StartAuto
-  } else if pref == "manual" {
-    MeetingStartMode::StartManual
   } else {
     MeetingStartMode::StartAsk
   }
@@ -759,12 +756,6 @@ pub fn MeetingPresencePolicy::step(
   }
 
   match meeting_start_mode(mode_pref) {
-    MeetingStartMode::StartManual =>
-      if self.offered_key != "" || (match recorder_state { comma_app_state::MeetingRecorder::Detected(_) => true; _ => false }) {
-        self.offered_key = ""
-        self.offered_app = ""
-        out.push(PresenceDecision::ClearOffer)
-      }
     MeetingStartMode::StartAsk =>
       match candidate {
         Some(m) =>

@@ -1,4 +1,3 @@
-import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 // Plugins: a workspace's catalog (kept on the device, `doc` "plugins:<workspace>", read again each time a page shows
 // it and every 10 s while a read fails), installs and their browser authorization, uninstalls, and an installed
 // plugin's personal connections and its tool groups. What is under way belongs to the core, not to a window: an authorization started in
@@ -86,16 +85,6 @@ const PREFERRED_ORDER = ["google", "github", "notion", "slack", "linear", "feish
 /** Plugins the Plugins page does not list. */
 // Comma on a Mac lists the Mac apps plugin itself; nowhere else lists it.
 const UNLISTED: ReadonlySet<string> = new Set(["mac-apps"]);
-/**
- * A Team Workspace runs only in its cloud: the plugins that work through a station on the person's own computer
- * (still.fail, Mac apps, Blender) are no plugins of it.
- */
-const TEAM_UNLISTED: ReadonlySet<string> = new Set([
-  ...UNLISTED,
-  "stillfail",
-  "blender",
-]);
-
 const catalogDoc = (workspace: string) => `plugins:${workspace}`;
 const sourcesDoc = (workspace: string, plugin: string) =>
   `pluginSources:${workspace}:${plugin}`;
@@ -301,12 +290,9 @@ function listsOf(
   };
 }
 
-// Made once per catalog, for a personal workspace and for a Team Workspace.
+// Made once per catalog.
 const catalogLists = madeOnce((catalog: readonly Plugin[]) =>
   listsOf(catalog, UNLISTED)
-);
-const teamCatalogLists = madeOnce((catalog: readonly Plugin[]) =>
-  listsOf(catalog, TEAM_UNLISTED)
 );
 
 export class Plugins {
@@ -884,10 +870,7 @@ export class Plugins {
     const plugins: PluginRow[] = catalog.map((p) =>
       pluginRow(p, this.#activity(workspace, p.id))
     );
-    const scope = this.#workspaces.list(account)?.find((w) => w.id === workspace);
-    const lists = getWorkspaceCapabilities(scope).has("orgPlugins")
-      ? teamCatalogLists(catalog)
-      : catalogLists(catalog);
+    const lists = catalogLists(catalog);
     // A change of one plugin makes the catalog again: the categories it did not move stay as they were.
     const { installed, categories } = this.#lists.of(workspace, lists);
     return { status: "ready", workspace, plugins, installed, categories };

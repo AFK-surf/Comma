@@ -1,0 +1,179 @@
+// One request on its own stream (`clients/packages/mesh/src/client.ts` `#attempt`), as a state machine with no IO: it
+// says which `mesh.*` operations to ask (`ExAsk`, each in a slot) and takes their answers (`Exchange::on`). The body
+// goes while the answer is read: a station may answer before it has all of it and stop reading it, and the answer is
+// read on. The response's body is read to its end, at most `max_bytes`. Once it is done (`result`), a stream not read
+// and finished cleanly is reset, which lets the mesh's handle go; what is still asked is forgotten by the driver.
+
+import "json"
+
+///|
+/// What an operation of an exchange is for.
+#derive(Eq, Debug)
+pub enum ExSlot {
+  Open
+  Write
+  Finish
+  Read
+  // Asked and forgotten: the stream reset once the exchange is done.
+  Reset
+}
+
+///|
+/// An operation to ask for the exchange.
+pub struct ExAsk {
+  pub slot : ExSlot
+  pub op : String
+  pub args : json::Json
+  pub bytes : Option[Bytes]
+}
+
+///|
+/// A station's answer to a request.
+pub struct MeshResponse {
+  pub status : Int
+  pub headers : Array[(String, String)]
+  pub body : Bytes
+}
+
+pub struct Exchange {
+  conn : Int64
+  payload : Bytes
+  max_bytes : Int
+  mut stream : Int64
+  reader : MeshFrameReader
+  // 0 until the response frame came.
+  mut status : Int
+  mut headers : Array[(String, String)]
+  mut body : Bytes
+  mut finished : Bool
+  mut ended : Bool
+  pub mut result : Option[Result[MeshResponse, MeshError]]
+}
+
+fn ex_id(id : Int64) -> json::Json {
+  json::Json::obj([("id", json::Json::Int(id))])
+}
+
+fn ex_ask(slot : ExSlot, op : String, id : Int64, bytes : Option[Bytes]) -> ExAsk {
+  ExAsk::{ slot, op, args: ex_id(id), bytes }
+}
+
+///|
+/// `request` on connection `conn` with `body`: none asked yet (`begin`). A request that cannot be framed is done at
+/// once with that error.
+pub fn Exchange::new(conn : Int64, request : MeshRequest, body : Bytes, max_bytes~ : Int = 4194304) -> Exchange {
+  let (payload, failed) = match mesh_encode_frame(mesh_request_json(request)) {
+    Ok(f) => (f.concat(body), None)
+    Err(e) => (Bytes::new(0), Some(Err(e)))
+  }
+  Exchange::{ conn, payload, max_bytes, stream: -1L, reader: MeshFrameReader::new(), status: 0, headers: [], body: Bytes::new(0), finished: false, ended: false, result: failed }
+}
+
+pub fn Exchange::done(self : Exchange) -> Bool {
+  self.result is Some(_)
+}
+
+///|
+/// The first operation: the request's stream.
+pub fn Exchange::begin(self : Exchange) -> Array[ExAsk] {
+  if self.done() {
+    return []
+  }
+  [ExAsk::{ slot: ExSlot::Open, op: "mesh.openBi", args: ex_id(self.conn), bytes: None }]
+}
+
+/// Done with `r`: the stream reset unless it was read to its end and finished.
+fn Exchange::settle(self : Exchange, r : Result[MeshResponse, MeshError]) -> Array[ExAsk] {
+  self.result = Some(r)
+  if self.stream < 0L || (self.ended && self.finished) {
+    return []
+  }
+  [ExAsk::{ slot: ExSlot::Reset, op: "mesh.reset", args: json::Json::obj([("id", json::Json::Int(self.stream)), ("code", json::Json::Int(MESH_STREAM_CANCELLED.to_int64()))]), bytes: None }]
+}
+
+///|
+/// Gives the exchange up with `e` (its time ran out, or the driver stopped).
+pub fn Exchange::fail(self : Exchange, e : MeshError) -> Array[ExAsk] {
+  if self.done() {
+    return []
+  }
+  self.settle(Err(e))
+}
+
+fn Exchange::over(self : Exchange) -> Bool {
+  self.body.length() > self.max_bytes
+}
+
+fn Exchange::too_large(self : Exchange) -> Array[ExAsk] {
+  self.settle(Err(MeshError::new("frame_too_large", "The answer is over " + self.max_bytes.to_string() + " bytes.")))
+}
+
+///|
+/// The answer to the exchange's operation in `slot`: the operations to ask next.
+pub fn Exchange::on(self : Exchange, slot : ExSlot, a : MeshAnswer) -> Array[ExAsk] {
+  if self.done() {
+    return []
+  }
+  match slot {
+    ExSlot::Open => {
+      if a.error != "" {
+        return self.settle(Err(MeshError::new("disconnected", a.error)))
+      }
+      self.stream = match a.json.get("id") {
+        Some(json::Json::Int(n)) => n
+        _ => return self.settle(Err(MeshError::new("protocol", "The mesh opened no stream.")))
+      }
+      [ex_ask(ExSlot::Write, "mesh.write", self.stream, Some(self.payload)), ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
+    }
+    // A write the station stopped reading fails; the answer is read on, and decides.
+    ExSlot::Write => if a.error == "" { [ex_ask(ExSlot::Finish, "mesh.finish", self.stream, None)] } else { [] }
+    ExSlot::Finish => {
+      self.finished = a.error == ""
+      []
+    }
+    ExSlot::Reset => []
+    ExSlot::Read => {
+      if a.error != "" {
+        return self.settle(Err(MeshError::new("disconnected", a.error)))
+      }
+      let chunk = match a.bytes {
+        Some(b) => b
+        None => {
+          self.ended = true
+          Bytes::new(0)
+        }
+      }
+      if self.status != 0 {
+        self.body = self.body.concat(chunk)
+        if self.over() {
+          return self.too_large()
+        }
+        return if self.ended { self.settle(Ok(MeshResponse::{ status: self.status, headers: self.headers, body: self.body })) } else { [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)] }
+      }
+      self.reader.feed(chunk)
+      if self.ended {
+        self.reader.end()
+      }
+      let frame = match self.reader.next_frame() {
+        Err(e) => return self.settle(Err(e))
+        Ok(MeshRead::Ended) => return self.settle(Err(MeshError::new("protocol", "The peer answered nothing.")))
+        Ok(MeshRead::NeedMore) => return [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
+        Ok(MeshRead::Frame(v)) => v
+      }
+      match mesh_reply_frame(frame) {
+        Err(e) => self.settle(Err(e))
+        Ok(MeshReply::Failed(e)) => self.settle(Err(e))
+        Ok(MeshReply::Response(status, headers)) => {
+          self.status = status
+          self.headers = headers
+          // The body's first bytes may have come with the frame, and the stream may end with them.
+          self.body = self.reader.take_rest()
+          if self.over() {
+            return self.too_large()
+          }
+          if self.ended { self.settle(Ok(MeshResponse::{ status, headers, body: self.body })) } else { [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)] }
+        }
+      }
+    }
+  }
+}

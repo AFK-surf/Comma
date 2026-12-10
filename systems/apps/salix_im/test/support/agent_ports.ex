@@ -28,6 +28,30 @@ defmodule SalixIM.TestSupport.AgentDelivery do
     do: SalixAgent.Runtime.get_session_messages(agent_id, session_id)
 end
 
+defmodule SalixIM.TestSupport.NoopAgentDelivery do
+  @moduledoc false
+
+  @behaviour SalixIM.Ports.AgentDelivery
+
+  def deliver(_agent_id, _payload, _opts), do: {:ok, :queued}
+
+  @impl true
+  def notify_conversation(_agent_id, _tail), do: :ok
+
+  @impl true
+  defdelegate prepare_conversation_input(agent_id), to: SalixIM.TestSupport.AgentDelivery
+
+  @impl true
+  defdelegate conversation_progress(agent, session, participant),
+    to: SalixIM.TestSupport.AgentDelivery
+
+  @impl true
+  defdelegate get_session(agent_id, session_id, opts), to: SalixIM.TestSupport.AgentDelivery
+
+  @impl true
+  defdelegate get_session_messages(agent_id, session_id), to: SalixIM.TestSupport.AgentDelivery
+end
+
 defmodule SalixIM.TestSupport.SessionActivity do
   @moduledoc false
 

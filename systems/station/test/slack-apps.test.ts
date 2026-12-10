@@ -112,7 +112,7 @@ test("apps are reached with the person's token that owns them, rotating one abou
   fake.answer("apps.manifest.validate", { ok: false, error: "invalid_manifest", errors: [{ pointer: "/display_information/name", message: "too long" }] });
   fake.answer("apps.icon.set", { ok: true });
   fake.answer("apps.manifest.create", { ok: true, app_id: "A9", credentials: { client_id: "c1", client_secret: "fake-secret" } });
-  let tokens = [token("me", "T1", "fake-t1", Date.now() + 60_000), token("me", "T2", "fake-t2", Date.now() + 3_600_000), token("someone", "T3", "fake-t3", Date.now() + 3_600_000)];
+  let tokens = [token("me", "T1", "fake-t1", 1), token("me", "T2", "fake-t2", 4_102_444_800_000), token("someone", "T3", "fake-t3", 4_102_444_800_000)];
   const apps = new SlackApps({
     client: new SlackClient(fake.base),
     load: () => tokens,
@@ -171,16 +171,22 @@ test("apps are reached with the person's token that owns them, rotating one abou
 test("two calls needing a rotation at once rotate once: the refresh token works once", async () => {
   const fake = await FakeSlack.start();
   let rotations = 0;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
   fake.answer("tooling.tokens.rotate", async () => {
     rotations++;
-    await new Promise((r) => setTimeout(r, 30));
+    started.resolve();
+    await release.promise;
     return { ok: true, token: "next", refresh_token: "r-next", exp: 2_000_000_000, team_id: "T1" };
   });
   fake.answer("apps.manifest.export", { ok: true, manifest: {} });
-  let tokens = [token("me", "T1", "old", Date.now())];
+  let tokens = [token("me", "T1", "old", 1)];
   const apps = new SlackApps({ client: new SlackClient(fake.base), load: () => tokens, save: (t) => (tokens = [t]) });
   try {
-    await Promise.all([apps.exportManifest("me", "A1"), apps.exportManifest("me", "A2")]);
+    const both = Promise.all([apps.exportManifest("me", "A1"), apps.exportManifest("me", "A2")]);
+    await started.promise;
+    release.resolve();
+    await both;
     assert.equal(rotations, 1);
     assert.deepEqual(fake.calls("apps.manifest.export").map((s) => s.auth), ["next", "next"]);
   } finally {

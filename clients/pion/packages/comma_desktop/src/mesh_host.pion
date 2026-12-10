@@ -1,0 +1,118 @@
+// This desktop's endpoint on the mesh (comma_mesh): the clients' iroh found where the package carries it
+// (`resources/native/<os>/<arch>/`, as package.sh and package-win.ps1 lay it, then COMMA_MESH_LIB), or said
+// unavailable: a build without it reaches no station, and never pretends to.
+//
+// `--mesh-probe [<station id>@<ip:port>]`: loads it, binds an endpoint with a fresh key and, given a station, dials it
+// and says `hello` with no credential: the station's refusal (`unauthorized`) proves the QUIC path and the protocol.
+// JSON on stdout; exit 0 when the library loaded and the endpoint bound and, given a station, it answered `welcome` or
+// `unauthorized`; anything else (no answer, a broken frame) is `ok: false` and exit 1.
+
+import "comma_mesh"
+import "comma_net"
+
+///|
+/// Where to look for the library, in order: COMMA_MESH_LIB, then the package's native directory for this machine.
+pub fn mesh_library_candidates(os : DesktopOs, env : String, resources : String, arch : String) -> Array[String] {
+  let out : Array[String] = []
+  if env != "" {
+    out.push(env)
+  }
+  if resources == "" {
+    return out
+  }
+  let (sep, os_dir, name) = match os {
+    DesktopOs::MacOS => ("/", "darwin", comma_mesh::mesh_library_name("macos"))
+    DesktopOs::Windows => ("\\", "win32", comma_mesh::mesh_library_name("windows"))
+    DesktopOs::Linux => ("/", "linux", comma_mesh::mesh_library_name("linux"))
+  }
+  let arches = if arch != "" { [arch] } else { ["arm64", "x64"] }
+  for a in arches {
+    out.push(resources + sep + "native" + sep + os_dir + sep + a + sep + name)
+  }
+  out
+}
+
+///|
+/// Where the clients' iroh is for this app (COMMA_MESH_LIB, then the package's): "" when it is not there.
+pub fn mesh_library_path(w : World, resources : String) -> String {
+  for p in mesh_library_candidates(desktop_os(), env_get(w, "COMMA_MESH_LIB").unwrap_or(""), resources, "") {
+    if fs_exists(w, p) {
+      return p
+    }
+  }
+  ""
+}
+
+///|
+/// Loads the first candidate that is the mesh's library: its path, or "" when none is (the mesh is unavailable).
+pub fn load_mesh(w : World, candidates : Array[String]) -> String {
+  for p in candidates {
+    if fs_exists(w, p) && comma_mesh::mesh_load(p) {
+      return p
+    }
+  }
+  ""
+}
+
+fn mesh_json_str(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("\"")
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 || c == 92 {
+      sb.write_byte(92.to_byte())
+      sb.write_byte(c.to_byte())
+    } else if c < 32 {
+      sb.write_string(" ")
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+pub fn mesh_probe(w : World, station : String, resources : String) -> Int {
+  let lib = load_mesh(w, mesh_library_candidates(desktop_os(), env_get(w, "COMMA_MESH_LIB").unwrap_or(""), resources, ""))
+  if lib == "" {
+    io_println("{\"ok\":false,\"error\":\"unavailable\",\"message\":\"The mesh's library is not in this package.\"}")
+    return 1
+  }
+  let c = comma_mesh::MeshCaller::new()
+  let endpoint = match comma_mesh::mesh_bind(c, comma_net::os_random(32)) {
+    Ok(e) => e
+    Err(e) => {
+      io_println("{\"ok\":false,\"library\":" + mesh_json_str(lib) + ",\"error\":" + mesh_json_str(e.code) + ",\"message\":" + mesh_json_str(e.message) + "}")
+      comma_mesh::mesh_close()
+      return 1
+    }
+  }
+  let head = "{\"library\":" + mesh_json_str(lib) + ",\"endpoint\":" + mesh_json_str(endpoint.id)
+  if station == "" {
+    io_println("{\"ok\":true," + head.slice(1, head.length()) + "}")
+    comma_mesh::mesh_close()
+    return 0
+  }
+  let at = station.index_of("@")
+  if at < 0 {
+    io_println("{\"ok\":false," + head.slice(1, head.length()) + ",\"error\":\"usage\",\"message\":\"--mesh-probe <station id>@<ip:port>\"}")
+    comma_mesh::mesh_close()
+    return 2
+  }
+  let addr = comma_mesh::MeshAddr::{ id: station.slice(0, at), relays: [], ips: [station.slice(at + 1, station.length())], salix: false }
+  let t0 = clock_monotonic_us()
+  // What the station said: `welcome`, or the code of its refusal; "" when nothing came back that speaks comma/mesh/1.
+  let (said, why) = match comma_mesh::mesh_dial(c, endpoint, addr, fn() { "" }, timeout_ms=15000) {
+    Ok(s) => {
+      s.close(c, 0, "probe")
+      ("welcome", "")
+    }
+    Err(e) => if e.code == "unauthorized" { ("unauthorized", "") } else { ("", e.code + ": " + e.message) }
+  }
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  let ok = said != ""
+  let tail = if ok { ",\"station\":" + mesh_json_str(said) } else { ",\"error\":" + mesh_json_str(why) }
+  io_println("{\"ok\":" + ok.to_string() + "," + head.slice(1, head.length()) + tail + ",\"ms\":" + ms.to_string() + "}")
+  comma_mesh::mesh_close()
+  if ok { 0 } else { 1 }
+}

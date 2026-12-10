@@ -1,6 +1,10 @@
 import { taskStatusBucketLabel } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { Button } from "@comma/ui/components/Button";
+import {
+  Button,
+  SegmentedIndicator,
+  useSegmentedIndicator,
+} from "@comma/ui/components/Button";
 import { ChevronLeftSmallIcon } from "@comma/ui/components/icons";
 import { CommaLogoAnimation } from "@comma/ui/components/comma-mascot";
 import { LoadingIndicator } from "@comma/ui/components/LoadingIndicator";
@@ -490,28 +494,17 @@ function TaskPanelList({
           orientation="horizontal"
           scrollbarVisibility="scrollbar-hover"
         >
-          <fieldset
-            aria-label={messages.tasks_filter_status()}
-            className="comma-embedded-task-filters"
-          >
-            {TASK_STATUSES.map((bucket) => (
-              <button
-                aria-pressed={filter === bucket}
-                className={panelTabButton(filter === bucket)}
-                key={bucket}
-                onClick={() => {
-                  if (filter === bucket) return;
-                  setFilter(bucket);
-                  onFilterChange?.();
-                }}
-                type="button"
-              >
-                {bucket === "all"
-                  ? messages.tasks_all()
-                  : taskStatusBucketLabel(bucket, locale)}
-              </button>
-            ))}
-          </fieldset>
+          <TaskPanelFilterTabs
+            filter={filter}
+            label={messages.tasks_filter_status()}
+            locale={locale}
+            onSelect={(bucket) => {
+              if (filter === bucket) return;
+              setFilter(bucket);
+              onFilterChange?.();
+            }}
+            allLabel={messages.tasks_all()}
+          />
         </ScrollArea>
       ) : null}
       <ScrollArea className="min-h-0 flex-1" edgeEffect="none">
@@ -655,5 +648,47 @@ function TaskPanelRow({
         </span>
       </span>
     </button>
+  );
+}
+
+function TaskPanelFilterTabs({
+  allLabel,
+  filter,
+  label,
+  locale,
+  onSelect,
+}: {
+  allLabel: string;
+  filter: TaskStatusBucket | "all";
+  label: string;
+  locale: ReturnType<typeof useCommaLocale>;
+  onSelect: (bucket: TaskStatusBucket | "all") => void;
+}) {
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(filter);
+
+  return (
+    <fieldset
+      aria-label={label}
+      className="comma-segmented-track comma-embedded-task-filters"
+      data-segmented-ready={ready ? "true" : undefined}
+      ref={containerRef}
+    >
+      <SegmentedIndicator
+        className="rounded-md bg-brand-primary"
+        indicatorRef={indicatorRef}
+      />
+      {TASK_STATUSES.map((bucket) => (
+        <button
+          aria-pressed={filter === bucket}
+          className={panelTabButton(filter === bucket, ready)}
+          key={bucket}
+          onClick={() => onSelect(bucket)}
+          type="button"
+        >
+          {bucket === "all" ? allLabel : taskStatusBucketLabel(bucket, locale)}
+        </button>
+      ))}
+    </fieldset>
   );
 }

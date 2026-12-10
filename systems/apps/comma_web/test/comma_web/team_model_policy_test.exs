@@ -189,6 +189,13 @@ defmodule CommaWeb.TeamModelPolicyTest do
       |> json(200)
 
     assert length(catalog["models"]) == length(SalixAgent.Models.list())
+    assert Enum.find(catalog["models"], &(&1["id"] == "gpt-6.1-sol"))["listed"] == true
+    assert Enum.find(catalog["models"], &(&1["id"] == "gpt-4o"))["listed"] == false
+
+    unscoped = call(:get, "/v1/comma/model-catalog", ctx.token) |> json(200)
+    assert length(unscoped["models"]) == length(SalixAgent.Models.list())
+    assert Enum.find(unscoped["models"], &(&1["id"] == "gpt-6.1-sol"))["listed"] == true
+    assert Enum.find(unscoped["models"], &(&1["id"] == "gpt-4o"))["listed"] == false
 
     assert call(:put, router, ctx.token, %{"selection" => own}) |> json(200)
     {:ok, record} = router_record(standard)
@@ -251,6 +258,15 @@ defmodule CommaWeb.TeamModelPolicyTest do
     project!(ctx.org_id, 2, %{"default_router_model" => @b, "default_task_model" => @a})
     assert {:ok, @b, :org_policy} = AgentModel.choice(record)
     assert {:ok, @a} = CommaWeb.AgentManagement.default_task_model(scope)
+
+    # Unrestricted Team catalog hides models older than 3 months while keeping configured defaults.
+    base = "/v1/comma/workspaces/#{ctx.workspace["id"]}"
+    models = call(:get, base <> "/agent-models", ctx.token) |> json(200)
+    ids = models["cloud_task_model_ids"]
+    assert "gpt-6.1-sol" in ids
+    assert "gpt-5.5" in ids
+    assert "gpt-5.2" in ids
+    refute "gpt-4o" in ids
 
     assert {:ok, %{"model" => "gpt-5.2", "credential_scope" => "platform"}} =
              LlmResolver.resolve_runtime(record["agent_id"], record)

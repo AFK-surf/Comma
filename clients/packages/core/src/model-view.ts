@@ -38,7 +38,9 @@ export function sandboxTaskRuns(
       return [
         run,
         ...models
-          .filter((model) => model.serving.includes(account.id))
+          .filter(
+            (model) => model.listed !== false && model.serving.includes(account.id)
+          )
           .map((model) => ({
             ...run,
             model: model.id,
@@ -58,7 +60,10 @@ export function cloudTaskModels(
   team: boolean
 ): CloudTaskModel[] {
   const preferred = selection?.kind === "catalog" ? selection.model : undefined;
-  const choices: CloudTaskModel[] = models.map(
+  const visible = team
+    ? models
+    : models.filter((model) => model.listed !== false || model.id === preferred);
+  const choices: CloudTaskModel[] = visible.map(
     ({ id, name, vendor, family, efforts }) => ({
       id,
       name,

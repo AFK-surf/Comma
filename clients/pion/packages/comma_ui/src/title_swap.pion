@@ -1,0 +1,137 @@
+// Comma's TitleSwap (components/title-swap/TitleSwap.tsx, styles.css `.comma-title-swap`): a title that refines while it
+// is on screen. Renamed for the same thing (`identity`), the new text enters where it will rest while the old one leaves
+// over it, so the host sizes to the new title at once and nothing round it is laid out twice; only opacity and the
+// offset move, and only during the swap. A host given another thing's title (another identity), or a title that was
+// empty, shows it at once.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// TitleSwap.tsx `maxLeaving`: titles still fading out at once. A rename that lands while one is leaving lets it finish;
+/// beyond this the oldest goes at once.
+pub let title_swap_max_leaving : Int = 2
+
+///|
+/// TitleSwap.tsx `titleSwapFallbackMs` (`motionDuration.revealStagger + motionDuration.stateSwapEnter`): when the swap
+/// is over, the new title's stagger and its arrival, which outlast the old one's exit.
+pub let title_swap_settle_ms : Double = comma_tokens::ms_reveal_stagger + comma_tokens::ms_state_swap_enter
+
+// (`--title-swap-travel: 0.25em`: how far each text moves, a quarter of its size)
+let title_swap_travel_em : Double = 0.25
+
+// (one text of the swap (TitleSwap.tsx `Layer`, keyed by `key`) and its `data-motion`: 0 none, at rest; 1 "enter"; 2
+// "exit")
+#derive(Eq, Debug)
+struct TitleLayer {
+  key : Int
+  text : String
+  motion : Int
+}
+
+///|
+/// A TitleSwap in `parent` (`.comma-title-swap`: `position: relative; display: block`) showing `text`, its words set as
+/// `look` says in `ink`, each text cut to its width (`.comma-title-swap-text`: `overflow: hidden; text-overflow:
+/// ellipsis`, the look's `max_lines`). `identity`: what the title names (a Task's id). A new text for the same identity
+/// swaps in: the old text leaves out of flow over it (`[data-motion="exit"]`: `position: absolute; inset: 0`, to opacity
+/// 0 and a quarter line up over `--motion-duration-state-swap-exit` on surface-smooth-out, from where it stands), the
+/// new one in flow (`[data-motion="enter"]`, from `@starting-style` opacity 0 and a quarter line down, after
+/// `--motion-duration-reveal-stagger`, its opacity over `--motion-duration-state-swap-enter` on calm-out and its offset
+/// on surface-smooth-out). The leaving texts are let go `title_swap_settle_ms` after the last rename; with motion
+/// reduced (the global reduced-motion rules) the swap is at once. The host, sized by its in-flow text.
+pub fn title_swap_node(parent : view::View, text : () -> String, look : () -> view::WordsLook, ink : () -> Int64, identity~ : () -> String = fn() { "" }) -> view::View {
+  parent.box(fn(host : view::View) -> Unit {
+    let _ = host.min_width(view::Live::Is(Some(0.0)))
+    let first_text = signals::untracked(text)
+    // (TitleSwap.tsx's `Swap` state: the identity, the current layer, the earlier ones still leaving, oldest first)
+    let said_identity = signals::ref_new(signals::untracked(identity))
+    let current = signals::ref_new((0, first_text))
+    let leaving : signals::Ref[Array[(Int, String)]] = signals::ref_new([])
+    let layers : signals::Signal[Array[TitleLayer]] = signals::signal([TitleLayer::{ key: 0, text: first_text, motion: 0 }])
+    // (one keyed list, so the arriving title's node is the one that leaves when the next rename lands)
+    let publish = fn() {
+      let swapping = leaving.v.length() > 0
+      let out : Array[TitleLayer] = []
+      for l in leaving.v {
+        out.push(TitleLayer::{ key: l.0, text: l.1, motion: 2 })
+      }
+      out.push(TitleLayer::{ key: current.v.0, text: current.v.1, motion: if swapping { 1 } else { 0 } })
+      layers.set(out)
+    }
+    let settle : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+    host.reacts(fn() { (text(), identity()) }, fn(next : (String, String)) -> Unit {
+      let (next_text, next_identity) = next
+      if next_text == current.v.1 && next_identity == said_identity.v {
+        return
+      }
+      let renamed = said_identity.v == next_identity && current.v.1 != ""
+      let version = current.v.0 + 1
+      if renamed {
+        let all = leaving.v.copy()
+        all.push(current.v)
+        let from = if all.length() > title_swap_max_leaving { all.length() - title_swap_max_leaving } else { 0 }
+        let kept : Array[(Int, String)] = []
+        for i in from..<all.length() {
+          kept.push(all[i])
+        }
+        leaving.v = kept
+      } else {
+        leaving.v = []
+      }
+      said_identity.v = next_identity
+      current.v = (version, next_text)
+      (settle.v)()
+      settle.v = fn() { }
+      if leaving.v.length() > 0 && ui::reduced_motion() {
+        // (reduced motion: the transitions collapse, so the swap is over as it lands)
+        leaving.v = []
+      }
+      publish()
+      if leaving.v.length() > 0 {
+        // (TitleSwap.tsx's effect: `afterAnimations(host, titleSwapFallbackMs, …)`, only for the rename it waited on)
+        settle.v = host.at_moment(host.cause_at() + title_swap_settle_ms, fn() {
+          if current.v.0 == version {
+            leaving.v = []
+            publish()
+          }
+        })
+      }
+    }, at_start=false)
+    host.each(fn() { layers.get() }, fn(l : TitleLayer) { l.key }, fn(v : view::View, item : signals::Signal[TitleLayer]) -> Unit {
+      let born = signals::untracked(fn() { item.get() })
+      // (its opacity, and its offset in travels: 1 a quarter line down, -1 a quarter line up)
+      let o = Eased::new(if born.motion == 1 { 0.0 } else { 1.0 })
+      let y = Eased::new(if born.motion == 1 { 1.0 } else { 0.0 })
+      let to_motion = fn(motion : Int) -> Unit {
+        match motion {
+          1 => {
+            o.go(v, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_calm_out, delay=comma_tokens::ms_reveal_stagger)
+            y.go(v, 0.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_surface_smooth_out, delay=comma_tokens::ms_reveal_stagger)
+          }
+          2 => {
+            o.go(v, 0.0, comma_tokens::ms_state_swap_exit, comma_tokens::ease_surface_smooth_out)
+            y.go(v, -1.0, comma_tokens::ms_state_swap_exit, comma_tokens::ease_surface_smooth_out)
+          }
+          // (no `data-motion`: no transition, so it stands where it rests)
+          _ => {
+            o.inner.put(1.0)
+            y.inner.put(0.0)
+          }
+        }
+      }
+      to_motion(born.motion)
+      v.reacts(fn() { item.get().motion }, to_motion, at_start=false)
+      let _ = v
+      .min_width(view::Live::Is(Some(0.0)))
+      .over(view::Live::By(fn() { item.get().motion == 2 }), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::By(fn() { item.get().motion != 2 }))
+      .words(view::Live::By(fn() { item.get().text }), look=signals::untracked(look))
+      .words_look(view::Live::By(look))
+      .ink(view::Live::By(ink))
+      .alpha(view::Live::By(fn() { o.shown(v) }))
+      .offset(view::Live::By(fn() { (0.0, title_swap_travel_em * look().size * y.shown(v)) }))
+    }, at_once=true)
+  })
+}

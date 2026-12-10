@@ -18,7 +18,8 @@ pub let MAX_REVOCATION_PASSES : Int = 4
 pub let MAX_REVOCATIONS_PER_PASS : Int = 32
 
 // What a request's answer is for. `gen` fields are the lease generation the request went out under: an answer for
-// another generation is dropped (the lease it was made for is gone).
+// another generation is dropped (the lease it was made for is gone). A unit that hears its answer while its Account
+// stays open carries a `RequestMark` instead, and hands the answer to `on_product_alive`.
 enum Pending {
   Probe(Int, String)
   EmailLogin(Int)
@@ -37,11 +38,17 @@ enum Pending {
   Workspaces(Int)
   Bootstrap(Int)
   Messages(Int, String, Bool)
+  // A page of a Task's history for its Activity (gen, conversation, the seq it read before), and the messages around
+  // one message (gen, conversation, message) (chat.pion).
+  ActivityPage(Int, String, Int64)
+  MessageContext(Int, String, String)
   SendMsg(Int, String, String)
   TaskList(Int, String)
   StationTaskList(Int, String, Int)
   // The requests of this wave's areas (live.pion).
   Live(Int, LiveReq)
+  // Stations' control-plane requests (stations.pion).
+  Stations(Int, StationsReq)
   // Mini Apps' requests (miniapps.pion).
   Mini(Int, MiniReq)
   // Settings' areas and People (workspace_extra.pion).
@@ -68,6 +75,8 @@ enum Pending {
   Meeting(Int, MeetingReq)
   // Desktop Voice Call key mint/delete (voice_call.pion): (generation, request).
   VoiceCall(Int, VoiceCallReq)
+  // Desktop host-only RPCs (local_station.pion): (generation, request).
+  HostRpc(Int, HostRpcReq)
 }
 
 enum VaultPending {
@@ -90,6 +99,10 @@ enum VaultPending {
 
 enum Timer {
   RequestTimeout(Int)
+  // A station chat's periodic read: its conversation, the opening it is for.
+  StationChatPoll(String, Int)
+  // A held workspace's station events open again (station_list.pion): the workspace, its record.
+  StationEvents(String, Int)
   Reprobe(Int, Int)
   BootstrapRetry(Int)
   ChatReconnect(String, Int)
@@ -189,6 +202,21 @@ pub struct ChatState {
   // The round's live Activity frame (conversationChannel.ts `activity`): set by a running or failed frame, gone with
   // the round's idle frame, its reply landing, or the stream opened again.
   mut activity : Option[comma_protocol::ChatActivity]
+  // A Task's history before what the transcript holds, read for its Activity alone (conversationChannel.ts
+  // `activityHistory`, `readActivityHistory`): the messages read, oldest first; the seq the next page reads before
+  // (`activityBefore`); a read under way; read back to its first message; and where reading it stands for the Activity
+  // (`activityEarlier`: "reading", "unread", "" none or read).
+  mut activity_history : Array[comma_protocol::SalixMessage]
+  mut activity_before : Option[Int64]
+  mut reading_activity : Bool
+  mut activity_read : Bool
+  mut activity_earlier : String
+  // The messages around a message the transcript did not hold (useReplyHistory.ts `replyHistory`, read by
+  // `chat.messageContext`), shown before what it holds; and the request of the read under way (-1 none). Each read is
+  // its own, as each of useReplyHistory.ts's has its own AbortSignal: an answer, failure or end of another read
+  // leaves it be.
+  mut context : Array[comma_protocol::SalixMessage]
+  mut context_req : Int
 }
 
 pub enum BootstrapStatus {
@@ -209,6 +237,10 @@ pub struct TasksState {
   mut stream_group : String
   mut stream_reader : comma_protocol::SseReader
   mut retry : Int
+  // How many times the Tasks' stream was answered 2xx again after it had failed: the connection back (`online`); and
+  // whether it failed since its last 2xx (its own, not `retry`, which a list read also clears).
+  mut back : Int
+  mut down : Bool
   mut version : String
   // The next page of the list (the Inbox's Load more), when the server has more.
   mut next_cursor : Option[String]
@@ -275,6 +307,9 @@ pub struct Core {
   mut current_workspace : Option[String]
   mut bootstrap : BootstrapStatus
   mut account_key : String
+  // The open Account instance's number: it moves on each time the account state is closed (`forget_account_state`),
+  // never with the lease alone.
+  mut account_open : Int
   chats : Map[String, ChatState]
   // Stream id -> conversation id.
   chat_streams : Map[Int, String]
@@ -302,6 +337,8 @@ pub struct Core {
   mut captcha : Option[CaptchaWait]
   // Home's Router chat, the Inbox's marks, cards, Drive, Plugins and push (live.pion).
   live : LiveState
+  // Stations reached over this device's mesh (stations.pion).
+  stations : StationsState
   // Mini Apps: the list, settings pages, opened apps and the broker (miniapps.pion).
   mut mini : MiniAppsState
   mut ver_mini : Int
@@ -313,6 +350,7 @@ pub struct Core {
   // on (task_places.pion).
   mut sug : SugState
   mut rec : RecState
+  mut upcoming : UpcomingMeetingsState
   mut devices : DevicesState
   // A Task's details changed by hand, its run and Worker sessions (task_places.pion).
   mut task_edits : TaskEditsState
@@ -330,6 +368,10 @@ pub struct Core {
   mut steps : WorkerStepsState
   // Each listed workspace's kind and organization, and the workspace worked in lost (workspace_lost.pion).
   mut ws_meta : Map[String, (String, String, String)]
+  // Each listed workspace's organization role (`org_role`: owner | admin | member, "" none said) and whether the server
+  // lets the account create a Team Workspace (`can_create_team_workspace`; not said: not).
+  mut ws_roles : Map[String, String]
+  mut team_creatable : Bool
   mut lost_ws : Option[LostWorkspaceInfo]
   // Onboarding Router rename (onboarding_guest.pion).
   mut rename : RenameCoreState
@@ -345,6 +387,10 @@ pub struct Core {
   meeting : MeetingLane
   // Desktop voice call (`comma.voice.v1`, voice_call.pion).
   voice_call : VoiceCallState
+  // Desktop host-only RPCs & local_file sends (local_station.pion).
+  host_rpc : HostRpcState
+  // Latest device coordinates reported by the host when Share location is enabled (P1-267).
+  mut client_location : Option[comma_protocol::ClientLocation]
 }
 
 pub fn default_settings() -> Settings {
@@ -368,6 +414,8 @@ fn new_tasks_state() -> TasksState {
     stream_group: "",
     stream_reader: comma_protocol::SseReader::new(),
     retry: 0,
+    back: 0,
+    down: false,
     version: "",
     next_cursor: None,
     loading_more: false,
@@ -428,6 +476,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     current_workspace: None,
     bootstrap: BootstrapStatus::Preparing(false),
     account_key: "",
+    account_open: 0,
     chats: Map::new(),
     chat_streams: Map::new(),
     tasks: new_tasks_state(),
@@ -447,12 +496,14 @@ pub fn Core::new(info : HostInfo) -> Core {
     shield: None,
     captcha: None,
     live: new_live_state(),
+    stations: new_stations_state(),
     mini: new_mini_apps(),
     ver_mini: 0,
     extra: new_extra_state(),
     sdev: new_settings_devices(),
     sug: new_sug_state(),
     rec: new_rec_state(),
+    upcoming: new_upcoming_meetings_state(),
     devices: new_devices_state(),
     task_edits: new_task_edits(),
     conn: new_conn_state(),
@@ -462,6 +513,8 @@ pub fn Core::new(info : HostInfo) -> Core {
     work: new_task_work(),
     steps: new_worker_steps(),
     ws_meta: Map::new(),
+    ws_roles: Map::new(),
+    team_creatable: false,
     lost_ws: None,
     rename: RenameCoreState::new(),
     guest_available: false,
@@ -473,6 +526,8 @@ pub fn Core::new(info : HostInfo) -> Core {
     web_cookie_reconcile_in_flight: false,
     meeting: new_meeting_lane(),
     voice_call: new_voice_call_state(info.client_kind == comma_protocol::ClientKind::Electron),
+    host_rpc: new_host_rpc_state(),
+    client_location: None,
   }
   core.snapshot = comma_protocol::SessionSnapshot::{ ..core.snapshot, authority_instance_id: core.random_id("auth") }
   core
@@ -703,6 +758,8 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::VoiceCallOpened(id) => self.on_voice_call_opened(id)
     Input::VoiceCallMessage(id, text) => self.on_voice_call_message(id, text)
     Input::VoiceCallClosed(id, code, reason) => self.on_voice_call_closed(id, code, reason)
+    Input::MeshOpened(id, r) => self.on_mesh_opened(id, r)
+    Input::MeshDone(id, r) => self.on_mesh_done(id, r)
   }
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
   self.observe_suggestions()
@@ -735,6 +792,8 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::OpenChat(group, conv) => self.open_chat(group, conv)
     CoreCmd::CloseChat(conv) => self.close_chat(conv)
     CoreCmd::LoadOlder(conv) => self.load_older(conv)
+    CoreCmd::ReadTaskActivity(conv) => self.read_activity_history(conv)
+    CoreCmd::MessageContext(conv, message) => self.read_message_context(conv, message)
     CoreCmd::SetComposer(conv, text) => self.set_composer(conv, text)
     CoreCmd::Send(conv) => self.send(conv)
     CoreCmd::RetrySend(conv, crid) => self.retry_send(conv, crid)
@@ -765,6 +824,16 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::ReleaseWorkspaceKeepalive(ws) => self.release_workspace_keepalive(ws)
     CoreCmd::Meeting(m) => self.on_meeting_cmd(m)
     CoreCmd::VoiceCall(x) => self.on_voice_call_cmd(x)
+    CoreCmd::HostRpc(x) => self.on_host_rpc_cmd(x)
+    CoreCmd::SendLocalFiles(conv, text, raw_files) => {
+      let blocks : Array[comma_protocol::LocalFileBlock] = []
+      for f in raw_files.to_array() {
+        blocks.push(comma_protocol::LocalFileBlock::{ local_file_ref: f.0, display_name: f.1, media_type: f.2, size: f.3 })
+      }
+      self.send_local_files(conv, text, blocks)
+    }
+    CoreCmd::SetLocationSharing(acct, ws, on) => self.set_location_sharing(acct, ws, on)
+    CoreCmd::ReportClientLocation(acct, ws, loc) => self.report_client_location(acct, ws, loc)
     _ => self.on_live_cmd(cmd)
   }
 }
@@ -793,6 +862,8 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::TasksReconnect(group, retry) => self.on_tasks_reconnect(group, retry)
     Timer::CaptchaTimeout(epoch) => self.on_captcha_timeout(epoch)
     Timer::Live(t) => self.on_live_timer(t)
+    Timer::StationChatPoll(conv, id) => self.poll_station_chat(conv, id)
+    Timer::StationEvents(ws, id) => self.station_events_again(ws, id)
     Timer::Conn(t) => self.on_conn_timer(t)
     Timer::ImClaimRetry(gen, attempt) => self.on_im_claim_retry(gen, attempt)
     Timer::DraftFlush => self.flush_drafts()
@@ -855,10 +926,13 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_workspaces(v) }, fn(e : comma_protocol::ApiError) { self.on_workspaces_error(e) })
     Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
     Pending::Messages(gen, conv, older) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_messages(conv, older, v) }, fn(e : comma_protocol::ApiError) { self.on_messages_error(conv, older, e) })
+    Pending::ActivityPage(gen, conv, before) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_activity_page(conv, before, v) }, fn(_e : comma_protocol::ApiError) { self.activity_stopped(conv) })
+    Pending::MessageContext(gen, conv, message) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_message_context(conv, id, message, v) }, fn(_e : comma_protocol::ApiError) { self.message_context_ended(conv, id) })
     Pending::SendMsg(gen, conv, crid) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sent(conv, crid, v) }, fn(e : comma_protocol::ApiError) { self.on_send_error(conv, crid, e, send_refusal(r)) })
     Pending::TaskList(gen, ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_list(ws, v) }, fn(e : comma_protocol::ApiError) { self.on_task_list_error(ws, e) })
     Pending::StationTaskList(gen, ws, ws_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_station_task_list(ws, ws_gen, v) }, fn(_e : comma_protocol::ApiError) { self.on_station_task_list_error(ws, ws_gen) })
     Pending::Live(gen, req) => self.on_live_http(gen, req, r, timed_out)
+    Pending::Stations(gen, req) => self.on_stations_http(gen, req, r, timed_out)
     Pending::Mini(gen, req) => self.on_mini_http(gen, req, r, timed_out)
     Pending::Extra(gen, req) => self.on_extra_http(gen, req, r, timed_out)
     Pending::Conn(gen, req) => self.on_conn_http(gen, req, r, timed_out)
@@ -872,11 +946,43 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Devs(gen, req) => self.on_devs_http(gen, req, r, timed_out)
     Pending::Meeting(gen, req) => self.on_meeting_http(gen, req, r, timed_out)
     Pending::VoiceCall(gen, req) => self.on_voice_call_http(gen, req, r, timed_out)
+    Pending::HostRpc(gen, req) => self.on_host_rpc_http(gen, req, r, timed_out)
   }
 }
 
-// A product answer (`Api.#send`): dropped when its lease is gone; a 401 or a session 409 tells the session; a
-// refusal fails with the server's code; a 2xx body that is not JSON fails `bad_response`.
+// A product answer (`Api.#send`): its value; a refusal fails with the server's code, and a 401 or a session 409 tells
+// the session first when `tell` (the request's lease is the current one); a 2xx body that is not JSON fails
+// `bad_response`; no answer fails `network`, or `timeout`.
+fn Core::product_answer(self : Core, r : HttpResult, timed_out : Bool, tell : Bool) -> Result[json::Json, comma_protocol::ApiError] {
+  match r {
+    HttpResult::Failed(msg) =>
+    if timed_out {
+      Err(comma_protocol::ApiError::{ code: "timeout", message: "took too long", status: None })
+    } else {
+      Err(comma_protocol::api_network_error(msg))
+    }
+    HttpResult::Answered(status, _headers, body) => {
+      let parsed = comma_protocol::parse_body(body)
+      if status >= 200 && status < 300 {
+        match parsed {
+          Some(v) => Ok(v)
+          None => Err(comma_protocol::ApiError::{ code: "bad_response", message: "the answer was not JSON", status: Some(status) })
+        }
+      } else {
+        if tell {
+          match comma_protocol::session_refusal(status, parsed) {
+            comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+            comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+            comma_protocol::SessionRefusal::NotSession => ()
+          }
+        }
+        Err(comma_protocol::api_refusal("", "", status, parsed))
+      }
+    }
+  }
+}
+
+// A product answer (`Api.#send`), dropped when its lease is gone.
 fn Core::on_product(
   self : Core,
   gen : Int,
@@ -889,30 +995,65 @@ fn Core::on_product(
     // The lease this request went out under is closed (`signed_out`): nothing of it is applied.
     return
   }
-  match r {
-    HttpResult::Failed(msg) =>
-    if timed_out {
-      fail(comma_protocol::ApiError::{ code: "timeout", message: "took too long", status: None })
-    } else {
-      fail(comma_protocol::api_network_error(msg))
-    }
-    HttpResult::Answered(status, _headers, body) => {
-      let parsed = comma_protocol::parse_body(body)
-      if status >= 200 && status < 300 {
-        match parsed {
-          Some(v) => ok(v)
-          None => fail(comma_protocol::ApiError::{ code: "bad_response", message: "the answer was not JSON", status: Some(status) })
-        }
-      } else {
-        match comma_protocol::session_refusal(status, parsed) {
-          comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
-          comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
-          comma_protocol::SessionRefusal::NotSession => ()
-        }
-        fail(comma_protocol::api_refusal("", "", status, parsed))
-      }
-    }
+  match self.product_answer(r, timed_out, true) {
+    Ok(v) => ok(v)
+    Err(e) => fail(e)
   }
+}
+
+///|
+/// When a request was sent: the generation of the lease it went out under, and the Account instance open then.
+struct RequestMark {
+  gen : Int
+  account : Int
+}
+
+/// The mark of a request sent now under `lease`.
+fn Core::request_mark(self : Core, lease : comma_protocol::SessionLease) -> RequestMark {
+  RequestMark::{ gen: lease.generation, account: self.account_open }
+}
+
+/// The answer to a request marked `mark` (taken from its `Pending` by the unit that sent it, so once), for an owner
+/// still waiting on it (`Api.#send`: a request's answer is its outcome; Electron Main's lease never closes in the
+/// core): nothing once its Account closed. A refusal of the current lease tells the session first, and when that
+/// closed the Account (a Web 401 signs out at once) the owner is gone and is not told. A refusal of a lease no longer
+/// current says nothing of the session now (`session.rejected`) and only ends the request.
+fn Core::on_product_alive(
+  self : Core,
+  mark : RequestMark,
+  r : HttpResult,
+  timed_out : Bool,
+  ok : (json::Json) -> Unit,
+  fail : (comma_protocol::ApiError) -> Unit,
+) -> Unit {
+  if mark.account != self.account_open {
+    return
+  }
+  let answer = self.product_answer(r, timed_out, mark.gen == self.lease_gen())
+  if mark.account != self.account_open {
+    return
+  }
+  match answer {
+    Ok(v) => ok(v)
+    Err(e) => fail(e)
+  }
+}
+
+/// Gives request `id` up: taken from what waits first, so a later answer or failure tells no one; then the host stops
+/// it.
+fn Core::cancel_request(self : Core, id : Int) -> Unit {
+  if self.pending.get(id) is None {
+    return
+  }
+  self.pending.remove(id)
+  match self.timeouts.get(id) {
+    Some(t) => {
+      self.timeouts.remove(id)
+      self.cancel_timer(t)
+    }
+    None => ()
+  }
+  self.emit(Effect::Abort(id))
 }
 
 // --- Settings ----------------------------------------------------------------------------------------------------
@@ -996,6 +1137,93 @@ fn Core::set_dev_api(self : Core, u : String) -> Unit {
   }
 }
 
+// --- Location sharing (P1-267) -----------------------------------------------------------------------------------
+
+fn Core::location_sharing_for_workspace(self : Core, ws : String) -> Bool {
+  if ws == "" || self.account_key == "" {
+    return false
+  }
+  self.kept.get(self.acct_key("location_share:" + ws)) == Some("1")
+}
+
+///|
+/// Active signed-in account key ("" when signed out); used to bind async host operations to their initiating account.
+pub fn Core::account_key(self : Core) -> String {
+  self.account_key
+}
+
+///|
+/// Resolves a group or workspace id to its workspace id in `self.workspaces`.
+pub fn Core::workspace_for_group(self : Core, group : String) -> Option[String] {
+  if group == "" {
+    return None
+  }
+  for w in self.workspaces {
+    if w.group_id == group || w.id == group {
+      return Some(w.id)
+    }
+  }
+  None
+}
+
+///|
+/// Whether Share location is enabled for the active workspace (fail-closed when signed out or unknown).
+pub fn Core::location_sharing_enabled(self : Core) -> Bool {
+  match self.current_workspace {
+    Some(ws) => self.location_sharing_for_workspace(ws)
+    None => false
+  }
+}
+
+fn Core::set_location_sharing(self : Core, acct : String, ws : String, on : Bool) -> Unit {
+  if acct != "" && acct != self.account_key {
+    return
+  }
+  if ws != "" && self.current_workspace != Some(ws) {
+    return
+  }
+  match self.current_workspace {
+    Some(cur_ws) if cur_ws != "" && self.account_key != "" => {
+      let k = self.acct_key("location_share:" + cur_ws)
+      let v = if on { "1" } else { "0" }
+      self.kept.set(k, v)
+      self.emit(Effect::StorePut(k, v))
+      if !on {
+        self.client_location = None
+      }
+      self.ver_settings = self.ver_settings + 1
+    }
+    _ => {
+      if !on {
+        self.client_location = None
+      }
+    }
+  }
+}
+
+fn Core::report_client_location(self : Core, acct : String, ws : String, loc : Option[comma_protocol::ClientLocation]) -> Unit {
+  if acct != "" && acct != self.account_key {
+    return
+  }
+  if ws != "" && self.current_workspace != Some(ws) {
+    return
+  }
+  self.client_location = loc
+}
+
+// Fail-closed: only attach coordinates when the target conversation's workspace is known and has Share location on.
+fn Core::location_for_group(self : Core, group : String) -> Option[comma_protocol::ClientLocation] {
+  match self.workspace_for_group(group) {
+    Some(ws_id) =>
+      if self.location_sharing_for_workspace(ws_id) {
+        self.client_location
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
 // --- Start ---------------------------------------------------------------------------------------------------------
 
 fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
@@ -1013,6 +1241,7 @@ fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
   }
   self.config = comma_protocol::config_with_api_override(self.info.channel, self.settings.dev_api)
   self.extra_start(entries)
+  self.stations_start(entries)
   self.meeting_start(entries)
   self.restore_cache(entries)
   self.start_session()

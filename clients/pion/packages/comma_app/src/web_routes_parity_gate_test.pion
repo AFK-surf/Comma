@@ -20,7 +20,7 @@ fn wr_share(w : Double, h : Double, fx : Array[comma_app_state::MoreCmd]) -> (co
   m.on_effect(fn(e : comma_app_state::Effect) { match e { comma_app_state::Effect::More(c) => fx.push(c); _ => () } })
   let t = ui::Tester::tree(fn(root : view::View) { login_page(root, m) }, w~, h~, theme=comma_ui::ui_theme, platform=0)
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/s/" + wr_token)))
-  t.run_shown(250.0)
+  t.run_for(250.0)
   (m, t)
 }
 
@@ -74,7 +74,7 @@ test "P2-077 share: at 1440 the person's words are a bubble at the end, the Agen
   let fx : Array[comma_app_state::MoreCmd] = []
   let (m, t) = wr_share(1440.0, 900.0, fx)
   wr_feed(m, wr_task())
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let thread = t.get(view::Role::Group, label="share-view-thread").rect
   let user = wr_words(t, "Please draw the revenue chart")
   let agent = wr_words(t, "Here is the chart you asked for.")
@@ -96,7 +96,7 @@ test "P2-077 share: at 1440 the person's words are a bubble at the end, the Agen
   let key = public_share_media_key(wr_token, 2L, 0)
   debug_assert(fx.contains(comma_app_state::MoreCmd::LoadMedia(key)), "the picture asked for: \{key}")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(png_of(160, 120, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png")))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   match wr_image_drawn(t, "mem:comma-media/" + key) {
     Some(r) => debug_assert(r.1 >= agent.1 && r.0 - thread.0 <= 64.0, "the picture under the Agent's words, at the start: \{wr_r(r)}")
     None => debug_assert(false, "the picture is drawn in the thread")
@@ -109,7 +109,7 @@ test "P2-077 share: at 1440 the person's words are a bubble at the end, the Agen
   let csv = t.get(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "revenue.csv")])).rect
   debug_assert(csv.0 >= files.0 && csv.0 + csv.2 <= files.0 + files.2 + 1.0, "a file in the column")
   t.click(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "revenue.csv")]))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(fx.contains(comma_app_state::MoreCmd::DownloadPublicAttachment(wr_token, 2L, 1)), "the file pressed is downloaded")
   t.dispose()
 }
@@ -118,7 +118,7 @@ test "P2-077 share: on a narrow page the details column folds and the files foll
   let fx : Array[comma_app_state::MoreCmd] = []
   let (m, t) = wr_share(900.0, 900.0, fx)
   wr_feed(m, wr_task())
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label="share-view-body:panel") is None && t.query(view::Role::Group, label="share-view-body") is Some(_), "folded at 900")
   let agent = wr_words(t, "Here is the chart you asked for.")
   let files = t.get(view::Role::Group, label="share-view-files").rect
@@ -130,13 +130,13 @@ test "P2-077 share: a shared PDF is read as its pages, a shared picture shown wh
   let fx : Array[comma_app_state::MoreCmd] = []
   let (m, t) = wr_share(1440.0, 900.0, fx)
   wr_feed(m, comma_app_state::PublicShareState::PublicShareDocument("plan.pdf", 2048L, 1720000000000L, "%PDF-1.4 plan".to_bytes(), "application/pdf", false))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(t.query(view::Role::Group, label="plan.pdf") is Some(_), "the reader")
   debug_assert(t.query(view::Role::Image, label=msg("file_preview_pdf_page", args=[("page", "1")])) is Some(_), "page 1 drawn")
   debug_assert(t.query(view::Role::Status, label="pdf-page-pill:1/3") is Some(_) || t.query(view::Role::Group, label=msg("file_preview_pdf_thumbnails")) is Some(_), "its pages counted")
   debug_assert(t.query(view::Role::Button, label=msg("share_view_download")) is Some(_), "Download still in the header")
   wr_feed(m, comma_app_state::PublicShareState::PublicShareDocument("chart.png", 4096L, 1720000000000L, png_of(160, 120, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png", false))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let pic = t.get(view::Role::Image, label="chart.png").rect
   debug_assert(pic.2 > 400.0 && pic.3 > 300.0, "the picture fills the page: \{wr_r(pic)}")
   debug_assert(wr_image_drawn(t, "mem:comma-share/" + wr_token) is Some(_), "the picture's bytes drawn")
@@ -166,7 +166,7 @@ test "P2-315 document window: the conversation's document by its Task Files id, 
   let t = ui::Tester::tree(fn(root : view::View) {
     document_window_page(root, m, comma_app_state::WebRoute::DocumentWindow("w_1", "g_1", "c_1", "b.md"))
   }, w=900.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(wr_words(t, "This document isn't available here.").0 < 0.0, "not said missing")
   debug_assert(wr_words(t, "task:c_1:m_9:0").0 >= 0.0, "the newest version's text shown")
   t.dispose()

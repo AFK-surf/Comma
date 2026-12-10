@@ -16,9 +16,8 @@ import "view"
 fn gate_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
-  router_in_home(m)
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   t
 }
 
@@ -81,7 +80,19 @@ fn gate_words(t : ui::Tester) -> Array[String] {
 }
 
 fn gate_shows(t : ui::Tester, w : String) -> Bool {
-  gate_words(t).contains(w)
+  for s in gate_words(t) {
+    if s == w {
+      return true
+    }
+    if s.contains("\n") {
+      for line in s.split("\n") {
+        if line == w {
+          return true
+        }
+      }
+    }
+  }
+  false
 }
 
 fn gate_more(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
@@ -104,9 +115,8 @@ test "parity gate: Mermaid's card offers Preview and Source (MarkdownStream), ne
   t.dispose()
   // (in Chinese its controls speak Chinese too: the chat hands Mermaid the app's locale)
   set_locale(comma_i18n::Locale::ZhCn)
-  router_in_home(m)
   let tz = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  tz.run_shown(600.0)
+  tz.run_for(600.0)
   debug_assert(msg("markdown_preview") != "Preview" && gate_named(tz, msg("markdown_preview")).length() == 1 && gate_named(tz, "Preview").length() == 0, "Preview in Chinese:\n\{gate_dump(tz)}")
   tz.dispose()
   set_locale(comma_i18n::Locale::En)
@@ -124,8 +134,8 @@ test "parity gate: Home's task panel sits 8 over the composer, their left edges 
     let gap = shell_top - (py + ph)
     debug_assert(gap >= 6.0 && gap <= 10.0, "the task panel's foot to the composer's top: \{gap} (React: 8, margin-block-end md), chat of \{chat.length()}")
     debug_assert((px - shell_left).abs() < 0.5, "the panel and the composer start at one left edge: \{px} vs \{shell_left}")
-    // (02-home-briefing-recommendations.controls.txt: the panel's left edge 140, Add attachment 5 in from it)
-    debug_assert(px == 140.0 && ax == 145.0, "React's left edges: panel \{px} (140), Add attachment \{ax} (145)")
+    // (3-column Home at 1440px: left rail 300 + seam 16 = 316px right of old 2-column 140/145 -> panel 456, Add attachment 461)
+    debug_assert(px == 456.0 && ax == 461.0, "React's left edges: panel \{px} (456), Add attachment \{ax} (461)")
     t.dispose()
   }
 }
@@ -152,7 +162,7 @@ test "parity gate: a Task's header holds its title, Share and Show task details;
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-smoke")))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("deploy")))
   gate_more(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-smoke", query: "deploy", hits: ["m1", "m2"], at: 0, status: "ready" })))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::TextField, label=en_zh("Search in this task", "在此任务中搜索")) is None, "no search field:\n\{gate_dump(t)}")
   debug_assert(gate_shows(t, "1 / 2") && gate_shows(t, "deploy"), "the query and 1 / 2: \{gate_words(t).join(" | ")}")
   for b in [msg("task_find_next"), msg("task_find_previous"), msg("task_find_close")] {
@@ -173,7 +183,8 @@ test "parity gate: Drive's preview has its tab row over its toolbar; the outline
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), files~)
   let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-rp")))
   let t = gate_page(m)
-  let (_lx, ly, _lw, lh) = gate_rect(t, view::Role::TabList, msg("drive_preview_sidebar"))
+  // (the file's tab in the Chat Sidebar's strip (RightSidebar.tsx), its toolbar under it)
+  let (_lx, ly, _lw, lh) = gate_rect(t, view::Role::TabList, msg("settings_toggle_right_sidebar"))
   let (_nx, ny, _nw, _nh) = gate_rect(t, view::Role::Button, msg("chat_browser_new_tab"))
   let (_ox, oy, _ow, _oh) = gate_rect(t, view::Role::Button, msg("file_preview_document_outline"))
   let (_cx, cy, _cw, _ch) = gate_rect(t, view::Role::Button, msg("file_preview_document_copy_markdown"))
@@ -182,23 +193,23 @@ test "parity gate: Drive's preview has its tab row over its toolbar; the outline
   debug_assert(oy >= ly + lh && (oy - cy).abs() < 0.5 && (oy - dy).abs() < 0.5, "Outline, Copy as Markdown and Download on the second row, under the tabs")
   // (the outline: a heading picked brings it to the scroller's top)
   t.click(view::Role::Button, label=msg("file_preview_document_outline"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::MenuItem, label="Rollout")
-  t.run_shown(300.0)
+  t.run_for(300.0)
   match t.drawn_of("Rollout") {
     Some((_x, y)) => debug_assert(y > oy && y < oy + 120.0, "Rollout brought up under the toolbar: \{y}")
     None => debug_assert(false, "Rollout drawn")
   }
   // (the document as the core reads it now: its outline and its copy follow)
   let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), { let fs = m.files.get(); let out : Array[comma_app_state::DriveFile] = []; for x in fs { if x.id == "f-rp" { out.push(comma_app_state::DriveFile::{ ..x, body: "# One\n\n## Two\n\n## Three\n" }) } else { out.push(x) } }; out }))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("file_preview_document_outline"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::MenuItem, label="Three") is Some(_) && t.query(view::Role::MenuItem, label="Rollout") is None, "the outline of the body read now:\n\{gate_dump(t)}")
   t.key(ui::key_escape)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   t.click(view::Role::Button, label=msg("file_preview_document_copy_markdown"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(t.clipboard() == "# One\n\n## Two\n\n## Three\n", "Copy as Markdown copies the body read now")
   // (Versions from @sm 480, Size and Last modified from @lg 640, Last modified wider from @xl 768)
   let (v479, s639, l767) = (drive_columns(479.0), drive_columns(639.0), drive_columns(767.0))
@@ -218,14 +229,14 @@ test "parity gate: Plugins has Plugins, Skills and MCPs only; Add MCP server ask
   }
   debug_assert(tabs == [msg("plugins_title"), msg("plugins_skills"), msg("plugins_mcps")], "the three tabs: \{tabs.join(", ")}")
   t.click(view::Role::Tab, label=msg("plugins_mcps"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("plugins_mcp_add"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::TextField, label=msg("plugins_mcp_url")) is Some(_) && t.query(view::Role::TextField, label=msg("plugins_mcp_name")) is Some(_), "Server URL and Name (optional):\n\{gate_dump(t)}")
   debug_assert(t.query(view::Role::Button, label=msg("plugins_mcp_connect"), disabled=true) is Some(_), "Connect off with no URL")
   t.click(view::Role::TextField, label=msg("plugins_mcp_url"))
   t.type_text("https://mcp.example.com")
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(t.query(view::Role::Button, label=msg("plugins_mcp_connect"), disabled=false) is Some(_), "Connect on with one")
   t.dispose()
 }
@@ -236,10 +247,10 @@ test "parity gate: the Inbox has no row checkboxes and no selection bar; People 
   debug_assert(t.all(view::Role::Checkbox).length() == 0 && t.all(view::Role::Toolbar).length() == 0, "no checkbox, no SelectionBar:\n\{gate_dump(t)}")
   debug_assert(t.query(view::Role::Button, label=msg("nav_people")) is None, "a personal workspace's rail has no People")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label=msg("nav_people")) is Some(_), "a Team Workspace's has")
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(!gate_shows(t, msg("team_settings_invite")) && !gate_shows(t, msg("workspace_create_team")) && t.query(view::Role::TextField, label=msg("team_settings_invite_email")) is None, "People holds no invite form or new team: \{gate_words(t).join(" | ")}")
   t.dispose()
 }
@@ -252,23 +263,23 @@ test "parity gate: Settings' dialog at (130, 75, 1180, 750); a Team Workspace's 
   })))
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
   let t = gate_page(m)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let (x, y, w, h) = gate_rect(t, view::Role::Dialog, msg("nav_settings"))
   debug_assert(x == 130.0 && y == 75.0 && w == 1180.0 && h == 750.0, "SettingsDialog: \{x},\{y} \{w}x\{h}")
   debug_assert(gate_shows(t, msg("settings_share_location")) && gate_shows(t, msg("settings_usage_analytics")) && t.query(view::Role::Button, label=msg("settings_delete_account")) is None, "Privacy's two rows only: \{gate_words(t).join(" | ")}")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(gate_shows(t, msg("settings_go_settings_description")) && t.query(view::Role::Button, label=msg("settings_reset_shortcuts")) is Some(_), "each shortcut's line and Reset all")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(gate_shows(t, msg("settings_labels_title")) && t.query(view::Role::TextField, label=msg("settings_labels_filter_placeholder")) is Some(_), "Task labels and its filter")
   debug_assert(gate_shows(t, "Release") && !gate_shows(t, "0"), "a label's task count unknown is a dash, never 0: \{gate_words(t).join(" | ")}")
   m.act(comma_app_state::AppAction::CloseSettings)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   gate_more(m, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team", name: "Acme Studio", slug: "acme", role: "admin", can_manage: true, member_count: 1, seat_limit: 10 }))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(gate_shows(t, msg("settings_group_account_general")) && gate_shows(t, msg("settings_group_team_workspace", args=[("name", "Acme Studio")])) && gate_shows(t, msg("settings_group_your_workspace")), "the three groups: \{gate_words(t).join(" | ")}")
   for k in ["team_settings_general", "team_settings_members", "team_settings_permissions", "team_settings_security", "team_settings_plugins", "team_settings_mcp", "team_settings_usage"] {
     debug_assert(t.query(view::Role::Button, label=msg(k)) is Some(_), "the organization's \{k}:\n\{gate_dump(t)}")
@@ -280,7 +291,7 @@ test "parity gate: Reply opens the message's thread over a dimmed transcript; th
   let m = comma_app_state::AppModel::new(chat=comma_app_state::fixture_home_chat())
   let t = gate_page(m)
   m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "home", message_id: "m-2", from: "Comma", excerpt: "本周发布计划" }))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let (_gx, gy, _gw, gh) = gate_rect(t, view::Role::Group, msg("chat_reply_thread"))
   debug_assert(gh > 0.0, "the thread's layer")
   debug_assert(t.query(view::Role::Group, label=msg("chat_reply")) is Some(_), "the quote stays over the composer")
@@ -288,19 +299,19 @@ test "parity gate: Reply opens the message's thread over a dimmed transcript; th
   match t.drawn_of("本周发布计划") {
     Some((x, y)) => {
       t.tap(x + 4.0, y + 4.0)
-      t.run_shown(300.0)
+      t.run_for(300.0)
     }
     None => debug_assert(false, "the message gathered:\n\{gate_dump(t)}")
   }
   debug_assert(m.reply_target.get() != None, "a press on the message keeps the thread")
   t.tap(700.0, gy + 8.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.reply_target.get() == None, "a press around it closes it")
   m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "home", message_id: "m-2", from: "Comma", excerpt: "x" }))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // (the window's keys reach the model as the bridge hands them: Escape with the composer's words being typed too)
   m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, true))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.reply_target.get() == None, "Escape closes it")
   t.dispose()
 }
@@ -320,7 +331,7 @@ test "parity gate: a briefing card in To decide has its source, its quote, Ask C
       comma_app_state::RoutineCard::{ id: "c-crm", title: "Custom CRM", template: "text-list@1", fallback_text: "", items: [row("r2", "Team follow-ups", "", "")] },
     ],
   }))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(gate_shows(t, "2") && gate_shows(t, "Review the next mock issue") && gate_shows(t, "Review COMMA-NEXT") && gate_shows(t, "Custom CRM"), "the cards, their count and words: \{gate_words(t).join(" | ")}")
   debug_assert(t.query(view::Role::Button, label="Open in Linear") is Some(_) && t.query(view::Role::Button, label="Open in Custom CRM") is None, "a source with its link opens it; one without is a label")
   debug_assert(t.all(view::Role::Button, label=msg("home_review_action_start_task")).length() == 2, "Ask Comma on each")
@@ -338,11 +349,11 @@ test "parity gate: a briefing card in To decide has its source, its quote, Ask C
   // card away for now)
   let (ex, ey, ew, eh) = t.all(view::Role::Button, label=msg("home_review_edit_in_chat"))[0].rect
   t.tap(ex + ew / 2.0, ey + eh / 2.0)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(m.snippets_for("home").length() == 1 && m.snippets_for("home")[0].text == "Look into Review the next mock issue", "its prompt staged in Home's composer:\n\{gate_dump(t)}")
   debug_assert(t.query(view::Role::Button, label=msg("ui_ai_show_in_text_field_named", args=[("name", "Look into Review the next mock issue")])) is Some(_), "its tile")
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SnoozeReview("routine:r2", m.clock.get() + 3600000L)))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(!gate_shows(t, "Team follow-ups") && gate_shows(t, "1"), "snoozed: gone till later, the count follows")
   t.dispose()
 }
@@ -367,10 +378,10 @@ test "parity gate: the browser's sign-in is LegacyLoginScreen's: Sign in to Comm
   t.click(view::Role::TextField, label=msg("auth_email_label"))
   t.type_text("lin@example.com")
   t.click(view::Role::Button, label=msg("auth_send_code"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::RequestCode("lin@example.com")), "Send code asks for the code")
   m.act(comma_app_state::AppAction::CodeSent("lin@example.com"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(gate_shows(t, msg("auth_check_email_title")) && gate_shows(t, "lin@example.com") && t.query(view::Role::Button, label=msg("auth_verify_code")) is Some(_) && t.query(view::Role::Button, label=msg("auth_use_different_email")) is Some(_), "the code step: \{gate_words(t).join(" | ")}")
   t.dispose()
   // (a desktop host keeps Login.tsx's staged page)
@@ -384,10 +395,13 @@ test "parity gate: the empty deck's Connect apps opens Plugins; Invite member se
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = gate_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "empty" }))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(gate_shows(t, msg("recommendations_empty")), "no source: the empty briefing's words: \{gate_words(t).join(" | ")}")
-  t.click(view::Role::Button, label=msg("recommendations_connect_apps"))
-  t.run_shown(300.0)
+  let connect_btns = t.all(view::Role::Button, label=msg("recommendations_connect_apps"))
+  debug_assert(connect_btns.length() >= 1, "Connect apps button present")
+  let (cbx, cby, cbw, cbh) = connect_btns[connect_btns.length() - 1].rect
+  t.tap(cbx + cbw / 2.0, cby + cbh / 2.0)
+  t.run_for(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins), "Connect apps opens Plugins")
   t.dispose()
   let n = comma_app_state::AppModel::new()
@@ -397,15 +411,15 @@ test "parity gate: the empty deck's Connect apps opens Plugins; Invite member se
   n.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers))
   let u = gate_page(n)
   gate_more(n, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team", name: "Acme Studio", slug: "acme", role: "owner", can_manage: true, member_count: 1, seat_limit: 10 }))
-  u.run_shown(400.0)
+  u.run_for(400.0)
   u.click(view::Role::Button, label=msg("team_settings_invite"))
-  u.run_shown(400.0)
+  u.run_for(400.0)
   debug_assert(u.query(view::Role::Button, label=msg("team_settings_invite_send"), disabled=true) is Some(_), "nothing to send yet:\n\{gate_dump(u)}")
   u.click(view::Role::TextField, label=msg("team_settings_invite_email"))
   u.type_text("kai@example.com")
-  u.run_shown(200.0)
+  u.run_for(200.0)
   u.click(view::Role::Button, label=msg("team_settings_invite_send"))
-  u.run_shown(300.0)
+  u.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Invite("kai@example.com", "member"))), "the core's invite sent")
   u.dispose()
 }
@@ -422,10 +436,10 @@ test "parity gate: the browser's code step verifies six figures once; its field 
   debug_assert(t.query(view::Role::Button, label=msg("auth_verify_code"), disabled=true) is Some(_), "nothing typed: Verify code waits")
   t.click(view::Role::TextField, label=msg("auth_verification_code_label"))
   t.type_text("424242")
-  t.run_shown(200.0)
+  t.run_for(200.0)
   t.click(view::Role::Button, label=msg("auth_verify_code"))
   t.key(ui::key_code_enter)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let mut checks = 0
   for e in fx {
     if e == comma_app_state::Effect::VerifyCode("lin@example.com", "424242") {
@@ -435,9 +449,9 @@ test "parity gate: the browser's code step verifies six figures once; its field 
   debug_assert(checks == 1, "the code checked once, not again by the button or Enter: \{checks}")
   // (refused: Verify code asks again, once)
   m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::CodeRejected("Wrong code")))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   t.click(view::Role::Button, label=msg("auth_verify_code"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   checks = 0
   for e in fx {
     if e == comma_app_state::Effect::VerifyCode("lin@example.com", "424242") {
@@ -450,9 +464,8 @@ test "parity gate: the browser's code step verifies six figures once; its field 
   comma_ui::set_dark(Some(true))
   let d = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
   d.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
-  router_in_home(d)
   let td = ui::Tester::tree(fn(root : view::View) { app_root(root, d) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  td.run_shown(600.0)
+  td.run_for(600.0)
   let mut field_bg = -1L
   for b in td.boxes_held() {
     if b.w == 304.0 && b.h == 46.0 && b.bg != 0L {
@@ -480,32 +493,32 @@ test "parity gate: tall chat code blocks (>480px) reveal Expand (N lines) on hov
   debug_assert(!gate_shows(t, expand_label), "Expand is hidden at rest on desktop (styles.css:2673)")
   let (ex, ey, ew, eh) = gate_rect(t, view::Role::Button, expand_label)
   t.tap(ex + ew / 2.0, ey + eh / 2.0)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(t.query(view::Role::Button, label=msg("markdown_collapse_code")) is None, "hidden Expand ignores pointer tap (pointer-events: none)")
   // (copy button says Code copied for 1,400ms and restarts on a second click)
   let copies = t.all(view::Role::Button, label=msg("markdown_copy_code"))
   debug_assert(copies.length() == 2, "two copy buttons")
   let (cx, cy, cw, ch) = copies[0].rect
   t.tap(cx + cw / 2.0, cy + ch / 2.0)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(t.query(view::Role::Button, label=msg("markdown_code_copied")) is Some(_), "Code copied label after copy")
-  t.run_shown(900.0)
+  t.run_for(900.0)
   // (second click at 1,000ms restarts the 1,400ms timer so it stays Code copied past 1,500ms)
   t.tap(cx + cw / 2.0, cy + ch / 2.0)
-  t.run_shown(700.0)
+  t.run_for(700.0)
   debug_assert(t.query(view::Role::Button, label=msg("markdown_code_copied")) is Some(_), "restarted timer keeps Code copied")
-  t.run_shown(900.0)
+  t.run_for(900.0)
   debug_assert(t.query(view::Role::Button, label=msg("markdown_code_copied")) is None, "resets after 1,400ms from second copy")
   // (hovering the tall code block reveals Expand; clicking expands to show line 26 and swaps button to Collapse)
   t.move_to(ex + ew / 2.0, ey - 40.0)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(gate_shows(t, expand_label), "hovering the code block reveals Expand (26 lines)")
   t.click(view::Role::Button, label=expand_label)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label=msg("markdown_collapse_code")) is Some(_), "Collapse shown when expanded")
   debug_assert(gate_shows(t, "const line_26 = 26"), "line 26 is visible after expanding")
   t.click(view::Role::Button, label=msg("markdown_collapse_code"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label=expand_label) is Some(_), "back to Expand (26 lines)")
   t.dispose()
   // (a block past the 32-line preview cap omits line 35 while collapsed and shows it once expanded)
@@ -519,9 +532,9 @@ test "parity gate: tall chat code blocks (>480px) reveal Expand (N lines) on hov
   debug_assert(t35.query(view::Role::Button, label=exp35) is Some(_) && !gate_shows(t35, "const item_35 = 35"), "line 35 omitted while collapsed")
   let (e35x, e35y, e35w, _e35h) = gate_rect(t35, view::Role::Button, exp35)
   t35.move_to(e35x + e35w / 2.0, e35y - 40.0)
-  t35.run_shown(300.0)
+  t35.run_for(300.0)
   t35.click(view::Role::Button, label=exp35)
-  t35.run_shown(300.0)
+  t35.run_for(300.0)
   debug_assert(t35.query(view::Role::Button, label=msg("markdown_collapse_code")) is Some(_) && gate_shows(t35, "const item_35 = 35"), "35-line block expanded and shows line 35")
   t35.dispose()
 }
@@ -530,10 +543,10 @@ test "parity gate: ChatTaskPanel running popover has header + close X, survives 
   // (Home's dock holds the Tasks its chat made: ChatTaskDock's `useChatCreatedTasks`)
   let m = comma_app_state::AppModel::new(chat=[comma_app_state::Message::{ id: "m-made", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskCard("t-q4"), comma_app_state::Part::TaskCard("t-trip"), comma_app_state::Part::TaskCard("t-live-run")] }])
   let t = gate_page(m)
-  t.tap_text("2 running")
-  t.run_shown(300.0)
-  let title2 = msg("chat_dock_active_title", args=[("formattedCount", "2")])
-  debug_assert(gate_shows(t, title2) && gate_shows(t, "整理 Q4 季度报告"), "popover shows Running & Loops (2) and active tasks: \{gate_words(t).join(" | ")}")
+  t.tap_text("2 in progress")
+  t.run_for(300.0)
+  let title2 = msg("chat_dock_active_title")
+  debug_assert(gate_shows(t, title2) && gate_shows(t, "整理 Q4 季度报告"), "popover shows its title and active tasks: \{gate_words(t).join(" | ")}")
   debug_assert(t.query(view::Role::Button, label=msg("chat_dock_close")) is Some(_), "popover header has close X button")
   // (chat-task-dock.css:370-373: `.comma-chat-dock-popover` spans full dock width `inset-inline: 0` above panel)
   let (dx, _dy, dw, _dh) = gate_rect(t, view::Role::Group, msg("chat_task_panel_label"))
@@ -551,8 +564,8 @@ test "parity gate: ChatTaskPanel running popover has header + close X, survives 
     state: comma_app_state::TaskState::InProgress,
   })
   m.act(comma_app_state::AppAction::TasksLoaded(more_tasks))
-  t.run_shown(200.0)
-  let title3 = msg("chat_dock_active_title", args=[("formattedCount", "3")])
+  t.run_for(200.0)
+  let title3 = msg("chat_dock_active_title")
   debug_assert(gate_shows(t, title3) && gate_shows(t, "Sync staging metrics"), "TasksLoaded keeps popover open and updates count/rows: \{gate_words(t).join(" | ")}")
   // (when running tasks drop to 0, the popover auto-closes)
   let done_tasks : Array[comma_app_state::TaskItem] = []
@@ -560,13 +573,13 @@ test "parity gate: ChatTaskPanel running popover has header + close X, survives 
     done_tasks.push(comma_app_state::TaskItem::{ ..tk, state: if tk.state == comma_app_state::TaskState::InProgress { comma_app_state::TaskState::Done } else { tk.state } })
   }
   m.act(comma_app_state::AppAction::TasksLoaded(done_tasks))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(!gate_shows(t, title3) && t.query(view::Role::Button, label=msg("chat_dock_close")) is None, "0 running tasks auto-closes popover")
   t.dispose()
 }
 
 test "parity gate: Settings Team Members search input is 36px (ControlSm), window gutter is 4px, and web sign-in shows 64x64 app icon" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   // (4px window gutter on right and bottom of `.comma-content` panel in a 1440x900 window: right=1436, bottom=896)
   let ht = gate_page(m)
   let mut panel_right = 0.0
@@ -583,7 +596,7 @@ test "parity gate: Settings Team Members search input is 36px (ControlSm), windo
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers))
   let t = gate_page(m)
   gate_more(m, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team", name: "Acme Studio", slug: "acme", role: "owner", can_manage: true, member_count: 1, seat_limit: 10 }))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   // (TeamSettingsMembersTab.tsx: InputField `fieldSize="sm"` -> min-h-9 = 36px; outer box wraps the text field)
   let (sx, sy, _sw, sh) = gate_rect(t, view::Role::TextField, msg("team_settings_member_search"))
   let mut search_box_h = 0.0
@@ -621,18 +634,19 @@ test "parity gate: ChatTaskPanel focus strip opens task, +N opens attention popo
   let more_aria = msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])
   debug_assert(gate_shows(t, "+1") && t.query(view::Role::Button, label=more_aria) is Some(_), "focus strip shows +1 attention button")
   t.click(view::Role::Button, label=more_aria)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(gate_shows(t, msg("chat_dock_attention_title", args=[("formattedCount", "2")])) && gate_shows(t, "Confirm staging budget"), "attention popover lists all NeedsReview items")
   // Close attention popover, then open active pill and verify In progress & Loops sections
   t.click(view::Role::Button, label=msg("chat_dock_close"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(!gate_shows(t, msg("chat_dock_attention_title", args=[("formattedCount", "2")])), "closing attention popover hides it")
-  t.tap_text("2 running")
-  t.run_shown(300.0)
+  debug_assert(gate_shows(t, "1 in progress") && gate_shows(t, "1 Loop"), "the pill counts in-progress Tasks and Loops apart: \{gate_words(t).join(" | ")}")
+  t.tap_text("1 in progress")
+  t.run_for(300.0)
   debug_assert(gate_shows(t, msg("chat_dock_section_in_progress")) && gate_shows(t, msg("chat_dock_section_loops")) && gate_shows(t, "Hourly health check"), "active popover splits In progress and Loops sections")
   // Close active popover, then click the focus strip button inside the dock panel to open top NeedsReview task
   t.click(view::Role::Button, label=msg("chat_dock_close"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let (dx, dy, dw, dh) = gate_rect(t, view::Role::Group, msg("chat_task_panel_label"))
   let mut clicked_focus = false
   for b in t.all(view::Role::Button, label="Approve release notes") {
@@ -643,7 +657,7 @@ test "parity gate: ChatTaskPanel focus strip opens task, +N opens attention popo
       break
     }
   }
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(clicked_focus && m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("r-1")), "clicking focus strip opens top NeedsReview task")
   t.dispose()
   // 2) Loops-only active tasks use chat_dock_active_loops_count ("1 Loop")
@@ -661,18 +675,18 @@ test "parity gate: Inbox invitations pass binding_version, LeaveTeam dialog rese
   let inv_fx : Array[comma_app_state::Effect] = []
   mi.on_effect(fn(e : comma_app_state::Effect) { inv_fx.push(e) })
   gate_more(mi, comma_app_state::MoreFeed::Invitations([
-    comma_app_state::TeamInvitationRow::{ binding_id: "b-inv-1", binding_version: 2L, org_name: "Acme Lab", invited_by: "Alex", comma_email: "lin@acme.comma.surf" },
+    comma_app_state::TeamInvitationRow::{ binding_id: "b-inv-1", binding_version: 2L, org_name: "Acme Lab", invited_by: "Alex", comma_email: "lin@acme.comma.surf", invited_by_email: "" },
   ], []))
   let ti = gate_page(mi)
   ui::words_over_known([("", 4)])
   debug_assert(gate_shows(ti, msg("workspace_invitation_section")) && gate_shows(ti, msg("workspace_invitation_title", args=[("orgName", "Acme Lab")])), "Inbox shows pending workspace invitation")
   ti.click(view::Role::Button, label=msg("workspace_invitation_accept"))
-  ti.run_shown(200.0)
+  ti.run_for(200.0)
   debug_assert(inv_fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AcceptInvitation("b-inv-1", 2L))), "Accept dispatches AcceptInvitation with binding_version")
   ti.dispose()
 
   // 2) Org General Leave Team opens confirmation dialog, handles real sole_owner_must_transfer code, and resets error on reopen
-  let mt = comma_app_state::AppModel::new()
+  let mt = comma_app_state::AppModel::new(tasks=[])
   let team_fx : Array[comma_app_state::Effect] = []
   mt.on_effect(fn(e : comma_app_state::Effect) { team_fx.push(e) })
   mt.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
@@ -690,25 +704,25 @@ test "parity gate: Inbox invitations pass binding_version, LeaveTeam dialog rese
   gate_more(mt, comma_app_state::MoreFeed::Team(base_team))
   let tt = gate_page(mt)
   tt.click(view::Role::Button, label=msg("team_settings_leave_button"))
-  tt.run_shown(300.0)
+  tt.run_for(300.0)
   debug_assert(gate_shows(tt, msg("team_settings_leave_title")), "Leave button opens confirmation dialog")
   tt.click(view::Role::Button, label=msg("team_settings_leave_button"))
-  tt.run_shown(200.0)
+  tt.run_for(200.0)
   debug_assert(team_fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LeaveTeam)), "confirming dialog dispatches LeaveTeam")
   // Server refuses with sole_owner_must_transfer: dialog stays open and shows transfer prompt
   gate_more(mt, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..base_team, leave_failed: "sole_owner_must_transfer" }))
-  tt.run_shown(300.0)
+  tt.run_for(300.0)
   debug_assert(gate_shows(tt, msg("team_settings_sole_owner_title")) && tt.query(view::Role::Button, label=msg("team_settings_go_to_members")) is Some(_), "sole_owner_must_transfer keeps dialog open with Go to members action")
   // Cancel and reopen: stale blocked state is cleared
   tt.click(view::Role::Button, label=msg("settings_profile_cancel"))
-  tt.run_shown(300.0)
+  tt.run_for(300.0)
   tt.click(view::Role::Button, label=msg("team_settings_leave_button"))
-  tt.run_shown(300.0)
+  tt.run_for(300.0)
   debug_assert(gate_shows(tt, msg("team_settings_leave_title")) && !gate_shows(tt, msg("team_settings_sole_owner_title")), "reopening Leave dialog resets prior blocked state")
   tt.dispose()
 
   // 3) Web General settings keeps desktop-only rows visible and opens DesktopAppPrompt on toggle (matching React)
-  let mw = comma_app_state::AppModel::new(platform=comma_app_state::Platform::Linux)
+  let mw = comma_app_state::AppModel::new(platform=comma_app_state::Platform::Linux, tasks=[])
   let web_fx : Array[comma_app_state::Effect] = []
   mw.on_effect(fn(e : comma_app_state::Effect) { web_fx.push(e) })
   gate_more(mw, comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))
@@ -716,11 +730,11 @@ test "parity gate: Inbox invitations pass binding_version, LeaveTeam dialog rese
   let tw = gate_page(mw)
   debug_assert(gate_shows(tw, msg("settings_launch_at_login")) && gate_shows(tw, msg("settings_show_in_dock")), "Web keeps desktop-only rows visible to offer the desktop app")
   tw.click(view::Role::Switch, label=msg("settings_launch_at_login"))
-  tw.run_shown(300.0)
+  tw.run_for(300.0)
   debug_assert(gate_shows(tw, msg("desktop_app_required_title")), "toggling Launch at login on Web opens DesktopAppPrompt")
   debug_assert(!web_fx.contains(comma_app_state::Effect::LaunchAtLogin(true)), "Web toggle never dispatches native LaunchAtLogin")
   tw.click(view::Role::Button, label=msg("desktop_app_required_download"))
-  tw.run_shown(300.0)
+  tw.run_for(300.0)
   debug_assert(web_fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://comma.surf/download"))), "Download opens https://comma.surf/download")
   tw.dispose()
 

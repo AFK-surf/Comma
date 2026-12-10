@@ -45,8 +45,8 @@ defmodule Salix.Bindings.AgentAudioTranscriberTest do
                transcriber: RecordingTranscriber
              )
 
-    assert_receive {:streamed, "agent-1", "/meetings/test/audio.ogg"}
-    assert_receive {:transcribed, ^size, ^size, "audio.ogg", _prompt}
+    assert_received {:streamed, "agent-1", "/meetings/test/audio.ogg"}
+    assert_received {:transcribed, ^size, ^size, "audio.ogg", _prompt}
   end
 
   # 2026-11-12: an 86-minute desktop meeting in Drive (31,793,612 bytes) was

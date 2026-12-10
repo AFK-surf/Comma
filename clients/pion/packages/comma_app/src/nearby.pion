@@ -1,0 +1,828 @@
+// Nearby and AirDrop in the window (packages/app nearby/NearbyPeopleDialog.tsx, useNearbyPeople.tsx,
+// NearbyInvites.tsx, NearbyConnectCard.tsx, MeshAvatar.tsx, nearbyConnect.css; airdrop/AirDropToasts.tsx), over what
+// the desktop host says (`AppModel::nearby`, nearby_state.pion):
+//
+// - Add someone nearby (People's Add, Settings › Task requests' Add, where this computer can look): the people near it
+//   with Comma open, as they are found. Picking one makes an invite for this workspace (`CreateInvite`) and sends it to
+//   them (`NearbyAct::Ask`); their computer shows the connect card and the row waits until they accept.
+// - The connect card: what comes up when someone nearby picks this person. It rises from the window's bottom edge with
+//   their face coming out of a wave of mesh-gradient light, one line and one action. It shows the name their computer
+//   gave until the core read whose invite it is (`NearbyRead`); Connect accepts it in the core (`NearbyAccept`), then
+//   answers the held offer, so their row turns connected. One that could not be read says so and only closes; closing
+//   declines it.
+// - AirDrop's toasts: each transfer to this window's chat as a file transfer toast in the window's stack, its lifetime
+//   the host's: Accept or Decline an offer, the files arriving, the result.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// (nearbyConnect.css's own durations: a row's rise (`comma-nearby-row 320ms`), a check landing (`comma-nearby-done
+// 360ms`; the card's `.comma-nearby__check` 420ms), the veil (`opacity 450ms` in, `300ms` out), the card (`transform
+// 600ms` in on the drawer curve, `260ms` out), its words (`comma-nearby-rise 360ms`), the avatar's border closing
+// (`.comma-mesh-avatar` `box-shadow 420ms`))
+let NEARBY_ROW_MS : Double = 320.0
+let NEARBY_CHECK_MS : Double = 420.0
+let NEARBY_ROW_CHECK_MS : Double = 360.0
+let NEARBY_VEIL_IN_MS : Double = 450.0
+let NEARBY_VEIL_OUT_MS : Double = 300.0
+let NEARBY_CARD_IN_MS : Double = 600.0
+let NEARBY_CARD_OUT_MS : Double = 260.0
+let NEARBY_WORDS_MS : Double = 360.0
+let MESH_REST_MS : Double = 420.0
+
+// --- Add someone nearby ---------------------------------------------------------------------------------------------
+
+///|
+/// Add someone nearby on a page (`useNearbyPeople`): whether this computer can look, its list's open state, and the
+/// peer an invite is being made for (with the invite before it).
+pub struct NearbyPeople {
+  pub open : signals::Signal[Bool]
+  picking : signals::Ref[Option[(String, Option[(String, Int64)])]]
+}
+
+///|
+pub fn NearbyPeople::new() -> NearbyPeople {
+  NearbyPeople::{ open: signals::signal(false), picking: signals::ref_new(None) }
+}
+
+///|
+/// This computer can look nearby, and the workspace takes invites (useNearbyPeople `available`).
+pub fn nearby_available(m : comma_app_state::AppModel) -> Bool {
+  m.nearby.available() && m.ui.workspace_id.get() != ""
+}
+
+///|
+/// The list opened, and a scan started (`open`).
+pub fn NearbyPeople::show(self : NearbyPeople, m : comma_app_state::AppModel) -> Unit {
+  comma_ui::cause(fn() { self.open.set(true) })
+  m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Find))
+}
+
+// (picking someone: an invite for this workspace made, then sent to them; a failure said (`task_requests_failed`))
+fn NearbyPeople::pick(self : NearbyPeople, m : comma_app_state::AppModel, peer : String) -> Unit {
+  if self.picking.v is Some(_) {
+    return
+  }
+  self.picking.v = Some((peer, signals::untracked(fn() { m.settings_feed.get().invite })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::CreateInvite)))
+}
+
+///|
+/// The list (NearbyPeopleDialog): Look again beside Done once a scan found people; while it looks, a ring widening from
+/// a dot and its words; with no one found, the words and Look again in the middle of its room; each person found
+/// arriving where the list ends: their initials, name, how they were found or what their invite is at, Connect (or a
+/// check once connected).
+pub fn nearby_people_node(f : Frame, people : NearbyPeople) -> Unit {
+  let m = f.model
+  // (the invite made for the peer picked goes to them; one that could not be made is said)
+  f.layer.node().reacts(fn() { let s = m.settings_feed.get(); (s.invite, m.settings_busy("invite:create"), m.settings_failed("invite:create")) }, fn(k : (Option[(String, Int64)], Bool, Bool)) -> Unit {
+    let (made, busy, failed) = k
+    let (peer, before) = match people.picking.v {
+      Some(p) => p
+      None => return
+    }
+    match made {
+      Some((url, _)) =>
+        if made != before && url != "" {
+          people.picking.v = None
+          m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Ask(url, peer)))
+          // (the link was made for them, not to show: Task requests' invite link section stays as it was)
+          if before is None && signals::untracked(fn() { m.settings_feed.get().entered }) is None {
+            m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ClearInvite)))
+          }
+          return
+        }
+      None => ()
+    }
+    if !busy && failed {
+      people.picking.v = None
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_requests_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    }
+  }, at_start=false)
+  let state = fn() { m.nearby.state.get() }
+  let close = fn() { comma_ui::cause(fn() { people.open.set(false) }) }
+  let rescan = fn() { m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Find)) }
+  comma_ui::dialog_node(f.layer, people.open, fn() { msg("nearby_dialog_title") }, description=fn() { msg("nearby_dialog_description") }, body=fn(b : view::View) {
+    // (`.comma-nearby-list`: `gap-md`, at least 220 high)
+    let _ = b.box(fn(list : view::View) -> Unit {
+      let _ = list.gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(220.0)))
+      list.switch_by(fn() { let s = state(); (s.scan == "scanning", s.peers.length() == 0) }, fn(top : view::View, k : (Bool, Bool)) -> Unit {
+        if k.0 {
+          nearby_scanning(top)
+        } else if k.1 {
+          // (`__empty`: `flex-1 items-center justify-center gap-lg text-sm text-tertiary text-center`)
+          let _ = top.grow(view::Live::Is(1.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg))
+          let _ = words_node(top, fn() { msg("nearby_dialog_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          let _ = comma_ui::button_node(top, fn() { msg("nearby_dialog_rescan") }, rescan, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        }
+      })
+      let _ = list.box(fn(rows : view::View) -> Unit {
+        let _ = rows.says(view::Live::Is(Some(view::said(view::Role::List, label=msg("nearby_dialog_title")))))
+        rows.each(fn() { state().peers }, fn(p : comma_app_state::NearbyPeer) -> String { p.id }, fn(row : view::View, p : signals::Signal[comma_app_state::NearbyPeer]) -> Unit {
+          let peer = signals::untracked(fn() { p.get() })
+          let mut at = 0
+          for i, x in signals::untracked(fn() { state().peers }) {
+            if x.id == peer.id {
+              at = i
+            }
+          }
+          nearby_row(row, m, people, peer, at)
+        })
+      })
+    })
+  }, actions=fn(a : view::View) {
+    // (Look again beside Done once a scan found people; Escape is Done's)
+    a.show(fn() { let s = state(); s.scan != "scanning" && s.peers.length() > 0 }, at_once=true, fn(r : view::View) -> Unit {
+      let _ = comma_ui::dialog_action_node(r, fn() { msg("nearby_dialog_rescan") }, rescan, shortcut=None)
+    })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("nearby_done") }, close)
+  })
+}
+
+// (`__scan`: `gap-md text-xs text-tertiary`; the radar a brand-300 dot of 8 with a ring widening from it to three times
+// its size and fading, 1.8 s in 108 steps, again and again; still where motion is reduced)
+fn nearby_scanning(p : view::View) -> Unit {
+  let _ = p.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+  let _ = p.box(fn(dot : view::View) -> Unit {
+    let _ = dot.width(view::Live::Is(Some(8.0))).height(view::Live::Is(Some(8.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(comma_tokens::palette_brand_300)).padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+    let _ = dot.offset(view::Live::Is((comma_tokens::space_xs, 0.0)))
+    let _ = dot.box(fn(ring : view::View) -> Unit {
+      let t = fn() { if ui::reduced_motion() { 0.0 } else { (ring.cycle(1800.0) * 108.0).floor() / 108.0 } }
+      let _ = ring
+      .over(view::Live::Is(true))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .edge(view::Live::Is((1.5, comma_tokens::palette_brand_300)))
+      .scale(view::Live::By(fn() { 1.0 + 2.0 * t() }))
+      .alpha(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 0.8 * (1.0 - t()) } }))
+      .points(view::Live::Is(false))
+    })
+  })
+  let w = words_node(p, fn() { msg("nearby_dialog_scanning") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+  let _ = w.says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("nearby_dialog_scanning")))))
+}
+
+// (`__row`: `gap-lg px-md py-md rounded-xl`, rising 6 px into place over 320 ms on smooth-out, 50 ms after the one
+// before it; its face `size-10 rounded-full bg-tertiary text-secondary text-sm font-medium`; its name `text-sm
+// font-medium text-primary`, its line `text-xs text-tertiary` (connected: success), one line; Connect secondary-gray
+// sm, off while asking; connected, a check `size-7 rounded-full bg-success-solid text-white` landing on press-recoil)
+fn nearby_row(row : view::View, m : comma_app_state::AppModel, people : NearbyPeople, p : comma_app_state::NearbyPeer, i : Int) -> Unit {
+  let status = fn() { comma_app_state::nearby_peer_status(m.nearby.state.get(), p.id) }
+  let name = comma_app_state::nearby_owner_name(p.name)
+  let rise = comma_ui::Eased::new(if signals::untracked(fn() { ui::reduced_motion() }) { 1.0 } else { 0.0 })
+  signals::untracked(fn() { rise.go(row, 1.0, NEARBY_ROW_MS, comma_tokens::ease_smooth_out, delay=i.to_double() * 50.0) })
+  let _ = row
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(comma_tokens::space_lg))
+  .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+  .radius(view::Live::Is(comma_tokens::radius_xl))
+  .alpha(view::Live::By(fn() { rise.shown(row) }))
+  .offset(view::Live::By(fn() { (0.0, 6.0 * (1.0 - rise.shown(row))) }))
+  .says(view::Live::Is(Some(view::said(view::Role::ListItem, label=name))))
+  let _ = row.box(fn(face : view::View) -> Unit {
+    let _ = face
+    .width(view::Live::Is(Some(comma_ui::tw(10.0))))
+    .height(view::Live::Is(Some(comma_ui::tw(10.0))))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+    let _ = words_node(face, fn() { comma_app_state::nearby_initials(name) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+  })
+  let _ = row.box(fn(who : view::View) -> Unit {
+    let _ = who.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = words_node(who, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true, max_lines=1)
+    let _ = words_node(who, fn() {
+      match status() {
+        "asking" => msg("nearby_dialog_waiting")
+        "connected" => msg("nearby_connected_title")
+        "unanswered" => msg("nearby_dialog_unanswered")
+        "unreachable" => msg("nearby_dialog_unreachable")
+        _ => if p.via == "wifi" { msg("nearby_dialog_same_wifi") } else { msg("nearby_dialog_nearby") }
+      }
+    }, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if status() == "connected" { c.text_success_primary } else { c.text_tertiary } }, wrap=true, max_lines=1)
+  })
+  row.switch_by(fn() { status() == "connected" }, fn(end : view::View, connected : Bool) -> Unit {
+    let _ = end.shrink(view::Live::Is(0.0))
+    if connected {
+      let land = comma_ui::Eased::new(if signals::untracked(fn() { ui::reduced_motion() }) { 1.0 } else { 0.0 })
+      let _ = end.box(fn(done : view::View) -> Unit {
+        signals::untracked(fn() { land.go(done, 1.0, NEARBY_ROW_CHECK_MS, comma_tokens::ease_press_recoil) })
+        let _ = done
+        .width(view::Live::Is(Some(comma_ui::tw(7.0))))
+        .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::By(fn() { comma_ui::colors().bg_success_solid }))
+        .scale(view::Live::By(fn() { 0.6 + 0.4 * land.shown(done) }))
+        .alpha(view::Live::By(fn() { comma_ui::seen_at(0.6 + 0.4 * land.shown(done)) }))
+        let _ = comma_ui::icon_node(done, ic("CheckIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_white })
+      })
+    } else {
+      let _ = comma_ui::button_node(end, fn() { msg("nearby_connect") }, fn() { people.pick(m, p.id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { status() == "asking" })
+    }
+  })
+}
+
+// --- The connect card -----------------------------------------------------------------------------------------------
+
+// (who the card shows and what it is at: the peer, `invited` or `connected`, whether connected one way only, and
+// whether their invite is being read or could not be)
+#derive(Eq, Debug)
+struct CardShown {
+  name : String
+  email : String
+  connected : Bool
+  one_way : Bool
+  read : String
+}
+
+///|
+/// The workspace a nearby invite is read and accepted in (NearbyInvites.tsx: invites are personal): the active
+/// workspace unless it is a Team one, else the first personal one; "" none known.
+pub fn nearby_personal_workspace(m : comma_app_state::AppModel) -> String {
+  let active = m.ui.workspace_id.get()
+  let all = m.ui.workspaces.get()
+  let mut team = m.settings_feed.get().team
+  for w in all {
+    if w.id == active && w.kind == "team" {
+      team = true
+    }
+  }
+  if !team {
+    return active
+  }
+  for w in all {
+    if w.kind != "team" && w.kind != "guest" {
+      return w.id
+    }
+  }
+  ""
+}
+
+///|
+/// The connect card over the window (NearbyInvites): for the first invite the host holds; nothing while none is.
+pub fn nearby_card_node(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> Unit {
+  let offer = fn() -> Option[comma_app_state::NearbyOffer] {
+    let os = m.nearby.state.get().offers
+    if os.length() > 0 { Some(os[0]) } else { None }
+  }
+  let connected : signals::Signal[Option[(String, String, Bool)]] = signals::signal(None)
+  let busy = signals::signal(false)
+  let read = fn() -> Option[comma_app_state::NearbyInviteRead] {
+    match (offer(), m.settings_feed.get().nearby_invite) {
+      (Some(o), Some(r)) => if r.token == o.invite { Some(r) } else { None }
+      _ => None
+    }
+  }
+  let host = layer.node()
+  // (an offer that comes: read in the personal workspace, once it is known)
+  host.reacts(fn() { match offer() { Some(o) => Some((o.request_id, o.invite, nearby_personal_workspace(m))); None => None } }, fn(k : Option[(String, String, String)]) -> Unit {
+    match k {
+      Some((_, invite, ws)) => m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::NearbyRead(invite, ws))))
+      None => ()
+    }
+  })
+  // (their own invite from another of their computers: nothing to connect)
+  host.reacts(fn() { match (offer(), read()) { (Some(o), Some(r)) => if r.ready && r.own { o.request_id } else { "" }; _ => "" } }, fn(id : String) -> Unit {
+    if id != "" {
+      m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Answer(false, id)))
+    }
+  })
+  // (accepted in the core: connected, and the held offer answered; refused: said, and declined)
+  host.reacts(fn() { match (offer(), read()) { (Some(o), Some(r)) => Some((o.request_id, r.accepted, r.accept_failed, r.name, r.email, busy.get())); _ => None } }, fn(k : Option[(String, Option[Bool], Bool, String, String, Bool)]) -> Unit {
+    match k {
+      Some((id, Some(reciprocal), _, name, email, _)) =>
+        if busy.get() {
+          busy.set(false)
+          comma_ui::cause(fn() { connected.set(Some((name, email, !reciprocal))) })
+          m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Answer(true, id)))
+        }
+      Some((id, None, true, _, _, _)) =>
+        if busy.get() {
+          busy.set(false)
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_requests_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+          m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Answer(false, id)))
+        }
+      _ => ()
+    }
+  }, at_start=false)
+  let shown = fn() -> Option[CardShown] {
+    match connected.get() {
+      Some((name, email, one_way)) => Some(CardShown::{ name, email, connected: true, one_way, read: "" })
+      None =>
+        match offer() {
+          None => None
+          Some(o) =>
+            match read() {
+              Some(r) if r.ready => Some(CardShown::{ name: if r.name != "" { r.name } else { comma_app_state::nearby_owner_name(o.sender_name) }, email: r.email, connected: false, one_way: false, read: "" })
+              Some(r) if r.unreadable => Some(CardShown::{ name: comma_app_state::nearby_owner_name(o.sender_name), email: "", connected: false, one_way: false, read: "unreadable" })
+              _ => Some(CardShown::{ name: comma_app_state::nearby_owner_name(o.sender_name), email: "", connected: false, one_way: false, read: "reading" })
+            }
+        }
+    }
+  }
+  let accept = fn() {
+    if busy.get() {
+      return
+    }
+    match (offer(), read()) {
+      (Some(o), Some(r)) =>
+        if r.ready && !r.own {
+          busy.set(true)
+          m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::NearbyAccept(o.invite, r.back))))
+        }
+      _ => ()
+    }
+  }
+  let close = fn() {
+    // (while Connect is accepting, its answer is the offer's: closing waits for it)
+    if busy.get() {
+      return
+    }
+    if connected.get() is Some(_) {
+      comma_ui::cause(fn() { connected.set(None) })
+    } else {
+      match offer() {
+        Some(o) => m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Answer(false, o.request_id)))
+        None => ()
+      }
+    }
+  }
+  let send_first = fn() {
+    comma_ui::cause(fn() { connected.set(None) })
+    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
+  }
+  // (the card sinks with the last person on it)
+  let last : signals::Signal[Option[CardShown]] = signals::signal(None)
+  host.reacts(shown, fn(s : Option[CardShown]) -> Unit {
+    match s {
+      Some(_) => last.set(s)
+      None => ()
+    }
+  })
+  let _ = host.box(fn(h : view::View) -> Unit {
+    let _ = h.over(view::Live::Is(true)).points(view::Live::Is(false))
+    h.show(fn() { shown() is Some(_) }, leave=NEARBY_CARD_OUT_MS, fn(s : view::View) -> Unit {
+      nearby_card(s, fn() { shown() is Some(_) }, fn() { last.get().unwrap_or(CardShown::{ name: "", email: "", connected: false, one_way: false, read: "reading" }) }, fn() { busy.get() }, accept, close, send_first)
+    })
+  })
+}
+
+// (the card (`.comma-nearby`): over the window, the window dimmed behind it (`comma-dialog-scrim`, its press closing it),
+// rising from the bottom edge (`translateY(calc(100% + xl))` to none over 600 ms on the drawer curve, back over
+// 260 ms on smooth-out), `w-[min(100%,440px)] rounded-[40px] bg-popup-primary`, `pt-4xl px-3xl pb-3xl`, its words in
+// the middle)
+fn nearby_card(s : view::View, open : () -> Bool, said : () -> CardShown, busy : () -> Bool, accept : () -> Unit, close : () -> Unit, send_first : () -> Unit) -> Unit {
+  let veil = comma_ui::opening(s, open, NEARBY_VEIL_IN_MS, NEARBY_VEIL_OUT_MS, in_ease=comma_tokens::ease_smooth_out, out_ease=comma_tokens::ease_smooth_out)
+  let rise = comma_ui::opening(s, open, NEARBY_CARD_IN_MS, NEARBY_CARD_OUT_MS, in_ease=comma_tokens::ease_drawer, out_ease=comma_tokens::ease_smooth_out)
+  let _ = s
+  .over(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .lies_along(view::Live::Is(view::Lies::End))
+  .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+  .modal(view::Live::By(open))
+  let _ = headless::button(s, fn() { msg("nearby_close") }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+    let _ = c
+    .over(view::Live::Is(true))
+    .ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
+    .alpha(view::Live::By(fn() { veil.shown(c) }))
+  })
+  let _ = s.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .width(view::Live::Is(Some(440.0)))
+    .max_width(view::Live::Is(Some(440.0)), within=true)
+    .padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_4xl, comma_tokens::space_3xl, comma_tokens::space_3xl)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .offset(view::Live::By(fn() {
+      if ui::reduced_motion() {
+        (0.0, 0.0)
+      } else {
+        let (_, _, _, ch) = card.rect()
+        (0.0, (ch + comma_tokens::space_xl) * (1.0 - rise.shown(card)))
+      }
+    }))
+    .alpha(view::Live::By(fn() { if ui::reduced_motion() { rise.shown(card) } else { 1.0 } }))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=card_title(said()))) }))
+    // (`rounded-[40px]`, its edge `inset 0 0 0 0.5px alpha-black-10` and its shadow `0 3xl 6xl -lg alpha-black-40`)
+    comma_ui::face(card, fn() { 40.0 }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_black10) }, shadow=fn() { [comma_tokens::ShadowLayer::{ x: 0.0, y: comma_tokens::space_3xl, blur: comma_tokens::space_6xl, spread: -comma_tokens::space_lg, color: comma_tokens::palette_alpha_black40 }] })
+    // (the close button: `top-xl right-xl size-[30px] rounded-full bg-tertiary text-tertiary`, CrossLarge 14, pressed
+    // to 0.92 on press-recoil)
+    let _ = headless::button(card, fn() { msg("nearby_close") }, fn(_v : view::View) { if !busy() { close() } }, fn(x : view::View, _b : headless::Button) -> Unit {
+      let _ = x
+      .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), None))
+      .width(view::Live::Is(Some(30.0)))
+      .height(view::Live::Is(Some(30.0)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+      comma_ui::press_scale(x, 0.92)
+      let _ = comma_ui::icon_node(x, ic("CrossLargeIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
+      comma_ui::ring_node(x, ink=comma_ui::focus_ink_gray())
+    })
+    // (the picture: the face (132) floating 4 px up and back, a beat after the card; the check landing on it once
+    // connected (`size-9 right-0.5 bottom-0.5 rounded-full bg-success-solid`, a 4 px ring of the card's ground, Check 20
+    // white), from half its size on press-recoil)
+    let _ = card.box(fn(hero : view::View) -> Unit {
+      let _ = hero.width(view::Live::Is(Some(132.0))).height(view::Live::Is(Some(132.0)))
+      let _ = hero.box(fn(face : view::View) -> Unit {
+        let _ = face.over(view::Live::Is(true))
+        // (`comma-nearby-float`: 3.6 s each way in 216 steps, from 1.5 s on, alternate)
+        let _ = face.offset(view::Live::By(fn() {
+          if ui::reduced_motion() || !open() {
+            (0.0, 0.0)
+          } else {
+            let t = face.cycle(7200.0)
+            let k = (t * 432.0).floor() / 216.0
+            (0.0, -4.0 * (if k <= 1.0 { k } else { 2.0 - k }))
+          }
+        }))
+        face.switch_by(fn() { said().name }, fn(slot : view::View, name : String) -> Unit {
+          mesh_avatar_node(slot, comma_app_state::nearby_initials(name), 132.0)
+        })
+      })
+      let check = comma_ui::eased_by(hero, fn() { said().connected }, NEARBY_CHECK_MS, comma_tokens::ease_press_recoil)
+      let _ = hero.box(fn(c : view::View) -> Unit {
+        let _ = c
+        .over(view::Live::Is(true), edges=(None, None, Some(2.0), Some(2.0)))
+        .width(view::Live::Is(Some(36.0)))
+        .height(view::Live::Is(Some(36.0)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::By(fn() { comma_ui::colors().bg_success_solid }))
+        .edge(view::Live::By(fn() { (4.0, comma_ui::colors().bg_popup_primary) }))
+        .scale(view::Live::By(fn() { 0.5 + 0.5 * check.shown(c) }))
+        .alpha(view::Live::By(fn() { comma_ui::seen_at(0.5 + 0.5 * check.shown(c)) }))
+        let _ = comma_ui::icon_node(c, ic("CheckIcon"), 20.0, fn() { comma_ui::colors().fg_white })
+      })
+    })
+    // (title, line and action rising 6 px into place over 360 ms on smooth-out, 320, 370 and 420 ms on)
+    let words_rise = fn(v : view::View, delay : Double) {
+      let e = comma_ui::Eased::new(if signals::untracked(fn() { ui::reduced_motion() }) { 1.0 } else { 0.0 })
+      signals::untracked(fn() { e.go(v, 1.0, NEARBY_WORDS_MS, comma_tokens::ease_smooth_out, delay~) })
+      let _ = v.alpha(view::Live::By(fn() { e.shown(v) })).offset(view::Live::By(fn() { (0.0, 6.0 * (1.0 - e.shown(v))) }))
+    }
+    let _ = card.box(fn(t : view::View) -> Unit {
+      let _ = t.padding(view::Live::Is((0.0, comma_tokens::space_2xl, 0.0, 0.0)))
+      words_rise(t, 320.0)
+      let _ = t.words(view::Live::By(fn() { card_title(said()) }), look={ ..comma_ui::words_in(comma_tokens::TypeRole::{ size: 22.0, line: 28.0, tracking: -0.02 }, weight=comma_tokens::weight_semibold, wrap=true), balance: true }).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+    })
+    let _ = card.box(fn(d : view::View) -> Unit {
+      let _ = d.padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+      words_rise(d, 370.0)
+      let _ = d.words(view::Live::By(fn() {
+        let x = said()
+        if x.connected {
+          if x.one_way { msg("nearby_connected_subtitle_one_way", args=[("name", x.name)]) } else { msg("nearby_connected_subtitle") }
+        } else if x.read == "unreadable" {
+          msg("nearby_invite_unreadable")
+        } else if x.email != "" {
+          x.email
+        } else {
+          // (the line keeps its height while the invite is read)
+          "\u{a0}"
+        }
+      }), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { let c = comma_ui::colors(); if !said().connected && said().read == "unreadable" { c.text_error_primary } else { c.text_tertiary } }))
+    })
+    let _ = card.box(fn(a : view::View) -> Unit {
+      let _ = a.padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0))).width_share(view::Live::Is(1.0))
+      words_rise(a, 420.0)
+      a.switch_by(fn() { let x = said(); (x.connected, x.read) }, fn(slot : view::View, k : (Bool, String)) -> Unit {
+        let (is_connected, rd) = k
+        let unreadable = !is_connected && rd == "unreadable"
+        // (`w-full h-[50px] rounded-full text-md`, lg)
+        let b = comma_ui::button_node(slot, fn() { if is_connected { msg("nearby_send_first") } else if unreadable { msg("nearby_close") } else { msg("nearby_connect") } }, fn() {
+          if is_connected { send_first() } else if unreadable { close() } else { accept() }
+        }, hierarchy=if unreadable { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, size=comma_ui::Size::Lg, full_width=true, disabled=fn() { busy() || (!is_connected && rd == "reading") })
+        let _ = b.height(view::Live::Is(Some(50.0))).radius(view::Live::Is(comma_tokens::radius_full))
+      })
+    })
+  })
+}
+
+fn card_title(x : CardShown) -> String {
+  if x.connected {
+    msg("nearby_connected_title")
+  } else if x.name != "" {
+    msg("nearby_invited_title", args=[("name", x.name)])
+  } else {
+    // (the sender's computer gave no name and the invite is not read yet)
+    msg("nearby_invited_title_unnamed")
+  }
+}
+
+// --- The face out of the wave (MeshAvatar.tsx) ----------------------------------------------------------------------
+
+// (the area the wave runs through, in avatar sizes: the hero's width, a little above and below the face)
+let mesh_area_w : Double = 2.6
+let mesh_area_h : Double = 1.45
+
+///|
+/// Quick Chat's package spring (mass 2, stiffness 300, damping 50) at `time` seconds, begun at `begin`, `speed` times
+/// as fast (MeshAvatar.tsx `spring`).
+pub fn mesh_spring(time : Double, begin : Double, speed : Double) -> Double {
+  let t = time - begin
+  let local = (if t > 0.0 { t } else { 0.0 }) * 0.7 * speed
+  let v = 1.0 - 3.0 * (-10.0 * local).exp() + 2.0 * (-15.0 * local).exp()
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+///|
+/// Its recoil, damping ratio 0.4 (MeshAvatar.tsx `bounce`).
+pub fn mesh_bounce(time : Double, begin : Double, speed : Double) -> Double {
+  let t = time - begin
+  let local = (if t > 0.0 { t } else { 0.0 }) * 0.7 * speed
+  let natural = 12.24745
+  let decay = 0.4 * natural
+  let frequency = natural * (1.0 - 0.16).sqrt()
+  1.0 - (-decay * local).exp() * ((frequency * local).cos() + decay / frequency * (frequency * local).sin())
+}
+
+///|
+/// The wave's uniforms at `t` seconds after it began (MeshAvatar.tsx `draw`): the ridge's y and presence, the recoil's y
+/// and presence; the band's opacity and colour fringe, the arc's opacity.
+pub fn mesh_uniforms(t : Double) -> Array[Double] {
+  let travel = mesh_spring(t, 0.05, 0.22)
+  let presence = 1.0 - mesh_spring(t, 1.1, 0.3)
+  let arc_in = if t / 0.12 < 1.0 { t / 0.12 } else { 1.0 }
+  [
+    -0.3 + 1.65 * travel, presence, -0.3 + 1.25 * mesh_bounce(t, 0.35, 0.28), mesh_spring(t, 0.05, 1.2) * (1.0 - mesh_spring(t, 1.3, 0.35)),
+    1.0 - mesh_spring(t, 1.2, 0.3), 0.02 * presence, (1.0 - mesh_spring(t, 1.0, 0.4)) * arc_in, 0.0,
+  ]
+}
+
+///|
+/// The wave's fragment shader (MeshAvatar.tsx `fragment`), its face the texture `invar_tex0` (premultiplied), its
+/// uniforms `mesh_uniforms`; Invar's UVs start at the top left, the wave's at the bottom left.
+pub fn mesh_shader() -> String {
+  "float mh_sq(float x) { return x * x; }\n" +
+  "vec4 mh_tex(vec2 q) { vec4 c = invar_tex0(vec2(q.x, 1.0 - q.y)); return c.a > 0.0001 ? vec4(c.rgb / c.a, c.a) : vec4(0.0); }\n" +
+  "vec4 mh_face(vec2 q, float r) {\n" +
+  "  if (r < 0.001) { return mh_tex(q); }\n" +
+  "  vec4 c = mh_tex(q) * 0.2;\n" +
+  "  c += mh_tex(q + vec2(0.92388, 0.38268) * r) * 0.1;\n" +
+  "  c += mh_tex(q + vec2(0.38268, 0.92388) * r) * 0.1;\n" +
+  "  c += mh_tex(q + vec2(-0.38268, 0.92388) * r) * 0.1;\n" +
+  "  c += mh_tex(q + vec2(-0.92388, 0.38268) * r) * 0.1;\n" +
+  "  c += mh_tex(q + vec2(-0.92388, -0.38268) * r) * 0.1;\n" +
+  "  c += mh_tex(q + vec2(-0.38268, -0.92388) * r) * 0.1;\n" +
+  "  c += mh_tex(q + vec2(0.38268, -0.92388) * r) * 0.1;\n" +
+  "  c += mh_tex(q + vec2(0.92388, -0.38268) * r) * 0.1;\n" +
+  "  return c;\n" +
+  "}\n" +
+  // (an LCH ladder on the brand's #1040F2, the hue stepped 30° each way: front to tail H 241, 271, 301, 331, 1, 31)
+  "vec3 mh_ladder(float s) {\n" +
+  "  vec3 r0 = vec3(0.42745, 0.82353, 1.0);\n" +
+  "  vec3 r1 = vec3(0.09020, 0.60784, 0.97647);\n" +
+  "  vec3 r2 = vec3(0.06275, 0.25098, 0.94902);\n" +
+  "  vec3 r3 = vec3(0.87059, 0.0, 0.81961);\n" +
+  "  vec3 r4 = vec3(0.99216, 0.35294, 0.59216);\n" +
+  "  vec3 r5 = vec3(1.0, 0.67451, 0.63529);\n" +
+  "  float x = clamp(s, 0.0, 1.0) * 5.0;\n" +
+  "  if (x < 1.0) { return mix(r0, r1, x); }\n" +
+  "  if (x < 2.0) { return mix(r1, r2, x - 1.0); }\n" +
+  "  if (x < 3.0) { return mix(r2, r3, x - 2.0); }\n" +
+  "  if (x < 4.0) { return mix(r3, r4, x - 3.0); }\n" +
+  "  return mix(r4, r5, x - 4.0);\n" +
+  "}\n" +
+  "vec4 invar_frag(vec2 uv0) {\n" +
+  "  vec2 uv = vec2(uv0.x, 1.0 - uv0.y);\n" +
+  "  vec4 shock = invar_u(0);\n" +
+  "  vec4 look = invar_u(1);\n" +
+  "  float across = (uv.x - 0.5) * 2.0;\n" +
+  "  float curve = abs(across);\n" +
+  "  float strength = (1.0 - smoothstep(0.55, 1.0, curve)) * smoothstep(0.0, 0.1, uv.y) * (1.0 - smoothstep(0.88, 1.0, uv.y));\n" +
+  "  float mesh_d = uv.y - (shock.x + 0.12 * curve * curve);\n" +
+  "  float mesh_q = mesh_d / 0.16;\n" +
+  "  float mesh_deriv = -2.0 * mesh_q * exp(-mesh_q * mesh_q);\n" +
+  "  float mesh_body = exp(-mh_sq(mesh_d / 0.28));\n" +
+  "  float recoil_q = (uv.y - (shock.z + 0.08 * curve * curve)) / 0.15;\n" +
+  "  float recoil_deriv = -2.0 * recoil_q * exp(-recoil_q * recoil_q);\n" +
+  "  vec2 nrm = normalize(vec2(-0.25 * across, 1.0));\n" +
+  "  float lens = (mesh_deriv * 0.09 * shock.y + mesh_body * 0.03 * shock.y + recoil_deriv * 0.035 * shock.w) * strength;\n" +
+  "  vec2 d = vec2(nrm.x * lens - 0.12 * across * curve * mesh_body * shock.y * strength, nrm.y * lens);\n" +
+  "  vec2 q = uv + d;\n" +
+  "  float shown = 1.0 - smoothstep(-0.18, 0.04, mesh_d);\n" +
+  "  float band = exp(-mh_sq(mesh_d / 0.2)) * look.x * strength;\n" +
+  "  float blur = band * 0.045;\n" +
+  "  vec4 c = mh_face(q, blur);\n" +
+  "  if (band > 0.002) {\n" +
+  "    vec3 fr = vec3(mh_face(q + vec2(0.0, look.y), blur).r, c.g, mh_face(q - vec2(0.0, look.y), blur).b);\n" +
+  "    c = vec4(mix(c.rgb, fr, band), c.a);\n" +
+  "  }\n" +
+  "  float rows = (mesh_d - 0.05) / 0.2;\n" +
+  "  float envelope = exp(-rows * rows * 1.6) * strength * look.z;\n" +
+  "  vec3 arc = mh_ladder(0.5 - rows * 0.5);\n" +
+  "  vec3 under = mix(vec3(1.0), c.rgb, c.a);\n" +
+  "  vec3 col = mix(c.a > 0.001 ? c.rgb : arc, arc * (0.6 + 0.4 * under), envelope * 0.85);\n" +
+  "  float alpha = max(c.a * shown, envelope * 0.95);\n" +
+  "  return vec4(col * alpha, alpha);\n" +
+  "}\n"
+}
+
+// (the face as the card shows it at rest: initials on the card's grey ground (`--mesh-avatar-ground`: bg-quaternary,
+// `--mesh-avatar-ink`: text-secondary), in a circle, `font-size: 46px` (35% of the size), `font-weight: 500`,
+// `letter-spacing: -0.02em`)
+fn mesh_face(v : view::View, initials : String, size : Double) -> Unit {
+  let _ = v
+  .width(view::Live::Is(Some(size)))
+  .height(view::Live::Is(Some(size)))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .lies_along(view::Live::Is(view::Lies::Middle))
+  .radius(view::Live::Is(comma_tokens::radius_full))
+  .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+  let _ = v.box(fn(w : view::View) -> Unit {
+    let _ = w.words(view::Live::Is(initials), look=comma_ui::words_in(comma_tokens::TypeRole::{ size: (size * 0.35).round(), line: (size * 0.35).round(), tracking: -0.02 }, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+  })
+}
+
+///|
+/// An avatar that comes out of a rising wave of mesh-gradient light when it is first shown, then rests as a plain
+/// avatar whose border closes round it (`.comma-mesh-avatar[data-rest]`: a 4 px ring of the card's ground, a 5 px one of
+/// alpha-black-10, a soft shadow, over 420 ms). With motion reduced, or where the GPU draws no shader (the Tester), it
+/// is simply there.
+pub fn mesh_avatar_node(parent : view::View, initials : String, size : Double) -> Unit {
+  let _ = parent.box(fn(av : view::View) -> Unit {
+    let _ = av.width(view::Live::Is(Some(size))).height(view::Live::Is(Some(size)))
+    let rest = signals::signal(signals::untracked(fn() { ui::reduced_motion() }))
+    let ring = comma_ui::eased_by(av, fn() { rest.get() }, MESH_REST_MS, comma_tokens::ease_smooth_out)
+    let _ = av.box(fn(face : view::View) -> Unit {
+      let _ = face.over(view::Live::Is(true))
+      // (its border: two rings and a shadow, there once it rests)
+      let _ = face.box(fn(b : view::View) -> Unit {
+        let _ = b.over(view::Live::Is(true), edges=(Some(-5.0), Some(-5.0), Some(-5.0), Some(-5.0))).radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::By(fn() { comma_ui::alpha(comma_tokens::palette_alpha_black10, ring.shown(b)) }))
+        .shadow(view::Live::By(fn() { (comma_tokens::space_4xl, comma_tokens::space_xl, comma_ui::alpha(comma_tokens::palette_alpha_black30, ring.shown(b))) }))
+        let _ = b.box(fn(g : view::View) -> Unit {
+          let _ = g.over(view::Live::Is(true), edges=(Some(1.0), Some(1.0), Some(1.0), Some(1.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_popup_primary, ring.shown(b)) }))
+        })
+      })
+      let _ = face.box(fn(f : view::View) -> Unit {
+        mesh_face(f, initials, size)
+        // (hidden while the wave draws it)
+        let _ = f.alpha(view::Live::By(fn() { if rest.get() { 1.0 } else { 0.0 } }))
+      })
+    })
+    if signals::untracked(fn() { rest.get() }) || !hostapi_layers() {
+      rest.set(true)
+      return
+    }
+    // (the wave: the face drawn into a texture of the area, the shader run on it each frame for three seconds, 200 ms
+    // after it is shown)
+    let aw = size * mesh_area_w
+    let ah = size * mesh_area_h
+    let _ = av.box(fn(mesh : view::View) -> Unit {
+      // (the wave's last frame is the plain face's: once it rests the plain face is drawn and the canvas let go)
+      let _ = mesh.over(view::Live::Is(true), edges=(Some(-(aw - size) / 2.0), Some(-(ah - size) / 2.0), None, None)).width(view::Live::Is(Some(aw))).height(view::Live::Is(Some(ah))).points(view::Live::Is(false)).alpha(view::Live::By(fn() { if rest.get() { 0.0 } else { 1.0 } }))
+      let pass = ui::GpuPass::portable(mesh_shader())
+      let canvas = ui::GpuCanvas::new(mesh, cap=2.0)
+      let _ = canvas.show_in(mesh)
+      let snap : signals::Ref[Option[ui::FrameSnapshot]] = signals::ref_new(None)
+      let _ = mesh.owns(fn() {
+        match snap.v {
+          Some(s) => s.release()
+          None => ()
+        }
+      })
+      let start = signals::ref_new(-1.0)
+      let tick = signals::signal(0)
+      let step : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+      step.v = fn() {
+        if !mesh.alive() || rest.untracked() {
+          return
+        }
+        tick.set(tick.untracked() + 1)
+        let _ = ui::after(mesh, 16.0, fn() { (step.v)() }, later=true)
+      }
+      mesh.reacts(fn() { tick.get() }, fn(_k : Int) {
+        let now = mesh.cause_at()
+        if start.v < 0.0 {
+          start.v = now + 200.0
+        }
+        let t = (if now > start.v { now - start.v } else { 0.0 }) / 1000.0
+        if snap.v is None {
+          snap.v = ui::capture_subtree_snapshot(aw, ah, fn(b : view::View) {
+            let _ = b.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            let _ = b.box(fn(f : view::View) -> Unit { mesh_face(f, initials, size) })
+          }, scale=2.0)
+        }
+        let drew = match snap.v {
+          Some(s) => canvas.draw(pass, aw, ah, uniforms=mesh_uniforms(t), inputs=[s.texture_id()])
+          None => false
+        }
+        if !drew || t >= 3.0 {
+          rest.set(true)
+        }
+      })
+      (step.v)()
+    })
+  })
+}
+
+fn hostapi_layers() -> Bool {
+  hostapi::layer_supported()
+}
+
+// --- AirDrop's toasts (AirDropToasts.tsx) ---------------------------------------------------------------------------
+
+///|
+/// What a transfer's toast says (AirDropToasts.tsx `airDropToastProps`): its status, title and description in the
+/// window's language, its files, and whether it can be closed.
+pub fn airdrop_toast_said(t : comma_app_state::AirDropTransfer) -> comma_ui::TransferSaid {
+  let sender = if t.sender_name != "" { t.sender_name } else { msg("airdrop_unknown_sender") }
+  let chat = t.chat_title
+  let destination = if t.workspace_label != "" { msg("airdrop_chat_destination_workspace", args=[("chat", chat), ("workspace", t.workspace_label)]) } else { msg("airdrop_chat_destination", args=[("chat", chat)]) }
+  let files : Array[comma_ui::TransferFile] = []
+  if t.phase != "failed" {
+    for f in t.files {
+      files.push(comma_ui::TransferFile::{ kind: f.kind, name: f.name, preview: f.preview, preview_w: f.preview_w, preview_h: f.preview_h })
+    }
+  }
+  match t.phase {
+    "offer" => comma_ui::TransferSaid::{ status: "offer", title: msg("airdrop_offer_title", args=[("sender", sender)]), description: destination, files, progress: None, closable: true }
+    "receiving" => comma_ui::TransferSaid::{ status: "progress", title: msg("airdrop_receiving_title", args=[("sender", sender)]), description: destination, files, progress: t.progress, closable: false }
+    "completed" => comma_ui::TransferSaid::{
+      status: "success",
+      title: msg("airdrop_completed_title", args=[("chat", chat)]),
+      description: if t.unattached > 0 { browser_import_plural("airdrop_completed_unattached", t.unattached) } else { "" },
+      files,
+      progress: None,
+      closable: true,
+    }
+    _ => comma_ui::TransferSaid::{
+      status: "error",
+      title: msg("airdrop_failed_title"),
+      description: match t.failure {
+        "no_chat" => msg("airdrop_failed_no_chat")
+        "directory" => msg("airdrop_failed_directory")
+        "workspace" => msg("airdrop_failed_workspace")
+        "attach" => msg("airdrop_failed_attach")
+        _ => msg("airdrop_failed_transfer")
+      },
+      files: [],
+      progress: None,
+      closable: true,
+    }
+  }
+}
+
+///|
+/// The host's AirDrop transfers in `toaster`'s stack (AirDropToasts): each raised under its own key and said again in
+/// place as it changes, taken away once the host lets it go. Accepting opens the floating Router chat where it is on,
+/// so the files are seen arriving.
+pub fn airdrop_toasts(host : view::View, m : comma_app_state::AppModel, toaster : comma_ui::Toaster) -> Unit {
+  let raised : Array[String] = []
+  let act = fn(action : String, id : String) {
+    if action == "accept" && signals::untracked(fn() { m.floating_router_on() && m.floating_router_visible() }) {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+    }
+    m.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDrop(action, id)))
+  }
+  comma_ui::transfer_files_label.v = msg("ui_file_transfer_files")
+  host.reacts(fn() { (m.nearby.airdrop.get().transfers, locale()) }, fn(k : (Array[comma_app_state::AirDropTransfer], comma_i18n::Locale)) -> Unit {
+    let keys : Array[String] = []
+    for t in k.0 {
+      keys.push("comma-airdrop-" + t.request_id)
+    }
+    for key in raised.copy() {
+      if !keys.contains(key) {
+        toaster.dismiss_key(key)
+      }
+    }
+    raised.clear()
+    for t in k.0 {
+      let id = t.request_id
+      let key = "comma-airdrop-" + id
+      raised.push(key)
+      let actions : Array[comma_ui::TransferAction] = []
+      match t.phase {
+        "offer" => {
+          actions.push(comma_ui::TransferAction::{ label: msg("airdrop_accept"), tertiary: false, press: fn() { act("accept", id) } })
+          actions.push(comma_ui::TransferAction::{ label: msg("airdrop_decline"), tertiary: true, press: fn() { act("decline", id) } })
+        }
+        "completed" | "failed" =>
+          if t.can_reveal {
+            actions.push(comma_ui::TransferAction::{ label: msg("airdrop_reveal"), tertiary: false, press: fn() { act("reveal", id) } })
+          }
+        _ => ()
+      }
+      toaster.transfer(key, airdrop_toast_said(t), actions~, close=fn() { act("dismiss", id) }, hold=fn(on : Bool) { act(if on { "hold" } else { "release" }, id) })
+    }
+  })
+  let _ = host.owns(fn() {
+    for key in raised {
+      toaster.dismiss_key(key)
+    }
+  })
+}

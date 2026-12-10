@@ -64,7 +64,10 @@ defmodule SalixIM.TaskWorkerWatch do
       `@max_attempts` times per stop, after which the stop is given up and
       logged; a later stop starts afresh.
     * A blocking session issue (the runtime itself cannot run the Worker)
-      skips the reminder and notifies the Router at once.
+      skips the reminder and notifies the Router at once. A Worker whose
+      model requests failed (`model_connection_failed`) is reminded first,
+      since the model may answer again; if it stops again, the Router's
+      notification names the model failure.
     * While a Loop Task's Loop runs, the Router's Messages other than the
       Task's command are not delegations: the command, the Loop's wakes and
       people's Messages give the Worker its work, and a Router note (such as
@@ -611,7 +614,9 @@ defmodule SalixIM.TaskWorkerWatch do
             :error ->
               retry_later(state, ref, version, kind, issue)
 
-            _done ->
+            done ->
+              if done == :ok, do: count_interruption(decision, messages, worker)
+
               # If a secondary worker just finished and all workers are now idle,
               # check whether the primary worker had a deferred reviewable result.
               if not worker.primary? and is_nil(state.review) and
@@ -836,24 +841,7 @@ defmodule SalixIM.TaskWorkerWatch do
     nudge? = fn m -> watch_type.(m) == @nudge_type end
     nudged_version = fn m -> get_in(m, ["metadata", "task_worker_watch", "activity_version"]) end
 
-    for_this_worker? = fn m ->
-      target_pid = get_in(m, ["metadata", "task_worker_watch", "target_participant_id"])
-
-      cond do
-        worker_pid == nil ->
-          true
-
-        is_binary(target_pid) and target_pid != "" ->
-          target_pid == worker_pid
-
-        watch_type.(m) == @nudge_type and
-            is_list(get_in(m, ["delivery_filter", "participant_ids"])) ->
-          worker_pid in get_in(m, ["delivery_filter", "participant_ids"])
-
-        true ->
-          true
-      end
-    end
+    for_this_worker? = &watch_for_worker?(&1, worker_pid)
 
     # Every delegation since the Worker's last result, or since the Router
     # was last told this Worker stopped, is a Loop run wake that the Worker
@@ -1219,6 +1207,59 @@ defmodule SalixIM.TaskWorkerWatch do
     )
   end
 
+  # `salix.tasks.interrupted.total` (`Salix.Telemetry`): the Worker stopped and
+  # the Task holds neither its result nor a failure notice (a Worker's own
+  # failure report is a reply, so `decide/5` never gets here after one).
+  # Counted once per delegation, at its first Message: the reminder, or the
+  # Router's notice when the runtime cannot run the Worker. The notice after
+  # a reminder is the same stop. A crash between the append and this count
+  # loses the count; a restarted actor finds the appended stage and does not
+  # count it (`decide/5`, or `act/8` for a child Task's report to its parent).
+  defp count_interruption({:nudge, _epoch, _message_id}, _messages, _worker),
+    do: interrupted(:no_result)
+
+  defp count_interruption({:notify, epoch, reason}, messages, worker)
+       when reason in @blocking_failure_issues do
+    if reminded?(messages, epoch, worker), do: :ok, else: interrupted(:runtime_blocked)
+  end
+
+  defp count_interruption(_decision, _messages, _worker), do: :ok
+
+  defp reminded?(messages, epoch, worker) do
+    Enum.any?(messages, fn m ->
+      is_integer(m["seq"]) and m["seq"] > epoch and
+        get_in(m, ["metadata", "message_type"]) == @nudge_type and
+        watch_for_worker?(m, worker.participant_id)
+    end)
+  end
+
+  # A watch Message `m` is about the Worker `worker_pid` (any, for `nil`).
+  defp watch_for_worker?(m, worker_pid) do
+    target_pid = get_in(m, ["metadata", "task_worker_watch", "target_participant_id"])
+
+    cond do
+      worker_pid == nil ->
+        true
+
+      is_binary(target_pid) and target_pid != "" ->
+        target_pid == worker_pid
+
+      get_in(m, ["metadata", "message_type"]) == @nudge_type and
+          is_list(get_in(m, ["delivery_filter", "participant_ids"])) ->
+        worker_pid in get_in(m, ["delivery_filter", "participant_ids"])
+
+      true ->
+        true
+    end
+  end
+
+  defp interrupted(reason) do
+    SystemsRuntime.Telemetry.execute([:salix, :task, :interrupted], %{count: 1}, %{
+      kind: :worker,
+      reason: reason
+    })
+  end
+
   # `:ok`, `:none` or `:error`; only `:error` leaves the stage open.
   defp act(_state, _ref, _worker, :none, _version, _issue, _activity, _loop_result), do: :none
 
@@ -1254,7 +1295,9 @@ defmodule SalixIM.TaskWorkerWatch do
   end
 
   # A child Task that reports to its parent Task: its parent's Worker is told
-  # instead of the silent Router.
+  # instead of the silent Router. Nothing is recorded in the child Task, so
+  # `decide/5` notifies again on each later stop and after a restart: `:none`
+  # when the parent Task already holds this delegation's report.
   defp act(
          %{report_to_parent?: true} = state,
          _ref,
@@ -1266,9 +1309,10 @@ defmodule SalixIM.TaskWorkerWatch do
          _loop_result
        ) do
     with {:ok, conversation} <- ConversationActor.get_conversation(state.owner),
-         :ok <- SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, epoch),
+         reported when reported in [:ok, :unchanged] <-
+           SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, epoch),
          :ok <- SalixIM.CrossSwarmAskTask.stopped(conversation, reason) do
-      :ok
+      if reported == :ok, do: :ok, else: :none
     else
       _error -> :error
     end
@@ -1504,8 +1548,21 @@ defmodule SalixIM.TaskWorkerWatch do
       blocked_notify_tail(loop_state, :fail_only)
   end
 
-  def notify_content(reason, _activity, opts) do
-    case Keyword.get(opts, :loop_state) do
+  def notify_content(reason, activity, opts) do
+    stopped_content(reason, Keyword.get(opts, :loop_state)) <> model_failure_note(activity)
+  end
+
+  # A Worker reminded after its model requests failed and failing again is
+  # reported as `stopped_after_reminder`; the note keeps the model named.
+  defp model_failure_note(%{"issue" => "model_connection_failed"}),
+    do:
+      " Its model requests failed (model_connection_failed): the model service may be " <>
+        "unreachable, so retrying it at once may fail the same way."
+
+  defp model_failure_note(_activity), do: ""
+
+  defp stopped_content(reason, loop_state) do
+    case loop_state do
       :active ->
         "The Worker for this Loop Task stopped without publishing a result for this run (#{reason}). " <>
           "You are the Task creator and must decide: send it new instructions with " <>

@@ -168,6 +168,42 @@ fn Core::mark_all_inbox_read(self : Core) -> Unit {
   self.mark_inbox_read(ids)
 }
 
+// `useMarkLoadedTaskReviewSeen` (useMarkLoadedTaskReviewSeen.ts): a Task of this workspace whose conversation shows,
+// read at its row's revision or later, is seen at the row's revision; a row newer than the conversation read leaves
+// the dot until that revision is read (`renderedRevision >= projectionUpdatedAt`). Its dot comes back by itself once
+// the Task updates again. The reader's own unread mark stays (only opening the row in the Inbox or Mark as read drops
+// it).
+fn Core::mark_task_review_seen(self : Core, conv : String) -> Unit {
+  let l = self.live
+  for t in self.tasks.items {
+    if t.id == conv {
+      let at = t.updated_at.unwrap_or(0.0)
+      match self.work.read_revs.get(conv) {
+        Some(read) => if read < at { return }
+        None => return
+      }
+      match l.seen.get(conv) {
+        Some(was) => if was >= at { return }
+        None => ()
+      }
+      match l.seen.merge([(conv, at)], comma_protocol::MARKS_SEEN_LIMIT) {
+        Some(next) => {
+          l.seen = next
+          self.put_marks(SEEN_KEY, next)
+        }
+        None => ()
+      }
+      return
+    }
+  }
+}
+
+///|
+/// The revision an open Task's conversation was last read at (`GET …/conversations/:task`), if it was.
+pub fn Core::task_read_revision(self : Core, conv : String) -> Option[Double] {
+  self.work.read_revs.get(conv)
+}
+
 // `markUnread` (inboxDeletion.ts:50): the dot stays until the row is opened or marked read.
 fn Core::mark_inbox_unread(self : Core, ids : Array[String]) -> Unit {
   let entries : Array[(String, Double)] = []

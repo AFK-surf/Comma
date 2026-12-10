@@ -25,6 +25,7 @@ const legacyStandardGrants = new Set(
 );
 
 const teamCapabilities = [
+  "localComputers",
   "cftSwarmRequests",
   "orgSettings",
   "orgPeople",

@@ -43,10 +43,11 @@ test "P1-014 preview: a PDF fills the panel's height below its bars, a picture i
   let bytes : Map[String, Bytes] = Map::new()
   dpg_reader(bytes)
   let t = page(m, w=1440.0, h=900.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-plan")))
-  t.run_shown(600.0)
-  let panel = t.get(view::Role::Group, label=msg("drive_preview_sidebar")).rect
+  t.run_for(600.0)
+  // (the Chat Sidebar the file's tab is in: its strip, then the preview's toolbar, `h-11` each)
+  let panel = t.get(view::Role::Group, label=msg("settings_toggle_right_sidebar")).rect
   let area = t.get(view::Role::ScrollArea, label=msg("drive_preview_sidebar")).rect
   let pdf = t.get(view::Role::Group, label="web-view-host:p-plan").rect
   // (old: the slot was `h-72`, 288 tall, whatever the panel's height)
@@ -55,14 +56,14 @@ test "P1-014 preview: a PDF fills the panel's height below its bars, a picture i
   let size_row = match t.rect_of(msg("drive_preview_meta_size")) { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
   debug_assert(size_row.1 >= pdf.1 + pdf.3 - 1.0, "the facts below it: \{size_row.1} under \{pdf.1 + pdf.3}")
   t.wheel(area.0 + area.2 / 2.0, area.1 + area.3 / 2.0, 400.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let seen_row = match t.rect_of(msg("drive_preview_meta_size")) { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
   debug_assert(seen_row.1 > area.1 && seen_row.1 + seen_row.3 <= area.1 + area.3 + 1.0, "scrolled to, the facts in sight: \{seen_row.1} in \{area.1}..\{area.1 + area.3}")
   // (a 4:3 picture, 1600 × 1200's ratio: across the 408 the panel's `p-xl` leaves, 306 tall; old: within `h-56`, 224)
   bytes.set("p-wide", png_of(160, 120, fn(_x : Int, _y : Int) { 0x3366CC }))
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-wide")))
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let pic = t.get(view::Role::Group, label="wide-1600x1200.png").rect
   debug_assert((pic.2 - 408.0).abs() <= 4.0 && (pic.3 - pic.2 * 1200.0 / 1600.0).abs() <= 2.0, "the picture across the width at its ratio: \{pic.2}×\{pic.3}")
   let meta = match t.rect_of(msg("drive_preview_meta_size")) { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
@@ -79,13 +80,13 @@ test "P1-049 list: a Markdown file's text arriving leaves the list scrolled wher
   }
   m.act(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "s-smoke", name: "Smoke Workspace", remote: true, synced: true, writable: true }], files))
   let t = page(m, w=1440.0, h=900.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let first = t.get(view::Role::Button, label="x-000.md").rect
   let second = t.get(view::Role::Button, label="x-001.md").rect
   let pitch = second.1 - first.1
   let list = t.get(view::Role::ScrollArea, label=msg("drive_files")).rect
   t.wheel(list.0 + list.2 / 2.0, list.1 + list.3 / 2.0, 2000.0)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   // (the row in the middle of what shows now)
   let mut opened = ""
   let mut k = 0
@@ -100,7 +101,7 @@ test "P1-049 list: a Markdown file's text arriving leaves the list scrolled wher
   let offset = first.1 + k.to_double() * pitch - before.rect.1
   debug_assert((offset - 2000.0).abs() <= 1.0, "scrolled to 2000: \{offset}")
   t.click(view::Role::Button, label=opened)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   // (the list's row, not the preview's tab of the same name)
   let in_list = fn() { t.get(view::Role::Button, label=opened, within=t.get(view::Role::ScrollArea, label=msg("drive_files"))) }
   let clicked = in_list()
@@ -110,7 +111,7 @@ test "P1-049 list: a Markdown file's text arriving leaves the list scrolled wher
     with_text.push(if f.id == "md-\{k}" { comma_app_state::DriveFile::{ ..f, body: "# Read\n\nThe text arrived.\n" } } else { f })
   }
   m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), with_text))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(shows(t, "The text arrived."), "the text in the preview")
   let after = in_list()
   // (old: the whole list made again for the new text, scrolled back to its top, every row a new node)
@@ -144,11 +145,11 @@ test "P1-102 preview: text, a table, YAML, a web page, an SVG, audio (played) an
   bytes.set("k-mp4", "0000ftypisom".to_bytes())
   dpg_reader(bytes)
   let t = page(m, w=1440.0, h=900.0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let open = fn(id : String) {
     m.act(comma_app_state::AppAction::PreviewFile(Some(id)))
     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
-    t.run_shown(500.0)
+    t.run_for(500.0)
   }
   let unavailable = msg("file_preview_unavailable")
   open("k-txt")
@@ -182,7 +183,7 @@ test "P1-102 preview: text, a table, YAML, a web page, an SVG, audio (played) an
   }
   debug_assert(player >= 0, "Play asks the host's player to play")
   t.set_player(player, duration=10000.0, position=3000.0, playing=true)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, "00:03") && t.query(view::Role::Button, label="Pause") is Some(_), "playing, its time gone on")
   open("k-mp4")
   debug_assert(t.query(view::Role::Group, label="a.mp4") is Some(_) && !shows(t, unavailable), "the video in the player")

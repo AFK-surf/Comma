@@ -145,10 +145,26 @@ pub fn link_cursor(disabled~ : () -> Bool = fn() { false }) -> Option[view::Curs
 ///|
 /// Overlay that reports `NotAllowed` cursor while `disabled()` is true, even on `headless` controls whose own
 /// `on_press` prevents `Tree::points_over` from selecting them directly.
+/// Lazily mounted on first `disabled() == true` so enabled controls incur zero `over(true)` / `place_absolute` layout cost.
 pub fn disabled_cursor_overlay(parent : view::View, disabled : () -> Bool) -> Unit {
-  let _ = parent.box(fn(o : view::View) -> Unit {
-    let _ = o.over(view::Live::Is(true)).points(view::Live::By(disabled)).cursor(view::Live::Is(Some(view::Cursor::NotAllowed)))
-  })
+  let mounted = signals::ref_new(false)
+  let mount = fn() -> Unit {
+    if !mounted.v {
+      mounted.v = true
+      let _ = parent.box(fn(o : view::View) -> Unit {
+        let _ = o.over(view::Live::Is(true)).points(view::Live::By(disabled)).cursor(view::Live::Is(Some(view::Cursor::NotAllowed)))
+      })
+    }
+  }
+  if signals::untracked(disabled) {
+    mount()
+  } else {
+    parent.reacts(disabled, fn(on : Bool) -> Unit {
+      if on {
+        mount()
+      }
+    }, at_start=false)
+  }
 }
 
 ///|
@@ -334,59 +350,128 @@ pub fn face(
   v : view::View,
   corner : () -> Double,
   ground : () -> Int64,
-  edge~ : () -> (Double, Int64) = fn() { (0.0, 0L) },
-  shadow~ : () -> Array[comma_tokens::ShadowLayer] = fn() { [] },
-  gradient~ : () -> Option[paint::LinearGradient] = fn() { None },
-  insets~ : () -> Array[paint::InsetShadow] = fn() { [] },
+  edge? : () -> (Double, Int64),
+  shadow? : () -> Array[comma_tokens::ShadowLayer],
+  gradient? : () -> Option[paint::LinearGradient],
+  insets? : () -> Array[paint::InsetShadow],
+  radius? : Double,
 ) -> Unit {
   match plain_button_face_host.v {
     Some((host, used)) if physical_equal(v, host) => used.v = true
     _ => ()
   }
-  let mut i = shadow_slots - 1
-  while i >= 0 {
-    let at = i
-    let layer = fn() -> Option[comma_tokens::ShadowLayer] {
-      let all = shadow()
-      if at < all.length() { Some(all[at]) } else { None }
+  let apply_surface = fn(target : view::View) -> Unit {
+    match radius {
+      Some(r) => { let _ = target.radius(view::Live::Is(r)).ground(view::Live::By(ground)) }
+      None => { let _ = target.radius(view::Live::By(corner)).ground(view::Live::By(ground)) }
     }
-    let _ = v.box(fn(s : view::View) -> Unit {
-      let _ = s
-      .over(view::Live::Is(true))
-      .points(view::Live::Is(false))
-      .margin(view::Live::By(fn() {
-        match layer() {
-          Some(l) => (-l.spread + l.x, -l.spread, -l.spread - l.x, -l.spread)
-          None => (0.0, 0.0, 0.0, 0.0)
-        }
-      }))
-      .radius(view::Live::By(fn() {
-        let r = corner()
-        match layer() {
-          Some(l) => if r + l.spread > 0.0 { r + l.spread } else { 0.0 }
-          None => r
-        }
-      }))
-      .shadow(view::Live::By(fn() {
-        match layer() {
-          Some(l) => (l.blur / 2.0, l.y, l.color)
-          None => (0.0, 0.0, 0L)
-        }
-      }))
-      .shadow_outside(view::Live::Is(true))
-    })
-    i -= 1
+    match gradient {
+      Some(g) => { let _ = target.gradient(view::Live::By(g)) }
+      None => ()
+    }
+    match insets {
+      Some(ins) => { let _ = target.inset_shadows(view::Live::By(ins)) }
+      None => ()
+    }
+    match edge {
+      Some(e) => { let _ = target.edge(view::Live::By(e)) }
+      None => ()
+    }
   }
-  let _ = v.box(fn(f : view::View) -> Unit {
-    let _ = f
-    .over(view::Live::Is(true))
-    .points(view::Live::Is(false))
-    .radius(view::Live::By(corner))
-    .ground(view::Live::By(ground))
-    .gradient(view::Live::By(gradient))
-    .inset_shadows(view::Live::By(insets))
-    .edge(view::Live::By(edge))
-  })
+  match shadow {
+    None => apply_surface(v)
+    Some(sh) => {
+      let init = signals::untracked(sh)
+      let direct = init.length() == 0 || (init.length() == 1 && init[0].x == 0.0 && init[0].spread == 0.0)
+      if direct {
+        apply_surface(v)
+        let extra_mounted = signals::ref_new(false)
+        let _ = v
+        .shadow(view::Live::By(fn() {
+          let all = sh()
+          if all.length() > 1 && !extra_mounted.v {
+            extra_mounted.v = true
+            let _ = v.box(fn(s : view::View) -> Unit {
+              let layer = fn() -> Option[comma_tokens::ShadowLayer] {
+                let cur = sh()
+                if cur.length() > 1 { Some(cur[1]) } else { None }
+              }
+              let _ = s
+              .over(view::Live::Is(true))
+              .points(view::Live::Is(false))
+              .margin(view::Live::By(fn() {
+                match layer() {
+                  Some(l) => (-l.spread + l.x, -l.spread, -l.spread - l.x, -l.spread)
+                  None => (0.0, 0.0, 0.0, 0.0)
+                }
+              }))
+              .radius(view::Live::By(fn() {
+                let r = corner()
+                match layer() {
+                  Some(l) => if r + l.spread > 0.0 { r + l.spread } else { 0.0 }
+                  None => r
+                }
+              }))
+              .shadow(view::Live::By(fn() {
+                match layer() {
+                  Some(l) => (l.blur / 2.0, l.y, l.color)
+                  None => (0.0, 0.0, 0L)
+                }
+              }))
+              .shadow_outside(view::Live::Is(true))
+            })
+          }
+          if all.length() > 0 && all[0].x == 0.0 && all[0].spread == 0.0 {
+            let l = all[0]
+            (l.blur / 2.0, l.y, l.color)
+          } else {
+            (0.0, 0.0, 0L)
+          }
+        }))
+        .shadow_outside(view::Live::Is(true))
+      } else {
+        let slots = if init.length() == 1 { 1 } else { shadow_slots }
+        let mut i = slots - 1
+        while i >= 0 {
+          let at = i
+          let layer = fn() -> Option[comma_tokens::ShadowLayer] {
+            let all = sh()
+            if at < all.length() { Some(all[at]) } else { None }
+          }
+          let _ = v.box(fn(s : view::View) -> Unit {
+            let _ = s
+            .over(view::Live::Is(true))
+            .points(view::Live::Is(false))
+            .margin(view::Live::By(fn() {
+              match layer() {
+                Some(l) => (-l.spread + l.x, -l.spread, -l.spread - l.x, -l.spread)
+                None => (0.0, 0.0, 0.0, 0.0)
+              }
+            }))
+            .radius(view::Live::By(fn() {
+              let r = corner()
+              match layer() {
+                Some(l) => if r + l.spread > 0.0 { r + l.spread } else { 0.0 }
+                None => r
+              }
+            }))
+            .shadow(view::Live::By(fn() {
+              match layer() {
+                Some(l) => (l.blur / 2.0, l.y, l.color)
+                None => (0.0, 0.0, 0L)
+              }
+            }))
+            .shadow_outside(view::Live::Is(true))
+          })
+          i -= 1
+        }
+        let _ = v.box(fn(f : view::View) -> Unit {
+          let _ = f.over(view::Live::Is(true)).points(view::Live::Is(false))
+          apply_surface(f)
+        })
+      }
+    }
+  }
 }
 
 ///|
@@ -400,35 +485,40 @@ pub fn lit(v : view::View, on : () -> Bool) -> Bool {
   })
 }
 
+let focus_ring_width_const : Double = comma_tokens::focus_ring_brand()[0].spread
+let focus_ink_brand_const : Int64 = comma_tokens::focus_ring_brand()[0].color
+let focus_ink_gray_const : Int64 = comma_tokens::focus_ring_gray()[0].color
+let focus_ink_error_const : Int64 = comma_tokens::focus_ring_error()[0].color
+
 ///|
 /// Comma's focus ring round `v` while the keyboard's focus is on it (focus-visible: `0 0 0 4px <ink>`, effects.ts
 /// `focusRing`): its spread drawn round the outline.
-pub fn ring_node(v : view::View, ink~ : Int64 = focus_ink_brand()) -> Unit {
-  let _ = v.focus_ring(view::Live::Is(Some((focus_ring_width(), 0.0, ink))))
+pub fn ring_node(v : view::View, ink~ : Int64 = focus_ink_brand_const) -> Unit {
+  let _ = v.focus_ring(view::Live::Is(Some((focus_ring_width_const, 0.0, ink))))
 }
 
 ///|
 /// The focus ring's width (effects.ts focusRing.brand's spread).
 pub fn focus_ring_width() -> Double {
-  comma_tokens::focus_ring_brand()[0].spread
+  focus_ring_width_const
 }
 
 ///|
 /// The brand focus ring's colour.
 pub fn focus_ink_brand() -> Int64 {
-  comma_tokens::focus_ring_brand()[0].color
+  focus_ink_brand_const
 }
 
 ///|
 /// The grey focus ring's colour.
 pub fn focus_ink_gray() -> Int64 {
-  comma_tokens::focus_ring_gray()[0].color
+  focus_ink_gray_const
 }
 
 ///|
 /// The error focus ring's colour.
 pub fn focus_ink_error() -> Int64 {
-  comma_tokens::focus_ring_error()[0].color
+  focus_ink_error_const
 }
 
 ///|
@@ -479,7 +569,7 @@ pub fn Eased::shown(self : Eased, n : view::View) -> Double {
 /// A look that is 1 while `on` holds and 0 while not, moving over `ms` on `ease` from the moment it changed.
 pub fn eased_by(n : view::View, on : () -> Bool, ms : Double, ease : comma_tokens::Bezier) -> Eased {
   let e = Eased::new(if signals::untracked(on) { 1.0 } else { 0.0 })
-  n.reacts(on, fn(now : Bool) { e.go(n, if now { 1.0 } else { 0.0 }, ms, ease) })
+  n.reacts(on, fn(now : Bool) { e.go(n, if now { 1.0 } else { 0.0 }, ms, ease) }, at_start=false)
   e
 }
 
@@ -488,15 +578,24 @@ pub fn eased_by(n : view::View, on : () -> Bool, ms : Double, ease : comma_token
 /// `--button-press-in-duration` on press-travel, back over `--button-press-out-duration` on press-recoil), `to` the
 /// held scale; none while not `on()`.
 pub fn press_scale(v : view::View, to : Double, on~ : () -> Bool = fn() { true }) -> Unit {
-  let e = Eased::new(1.0)
+  let eased : signals::Ref[Option[Eased]] = signals::ref_new(None)
   v.reacts(fn() { on() && v.pressed() && !ui::reduced_motion() }, fn(held : Bool) -> Unit {
-    if held {
-      e.go(v, to, comma_tokens::css_button_press_in_duration, comma_tokens::css_button_press_in_easing)
-    } else {
-      e.go(v, 1.0, comma_tokens::css_button_press_out_duration, comma_tokens::css_button_press_easing)
+    match eased.v {
+      Some(e) =>
+        if held {
+          e.go(v, to, comma_tokens::css_button_press_in_duration, comma_tokens::css_button_press_in_easing)
+        } else {
+          e.go(v, 1.0, comma_tokens::css_button_press_out_duration, comma_tokens::css_button_press_easing)
+        }
+      None =>
+        if held {
+          let e = Eased::new(1.0)
+          eased.v = Some(e)
+          e.go(v, to, comma_tokens::css_button_press_in_duration, comma_tokens::css_button_press_in_easing)
+          let _ = v.scale(view::Live::By(fn() { e.shown(v) }))
+        }
     }
-  })
-  let _ = v.scale(view::Live::By(fn() { e.shown(v) }))
+  }, at_start=false)
 }
 
 ///|

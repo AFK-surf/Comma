@@ -35,7 +35,13 @@ const agents = (task_place: AgentModels["task_place"]) => ({
 describe("taskRunOptions", () => {
   it("offers Comma's default and the models a profile serves, then each place that takes a Task now", () => {
     const options = taskRunOptions(
-      { models: [model("opus", ["prf_1"]), model("unserved", [])] },
+      {
+        models: [
+          model("opus", ["prf_1"]),
+          model("unserved", []),
+          { ...model("legacy", ["prf_1"]), listed: false },
+        ],
+      },
       {
         cloud: device("dev_vm", { task_models: { codex: ["gpt-5.5"] } }),
         devices: [

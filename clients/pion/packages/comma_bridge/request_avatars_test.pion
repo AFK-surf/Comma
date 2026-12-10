@@ -1,0 +1,53 @@
+// A Task's requester's avatar and the station that hosts it carried from the wire to the model (followups.pion
+// `task_meta`), and a request's sender's or recipient's avatar key read from the file it names.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+
+fn ra_task(s : String) -> comma_protocol::TaskConversation {
+  match json::parse(s) {
+    Ok(v) =>
+      match comma_protocol::decode_task(v, "task") {
+        Ok(t) => t
+        Err(_) => {
+          debug_assert(false, "decoded")
+          panic()
+        }
+      }
+    Err(_) => {
+      debug_assert(false, "bad json")
+      panic()
+    }
+  }
+}
+
+test "request avatars: a Task from a request carries its sender's avatar key; a station's Task carries where it runs" {
+  let t = ra_task("{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Fix\",\"origin\":\"task_request\",\"requested_by\":\"Ann\",\"requested_by_avatar\":{\"workspace\":\"ws_1\",\"request\":\"rq_1\",\"revision\":\"rev_a\"}}")
+  let meta = task_meta(t)
+  debug_assert(meta.requested_by_avatar == comma_app::sender_avatar_key("ws_1", "rq_1", "rev_a") && meta.requested_by_avatar != "", "the sender's avatar key")
+  debug_assert(meta.host is None, "no station hosts it")
+  // (not from a request: no requester, no face)
+  let other = task_meta(comma_protocol::TaskConversation::{ ..t, origin: Some("slack") })
+  debug_assert(other.requested_by_avatar == "", "no requester's face")
+  // (a station's Task: its station and model, which the bridge used to drop)
+  let hosted = task_meta(comma_protocol::TaskConversation::{
+    ..t,
+    origin: Some("station"),
+    station_host: Some(comma_protocol::StationTaskHost::{ station_id: "st_1", device_id: None, thread: "th", runtime: Some("codex"), model: Some("gpt-5"), rev: None }),
+  })
+  debug_assert(hosted.host == Some(comma_app_state::TaskHost::{ station: "st_1", model: "gpt-5" }), "where it runs")
+}
+
+test "request avatars: a sender's and a recipient's avatar are read from their own files" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  let sender = comma_app::sender_avatar_key("ws_1", "rq_1", "rev_a")
+  let recipient = comma_app::recipient_avatar_key("sr_1", "rev_b", "ws_1")
+  debug_assert(comma_app_state::avatar_media_key(sender) && comma_app_state::avatar_media_key(recipient), "both are avatars: read again as one is")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(sender))))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(recipient))))
+  settle()
+  debug_assert(host.has_request("GET", "/v1/comma/workspaces/ws_1/task-requests/rq_1/sender-avatar/rev_a"), "the sender's avatar asked:" + waiting_paths(host))
+  debug_assert(host.has_request("GET", "/v1/comma/sent-task-requests/sr_1/recipient-avatar/rev_b?workspace_id=ws_1"), "the recipient's avatar asked:" + waiting_paths(host))
+}

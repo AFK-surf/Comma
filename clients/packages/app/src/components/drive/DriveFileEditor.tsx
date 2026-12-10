@@ -74,6 +74,7 @@ export function DriveFileEditor({
           data-testid="drive-file-editor-text"
           disabled={saving}
           onChange={(event) => setText(event.target.value)}
+          placeholder={messages.drive_editor_empty()}
           spellCheck={false}
           value={text}
         />

@@ -311,6 +311,7 @@ fn make_test_task(id : String, updated_at : Option[Double]) -> comma_protocol::T
     labels: [],
     requested_by: None,
     requested_by_id: None,
+    requested_by_avatar: None,
     review_version: None,
     parent_message_id: None,
     created_at: updated_at,

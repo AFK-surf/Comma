@@ -71,7 +71,8 @@ defmodule SalixStore.AgentVMMRegistrationsTest do
 
     assert {:ok, ^config} =
              AgentVMMRegistrations.claim(r.id, "no-longer-valid", identity(), candidate,
-               now: DateTime.add(now, 901, :second)
+               now: DateTime.add(now, 901, :second),
+               authorize: fn -> :ok end
              )
 
     assert Repo.get!(Registration, r.id).revision == r.revision

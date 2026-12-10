@@ -8,11 +8,6 @@ import { createVirtualUiClock } from "@comma/ui/clock/virtual";
 import { Toaster, toast } from "@comma/ui/components/toast";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  ChatSidebarProvider,
-  useChatSidebarActions,
-  useChatSidebarOpen,
-} from "../../chat-sidebar/ChatSidebarContext";
 import type {
   RecommendationEnvelope,
   RecommendationSource,
@@ -22,11 +17,7 @@ import {
   type HomeDeskBriefing,
   HomeFirstPrinciples,
 } from "../HomeFirstPrinciples";
-import {
-  FLOATING_LAYOUT_STORAGE_KEY,
-  readFloatingLayoutEnabled,
-  setFloatingLayoutEnabled,
-} from "../floatingLayoutPreference";
+import { requestHomeDeckOpen } from "../homeDeskCollapse";
 import {
   buildHomeReviewItems,
   buildReviewExecutePrompt,
@@ -257,208 +248,256 @@ describe("reviewSnooze & parseFieldDiffLines", () => {
   });
 });
 
-describe("HomeFirstPrinciples (Two-Hemisphere Executive Desk)", () => {
-  it("renders a scrollable editorial card feed alongside router chat with anchor focus, discuss, mark-done, execute+undo, and deck collapse", async () => {
+/** Opens the decision window from the greeting, as a reader does. */
+function openDeck() {
+  if (screen.queryByTestId("fp-deck-sheet")) return;
+  fireEvent.click(screen.getByTestId("fp-greeting-subtitle"));
+}
+
+/** Opens the window and turns the deck to the card with this id. */
+function showCard(id: string) {
+  openDeck();
+  const shown = () => screen.queryByTestId(`fp-card-${id}`);
+  for (let turns = 0; !shown() && turns < 50; turns++) {
+    const prev = screen.queryByTestId("fp-deck-prev");
+    if (!prev || prev.getAttribute("aria-disabled") === "true") break;
+    fireEvent.click(prev);
+  }
+  for (let turns = 0; !shown() && turns < 50; turns++) {
+    const next = screen.queryByTestId("fp-deck-next");
+    if (!next || next.getAttribute("aria-disabled") === "true") break;
+    fireEvent.click(next);
+  }
+  expect(shown()).not.toBeNull();
+}
+
+function renderDesk(props: Partial<Parameters<typeof HomeFirstPrinciples>[0]> = {}) {
+  return render(
+    <CommaI18nProvider>
+      <Toaster />
+      <HomeFirstPrinciples
+        items={sampleItems()}
+        onExecute={vi.fn()}
+        renderRouterChat={({
+          activeItemId,
+          deckCollapsed,
+          focusItem,
+          stagedContext,
+        }) => (
+          <div>
+            <button
+              data-testid="anchor-chip"
+              onClick={() => focusItem("routine:auto:monday")}
+              type="button"
+            >
+              Monday digest ({activeItemId})
+            </button>
+            <div data-testid="router-deck-state">{String(deckCollapsed)}</div>
+            {stagedContext ? (
+              <div data-testid="left-staged-context">{stagedContext.label}</div>
+            ) : null}
+          </div>
+        )}
+        workspaceId="ws-1"
+        {...props}
+      />
+    </CommaI18nProvider>
+  );
+}
+
+describe("HomeFirstPrinciples (Two-Column Desk + Decision Window)", () => {
+  it("keeps the deck in a window: closed by default, opened from the greeting", async () => {
+    const user = userEvent.setup();
+    renderDesk();
+
+    // Two columns: greeting and Router Chat. No deck rail or its seam.
+    expect(screen.queryByTestId("home-tasks-rail")).toBeNull();
+    expect(screen.queryByTestId("home-tasks-rail-handle")).toBeNull();
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
+    expect(screen.getByTestId("router-deck-state")).toHaveTextContent("true");
+    const subtitle = screen.getByTestId("fp-greeting-subtitle");
+    expect(subtitle).toHaveAttribute("aria-haspopup", "dialog");
+    expect(subtitle).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(subtitle);
+    expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "To decide" })).toBeVisible();
+    expect(subtitle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("router-deck-state")).toHaveTextContent("false");
+  });
+
+  it("keeps the window's button over Router Chat while the greeting is folded away", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem("comma.home.greetCollapsed", "1");
+    renderDesk();
+    const pill = screen.getByTestId("fp-deck-pill");
+    expect(pill).toHaveTextContent("To decide3");
+    await user.click(pill);
+    expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
+  });
+
+  it("opens when asked before Home was there, as the go-to-decisions shortcut does", () => {
+    requestHomeDeckOpen();
+    renderDesk();
+    expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
+  });
+
+  it("shows one card at a time and turns with the arrows, the buttons and the keyboard", async () => {
+    const user = userEvent.setup();
+    renderDesk();
+    openDeck();
+
+    const feed = screen.getByTestId("fp-card-feed");
+    expect(within(feed).getAllByRole("article")).toHaveLength(1);
+    expect(screen.getByTestId("fp-card-routine:mail:northwind")).toBeVisible();
+    expect(screen.queryByTestId("fp-card-task:launch-diff")).toBeNull();
+    expect(screen.getByTestId("fp-deck-counter")).toHaveTextContent("1 / 3");
+    expect(screen.getByTestId("fp-deck-counter")).toHaveAccessibleName("1 of 3");
+    // The sheets under the card say how many more wait (at most two).
+    expect(feed).toHaveAttribute("data-depth", "2");
+    expect(screen.getByTestId("fp-deck-prev")).toHaveAttribute("aria-disabled", "true");
+
+    await user.click(screen.getByTestId("fp-deck-next"));
+    expect(screen.getByTestId("fp-card-task:launch-diff")).toBeVisible();
+    expect(screen.queryByTestId("fp-card-routine:mail:northwind")).toBeNull();
+    expect(screen.getByTestId("fp-deck-counter")).toHaveTextContent("2 / 3");
+
+    // Arrow keys switch cards anywhere in the window...
+    fireEvent.keyDown(screen.getByTestId("fp-card-task:launch-diff"), {
+      key: "ArrowRight",
+    });
+    expect(screen.getByTestId("fp-card-routine:auto:monday")).toBeVisible();
+    expect(screen.getByTestId("fp-deck-next")).toHaveAttribute("aria-disabled", "true");
+    // ...but stop at the ends...
+    fireEvent.keyDown(screen.getByTestId("fp-card-routine:auto:monday"), {
+      key: "ArrowRight",
+    });
+    expect(screen.getByTestId("fp-card-routine:auto:monday")).toBeVisible();
+    fireEvent.keyDown(screen.getByTestId("fp-card-routine:auto:monday"), {
+      key: "ArrowLeft",
+    });
+    expect(screen.getByTestId("fp-card-task:launch-diff")).toBeVisible();
+
+    // ...and never take the caret from a field being edited.
+    await user.click(screen.getByTestId("fp-deck-prev"));
+    const draft = within(
+      screen.getByTestId("fp-card-routine:mail:northwind")
+    ).getByRole("textbox");
+    fireEvent.keyDown(draft, { key: "ArrowRight" });
+    expect(screen.getByTestId("fp-card-routine:mail:northwind")).toBeVisible();
+  });
+
+  it("closes from its close button, Escape and the scrim, and when a card goes to Router Chat", async () => {
+    const user = userEvent.setup();
+    renderDesk();
+
+    openDeck();
+    await user.click(screen.getByTestId("fp-deck-sheet-close"));
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
+
+    await user.click(screen.getByTestId("fp-greeting-subtitle"));
+    expect(screen.getByTestId("fp-deck-sheet")).toContainElement(
+      document.activeElement as HTMLElement
+    );
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
+
+    openDeck();
+    const scrim = document.querySelector(".comma-fp-deck-sheet-overlay");
+    expect(scrim).not.toBeNull();
+    fireEvent.pointerDown(scrim!);
+    fireEvent.pointerUp(scrim!);
+    fireEvent.click(scrim!);
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
+
+    // Editing a card in Router Chat hands it over: the window gets out of
+    // the way of the composer.
+    openDeck();
+    await user.click(screen.getByTestId("fp-discuss-routine:mail:northwind"));
+    expect(screen.getByTestId("left-staged-context")).toHaveTextContent("Northwind");
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
+  });
+
+  it("opens on the card a Router Chat anchor names", async () => {
+    const user = userEvent.setup();
+    renderDesk();
+
+    await user.click(screen.getByTestId("anchor-chip"));
+    expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
+    const card = screen.getByTestId("fp-card-routine:auto:monday");
+    expect(card).toHaveAttribute("data-focused", "true");
+    expect(card).toHaveAttribute("data-flash");
+    expect(screen.getByTestId("fp-deck-counter")).toHaveTextContent("3 / 3");
+    expect(screen.getByTestId("anchor-chip")).toHaveTextContent("routine:auto:monday");
+  });
+
+  it("moves to the next card after each decision, and Undo puts the card back on top", async () => {
     const user = userEvent.setup();
     const onExecute = vi.fn();
-    const onDiscuss = vi.fn();
-    const items = sampleItems();
-
-    render(
-      <CommaI18nProvider>
-        <Toaster />
-        <HomeFirstPrinciples
-          items={items}
-          onDiscuss={onDiscuss}
-          onExecute={onExecute}
-          renderRouterChat={({
-            activeItemId,
-            focusItem,
-            onClearStagedContext,
-            stagedContext,
-          }) => (
-            <div>
-              <button
-                data-testid="proactive-jump-diff"
-                onClick={() => focusItem("task:launch-diff")}
-                type="button"
-              >
-                Jump to diff ({activeItemId})
-              </button>
-              {stagedContext ? (
-                <div data-testid="left-staged-context">
-                  <span>{stagedContext.label}</span>
-                  <button onClick={onClearStagedContext} type="button">
-                    Clear
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          )}
-          workspaceId="ws-1"
-        />
-      </CommaI18nProvider>
-    );
-
-    // All decision items render directly in the normal vertical scrollable feed
-    expect(screen.getByTestId("fp-card-feed")).toBeVisible();
-    expect(screen.getByTestId("fp-card-routine:mail:northwind")).toBeVisible();
-    expect(screen.getByTestId("fp-card-task:launch-diff")).toBeVisible();
-    expect(screen.getByTestId("fp-card-routine:auto:monday")).toBeVisible();
-
-    // A proactive anchor inside Router Chat focuses the target card in the feed
-    await user.click(screen.getByTestId("proactive-jump-diff"));
-    expect(screen.getByTestId("fp-card-task:launch-diff")).toHaveAttribute(
-      "data-focused",
-      "true"
-    );
-
-    // The chat icon attaches context to Router Chat without hiding the feed
-    await user.click(screen.getByTestId("fp-discuss-routine:auto:monday"));
-    expect(screen.getByTestId("left-staged-context")).toHaveTextContent(
-      "You've asked for the same pipeline summary"
-    );
-    expect(screen.getByTestId("fp-card-routine:auto:monday")).toBeVisible();
+    renderDesk({ onExecute });
+    openDeck();
 
     // A Task's card is done by its main action and talked to in its own
     // conversation: it has no chat or dismiss button, only Remind later.
+    showCard("task:launch-diff");
     const taskCard = screen.getByTestId("fp-card-task:launch-diff");
     expect(within(taskCard).queryByTestId("fp-discuss-task:launch-diff")).toBeNull();
     expect(within(taskCard).queryByTestId("fp-dismiss-task:launch-diff")).toBeNull();
     expect(within(taskCard).queryByTestId("fp-more-task:launch-diff")).toBeNull();
     expect(within(taskCard).getByTestId("fp-snooze-task:launch-diff")).toBeVisible();
 
-    // Clicking the check icon marks a card done with Undo, and Undo restores it
-    await user.click(screen.getByTestId("fp-dismiss-routine:auto:monday"));
-    expect(screen.queryByTestId("fp-card-routine:auto:monday")).toBeNull();
-    await screen.findByTestId("fp-settled-banner");
+    // Marked done: the card leaves, the one after it takes its place, and
+    // Undo brings it back on top.
+    showCard("routine:mail:northwind");
+    await user.click(screen.getByTestId("fp-dismiss-routine:mail:northwind"));
+    expect(screen.queryByTestId("fp-card-routine:mail:northwind")).toBeNull();
+    expect(screen.getByTestId("fp-card-task:launch-diff")).toBeVisible();
+    expect(screen.getByTestId("fp-deck-counter")).toHaveTextContent("1 / 2");
+    expect(screen.getByTestId("fp-card-feed")).toHaveAttribute("data-depth", "1");
     await user.click(screen.getByTestId("fp-settled-undo"));
-    expect(screen.getByTestId("fp-card-routine:auto:monday")).toBeVisible();
+    expect(screen.getByTestId("fp-card-routine:mail:northwind")).toBeVisible();
+    expect(screen.getByTestId("fp-deck-counter")).toHaveTextContent("1 / 3");
+
+    // Snoozed: it leaves for the later list, and Undo brings it back too.
+    await user.click(screen.getByTestId("fp-snooze-routine:mail:northwind"));
+    await user.click(await screen.findByRole("menuitem", { name: /Later today/ }));
+    expect(screen.queryByTestId("fp-card-routine:mail:northwind")).toBeNull();
+    expect(screen.getByTestId("fp-later-toggle")).toBeVisible();
+    await user.click(screen.getByTestId("fp-settled-undo"));
+    expect(screen.getByTestId("fp-card-routine:mail:northwind")).toBeVisible();
 
     // A sent reply cannot be taken back: the note says it was sent, offers no
     // Undo, and fades by itself.
     await user.click(screen.getByTestId("fp-primary-routine:mail:northwind"));
+    expect(onExecute).toHaveBeenCalledTimes(1);
     await screen.findByTestId("fp-settled-banner");
     expect(screen.queryByTestId("fp-card-routine:mail:northwind")).toBeNull();
+    expect(screen.getByTestId("fp-card-task:launch-diff")).toBeVisible();
     expect(screen.queryByTestId("fp-settled-undo")).toBeNull();
     act(() => clock.advance(4000));
     expect(screen.queryByTestId("fp-settled-banner")).toBeNull();
-
-    // No deck-local fold button: the deck folds from Home's native seam.
-    expect(screen.queryByTestId("fp-deck-toggle")).toBeNull();
   });
 
-  it("folds the trailing deck from the native seam handle and brings it back", async () => {
+  it("restores a snoozed card from the later list onto the top of the deck", async () => {
     const user = userEvent.setup();
-    render(
-      <CommaI18nProvider>
-        <HomeFirstPrinciples
-          items={sampleItems()}
-          onExecute={vi.fn()}
-          renderRouterChat={({ deckCollapsed }) => (
-            <div data-testid="router-deck-state">{String(deckCollapsed)}</div>
-          )}
-          workspaceId="ws-1"
-        />
-      </CommaI18nProvider>
-    );
+    renderDesk();
+    openDeck();
 
-    const deck = screen.getByTestId("home-tasks-rail");
-    const handle = screen.getByTestId("home-tasks-rail-handle");
-    // Router Chat leads the desk; the deck follows it in reading order.
-    expect(
-      screen.getByTestId("fp-router-hemisphere").compareDocumentPosition(deck) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-    expect(deck).toHaveAttribute("data-folded", "false");
-    expect(handle).toHaveAttribute("aria-expanded", "true");
-    expect(handle).toHaveAttribute("aria-controls", deck.id);
+    showCard("routine:auto:monday");
+    await user.click(screen.getByTestId("fp-snooze-routine:auto:monday"));
+    await user.click(await screen.findByRole("menuitem", { name: /Tomorrow/ }));
+    expect(screen.queryByTestId("fp-card-routine:auto:monday")).toBeNull();
 
-    await user.click(handle);
-    expect(deck).toHaveAttribute("data-folded", "true");
-    expect(handle).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getByTestId("router-deck-state")).toHaveTextContent("true");
-    expect(screen.getByTestId("home-first-principles")).toHaveAttribute(
-      "data-deck-collapsed",
-      "true"
-    );
-    // The fold is the reader's choice on this desk and survives a reload,
-    // apart from the three-column Home's rails.
-    expect(localStorage.getItem("comma.home.deskCollapsed")).toBe("1");
-    expect(localStorage.getItem("comma.homeRailCollapsed")).toBeNull();
-
-    await user.click(handle);
-    expect(deck).toHaveAttribute("data-folded", "false");
-    expect(handle).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByTestId("router-deck-state")).toHaveTextContent("false");
-    expect(localStorage.getItem("comma.home.deskCollapsed")).toBeNull();
+    await user.click(screen.getByTestId("fp-later-toggle"));
+    const tray = screen.getByTestId("fp-snoozed-tray");
+    // The later list takes the stage while it is open.
+    expect(screen.queryByTestId("fp-card-feed")).toBeNull();
+    await user.click(within(tray).getByRole("button", { name: "Restore" }));
+    expect(screen.queryByTestId("fp-snoozed-tray")).toBeNull();
+    expect(screen.getByTestId("fp-card-routine:auto:monday")).toBeVisible();
   });
 
-  it("opens the deck for a reader who folded the three-column Home's Tasks rail", () => {
-    localStorage.setItem("comma.homeRailCollapsed", JSON.stringify({ tasks: true }));
-    render(
-      <CommaI18nProvider>
-        <HomeFirstPrinciples
-          items={sampleItems()}
-          onExecute={vi.fn()}
-          renderRouterChat={() => null}
-          workspaceId="ws-1"
-        />
-      </CommaI18nProvider>
-    );
-
-    expect(screen.getByTestId("home-first-principles")).toHaveAttribute(
-      "data-deck-collapsed",
-      "false"
-    );
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
-      "data-folded",
-      "false"
-    );
-    expect(screen.getByTestId("home-tasks-rail-handle")).toHaveAttribute(
-      "aria-expanded",
-      "true"
-    );
-  });
-
-  it("unfolds a folded deck when a Router Chat card anchor focuses a card", async () => {
-    const user = userEvent.setup();
-    localStorage.setItem("comma.home.deskCollapsed", "1");
-    render(
-      <CommaI18nProvider>
-        <HomeFirstPrinciples
-          items={sampleItems()}
-          onExecute={vi.fn()}
-          renderRouterChat={({ focusItem }) => (
-            <button
-              data-testid="anchor-chip"
-              onClick={() => focusItem("routine:auto:monday")}
-              type="button"
-            >
-              Monday digest
-            </button>
-          )}
-          workspaceId="ws-1"
-        />
-      </CommaI18nProvider>
-    );
-
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
-      "data-folded",
-      "true"
-    );
-    await user.click(screen.getByTestId("anchor-chip"));
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
-      "data-folded",
-      "false"
-    );
-    expect(screen.getByTestId("fp-card-routine:auto:monday")).toHaveAttribute(
-      "data-focused",
-      "true"
-    );
-  });
-
-  it("keeps an empty deck open with its seam", () => {
+  it("says the deck is cleared inside the window when nothing is left", () => {
     render(
       <CommaI18nProvider>
         <HomeFirstPrinciples
@@ -473,159 +512,13 @@ describe("HomeFirstPrinciples (Two-Hemisphere Executive Desk)", () => {
       </CommaI18nProvider>
     );
 
-    // Nothing to decide (or not loaded yet): the deck stays open and
-    // says it is cleared, under its title and refresh, and its seam can fold it.
-    expect(screen.getByTestId("home-first-principles")).toHaveAttribute(
-      "data-deck-collapsed",
-      "false"
-    );
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
-      "data-folded",
-      "false"
-    );
-    expect(screen.getByTestId("home-tasks-rail-handle")).toHaveAttribute(
-      "aria-expanded",
-      "true"
-    );
+    // The greeting stays the window's button with nothing to decide.
+    openDeck();
     expect(screen.getByRole("heading", { name: "To decide" })).toBeVisible();
+    expect(screen.queryByTestId("fp-deck-counter")).toBeNull();
     expect(screen.getByTestId("fp-refresh-briefing")).toBeVisible();
     expect(screen.getByTestId("fp-cleared-state")).toHaveTextContent("All caught up");
     expect(screen.getByTestId("empty-flag")).toHaveTextContent("true");
-  });
-
-  it("folds the deck away on a desk too narrow for both, cards included", () => {
-    // A desk at most 820px wide has no room for the deck beside Router Chat.
-    stubProperty(HTMLElement.prototype, "clientWidth", { get: () => 760 });
-    render(
-      <CommaI18nProvider>
-        <HomeFirstPrinciples
-          items={sampleItems()}
-          onExecute={vi.fn()}
-          renderRouterChat={({ deckCollapsed }) => (
-            <div data-testid="router-deck-state">{String(deckCollapsed)}</div>
-          )}
-          workspaceId="ws-1"
-        />
-      </CommaI18nProvider>
-    );
-
-    const desk = screen.getByTestId("home-first-principles");
-    expect(desk).toHaveAttribute("data-deck-collapsed", "true");
-    expect(desk).not.toHaveAttribute("data-stacked");
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
-      "data-folded",
-      "true"
-    );
-    // Folded by the desk's width, not by the reader: no seam to bring it
-    // back, and nothing stored to keep it folded once the desk is wide again.
-    expect(screen.queryByTestId("home-tasks-rail-handle")).toBeNull();
-    expect(screen.getByTestId("router-deck-state")).toHaveTextContent("true");
-    expect(localStorage.getItem("comma.home.deskCollapsed")).toBeNull();
-  });
-
-  it("folds and unfolds the deck in the same commit as toggling the right sidebar, without waiting for ResizeObserver", () => {
-    // Freeze ResizeObserver so it never delivers a post-paint notification;
-    // the desk must still re-measure synchronously in useLayoutEffect when the
-    // right sidebar opens/closes or when Home becomes visible again.
-    let currentWidth = 1280;
-    stubProperty(HTMLElement.prototype, "clientWidth", {
-      get: () => currentWidth,
-    });
-    const observe = vi.fn();
-    const disconnect = vi.fn();
-    class PassiveResizeObserver {
-      observe = observe;
-      unobserve = vi.fn();
-      disconnect = disconnect;
-    }
-    vi.stubGlobal("ResizeObserver", PassiveResizeObserver);
-
-    function Harness({ surfaceActive = true }: { surfaceActive?: boolean }) {
-      const { toggleActive } = useChatSidebarActions();
-      const sidebarOpen = useChatSidebarOpen();
-      // Mirrors RightSidebar taking its width in one step in the commit.
-      currentWidth = surfaceActive ? (sidebarOpen ? 760 : 1280) : 0;
-      return (
-        <>
-          <button
-            data-testid="toggle-sidebar"
-            onClick={() => toggleActive()}
-            type="button"
-          >
-            toggle
-          </button>
-          <HomeFirstPrinciples
-            items={sampleItems()}
-            onExecute={vi.fn()}
-            renderRouterChat={({ deckCollapsed }) => (
-              <div data-testid="router-deck-state">{String(deckCollapsed)}</div>
-            )}
-            surfaceActive={surfaceActive}
-            workspaceId="ws-1"
-          />
-        </>
-      );
-    }
-
-    try {
-      const view = render(
-        <CommaI18nProvider>
-          <ChatSidebarProvider>
-            <Harness />
-          </ChatSidebarProvider>
-        </CommaI18nProvider>
-      );
-
-      const desk = screen.getByTestId("home-first-principles");
-      const rail = screen.getByTestId("home-tasks-rail");
-      expect(desk).toHaveAttribute("data-deck-collapsed", "false");
-      expect(rail).toHaveAttribute("data-folded", "false");
-
-      // Opening the right sidebar shrinks the desk below 820px: deck folds in the same commit.
-      fireEvent.click(screen.getByTestId("toggle-sidebar"));
-      expect(desk).toHaveAttribute("data-deck-collapsed", "true");
-      expect(rail).toHaveAttribute("data-folded", "true");
-      expect(screen.getByTestId("router-deck-state")).toHaveTextContent("true");
-
-      // Closing the right sidebar widens the desk back: deck unfolds in the same commit.
-      fireEvent.click(screen.getByTestId("toggle-sidebar"));
-      expect(desk).toHaveAttribute("data-deck-collapsed", "false");
-      expect(rail).toHaveAttribute("data-folded", "false");
-      expect(screen.getByTestId("router-deck-state")).toHaveTextContent("false");
-
-      // Toggling while Home is hidden (content-visibility: hidden -> width 0)
-      // and returning to Home must also measure synchronously on return.
-      view.rerender(
-        <CommaI18nProvider>
-          <ChatSidebarProvider>
-            <Harness surfaceActive={false} />
-          </ChatSidebarProvider>
-        </CommaI18nProvider>
-      );
-      fireEvent.click(screen.getByTestId("toggle-sidebar"));
-      view.rerender(
-        <CommaI18nProvider>
-          <ChatSidebarProvider>
-            <Harness surfaceActive />
-          </ChatSidebarProvider>
-        </CommaI18nProvider>
-      );
-      expect(desk).toHaveAttribute("data-deck-collapsed", "true");
-      expect(rail).toHaveAttribute("data-folded", "true");
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("defaults the floating Router & split workspace flag on, ignores retired home desk storage, and persists opt-out", () => {
-    localStorage.setItem("comma.home.desk.v1", "0");
-    expect(readFloatingLayoutEnabled()).toBe(true);
-    setFloatingLayoutEnabled(false);
-    expect(readFloatingLayoutEnabled()).toBe(false);
-    expect(localStorage.getItem(FLOATING_LAYOUT_STORAGE_KEY)).toBe("0");
-    setFloatingLayoutEnabled(true);
-    expect(readFloatingLayoutEnabled()).toBe(true);
-    expect(localStorage.getItem(FLOATING_LAYOUT_STORAGE_KEY)).toBeNull();
   });
 
   it("includes the year when an origin timestamp is from a previous year", () => {
@@ -687,12 +580,16 @@ describe("HomeFirstPrinciples (Two-Hemisphere Executive Desk)", () => {
       </CommaI18nProvider>
     );
 
+    openDeck();
+
     expect(screen.getByTestId(`fp-origin-${priorYearItem.id}`)).toHaveTextContent(
       "2025"
     );
+    showCard(sameYearItem.id);
     expect(screen.getByTestId(`fp-origin-${sameYearItem.id}`)).not.toHaveTextContent(
       String(new Date(FIXED_NOW).getFullYear())
     );
+    showCard(invalidTimeItem.id);
     expect(screen.queryByTestId(`fp-origin-${invalidTimeItem.id}`)).toBeNull();
   });
 });
@@ -733,6 +630,7 @@ function renderDeck(
       />
     </CommaI18nProvider>
   );
+  openDeck();
   return { ...view, onDismiss, onExecute };
 }
 
@@ -904,10 +802,16 @@ describe("Home decision deck: actions, Undo and refresh", () => {
     expect(screen.queryByTestId("fp-settled-undo")).toBeNull();
   });
 
-  it("names the chat button for what it does", () => {
+  it("names the card's quieter decisions in words, not bare glyphs", () => {
     renderDeck();
     expect(screen.getByTestId("fp-discuss-routine:card:row")).toHaveAccessibleName(
       "Edit in chat"
+    );
+    expect(screen.getByTestId("fp-snooze-routine:card:row")).toHaveAccessibleName(
+      "Later"
+    );
+    expect(screen.getByTestId("fp-dismiss-routine:card:row")).toHaveAccessibleName(
+      "Done"
     );
   });
 
@@ -963,6 +867,7 @@ describe("Editing a card's proposed text", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
     const card = screen.getByTestId("fp-card-routine:mail:edit");
     const field = within(card).getByRole("textbox", { name: "Editable draft" });
     expect(field).toHaveValue("Hi Priya,\n\nSSO is included on Business.");
@@ -994,6 +899,7 @@ describe("Editing a card's proposed text", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
     const card = screen.getByTestId("fp-card-routine:mail:edit");
     const field = within(card).getByRole("textbox", { name: "Editable draft" });
     await user.type(field, " Cheers");
@@ -1032,6 +938,7 @@ describe("Editing a card's proposed text", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
     const card = screen.getByTestId("fp-card-task:diff");
     await user.click(within(card).getByRole("button", { name: "Add a note" }));
     const field = within(card).getByRole("textbox", { name: "Comment" });
@@ -1077,7 +984,9 @@ describe("A card's chat button and its other actions", () => {
     const user = userEvent.setup();
     const onDiscuss = vi.fn();
     const view = render(deck(new Set(), onDiscuss));
+    openDeck();
     await user.click(screen.getByTestId("fp-discuss-routine:a"));
+    showCard("routine:b");
     await user.click(screen.getByTestId("fp-discuss-routine:b"));
     expect(onDiscuss).toHaveBeenCalledTimes(2);
 
@@ -1085,10 +994,12 @@ describe("A card's chat button and its other actions", () => {
     view.rerender(
       deck(new Set([first.discussPrompt, second.discussPrompt]), onDiscuss)
     );
+    showCard("routine:a");
     expect(screen.getByTestId("fp-discuss-routine:a")).toHaveAttribute(
       "data-active",
       "true"
     );
+    showCard("routine:b");
     expect(screen.getByTestId("fp-discuss-routine:b")).toHaveAttribute(
       "data-active",
       "true"
@@ -1096,9 +1007,11 @@ describe("A card's chat button and its other actions", () => {
 
     // The reader removes the first card's snippet (its ×): only that one goes out.
     view.rerender(deck(new Set([second.discussPrompt]), onDiscuss));
+    showCard("routine:a");
     expect(screen.getByTestId("fp-discuss-routine:a")).not.toHaveAttribute(
       "data-active"
     );
+    showCard("routine:b");
     expect(screen.getByTestId("fp-discuss-routine:b")).toHaveAttribute(
       "data-active",
       "true"
@@ -1115,10 +1028,12 @@ describe("A card's chat button and its other actions", () => {
     const user = userEvent.setup();
     const onDiscuss = vi.fn();
     render(deck(new Set(), onDiscuss));
+    openDeck();
     await user.click(screen.getByTestId("fp-more-routine:a"));
     await user.click(await screen.findByRole("menuitem", { name: "Edit in chat" }));
     expect(onDiscuss).toHaveBeenCalledWith(first, first.discussPrompt);
 
+    openDeck();
     await user.click(screen.getByTestId("fp-more-routine:a"));
     await user.click(await screen.findByRole("menuitem", { name: "Mark as done" }));
     expect(screen.queryByTestId("fp-card-routine:a")).toBeNull();
@@ -1147,6 +1062,7 @@ describe("A suggestion's source", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
     const card = screen.getByTestId("fp-card-routine:mail");
     const open = within(card).getByRole("button", {
       name: "Open in Microsoft Outlook",
@@ -1156,8 +1072,11 @@ describe("A suggestion's source", () => {
     expect(card).not.toHaveTextContent("Open source");
     await user.click(open);
     expect(onOpenSource).toHaveBeenCalledWith(opens);
+    // The source opens beside Home: the window steps aside.
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
 
     // A source with nothing to open is only named there.
+    showCard("routine:plain");
     const plain = screen.getByTestId("fp-card-routine:plain");
     expect(within(plain).queryByRole("button", { name: /Open in/ })).toBeNull();
     expect(within(plain).getByText("Linear").closest("header")).not.toBeNull();
@@ -1205,9 +1124,11 @@ describe("When a card last changed", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
     const time = within(screen.getByTestId("fp-card-task:poster")).getByText("3h ago");
     expect(time.closest("header")).not.toBeNull();
     expect(time).toHaveAttribute("datetime", "2026-12-01T11:00:00.000Z");
+    showCard("routine:plain");
     expect(
       screen.getByTestId("fp-card-routine:plain").querySelector("time")
     ).toBeNull();
@@ -1247,6 +1168,7 @@ describe("A drafted reply's original", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
     const card = screen.getByTestId("fp-card-routine:reply-original");
     expect(
       within(card).queryByRole("button", { name: /Re: Follow-up|Original/ })
@@ -1316,51 +1238,48 @@ describe("Whose words a card shows", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
+    expect(
+      screen.getByText("v2 is ready with the brand font.").closest("blockquote")
+    ).toBeNull();
+    showCard("routine:issue");
     expect(
       screen
         .getByText("GLASS-412 still needs the yearly toggle before Thursday.")
         .closest("blockquote")
     ).not.toBeNull();
+    showCard("routine:reply");
     expect(
       screen.getByText("Is SSO included on the Business plan?").closest("blockquote")
     ).not.toBeNull();
     expect(
       screen.getByTestId("fp-editor-routine:reply").closest("blockquote")
     ).toBeNull();
-    expect(
-      screen.getByText("v2 is ready with the brand font.").closest("blockquote")
-    ).toBeNull();
   });
 });
 
-/**
- * Lays the deck's cards out 100px apart, in order, and records each glide,
- * for the running test.
- */
-function measuredDeck() {
-  const glides: { id: string | undefined; keyframes: unknown }[] = [];
+/** Records each animation started on an element, for the running test. */
+function recordAnimations() {
+  const played: { card: string | undefined; ghost: boolean; keyframes: Keyframe[] }[] =
+    [];
   stubProperty(HTMLElement.prototype, "animate", {
-    value(this: HTMLElement, keyframes: unknown) {
-      glides.push({ id: this.dataset.fpCardId, keyframes });
+    value(this: HTMLElement, keyframes: Keyframe[]) {
+      played.push({
+        card: this.dataset.fpCardId,
+        ghost: this.classList.contains("comma-fp-feed-ghost"),
+        keyframes,
+      });
       return { cancel() {}, finished: Promise.resolve() };
     },
   });
-  stubProperty(HTMLElement.prototype, "offsetTop", {
-    get(this: HTMLElement) {
-      if (this.dataset.fpCardId === undefined) return 0;
-      const cards = [
-        ...(this.parentElement?.querySelectorAll("[data-fp-card-id]") ?? []),
-      ];
-      return cards.indexOf(this) * 100;
-    },
-  });
-  return glides;
+  return played;
 }
 
 const liveDeck = (items: HomeReviewItem[]) => (
   <CommaI18nProvider>
     <HomeFirstPrinciples
       items={items}
+      onDismiss={vi.fn(async () => true)}
       onExecute={vi.fn()}
       renderRouterChat={() => <div />}
       workspaceId="ws-live"
@@ -1368,43 +1287,31 @@ const liveDeck = (items: HomeReviewItem[]) => (
   </CommaI18nProvider>
 );
 
-describe("A card that arrives live", () => {
+describe("The deck's motion", () => {
   const first = routineCard("routine:first", "Triage the launch issues");
   const second = routineCard("routine:second", "Summarise the customer bugs");
   const arrival = routineCard("routine:arrival", "Reply to the pricing question");
 
-  it("makes room: the cards below glide down from where they were", () => {
-    const glides = measuredDeck();
+  it("throws a decided card off the stack and raises the next, but stays still for what nobody did here", () => {
+    const played = recordAnimations();
     const view = render(liveDeck([first, second]));
-    // The feed is live two frames after its first paint.
-    act(() => clock.advance(64));
+    openDeck();
+    // A card arriving live joins the stack without moving the top card.
     view.rerender(liveDeck([arrival, first, second]));
-    expect(glides).toEqual([
-      {
-        id: "routine:first",
-        keyframes: [
-          { transform: "translateY(-100px)" },
-          { transform: "translateY(0)" },
-        ],
-      },
-      {
-        id: "routine:second",
-        keyframes: [
-          { transform: "translateY(-100px)" },
-          { transform: "translateY(0)" },
-        ],
-      },
-    ]);
+    expect(played).toEqual([]);
+    expect(screen.getByTestId("fp-card-routine:first")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("fp-dismiss-routine:first"));
+    const thrown = played.find((entry) => entry.ghost);
+    // Marked done goes left, and the copy thrown is no card.
+    expect(String(thrown?.keyframes.at(-1)?.transform)).toContain("translate(-");
+    expect(thrown?.card).toBeUndefined();
+    expect(played.some((entry) => entry.card === "routine:second")).toBe(true);
+    expect(screen.getByTestId("fp-card-routine:second")).toBeVisible();
   });
 
-  it("stays still on its first paint and when motion is reduced", () => {
-    const glides = measuredDeck();
-    // Cards that are there before the feed is live do not move.
-    const early = render(liveDeck([first, second]));
-    early.rerender(liveDeck([arrival, first, second]));
-    expect(glides).toEqual([]);
-    early.unmount();
-
+  it("switches cards without motion when motion is reduced", () => {
+    const played = recordAnimations();
     stubProperty(window, "matchMedia", {
       value: (query: string) => ({
         matches: query.includes("reduce"),
@@ -1413,10 +1320,12 @@ describe("A card that arrives live", () => {
         removeEventListener() {},
       }),
     });
-    const reduced = render(liveDeck([first, second]));
-    act(() => clock.advance(64));
-    reduced.rerender(liveDeck([arrival, first, second]));
-    expect(glides).toEqual([]);
+    render(liveDeck([first, second]));
+    openDeck();
+    fireEvent.click(screen.getByTestId("fp-deck-next"));
+    expect(screen.getByTestId("fp-card-routine:second")).toBeVisible();
+    fireEvent.click(screen.getByTestId("fp-dismiss-routine:second"));
+    expect(played).toEqual([]);
   });
 });
 
@@ -1434,6 +1343,7 @@ describe("Clearing the deck", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
     await user.click(screen.getByTestId("fp-dismiss-routine:last"));
     const cleared = screen.getByTestId("routines-cleared");
     expect(cleared).toHaveAttribute("data-celebrating", "true");
@@ -1450,6 +1360,8 @@ describe("Clearing the deck", () => {
         />
       </CommaI18nProvider>
     );
+
+    openDeck();
     expect(screen.getByTestId("routines-cleared")).not.toHaveAttribute(
       "data-celebrating"
     );
@@ -1523,11 +1435,9 @@ describe("An empty deck before the first briefing", () => {
     const user = userEvent.setup();
     const onConnectApps = vi.fn();
     render(briefingDeck(briefingOf([]), { onConnectApps }));
+    openDeck();
 
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
-      "data-folded",
-      "false"
-    );
+    expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
     const empty = screen.getByTestId("recommendations-empty");
     expect(empty).toHaveTextContent("Connect apps to get your daily briefing");
     // Four sample app marks stand in for the apps a briefing reads.
@@ -1542,6 +1452,7 @@ describe("An empty deck before the first briefing", () => {
     const { rerender } = render(
       briefingDeck(briefingOf([githubSource]), { isRefreshingBriefing: true })
     );
+    openDeck();
     expect(screen.getByTestId("recommendations-generating")).toHaveTextContent(
       "Generating your briefing…"
     );
@@ -1567,10 +1478,8 @@ describe("An empty deck before the first briefing", () => {
 
   it("says nothing until the briefing's first read answers", () => {
     render(briefingDeck({ discovering: false, envelope: undefined }));
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
-      "data-folded",
-      "false"
-    );
+    openDeck();
+    expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
     expect(screen.getByTestId("fp-briefing-empty")).toBeEmptyDOMElement();
     expect(screen.queryByTestId("fp-cleared-state")).toBeNull();
   });
@@ -1582,6 +1491,7 @@ describe("An empty deck before the first briefing", () => {
         briefingOf([githubSource], { snapshot: { cards: [], generation: 1 } })
       )
     );
+    openDeck();
     expect(screen.getByTestId("fp-cleared-state")).toHaveTextContent("All caught up");
     expect(screen.queryByTestId("fp-briefing-empty")).toBeNull();
     unmount();
@@ -1592,6 +1502,8 @@ describe("An empty deck before the first briefing", () => {
         onConnectApps: vi.fn(),
       })
     );
+
+    openDeck();
     await user.click(screen.getByTestId("fp-dismiss-routine:only"));
     expect(screen.getByTestId("routines-cleared")).toHaveAttribute(
       "data-celebrating",
@@ -1719,6 +1631,7 @@ describe("An empty deck before the first briefing", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
     const card = screen.getByTestId(`fp-card-${item.id}`);
     const sourceBtn = within(card).getByTestId(`fp-source-${item.id}`);
     expect(sourceBtn).toHaveTextContent("Slack");
@@ -1737,7 +1650,10 @@ describe("An empty deck before the first briefing", () => {
     fireEvent.click(blockquote!);
     expect(onOpenUrl).toHaveBeenCalledTimes(1);
     expect(onOpenUrl).toHaveBeenCalledWith(slackUrl);
-    fireEvent.click(within(card).getByTestId(`fp-primary-${item.id}`));
+    // The source opens beside Home, so the window steps aside.
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
+    openDeck();
+    fireEvent.click(screen.getByTestId(`fp-primary-${item.id}`));
     expect(onExecute).toHaveBeenCalledTimes(1);
     expect(onOpenUrl).toHaveBeenCalledTimes(1);
   });
@@ -1921,6 +1837,7 @@ describe("An empty deck before the first briefing", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
 
     const slackCard = screen.getByTestId(`fp-card-${slackItem.id}`);
     // Layer 2: Comma understanding is unquoted prose (not in blockquote).
@@ -1964,22 +1881,26 @@ describe("An empty deck before the first briefing", () => {
     expect(builtPrompt).toContain("Hold v0.4 until CI is green.");
     expect(builtPrompt).toContain(slackUrl);
 
-    // Gmail card with `draft` deliveryMode shows honest "Save Gmail draft" button.
-    const gmailCard = screen.getByTestId(`fp-card-${gmailItem.id}`);
-    expect(
-      within(gmailCard).getByTestId(`fp-primary-${gmailItem.id}`)
-    ).toHaveTextContent("Save Gmail draft");
-
     // Clicking understanding prose jumps to sourceUrl.
     fireEvent.click(understanding);
     expect(onOpenUrl).toHaveBeenCalledWith(slackUrl);
 
-    fireEvent.click(primaryBtn);
+    // The window stepped aside for the source; back in it, the card kept
+    // the chosen option and its draft.
+    openDeck();
+    fireEvent.click(screen.getByTestId(`fp-primary-${slackItem.id}`));
     expect(onExecute).toHaveBeenCalledWith(
       slackItem,
       "Wait until the build fix lands.",
       slackItem.brief!.options[1]
     );
+
+    // Gmail card with `draft` deliveryMode shows honest "Save Gmail draft" button.
+    showCard(gmailItem.id);
+    const gmailCard = screen.getByTestId(`fp-card-${gmailItem.id}`);
+    expect(
+      within(gmailCard).getByTestId(`fp-primary-${gmailItem.id}`)
+    ).toHaveTextContent("Save Gmail draft");
   });
 
   it("forwards exact connection IDs and routes draft links via onOpenSource", () => {
@@ -2172,6 +2093,7 @@ describe("An empty deck before the first briefing", () => {
         />
       </CommaI18nProvider>
     );
+    openDeck();
 
     fireEvent.click(screen.getByTestId("fp-source-routine:gmail:draft-personal"));
     expect(onOpenSource).toHaveBeenCalledWith(draftItem);
@@ -2242,6 +2164,8 @@ describe("Home link context menu", () => {
       </CommaI18nProvider>
     );
 
+    openDeck();
+
     // 1. Right-click on the header source button (#hippo ↗) -> Open in External Browser
     const sourceBtn = screen.getByTestId("fp-source-routine:slack:brief-1");
     fireEvent.contextMenu(sourceBtn, { clientX: 320, clientY: 120 });
@@ -2266,8 +2190,15 @@ describe("Home link context menu", () => {
     expect(onOpenSource).toHaveBeenCalledTimes(1);
     expect(onOpenSource).toHaveBeenCalledWith(briefCard);
 
+    // Opened in Comma beside Home: the window stepped aside.
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
+    openDeck();
+
     // 3. Right-click on the card surface -> Copy Link
-    fireEvent.contextMenu(understanding, { clientX: 200, clientY: 180 });
+    fireEvent.contextMenu(
+      screen.getByTestId("fp-brief-understanding-routine:slack:brief-1"),
+      { clientX: 200, clientY: 180 }
+    );
     const copyMenu = await screen.findByRole("menu", { name: "Link menu" });
     await user.click(within(copyMenu).getByRole("menuitem", { name: "Copy Link" }));
     expect(writeText).toHaveBeenCalledWith({ text: slackUrl });

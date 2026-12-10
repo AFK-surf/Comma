@@ -279,7 +279,7 @@ defmodule Comma.NativePushTest do
 
     registered_at = Repo.get!(Target, registration["id"]).activity_started_at
     assert :delivered = deliver_activity(registration["id"])
-    assert_receive {:request, conn, %{"aps" => aps}}
+    assert_received {:request, conn, %{"aps" => aps}}
     assert conn.host == "api.sandbox.push.apple.com"
     assert conn.request_path == "/3/device/" <> ctx.attrs["token"]
 
@@ -347,7 +347,7 @@ defmodule Comma.NativePushTest do
       Notifications.register(ctx.user, ctx.session, "live_activity", ctx.attrs)
 
     assert :delivered = deliver_activity(registration["id"])
-    assert_receive {:activity, %{"aps" => %{"event" => "update", "content-state" => first}}}
+    assert_received {:activity, %{"aps" => %{"event" => "update", "content-state" => first}}}
 
     assert Enum.map(first["tasks"], & &1["id"]) == [
              ctx.task["conversation_id"],
@@ -356,7 +356,7 @@ defmodule Comma.NativePushTest do
 
     put_task(%{ctx.task | "status" => "completed"})
     assert :delivered = deliver_activity(registration["id"])
-    assert_receive {:activity, %{"aps" => %{"event" => "update", "content-state" => next}}}
+    assert_received {:activity, %{"aps" => %{"event" => "update", "content-state" => next}}}
 
     assert Enum.map(next["tasks"], & &1["id"]) == [
              second["conversation_id"],
@@ -368,7 +368,7 @@ defmodule Comma.NativePushTest do
     put_task(%{second | "status" => "completed"})
     put_task(%{third | "status" => "cancelled"})
     assert :obsolete = deliver_activity(registration["id"])
-    assert_receive {:activity, %{"aps" => aps}}
+    assert_received {:activity, %{"aps" => aps}}
     assert aps["event"] == "end"
     assert aps["content-state"]["tasks"] == []
     assert aps["dismissal-date"] == aps["timestamp"]
@@ -401,7 +401,7 @@ defmodule Comma.NativePushTest do
     {:ok, legacy} = Accounts.create_session(ctx.user["id"])
     {:ok, registration} = Notifications.register(ctx.user, legacy, "push_to_start", ctx.attrs)
     assert :delivered = deliver_activity(registration["id"])
-    assert_receive {:started, %{"aps" => aps}}
+    assert_received {:started, %{"aps" => aps}}
     assert aps["event"] == "start"
     assert aps["input-push-token"] == 1
     assert aps["attributes-type"] == "TaskActivityAttributes"
@@ -457,7 +457,7 @@ defmodule Comma.NativePushTest do
         assert {:ok, registration} = Notifications.register(ctx.user, ctx.session, kind, attrs)
         target = Repo.get!(Target, registration["id"])
         assert :ok = APNs.send(target, %{"aps" => %{}})
-        assert_receive {:profile_request, conn}
+        assert_received {:profile_request, conn}
 
         assert conn.host ==
                  if(environment == "sandbox",
@@ -522,7 +522,7 @@ defmodule Comma.NativePushTest do
         task = %{ctx.task | "status" => status}
         put_task(task)
         assert :delivered = Notifications.deliver(registration["id"], ctx.task["conversation_id"])
-        assert_receive {:ordinary_alert, payload}
+        assert_received {:ordinary_alert, payload}
 
         assert payload == %{
                  "aps" => %{
@@ -580,7 +580,7 @@ defmodule Comma.NativePushTest do
       )
 
     assert :delivered = Notifications.deliver_router(registration["id"])
-    assert_receive {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 0}}}
+    assert_received {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 0}}}
     reply = %{historical | "message_id" => Ids.new_message_id(), "seq" => 2}
 
     mirror = %{
@@ -601,7 +601,7 @@ defmodule Comma.NativePushTest do
     })
 
     assert :delivered = Notifications.deliver_router(registration["id"])
-    assert_receive {:router_push, payload}
+    assert_received {:router_push, payload}
 
     assert payload == %{
              "type" => "router_message",
@@ -659,11 +659,11 @@ defmodule Comma.NativePushTest do
       )
 
     assert :delivered = Notifications.deliver_router(next["id"])
-    assert_receive {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 3}}}
+    assert_received {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 3}}}
 
     put_task(%{ctx.task | "status" => "completed"})
     assert :delivered = Notifications.deliver(registration["id"], ctx.task["conversation_id"])
-    assert_receive {:router_push, %{"task_id" => _, "aps" => %{"badge" => 3}}}
+    assert_received {:router_push, %{"task_id" => _, "aps" => %{"badge" => 3}}}
 
     assert {:ok, %{"unread_count" => 0}} =
              Comma.RouterNotifications.read(
@@ -674,9 +674,9 @@ defmodule Comma.NativePushTest do
              )
 
     assert :delivered = Notifications.deliver_router(registration["id"])
-    assert_receive {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 0}}}
+    assert_received {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 0}}}
     assert :delivered = Notifications.deliver_router(next["id"])
-    assert_receive {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 0}}}
+    assert_received {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 0}}}
   end
 
   test "re-registering the same device token under a new session retires stale session targets",
@@ -741,7 +741,7 @@ defmodule Comma.NativePushTest do
     end)
 
     assert :delivered = Notifications.deliver(registration["id"], task["conversation_id"])
-    assert_receive {:parallel_alert, _}
+    assert_received {:parallel_alert, _}
   end
 
   test "ordinary scope is the supported default Group; failed replacement retains old scope",

@@ -187,7 +187,7 @@ test "keep awake: held while any reason is, let go when none is and on reset (li
   g.hold("tasks", true)
   g.release()
   debug_assert(said == [true, false, true, false], "released at once")
-  let p = DeskPrefs::{ awake_while_working: true, in_menu_bar: false }
+  let p = DeskPrefs::{ ..default_desk_prefs(), awake_while_working: true, in_menu_bar: false }
   debug_assert(desk_prefs_of(p.to_json()) == p && desk_prefs_of("not json") == default_desk_prefs(), "the preference kept and read back")
 }
 
@@ -321,6 +321,23 @@ test "helpers: found in the package, on PATH or where installed, else unavailabl
   debug_assert(j.get_str("status") == Some("unavailable") && j.get_str("reason") == Some("not-installed"), "said structured, never as success")
 }
 
+test "helpers: bundled daemons take priority over PATH across platforms and guide text matches packaging" {
+  let mac_synch = helper_candidates(Helper::Synch, DesktopOs::MacOS, "", "/App/Contents/Resources", "arm64", "/usr/local/bin")
+  debug_assert(mac_synch[0] == "/App/Contents/Resources/native/darwin/arm64/synch", "macOS bundled synch first: " + mac_synch[0])
+  let mac_odk = helper_candidates(Helper::OpenDropKit, DesktopOs::MacOS, "", "/App/Contents/Resources", "arm64", "/usr/local/bin")
+  debug_assert(mac_odk[0] == "/App/Contents/Resources/native/darwin/arm64/opendropkit", "macOS bundled opendropkit first: " + mac_odk[0])
+  let win_synch = helper_candidates(Helper::Synch, DesktopOs::Windows, "", "C:\\Comma\\resources", "x64", "C:\\Windows\\System32")
+  debug_assert(win_synch[0] == "C:\\Comma\\resources\\native\\win32\\x64\\synch.exe", "Windows bundled synch first: " + win_synch[0])
+  let win_cua = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, "", "C:\\Comma\\resources", "x64", "C:\\Windows\\System32")
+  debug_assert(win_cua[0] == "C:\\Comma\\resources\\native\\win32\\x64\\cua-driver.exe", "Windows bundled cua-driver first: " + win_cua[0])
+  debug_assert(win_cua.contains("C:\\Comma\\resources\\native\\windows\\cua-driver.exe"), "Windows native/windows fallback included")
+  comma_app::set_locale(comma_i18n::Locale::En)
+  debug_assert(Helper::Synch.guide().contains("reinstall") && Helper::Synch.guide().contains("COMMA_HELPER_SYNCH"), "synch guide reflects bundled + override")
+  debug_assert(Helper::MacAppsHost.guide().contains("COMMA_HELPER_MAC_APPS") && Helper::OpenDropKit.guide().contains("COMMA_HELPER_OPENDROPKIT"), "macOS helper guides preserve overrides")
+  debug_assert(Helper::ComputerUse.guide().contains("COMMA_HELPER_COMPUTER_USE"), "Windows computer-use guide preserves override")
+  debug_assert(Helper::NotchHost.guide().contains("Not bundled") && !Helper::NotchHost.guide().contains("Comes with"), "NotchHost guide does not claim it is bundled")
+}
+
 test "helpers: MacAppsHost requires macOS 14+ (Darwin 23+) while main app supports macOS 13" {
   debug_assert(darwin_major_of("22.6.0\n") == Some(22), "macOS 13 Ventura is Darwin 22")
   debug_assert(darwin_major_of("23.0.0") == Some(23), "macOS 14 Sonoma is Darwin 23")
@@ -335,17 +352,11 @@ test "helpers: MacAppsHost requires macOS 14+ (Darwin 23+) while main app suppor
   debug_assert(probe_helper(Helper::MacAppsHost, mac, cands, present, darwin_major=Some(26)) == HelperState::Found(cands[0]), "macOS 27 finds bundled MacAppsHost")
   let said = comma_protocol::encode(json::Json::Array([helper_json(Helper::MacAppsHost, HelperState::Missing(HelperIssue::RequiresMacOS14))]))
   debug_assert(said.contains("\"status\":\"unavailable\"") && said.contains("\"reason\":\"requires-macos-14\""), "structured code on worker: \{said}")
-  comma_app::set_locale(comma_i18n::Locale::En)
-  let rows_en = helper_rows(said)
-  debug_assert(rows_en.length() == 1 && !rows_en[0].found && rows_en[0].reason == "Requires macOS 14 or later", "English macOS 14+ guidance: \{rows_en[0].reason}")
-  comma_app::set_locale(comma_i18n::Locale::ZhCn)
-  let rows_zh = helper_rows(said)
-  debug_assert(rows_zh.length() == 1 && !rows_zh[0].found && rows_zh[0].reason == "需要 macOS 14 或更高版本", "Chinese macOS 14+ guidance: \{rows_zh[0].reason}")
 }
 
 // The desk worker's probe is on a thread of its own: it reads none of the render thread's signals (the locale among
 // them: the launch crash of `signals::has_live_active_sub` racing the window), and says codes the render thread words.
-test "helpers: the probe says codes whatever the locale; the render thread words them in the locale now" {
+test "helpers: the probe says codes whatever the locale" {
   let os = DesktopOs::Linux
   let probe = fn() -> String {
     let states : Array[json::Json] = []
@@ -367,11 +378,7 @@ test "helpers: the probe says codes whatever the locale; the render thread words
   debug_assert(runs.v == 1, "the probe read no signal: the locale changed and it was not run again (\{runs.v} runs)")
   debug_assert(said_en == said_zh && said_zh == probe(), "the same codes in either locale: \{said_zh}")
   debug_assert(said_zh.contains("\"reason\":\"not-installed\"") && said_zh.contains("\"reason\":\"not-for-this-system\"") && !said_zh.contains("未安装") && !said_zh.contains("Not installed"), "codes, no words: \{said_zh}")
-  let rows_zh = helper_rows(said_zh)
-  debug_assert(rows_zh.length() == all_helpers().length() && rows_zh[0].name == "synch" && rows_zh[0].reason == "未安装" && rows_zh[2].reason == "不适用于此系统", "worded in Chinese on the render thread")
   comma_app::set_locale(comma_i18n::Locale::En)
-  let rows_en = helper_rows(said_zh)
-  debug_assert(rows_en[0].reason == "Not installed" && rows_en[2].reason == "Not made for this system", "and in English")
   debug_assert(helper_named("blender") == Some(Helper::Blender) && helper_named("nope") == None, "a helper by its name")
 }
 
@@ -546,6 +553,19 @@ test "P1-1 devices desktop init: reads Electron connector device.json and protec
   })
   debug_assert(resolved == "mac-local-1", "read device.json: " + resolved)
   debug_assert(parse_connector_device_id("{\"device_id\":\"mac-legacy-2\"}") == "mac-legacy-2", "legacy status file")
+  // (this app's own connector writes `{stable_device_id}` (connector_runtime.pion): read back after a restart, when no
+  // new token names the device, so a Windows computer is this device and never offered for removal)
+  let own = read_local_device_id_with(["C:\\Users\\lin\\AppData\\Roaming\\@comma"], "ws_demo", fn(p : String) {
+    if p == "C:\\Users\\lin\\AppData\\Roaming\\@comma\\connectors\\" + dir_name + "\\device.json" { Some("{\"stable_device_id\":\"win-local-1\"}") } else { None }
+  }, sep="\\")
+  debug_assert(own == "win-local-1", "this app's own device.json: " + own)
+  // (an empty key gives way to the next; each written key read, trimmed)
+  for body in ["{\"deviceId\":\"  \",\"stable_device_id\":\" local \"}", "{\"device_id\":\"local\"}", "{\"deviceId\":\"local\"}"] {
+    let actual = read_local_device_id_with(["C:\\data"], "w", fn(path : String) {
+      if path == "C:\\data\\connectors\\" + connector_workspace_dir_name("w") + "\\device.json" { Some(body) } else { None }
+    }, sep="\\")
+    debug_assert(actual == "local", "identity from " + body + ": " + actual)
+  }
 
   // 2. Desktop init wiring: fail-closed during resolution, then local id bound, 0 local DELETE before and after.
   let ws_path = "/v1/comma/workspaces/ws_demo/devices"

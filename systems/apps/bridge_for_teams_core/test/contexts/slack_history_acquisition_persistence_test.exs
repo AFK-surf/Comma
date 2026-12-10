@@ -136,7 +136,7 @@ defmodule BridgeForTeams.SlackHistoryAcquisitionPersistenceTest do
     assert receipt.accepted_connect_generation == "gen-1"
     assert receipt.accepted_channel_authority_revision == String.duplicate("a", 64)
 
-    assert_receive {:salix_page_request, request}
+    assert_received {:salix_page_request, request}
     assert request.tenant_id == ctx.org.salix_tenant_id
     assert request.group_id == ctx.project.salix_group_id
     assert request.expected_workspace_id == "T_HISTORY"

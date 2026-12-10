@@ -40,6 +40,7 @@ defmodule SalixStore.AgentVMMRegistrations do
             delivery_target_id: attrs.delivery_target_id,
             authorizing_subject_id: attrs[:authorizing_subject_id],
             authorizing_audience: attrs[:authorizing_audience],
+            workspace_binding_version: attrs[:workspace_binding_version],
             status: "enrolling",
             revision: 1,
             policy_revision: 1,
@@ -179,6 +180,7 @@ defmodule SalixStore.AgentVMMRegistrations do
                    do: Repo.rollback(:host_identity_mismatch)
 
             if AgentVMM.authorization_expired?(r, now), do: Repo.rollback(:authorization_expired)
+            current_owner!(r, opts)
 
           not pending?(r) ->
             Repo.rollback(:credential_reauthorization_required)

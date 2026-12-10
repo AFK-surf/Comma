@@ -252,18 +252,23 @@ export type CallFn = <N extends CallName>(
   signal?: AbortSignal
 ) => Promise<Calls[N]["result"]>;
 
-/** Makes named calls on the core. */
+const callsByClient = new WeakMap<CoreClient, CallFn>();
+const missingCoreCall: CallFn = () =>
+  Promise.reject(
+    new CoreError({ code: "no_core", message: "No core is connected here." })
+  );
+
+/** Makes named calls on the core; one stable function per `CoreClient`. */
 export function useCall(): CallFn {
   const client = useContext(CoreContext);
-  return useCallback<CallFn>(
-    (name, params, signal) =>
-      client
-        ? (client.call(name, params, undefined, signal) as never)
-        : Promise.reject(
-            new CoreError({ code: "no_core", message: "No core is connected here." })
-          ),
-    [client]
-  );
+  if (!client) return missingCoreCall;
+  let fn = callsByClient.get(client);
+  if (!fn) {
+    fn = (name, params, signal) =>
+      client.call(name, params, undefined, signal) as never;
+    callsByClient.set(client, fn);
+  }
+  return fn;
 }
 
 /**

@@ -1,4 +1,6 @@
 import type {
+  Collaboration,
+  TaskRequestContact,
   UpcomingMeetingItem,
   UpcomingMeetingPlatform,
 } from "@comma/core/contract";
@@ -8,7 +10,17 @@ import type {
   RecommendationSource,
 } from "@comma/recommendation-contract";
 import { uiClock } from "@comma/ui/clock";
-import { CalendarIcon, LoaderIcon, PlusSmallIcon } from "@comma/ui/components/icons";
+import { Button } from "@comma/ui/components/Button";
+import { Dialog } from "@comma/ui/components/dialog";
+import {
+  CalendarIcon,
+  CircleMinusOutlineIcon,
+  InviteIcon,
+  LoaderIcon,
+  MoreHorizontalIcon,
+  PlusSmallIcon,
+} from "@comma/ui/components/icons";
+import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/menu";
 import {
   GithubProviderLogo,
   GoogleCalendarProviderLogo,
@@ -17,15 +29,17 @@ import {
   SlackProviderLogo,
 } from "@comma/ui/components/provider-brand-logos";
 import { taskStatusIcon } from "@comma/ui/components/task-workspace";
-import { memo, useMemo, type MouseEvent } from "react";
+import { memo, useCallback, useMemo, useState, type MouseEvent } from "react";
 import { LinkProviderIcon } from "../links/linkPreviewCards";
 import { dedupeSourcesByApp } from "../recommendations/briefingShared";
 import type { TaskViewModel } from "../tasks/useWorkspaceTasks";
+import { HomeCalendarConnectMenu } from "./HomeCalendarConnectMenu";
 import type { HomeReviewItem } from "./homeReviewModels";
 
 const MEETINGS_LIMIT = 5;
 const TODOS_LIMIT = 5;
 const LOOPS_LIMIT = 5;
+const COLLABS_LIMIT = 5;
 const CONNECTED_LOGOS_LIMIT = 5;
 
 const PURE_CALENDAR_APP_IDS = new Set(["googlecalendar", "calendar", "applecalendar"]);
@@ -74,13 +88,40 @@ export interface HomeDailyLoopReminder {
   title: string;
 }
 
+export interface HomeDailyCollabReminder {
+  collaboration?: Collaboration | undefined;
+  id: string;
+  invited: boolean;
+  kind: "hosted_task" | "collaboration";
+  meta?: string | undefined;
+  sortAt: number;
+  status: "invited" | "in_progress" | "needs_review" | "active";
+  task?: TaskViewModel | undefined;
+  title: string;
+}
+
 export interface HomeDailyRemindersModel {
+  collaborations: readonly HomeDailyCollabReminder[];
   connectedLogoSources: readonly RecommendationSource[];
   connectedSources: readonly RecommendationSource[];
   hasCalendarSource: boolean;
   loops: readonly HomeDailyLoopReminder[];
   meetings: readonly HomeDailyMeetingReminder[];
   todos: readonly HomeDailyTodoReminder[];
+}
+
+function isCollaborativeTask(task: Pick<TaskViewModel, "together">): boolean {
+  return (task.together?.length ?? 0) > 0;
+}
+
+function contactDisplayName(
+  person: { name?: string | null; email?: string | null } | null | undefined
+): string | undefined {
+  const name = person?.name?.trim();
+  if (name) return name;
+  const email = person?.email?.trim();
+  if (email) return email;
+  return undefined;
 }
 
 function normalizedAppKey(appId: string | undefined): string {
@@ -248,20 +289,30 @@ function syntheticCalendarSource(toolkit: string): RecommendationSource {
  */
 export function buildHomeDailyReminders({
   calendarConnected = false,
+  collaborations,
+  currentUserId,
   envelope,
+  formatInvitedMeta,
   items,
   locale,
   nowMs = uiClock.now(),
+  people,
   tasks,
   upcomingMeetings,
+  waitingLabel,
 }: {
   calendarConnected?: boolean | undefined;
+  collaborations?: readonly Collaboration[] | undefined;
+  currentUserId?: string | undefined;
   envelope?: RecommendationEnvelope | undefined;
+  formatInvitedMeta?: ((host: string) => string) | undefined;
   items: readonly HomeReviewItem[];
   locale: string;
   nowMs?: number | undefined;
+  people?: readonly TaskRequestContact[] | undefined;
   tasks?: readonly TaskViewModel[] | undefined;
   upcomingMeetings?: readonly UpcomingMeetingItem[] | undefined;
+  waitingLabel?: string | undefined;
 }): HomeDailyRemindersModel {
   const allSources = envelope?.settings.sources ?? [];
   const connectedSources = allSources.filter((source) => source.enabled);
@@ -445,11 +496,10 @@ export function buildHomeDailyReminders({
   meetings.sort((left, right) => left.sortMinutes - right.sortMinutes);
   const boundedMeetings = meetings.slice(0, MEETINGS_LIMIT);
 
-  // 3. Running workspace Tasks (`in_progress` only): strictly disjoint from
-  // the right-hand Decision Desk, which owns `needs_review` Tasks and
-  // actionable third-party items awaiting your decision.
+  // 3. Running workspace Tasks (`in_progress` only, non-collaborative): strictly
+  // disjoint from the right-hand Decision Desk (`needs_review`) and Collaborations.
   const todos: HomeDailyTodoReminder[] = (tasks ?? [])
-    .filter((task) => task.statusBucket === "in_progress")
+    .filter((task) => task.statusBucket === "in_progress" && !isCollaborativeTask(task))
     .toSorted((left, right) => right.updatedAt - left.updatedAt)
     .slice(0, TODOS_LIMIT)
     .map((task) => {
@@ -465,10 +515,10 @@ export function buildHomeDailyReminders({
       };
     });
 
-  // 4. Scheduled and event-triggered Loop Tasks (`loops` bucket): disjoint from
-  // one-shot `in_progress` Tasks and the right-hand Decision Desk (`needs_review`).
+  // 4. Scheduled and event-triggered Loop Tasks (`loops` bucket, non-collaborative):
+  // disjoint from one-shot `in_progress` Tasks, Collaborations, and Decision Desk.
   const loops: HomeDailyLoopReminder[] = (tasks ?? [])
-    .filter((task) => task.statusBucket === "loops")
+    .filter((task) => task.statusBucket === "loops" && !isCollaborativeTask(task))
     .toSorted((left, right) => right.updatedAt - left.updatedAt)
     .slice(0, LOOPS_LIMIT)
     .map((task) => {
@@ -490,7 +540,113 @@ export function buildHomeDailyReminders({
       };
     });
 
+  // 5. People Collaborations: active collaborative Tasks hosted in this workspace
+  // plus active/invited collaborations hosted by others (`collaborations` topic).
+  const peopleById = new Map<string, TaskRequestContact>();
+  for (const person of people ?? []) {
+    peopleById.set(person.id, person);
+  }
+  const seenCollabTaskIds = new Set<string>();
+  const collabItems: HomeDailyCollabReminder[] = [];
+
+  for (const task of tasks ?? []) {
+    if (!isCollaborativeTask(task)) continue;
+    if (
+      task.statusBucket === "done" ||
+      task.statusBucket === "cancelled" ||
+      task.statusBucket === "archived"
+    ) {
+      continue;
+    }
+    seenCollabTaskIds.add(task.conversationId);
+    const seenIds = new Set<string>();
+    const names: string[] = [];
+    for (const id of task.together ?? []) {
+      if (!id || id === currentUserId || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const label = contactDisplayName(peopleById.get(id));
+      if (label) names.push(label);
+    }
+    const meta =
+      names.length > 0
+        ? names.join(", ")
+        : task.latestAgentText?.trim() ||
+          task.lastMessage?.content?.trim() ||
+          undefined;
+    const status: HomeDailyCollabReminder["status"] =
+      task.statusBucket === "in_progress"
+        ? "in_progress"
+        : task.statusBucket === "needs_review"
+          ? "needs_review"
+          : "active";
+    collabItems.push({
+      id: `collab:host:${task.conversationId}`,
+      invited: false,
+      kind: "hosted_task",
+      meta,
+      sortAt: task.updatedAt,
+      status,
+      task,
+      title: task.title,
+    });
+  }
+
+  for (const item of collaborations ?? []) {
+    if (seenCollabTaskIds.has(item.task.id)) continue;
+    seenCollabTaskIds.add(item.task.id);
+    const invited = item.status === "invited";
+    const hostName =
+      contactDisplayName(item.host) ??
+      (item.host?.id ? contactDisplayName(peopleById.get(item.host.id)) : undefined);
+    let meta: string | undefined;
+    if (invited) {
+      meta = hostName
+        ? formatInvitedMeta
+          ? formatInvitedMeta(hostName)
+          : `${hostName} invited you`
+        : waitingLabel;
+    } else {
+      const seenIds = new Set<string>();
+      const names: string[] = [];
+      if (item.host && item.host.id !== currentUserId) {
+        seenIds.add(item.host.id);
+        if (hostName) names.push(hostName);
+      }
+      for (const member of item.members) {
+        if (member.status !== "active") continue;
+        const memberId = member.person?.id;
+        if (memberId && (memberId === currentUserId || seenIds.has(memberId))) continue;
+        if (memberId) seenIds.add(memberId);
+        const label =
+          contactDisplayName(member.person) ??
+          (memberId ? contactDisplayName(peopleById.get(memberId)) : undefined) ??
+          member.guest_name?.trim() ??
+          member.invited_email?.trim() ??
+          undefined;
+        if (label) names.push(label);
+      }
+      meta = names.length > 0 ? names.join(", ") : undefined;
+    }
+    collabItems.push({
+      collaboration: item,
+      id: `collab:member:${item.id}`,
+      invited,
+      kind: "collaboration",
+      meta,
+      sortAt: (item.invited_at ?? 0) * 1000,
+      status: invited ? "invited" : "active",
+      title: item.title,
+    });
+  }
+
+  collabItems.sort((left, right) => {
+    if (left.invited !== right.invited) return left.invited ? -1 : 1;
+    return right.sortAt - left.sortAt;
+  });
+  const boundedCollaborations = collabItems.slice(0, COLLABS_LIMIT);
+
   return {
+    collaborations: boundedCollaborations,
     connectedLogoSources,
     connectedSources,
     hasCalendarSource,
@@ -502,11 +658,16 @@ export function buildHomeDailyReminders({
 
 export interface HomeDailyRemindersProps {
   calendarConnected?: boolean | undefined;
+  collaborations?: readonly Collaboration[] | undefined;
+  currentUserId?: string | undefined;
   discovering?: boolean | undefined;
   envelope?: RecommendationEnvelope | undefined;
   items: readonly HomeReviewItem[];
   onConnectApps?: (() => void) | undefined;
   onFocusItem?: ((itemId: string) => void) | undefined;
+  onLeaveCollaboration?:
+    | ((collaboration: Collaboration) => Promise<boolean> | boolean | void)
+    | undefined;
   onLinkContextMenu?:
     | ((
         event: MouseEvent<HTMLElement>,
@@ -514,45 +675,106 @@ export interface HomeDailyRemindersProps {
         options?: { sourceId?: string | undefined }
       ) => void)
     | undefined;
+  onOpenCollaboration?: ((collaboration: Collaboration) => void) | undefined;
   onOpenTask?: ((task: TaskViewModel) => void) | undefined;
   onOpenUrl?:
     | ((url: string, options?: { sourceId?: string | undefined }) => void)
     | undefined;
+  people?: readonly TaskRequestContact[] | undefined;
+  peopleEnabled?: boolean | undefined;
   tasks?: readonly TaskViewModel[] | undefined;
   upcomingMeetings?: readonly UpcomingMeetingItem[] | undefined;
   upcomingMeetingsError?: boolean | undefined;
   upcomingMeetingsLoading?: boolean | undefined;
+  /** Where the calendar connect menu installs the calendar plugin picked. */
+  workspaceId?: string | undefined;
 }
 
 export const HomeDailyReminders = memo(function HomeDailyReminders({
   calendarConnected = false,
+  collaborations,
+  currentUserId,
   discovering = false,
   envelope,
   items,
   onConnectApps,
   onFocusItem,
+  onLeaveCollaboration,
   onLinkContextMenu,
+  onOpenCollaboration,
   onOpenTask,
   onOpenUrl,
+  people,
+  peopleEnabled = false,
   tasks,
   upcomingMeetings,
   upcomingMeetingsError = false,
   upcomingMeetingsLoading = false,
+  workspaceId,
 }: HomeDailyRemindersProps) {
   const locale = useCommaLocale();
   const messages = useCommaMessages();
+  const [leavingIds, setLeavingIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  const visibleCollaborations = useMemo(
+    () =>
+      leavingIds.size > 0
+        ? collaborations?.filter((item) => !leavingIds.has(item.id))
+        : collaborations,
+    [collaborations, leavingIds]
+  );
+
+  const handleLeaveCollaboration = useCallback(
+    (collaboration: Collaboration) => {
+      if (!onLeaveCollaboration) return;
+      setLeavingIds((prev) => {
+        const next = new Set(prev);
+        next.add(collaboration.id);
+        return next;
+      });
+      const clearLeaving = () => {
+        setLeavingIds((prev) => {
+          if (!prev.has(collaboration.id)) return prev;
+          const next = new Set(prev);
+          next.delete(collaboration.id);
+          return next;
+        });
+      };
+      void Promise.resolve(onLeaveCollaboration(collaboration)).then(
+        clearLeaving,
+        clearLeaving
+      );
+    },
+    [onLeaveCollaboration]
+  );
 
   const model = useMemo(
     () =>
       buildHomeDailyReminders({
         calendarConnected,
+        collaborations: visibleCollaborations,
+        currentUserId,
         envelope,
+        formatInvitedMeta: (host) => messages.collab_guest_invited_title({ host }),
         items,
         locale,
+        people,
         tasks,
         upcomingMeetings,
+        waitingLabel: messages.people_tasks_waiting(),
       }),
-    [calendarConnected, envelope, items, locale, tasks, upcomingMeetings]
+    [
+      calendarConnected,
+      visibleCollaborations,
+      currentUserId,
+      envelope,
+      items,
+      locale,
+      messages,
+      people,
+      tasks,
+      upcomingMeetings,
+    ]
   );
 
   const hasConnectedApps = model.connectedSources.length > 0;
@@ -561,7 +783,8 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
     model.hasCalendarSource ||
     model.meetings.length > 0 ||
     model.todos.length > 0 ||
-    model.loops.length > 0;
+    model.loops.length > 0 ||
+    model.collaborations.length > 0;
 
   // Before the first briefing read completes and with no active tasks, stay quiet
   // instead of flashing an un-authorized prompt during cold boot.
@@ -602,6 +825,7 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
 
   const showMeetingsGroup =
     model.meetings.length > 0 || model.hasCalendarSource || Boolean(onConnectApps);
+  const showCollabsGroup = peopleEnabled || model.collaborations.length > 0;
 
   return (
     <section
@@ -698,6 +922,8 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
                   {messages.home_daily_meetings_empty()}
                 </p>
               ) : null
+            ) : onConnectApps && workspaceId ? (
+              <HomeCalendarConnectMenu workspaceId={workspaceId} />
             ) : onConnectApps ? (
               <button
                 className="comma-fp-daily-inline-connect"
@@ -816,6 +1042,42 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
             <p className="comma-fp-daily-empty">{messages.home_daily_loops_empty()}</p>
           )}
         </div>
+
+        {/* People Collaborations (active hosted Tasks together + joined/invited collaborations) */}
+        {showCollabsGroup ? (
+          <div className="comma-fp-daily-group" data-testid="fp-daily-collabs">
+            <div className="comma-fp-daily-group-head">
+              <span className="comma-fp-daily-group-label">
+                {messages.home_daily_collabs()}
+              </span>
+              {model.collaborations.length > 0 ? (
+                <span className="comma-fp-daily-group-count">
+                  {model.collaborations.length}
+                </span>
+              ) : null}
+            </div>
+
+            {model.collaborations.length > 0 ? (
+              <ul className="comma-fp-daily-list">
+                {model.collaborations.map((collab) => (
+                  <HomeDailyCollabRow
+                    collab={collab}
+                    key={collab.id}
+                    onLeaveCollaboration={
+                      onLeaveCollaboration ? handleLeaveCollaboration : undefined
+                    }
+                    onOpenCollaboration={onOpenCollaboration}
+                    onOpenTask={onOpenTask}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <p className="comma-fp-daily-empty">
+                {messages.home_daily_collabs_empty()}
+              </p>
+            )}
+          </div>
+        ) : null}
       </div>
 
       {/* Connected third-party apps footer — entire row opens connected apps management */}
@@ -858,3 +1120,152 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
     </section>
   );
 });
+
+function HomeDailyCollabRow({
+  collab,
+  onLeaveCollaboration,
+  onOpenCollaboration,
+  onOpenTask,
+}: {
+  collab: HomeDailyCollabReminder;
+  onLeaveCollaboration?: ((collaboration: Collaboration) => void) | undefined;
+  onOpenCollaboration?: ((collaboration: Collaboration) => void) | undefined;
+  onOpenTask?: ((task: TaskViewModel) => void) | undefined;
+}) {
+  const messages = useCommaMessages();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmingLeave, setConfirmingLeave] = useState(false);
+
+  const memberCollab =
+    collab.kind === "collaboration" && collab.collaboration?.status === "active"
+      ? collab.collaboration
+      : undefined;
+  const canLeave = Boolean(memberCollab && onLeaveCollaboration);
+
+  const interactive =
+    collab.kind === "hosted_task"
+      ? Boolean(collab.task && onOpenTask)
+      : Boolean(collab.collaboration && onOpenCollaboration);
+
+  const handleOpen = () => {
+    if (collab.kind === "hosted_task" && collab.task) {
+      onOpenTask?.(collab.task);
+    } else if (collab.kind === "collaboration" && collab.collaboration) {
+      onOpenCollaboration?.(collab.collaboration);
+    }
+  };
+
+  const button = (
+    <button
+      className={
+        canLeave
+          ? "comma-fp-daily-row comma-fp-daily-row--has-actions"
+          : "comma-fp-daily-row"
+      }
+      data-status={collab.status}
+      data-testid="fp-daily-collab-row"
+      disabled={!interactive}
+      onClick={handleOpen}
+      type="button"
+    >
+      <span
+        aria-hidden="true"
+        className="comma-fp-daily-glyph"
+        data-status={collab.status}
+      >
+        {collab.status === "invited" ? (
+          <InviteIcon className="size-3.5" />
+        ) : collab.status === "in_progress" ? (
+          <LoaderIcon className="comma-task-status-spin size-3.5" />
+        ) : collab.status === "needs_review" ? (
+          taskStatusIcon("needs_review", { spins: false })
+        ) : (
+          taskStatusIcon("in_progress", { spins: false })
+        )}
+      </span>
+      <span className="comma-fp-daily-copy">
+        <span className="comma-fp-daily-row-title">{collab.title}</span>
+        {collab.meta ? (
+          <span className="comma-fp-daily-row-meta">{collab.meta}</span>
+        ) : null}
+      </span>
+    </button>
+  );
+
+  if (!canLeave || !memberCollab) {
+    return <li className="comma-fp-daily-item">{button}</li>;
+  }
+
+  return (
+    <li className="comma-fp-daily-item">
+      <div
+        className="comma-fp-daily-row-shell"
+        data-menu-open={menuOpen ? "true" : undefined}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          setMenuOpen(true);
+        }}
+      >
+        {button}
+        <div className="comma-fp-daily-row-actions">
+          <MenuTrigger isOpen={menuOpen} onOpenChange={setMenuOpen}>
+            <Button
+              aria-label={messages.inbox_item_actions()}
+              data-testid="fp-daily-collab-actions"
+              hierarchy="tertiary-gray"
+              iconLeading={<MoreHorizontalIcon />}
+              iconOnly
+              size="xs"
+            />
+            <MenuPopover placement="bottom end">
+              <Menu
+                aria-label={messages.inbox_item_actions()}
+                className="min-w-44 bg-popup-secondary px-sm py-sm shadow-2xl"
+                onAction={(key) => {
+                  if (String(key) === "leave") {
+                    setConfirmingLeave(true);
+                  }
+                }}
+              >
+                <MenuItem
+                  contentClassName="h-8"
+                  gutter="none"
+                  icon={<CircleMinusOutlineIcon />}
+                  id="leave"
+                  tone="destructive"
+                >
+                  {messages.people_member_leave()}
+                </MenuItem>
+              </Menu>
+            </MenuPopover>
+          </MenuTrigger>
+        </div>
+      </div>
+      {confirmingLeave ? (
+        <Dialog
+          actions={[
+            {
+              hierarchy: "secondary-gray",
+              label: messages.people_cancel(),
+              onPress: () => setConfirmingLeave(false),
+            },
+            {
+              hierarchy: "destructive",
+              label: messages.people_member_leave_confirm(),
+              onPress: () => {
+                setConfirmingLeave(false);
+                onLeaveCollaboration?.(memberCollab);
+              },
+            },
+          ]}
+          description={messages.people_member_leave_description()}
+          isOpen
+          onOpenChange={(open) => {
+            if (!open) setConfirmingLeave(false);
+          }}
+          title={messages.people_member_leave_title()}
+        />
+      ) : null}
+    </li>
+  );
+}

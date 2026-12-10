@@ -3094,6 +3094,20 @@ export class ConversationChannel {
     this.readingActivity = true;
     this.state = { ...this.state, activityEarlier: "reading" };
     this.rebuildState({ emit: true });
+    const chunks: ChatMessage[][] = [];
+    const flushChunks = (extra?: Partial<ConversationChannelState>) => {
+      if (chunks.length === 0) {
+        if (extra) this.state = { ...this.state, ...extra };
+        return;
+      }
+      const added = chunks.toReversed().flat();
+      chunks.length = 0;
+      this.state = {
+        ...this.state,
+        activityHistory: [...added, ...(this.state.activityHistory ?? [])],
+        ...extra,
+      };
+    };
     const read = Effect.gen({ self: this }, function* () {
       for (;;) {
         const before = this.activityBefore ?? this.coverage.ranges[0]?.[0];
@@ -3113,17 +3127,29 @@ export class ConversationChannel {
           "agent_task",
           this.conversationId
         );
-        this.state = {
-          ...this.state,
-          activityHistory: [...older, ...(this.state.activityHistory ?? [])],
-          ...this.loopRunsOf(page.messages),
-        };
-        this.rebuildState({ emit: true });
-        if (!page.covered || !page.hasOlder) {
+        if (older.length > 0) chunks.push(older);
+        const runs = this.loopRunsOf(page.messages);
+        const runsChanged =
+          runs.loopRuns !== undefined && runs.loopRuns !== this.state.loopRuns;
+        const done = !page.covered || !page.hasOlder;
+        const pageHasActivity =
+          runsChanged ||
+          older.some(
+            (message) =>
+              message.milestones !== undefined ||
+              message.brief === true ||
+              message.routerRequest === true ||
+              (message.role === "user" && message.source === "server")
+          );
+        if (done) {
           this.activityHistoryRead = true;
-          this.state = { ...this.state, activityEarlier: undefined };
+          flushChunks({ ...runs, activityEarlier: undefined });
           this.rebuildState({ emit: true });
           return;
+        }
+        if (pageHasActivity) {
+          flushChunks(runs);
+          this.rebuildState({ emit: true });
         }
       }
     });
@@ -3133,10 +3159,13 @@ export class ConversationChannel {
         Effect.ensuring(
           Effect.sync(() => {
             this.readingActivity = false;
-            // Stopped short of the first message: the Activity shows it and the next call goes on.
-            if (!this.activityHistoryRead && this.state.activityEarlier === "reading") {
-              this.state = { ...this.state, activityEarlier: "unread" };
-              this.rebuildState({ emit: true });
+            // Stopped short of the first message (failure, no progress, or channel stop):
+            // keep any buffered pages and return to "unread" so a later call goes on from `activityBefore`.
+            const stoppedEarly =
+              !this.activityHistoryRead && this.state.activityEarlier === "reading";
+            if (chunks.length > 0 || stoppedEarly) {
+              flushChunks(stoppedEarly ? { activityEarlier: "unread" } : undefined);
+              this.rebuildState({ emit: this.epoch === epoch || this.active });
             }
           })
         )

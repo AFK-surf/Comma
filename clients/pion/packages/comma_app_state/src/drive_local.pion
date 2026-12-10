@@ -1,0 +1,325 @@
+// Desktop local Drive node state (Synchronicity thin control-plane client projection):
+// mirrors Electron's `@comma/core/contract` `DriveValue` local-node fields without performing IO.
+// - `node`: off (web / team workspace / no node), starting, ready, unavailable, or error;
+// - `local_sync_enabled`, `local_sync_root`, `default_space`, `origin_device_id`, `version_policy`;
+// - `devices`, `pins` (`"<space>/<path>"`), `file_versions` (for files with >= 2 versions), `sync_history` (capped at 500),
+//   and `space_paths` (local filesystem root per space id).
+
+///|
+/// Maximum sync history rows kept in state (`clients/packages/core/src/drive/index.ts` `MAX_HISTORY`).
+pub let drive_sync_history_max : Int = 500
+
+///|
+/// Status of the local Synchronicity Drive node.
+#derive(Eq, Debug)
+pub enum DriveNodeStatus {
+  NodeOff
+  NodeStarting
+  NodeReady
+  NodeUnavailable(String)
+  NodeError(String)
+}
+
+///|
+/// Version selection policy (`clients/packages/core/src/contract.ts` `DriveVersionPolicy`).
+#derive(Eq, Debug)
+pub enum DriveVersionPolicy {
+  PolicyNewest
+  PolicyStrict
+}
+
+///|
+/// Wire string of `DriveVersionPolicy` for Synchronicity control calls.
+pub fn DriveVersionPolicy::wire(self : DriveVersionPolicy) -> String {
+  match self {
+    DriveVersionPolicy::PolicyNewest => "newest"
+    DriveVersionPolicy::PolicyStrict => "strict"
+  }
+}
+
+///|
+/// A device participating in the Drive cluster (`DriveDevice`).
+#derive(Eq, Debug)
+pub struct DriveDevice {
+  id : String
+  label : String
+  current : Bool
+}
+
+///|
+/// One version of a diverged file across devices (`DriveFileVersion`).
+#derive(Eq, Debug)
+pub struct DriveFileVersion {
+  id : String
+  device_id : String
+  size : Int64
+  modified_ms : Int64
+  deleted : Bool
+  root : String
+  seq : Int64
+}
+
+///|
+/// Direction of a local sync history entry.
+#derive(Eq, Debug)
+pub enum DriveSyncDirection {
+  SyncUpload
+  SyncDownload
+}
+
+///|
+/// Operation recorded in local sync history.
+#derive(Eq, Debug)
+pub enum DriveSyncOperation {
+  SyncAdded
+  SyncUpdated
+  SyncRemoved
+}
+
+///|
+/// Outcome of a local sync history entry.
+#derive(Eq, Debug)
+pub enum DriveSyncStatus {
+  SyncSuccess
+  SyncFailed
+}
+
+///|
+/// One row in `DriveSyncHistoryDialog` (`DriveSyncHistoryEntry`).
+#derive(Eq, Debug)
+pub struct DriveSyncHistoryEntry {
+  id : String
+  name : String
+  folder : Bool
+  status : DriveSyncStatus
+  direction : DriveSyncDirection
+  operation : DriveSyncOperation
+  size : Option[Int64]
+  at_ms : Int64
+  file_id : String
+  resolved : Bool
+}
+
+///|
+/// Local Drive node projection held in `SurfaceState`.
+#derive(Eq, Debug)
+pub struct DriveLocalState {
+  node : DriveNodeStatus
+  local_sync_enabled : Bool
+  local_sync_root : String
+  default_space : String
+  origin_device_id : String
+  version_policy : DriveVersionPolicy
+  devices : Array[DriveDevice]
+  pins : Array[String]
+  file_versions : Array[(String, Array[DriveFileVersion])]
+  sync_history : Array[DriveSyncHistoryEntry]
+  space_paths : Array[(String, String)]
+}
+
+///|
+/// Default state when no local Synchronicity node is active (Web, Mobile, Team Workspace).
+pub fn drive_local_off() -> DriveLocalState {
+  DriveLocalState::{
+    node: DriveNodeStatus::NodeOff,
+    local_sync_enabled: false,
+    local_sync_root: "",
+    default_space: "comma-drive",
+    origin_device_id: "",
+    version_policy: DriveVersionPolicy::PolicyNewest,
+    devices: [],
+    pins: [],
+    file_versions: [],
+    sync_history: [],
+    space_paths: [],
+  }
+}
+
+///|
+/// Whether a local Drive node is active (not `NodeOff`).
+pub fn DriveLocalState::is_active(self : DriveLocalState) -> Bool {
+  self.node != DriveNodeStatus::NodeOff
+}
+
+///|
+/// Whether the local Drive node is ready to serve reads and writes.
+pub fn DriveLocalState::is_ready(self : DriveLocalState) -> Bool {
+  self.node == DriveNodeStatus::NodeReady
+}
+
+///|
+/// Relative POSIX path of a Drive file inside its space (`folder/name` or `name`).
+pub fn drive_rel_path(folder : Array[String], name : String) -> String {
+  if folder.length() == 0 {
+    name
+  } else {
+    folder.join("/") + "/" + name
+  }
+}
+
+///|
+/// Full pin target `<space>/<rel_path>`.
+pub fn drive_pin_target(space : String, folder : Array[String], name : String) -> String {
+  space + "/" + drive_rel_path(folder, name)
+}
+
+///|
+/// Whether a file is currently pinned for offline access (`synch pin ls` operator pins).
+pub fn DriveLocalState::is_pinned(self : DriveLocalState, space : String, folder : Array[String], name : String) -> Bool {
+  self.pins.contains(drive_pin_target(space, folder, name))
+}
+
+///|
+/// Versions recorded for `file_id` (empty when the file has no multi-device conflict).
+pub fn DriveLocalState::versions_of(self : DriveLocalState, file_id : String) -> Array[DriveFileVersion] {
+  for entry in self.file_versions {
+    if entry.0 == file_id {
+      return entry.1
+    }
+  }
+  []
+}
+
+///|
+/// Local origin/checkout filesystem path for `space_id` (`""` if unknown).
+pub fn DriveLocalState::space_path(self : DriveLocalState, space_id : String) -> String {
+  for entry in self.space_paths {
+    if entry.0 == space_id {
+      return entry.1
+    }
+  }
+  ""
+}
+
+///|
+/// Display label for `device_id` (`DriveVersionsPanel` `deviceLabel`).
+pub fn DriveLocalState::device_label(self : DriveLocalState, device_id : String) -> String {
+  for d in self.devices {
+    if d.id == device_id {
+      return d.label
+    }
+  }
+  device_id
+}
+
+///|
+/// The current device's own id (`devices.find(d => d.current)?.id ?? ""`).
+pub fn DriveLocalState::own_device_id(self : DriveLocalState) -> String {
+  for d in self.devices {
+    if d.current {
+      return d.id
+    }
+  }
+  ""
+}
+
+///|
+/// Unresolved failed sync history entries (`DriveSyncHistoryDialog` `failures`).
+pub fn DriveLocalState::unresolved_failures(self : DriveLocalState) -> Array[DriveSyncHistoryEntry] {
+  let out : Array[DriveSyncHistoryEntry] = []
+  for e in self.sync_history {
+    if e.status == DriveSyncStatus::SyncFailed && !e.resolved {
+      out.push(e)
+    }
+  }
+  out
+}
+
+///|
+/// `~/Comma Drive` -> `~/Comma Spaces`: where spaces published by other devices are checked out (`driveStore.ts` `driveSpacesRoot`).
+pub fn drive_spaces_root(local_root : String) -> String {
+  let mut i = local_root.length() - 1
+  while i >= 0 && local_root.code_unit_at(i) != 0x2F && local_root.code_unit_at(i) != 0x5C {
+    i = i - 1
+  }
+  if i <= 0 {
+    "Comma Spaces"
+  } else {
+    local_root.slice(0, i) + "/Comma Spaces"
+  }
+}
+
+///|
+/// Fixture local Drive node state for offscreen shots and UI tests (fabricated identities only).
+pub fn fixture_drive_local() -> DriveLocalState {
+  DriveLocalState::{
+    node: DriveNodeStatus::NodeReady,
+    local_sync_enabled: true,
+    local_sync_root: "/Users/lin/Comma Drive",
+    default_space: "s-smoke",
+    origin_device_id: "key:lin-macbook",
+    version_policy: DriveVersionPolicy::PolicyNewest,
+    devices: [
+      DriveDevice::{ id: "key:lin-macbook", label: "Lin's MacBook Pro", current: true },
+      DriveDevice::{ id: "key:lin-studio", label: "Lin's Mac Studio", current: false },
+    ],
+    pins: ["s-smoke/smoke-brief.md"],
+    file_versions: [
+      (
+        "f-greet",
+        [
+          DriveFileVersion::{
+            id: "v-studio",
+            device_id: "key:lin-studio",
+            size: 412L,
+            modified_ms: fixture_now_ms - 120000L,
+            deleted: false,
+            root: "6019afd609cb9521",
+            seq: 5L,
+          },
+          DriveFileVersion::{
+            id: "v-macbook",
+            device_id: "key:lin-macbook",
+            size: 388L,
+            modified_ms: fixture_now_ms - 360000L,
+            deleted: false,
+            root: "9a31bc042f1e8804",
+            seq: 4L,
+          },
+        ],
+      ),
+    ],
+    sync_history: [
+      DriveSyncHistoryEntry::{
+        id: "sh-1",
+        name: "smoke-brief.md",
+        folder: false,
+        status: DriveSyncStatus::SyncSuccess,
+        direction: DriveSyncDirection::SyncUpload,
+        operation: DriveSyncOperation::SyncUpdated,
+        size: Some(2140L),
+        at_ms: fixture_now_ms - 60000L,
+        file_id: "f-brief",
+        resolved: false,
+      },
+      DriveSyncHistoryEntry::{
+        id: "sh-2",
+        name: "greet.ts",
+        folder: false,
+        status: DriveSyncStatus::SyncFailed,
+        direction: DriveSyncDirection::SyncDownload,
+        operation: DriveSyncOperation::SyncUpdated,
+        size: Some(412L),
+        at_ms: fixture_now_ms - 120000L,
+        file_id: "f-greet",
+        resolved: false,
+      },
+      DriveSyncHistoryEntry::{
+        id: "sh-3",
+        name: "reports",
+        folder: true,
+        status: DriveSyncStatus::SyncSuccess,
+        direction: DriveSyncDirection::SyncDownload,
+        operation: DriveSyncOperation::SyncAdded,
+        size: None,
+        at_ms: fixture_now_ms - 3600000L,
+        file_id: "f-reports",
+        resolved: false,
+      },
+    ],
+    space_paths: [
+      ("s-smoke", "/Users/lin/Comma Drive"),
+      ("s-docs", "/Users/lin/Documents"),
+    ],
+  }
+}

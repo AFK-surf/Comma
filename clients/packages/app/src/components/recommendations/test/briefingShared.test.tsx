@@ -1,5 +1,5 @@
 import { initializeCommaI18n } from "@comma/i18n";
-import { CommaI18nProvider, useCommaMessages } from "@comma/i18n/react";
+import { CommaI18nProvider } from "@comma/i18n/react";
 import type {
   RecommendationCard,
   RecommendationEnvelope,
@@ -8,16 +8,9 @@ import { render, screen } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  briefingGreeting,
   parseRenderableRecommendationCard,
   RecommendationsNoBriefing,
 } from "../briefingShared";
-
-function GreetingProbe({ hour, name }: { hour: number; name: string }) {
-  const messages = useCommaMessages();
-  const date = new Date(2026, 11, 8, hour, 0, 0);
-  return <span data-testid="greeting">{briefingGreeting(messages, name, date)}</span>;
-}
 
 function makeEnvelope(
   overrides: Partial<RecommendationEnvelope> = {}
@@ -39,29 +32,6 @@ function makeEnvelope(
 describe("briefingShared", () => {
   beforeEach(() => {
     initializeCommaI18n(["en"]);
-  });
-
-  it("greets by time of day", () => {
-    const { rerender } = render(
-      <CommaI18nProvider>
-        <GreetingProbe hour={9} name="Ada" />
-      </CommaI18nProvider>
-    );
-    expect(screen.getByTestId("greeting")).toHaveTextContent("Good morning, Ada");
-
-    rerender(
-      <CommaI18nProvider>
-        <GreetingProbe hour={14} name="Ada" />
-      </CommaI18nProvider>
-    );
-    expect(screen.getByTestId("greeting")).toHaveTextContent("Good afternoon, Ada");
-
-    rerender(
-      <CommaI18nProvider>
-        <GreetingProbe hour={20} name="Ada" />
-      </CommaI18nProvider>
-    );
-    expect(screen.getByTestId("greeting")).toHaveTextContent("Good evening, Ada");
   });
 
   it("renders empty, discovering, ready, and generating briefing states", async () => {

@@ -13,11 +13,11 @@ fn share_at_newer() -> (comma_app_state::AppModel, Array[comma_app_state::Effect
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[])
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("task_share_button"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   more_fed(m, comma_app_state::MoreFeed::Share(comma_app_state::ShareRow::{ task: "t-smoke", file: "", state: comma_app_state::LinkState::LinkShared("https://share.example.com/t/demo", 12, true), busy: false }))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   (m, fx, t)
 }
 
@@ -26,7 +26,7 @@ test "share: Update link publishes the same link again; it never resets it" {
   debug_assert(shows(t, msg("task_share_newer")), "the Task went on: \{joined(drawn_words(t))}")
   debug_assert(t.query(view::Role::Button, label=msg("task_share_reset")) is None && t.query(view::Role::Button, label=msg("task_share_stop")) is None, "Reset link and Stop sharing are in the link's menu, not beside Update")
   t.click(view::Role::Button, label=msg("task_share_update"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::PublishShare("t-smoke", "")), "Update link publishes (PUT …/share)")
   debug_assert(!asked_more(fx, comma_app_state::MoreCmd::ResetShare("t-smoke", "")), "Update link never resets the link (POST …/share/reset)")
   t.dispose()
@@ -35,32 +35,32 @@ test "share: Update link publishes the same link again; it never resets it" {
 test "share: only the link menu's Reset link issues a new link; Stop sharing is under it" {
   let (_m, fx, t) = share_at_newer()
   t.click(view::Role::Button, label=msg("task_share_actions"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::MenuItem, label=msg("task_share_open")) is Some(_) && t.query(view::Role::MenuItem, label=msg("task_share_stop")) is Some(_), "the menu's Open link and Stop sharing")
   t.click(view::Role::MenuItem, label=msg("task_share_reset"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::ResetShare("t-smoke", "")) && !asked_more(fx, comma_app_state::MoreCmd::PublishShare("t-smoke", "")), "Reset link resets, nothing else")
   t.dispose()
 }
 
 test "people: a model a host drives never shows the fixture's people; People says it is loading, then a failed read with Retry" {
   // (the fixture's model: its made-up people, as the offscreen pictures show them)
-  debug_assert(people_of(comma_app_state::AppModel::new()).length() == 2, "the fixture's people")
+  debug_assert(people_of(comma_app_state::AppModel::new(tasks=[])).length() == 2, "the fixture's people")
   // (a host's model, as Bridge::new makes it: none until the host read the account's own)
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::People), people=[])
   let fx = effects_of(m)
   debug_assert(people_of(m).length() == 0, "none until read")
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   for who in ["Kai", "Mia"] {
     debug_assert(!shows(t, who), "no made-up person: \{joined(drawn_words(t))}")
   }
   debug_assert(t.query(view::Role::Status, label=msg("people_loading")) is Some(_), "it says it is loading: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..signals::untracked(fn() { m.settings_feed.get() }), people_failed: "network_error" })))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("people_load_failed")) && t.query(view::Role::Status, label=msg("people_loading")) is None, "the failed read said: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("common_retry"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenArea("people"))), "Retry reads People again")
   t.dispose()
 }
@@ -71,7 +71,7 @@ test "briefing: a refused save of any control is said under the schedule, as App
   let (m, t, _fx) = opened(comma_app_state::SettingsTab::Briefing, feed=feed)
   debug_assert(!shows(t, msg("settings_recommendations_save_failed")), "nothing refused yet")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, failed: Some(("briefing:time", "invalid_recommendation_settings")) })))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(shows(t, msg("settings_recommendations_save_failed")), "the time's refused save said: \{joined(drawn_words(t))}")
   t.dispose()
 }

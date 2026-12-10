@@ -127,9 +127,13 @@ defmodule SalixWeb.CodingSandboxes do
   @heartbeat_fresh_ms 60_000
   # A sandbox started again from its disk, still pending on that disk this
   # long after L4ES accepted the start, is made again on a new disk
-  # (`unplaced/1`): after L4ES's 120 s failover grace, within which it moves
-  # the sandbox off a dead or full node itself, and well within the budget.
-  @pinned_remake_ms 150_000
+  # (`unplaced/1`). L4ES gives up a start that no node has room for 420 s
+  # after the request (`SBX_FAILOVER_GRACE_S` 120 s, then
+  # `SBX_PENDING_TIMEOUT_S` 300 s) and keeps the disk: one still pending a
+  # minute later is held for a draining node. This counts from L4ES's answer
+  # to the start (`created_at`), after its own clock started, so a late check
+  # only deletes later. Raise it with those two L4ES settings.
+  @pinned_remake_ms 480_000
   # A sandbox L4ES failed to start, with no disk of the Task's on a node, is
   # made again this many times within the start budget (`failed_start/2`).
   @failed_start_retries 2
@@ -3142,6 +3146,7 @@ defmodule SalixWeb.CodingSandboxes do
       "created" => nil,
       "created_at" => nil,
       "remade_at" => nil,
+      "pinned_at" => nil,
       "ready_at" => nil,
       "unheard_at" => nil,
       "quiet_at" => nil,
@@ -3562,32 +3567,39 @@ defmodule SalixWeb.CodingSandboxes do
   def check(workload), do: clear(workload)
 
   defp check_starting(%{spec: spec} = workload) do
-    cond do
-      elapsed_ms(spec["remade_at"] || spec["state_at"]) > @start_budget_ms ->
-        stop(
-          workload,
-          "failed",
-          "the sandbox did not start within 5 minutes" <>
-            if(spec["remade_at"], do: " of being made again", else: "") <> last_reason(spec)
-        )
+    since_start = elapsed_ms(spec["remade_at"] || spec["state_at"])
 
+    cond do
       # Not made yet, or its create was not answered (`created` false).
       is_nil(spec["sandbox"]) or spec["created"] == false ->
-        create_sandbox(workload)
+        if since_start > @start_budget_ms,
+          do: start_timed_out(workload),
+          else: create_sandbox(workload)
 
       true ->
+        # A made sandbox's budget also runs again from when it was last seen
+        # waiting for its disk's node (`pinned/2`).
+        over_budget? =
+          min(since_start, elapsed_ms(spec["pinned_at"] || spec["state_at"])) > @start_budget_ms
+
         case L4ES.get(spec["group_id"], spec["sandbox"]) do
-          {:ok, %{"state" => "failed"} = s} ->
+          # Started again from its disk and waiting for that disk's node. The
+          # start budget does not run meanwhile: L4ES answers after it, by
+          # placing the sandbox or by stopping it with its disk kept
+          # (`no capacity`), and `unplaced/1` covers a draining node.
+          {:ok, %{"state" => "pending", "data_status" => "retained"} = s} ->
+            if elapsed_ms(spec["created_at"]) >= @pinned_remake_ms,
+              do: unplaced(workload),
+              else: workload |> rotate_github() |> pinned(waiting_for(s))
+
+          {:ok, %{"state" => "failed"} = s} when not over_budget? ->
             failed_start(workload, s)
 
           {:ok, %{"state" => state} = s} when state in @gone ->
             stop(workload, "failed", "the sandbox stopped: #{s["failure"] || state}")
 
-          {:ok, %{"state" => "pending"} = s} ->
-            if s["data_status"] == "retained" and
-                 elapsed_ms(spec["created_at"]) >= @pinned_remake_ms,
-               do: unplaced(workload),
-               else: workload |> rotate_github() |> waiting(waiting_for(s))
+          _ when over_budget? ->
+            start_timed_out(workload)
 
           {:ok, %{"state" => _starting_or_running} = s} ->
             workload |> rotate_github() |> waiting(waiting_for(s))
@@ -3596,6 +3608,17 @@ defmodule SalixWeb.CodingSandboxes do
             workload |> rotate_github() |> next(@starting_check_ms)
         end
     end
+  end
+
+  defp start_timed_out(%{spec: spec} = workload) do
+    why =
+      cond do
+        spec["remade_at"] -> "the sandbox did not start within 5 minutes of being made again"
+        spec["pinned_at"] -> "the sandbox did not start after it waited for its disk's node"
+        true -> "the sandbox did not start within 5 minutes"
+      end
+
+    stop(workload, "failed", why <> last_reason(spec))
   end
 
   # The carrier owns placement, billing and the aggregate grant. Task
@@ -4086,6 +4109,7 @@ defmodule SalixWeb.CodingSandboxes do
     "created" => nil,
     "created_at" => nil,
     "remade_at" => nil,
+    "pinned_at" => nil,
     "ready_at" => nil,
     "unheard_at" => nil,
     "quiet_at" => nil,
@@ -4245,6 +4269,7 @@ defmodule SalixWeb.CodingSandboxes do
                "created" => nil,
                "created_at" => nil,
                "remade_at" => nil,
+               "pinned_at" => nil,
                "ready_at" => nil,
                "unheard_at" => nil,
                "github_expires_at" => nil,
@@ -4341,11 +4366,20 @@ defmodule SalixWeb.CodingSandboxes do
   end
 
   # A sandbox started again from its disk, still pending with its data
-  # `retained` on a node, waits for that node. L4ES moves it to another node
+  # `retained` on a node, waits for that node. L4ES lets another node take it
   # 120 s after the start when its node is dead or full, but holds it 900 s
-  # for a draining node (`SBX_DRAINING_FAILOVER_GRACE_S`), longer than the
-  # start budget: the start would fail at 5 minutes, and a reply would start
-  # the same wait. The disk is a cache (docs/compute-devices.md "Coding
+  # for a draining node (`SBX_DRAINING_FAILOVER_GRACE_S`): a start that
+  # waited that long would fail, and a reply would start the same wait.
+  #
+  # L4ES's read does not say which it is. When no node has room at all, L4ES
+  # stops the sandbox 420 s after the start (`no capacity`) and keeps its
+  # disk: the start fails, and a reply starts it from that disk. One still
+  # pending after that (`@pinned_remake_ms`) is held for a draining node, as
+  # long as L4ES keeps those two periods. Deleting it earlier would also
+  # delete the disk of a sandbox that only waits for room, for a new sandbox
+  # that has no room either.
+  #
+  # The disk is a cache (docs/compute-devices.md "Coding
   # sandboxes"): the sandbox is deleted with it and made again, as a new
   # sandbox any node takes (`remake/2`). Once the delete is accepted, the
   # Task is told, and the start budget runs again from then (`remade_at`):
@@ -5482,6 +5516,7 @@ defmodule SalixWeb.CodingSandboxes do
         "created" => nil,
         "created_at" => nil,
         "remade_at" => nil,
+        "pinned_at" => nil,
         "ready_at" => nil,
         "unheard_at" => nil,
         "quiet_at" => nil,
@@ -5586,6 +5621,16 @@ defmodule SalixWeb.CodingSandboxes do
     update(workload, fn s ->
       s
       |> Map.put("reason", why)
+      |> Map.put("next_check_at", iso_in(check_in(s, @starting_check_ms)))
+    end)
+  end
+
+  # A sandbox seen waiting for its disk's node: the start budget runs from
+  # the last time it was (`check_starting/1`), so one placed late can boot.
+  defp pinned(workload, why) do
+    update(workload, fn s ->
+      s
+      |> Map.merge(%{"reason" => why, "pinned_at" => DateTime.to_iso8601(SystemsClock.utc_now())})
       |> Map.put("next_check_at", iso_in(check_in(s, @starting_check_ms)))
     end)
   end

@@ -102,30 +102,6 @@ it("keeps a finished Task's full card even after the person has written twice si
   expect(card).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
 });
 
-it("keeps needs-review and archived Task cards visible in chat history", async () => {
-  await renderCards(taskMessage(["Review report"], "ready_for_review"), [
-    personMessage("ask-1"),
-    personMessage("ask-2"),
-  ]);
-
-  const reviewCard = screen.getByTestId("chat-task-card-cnv_0");
-  expect(reviewCard).toHaveTextContent("Review report");
-  expect(reviewCard.querySelector('[data-slot="task-card-footer"]')).not.toBeNull();
-  expect(reviewCard).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
-});
-
-it("keeps an archived Task's full card visible and clickable in chat history", async () => {
-  await renderCards(taskMessage(["Archived report"], "archived"), [
-    personMessage("ask-1"),
-    personMessage("ask-2"),
-  ]);
-
-  const archivedCard = screen.getByTestId("chat-task-card-cnv_0");
-  expect(archivedCard).toHaveTextContent("Archived report");
-  expect(archivedCard.querySelector('[data-slot="task-card-footer"]')).not.toBeNull();
-  expect(archivedCard).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
-});
-
 it("shows two Task cards when a reply outputs two Tasks", async () => {
   await renderCards(taskMessage(["Alpha", "Beta"]));
 

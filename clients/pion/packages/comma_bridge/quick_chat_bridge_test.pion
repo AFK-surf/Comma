@@ -180,8 +180,8 @@ test "quick chat bridge P1-1 & P2-3: frozen workspace refuses reroute to A on re
   let r = qc_run()
   comma_app::set_locale(comma_i18n::Locale::En)
   r.b.model.ui.workspaces.set([
-    comma_app_state::WorkspaceRef::{ id: "ws_demo", name: "Workspace A", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Workspace B", kind: "team", org_name: "Acme", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_demo", name: "Workspace A", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Workspace B", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
   ])
   r.b.model.ui.workspace_id.set("ws_demo")
   r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
@@ -189,7 +189,7 @@ test "quick chat bridge P1-1 & P2-3: frozen workspace refuses reroute to A on re
   r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Strictly for workspace B")))
   // Refresh workspaces removing ws_b while ws_demo (A) remains active.
   r.b.model.ui.workspaces.set([
-    comma_app_state::WorkspaceRef::{ id: "ws_demo", name: "Workspace A", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_demo", name: "Workspace A", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
   ])
   let before_http = r.app.host.sent.length()
   r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
@@ -240,8 +240,8 @@ test "quick chat bridge R3 P1-1, P1-2, P1-3, P1-4: frozen PendingPrep, edit/exte
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=800.0, platform=comma_app_state::Platform::MacOS)
   m.login.set(comma_app_state::LoginStage::SignedIn)
   m.ui.workspaces.set([
-    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Workspace A", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Workspace B", kind: "team", org_name: "Acme", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Workspace A", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Workspace B", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
   ])
   m.ui.workspace_id.set("ws_a")
 
@@ -492,8 +492,8 @@ test "quick chat R4 P1-1, P1-2 & P2-5: post-prepare final rewrite allocates fres
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
   m.login.set(comma_app_state::LoginStage::SignedIn)
   m.ui.workspaces.set([
-    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Alpha", kind: "standard", org_name: "", icon_hash: "" },
-    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Beta", kind: "team", org_name: "Acme", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Alpha", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Beta", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
   ])
   m.ui.workspace_id.set("ws_a")
   let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))

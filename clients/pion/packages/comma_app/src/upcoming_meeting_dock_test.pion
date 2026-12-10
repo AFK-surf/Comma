@@ -1,0 +1,155 @@
+// The due meeting's card as UpcomingMeetingReminderCard.tsx stands (the window's top right, Join over Record locally
+// across it, its X at its top right) and the dock over Home's composer as ChatTaskPanel.tsx leads it (the newest open
+// question first; a Task to review with the same `+N` toggle as a card).
+
+fn umd_r(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}, \{r.3})"
+}
+
+fn umd_drawn_w(t : ui::Tester, w : String) -> Double {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return d.w
+    }
+  }
+  -1.0
+}
+
+test "upcoming meeting: its card at the window's top right, Join over Record locally across it, its X at its top right" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let now = m.clock.get()
+  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Team stand-up", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  let t = page(m)
+  t.run_for(600.0)
+  // (`.comma-upcoming-meeting-host`: meeting-recorder-viewport-inset-top down, toast-viewport-inset in, the deck
+  // meeting-recorder-width wide)
+  let card = t.get(view::Role::Region, label="Team stand-up").rect
+  debug_assert(
+    (card.1 - comma_tokens::meeting_recorder_viewport_inset_top).abs() < 0.5 && (1440.0 - comma_tokens::toast_viewport_inset - (card.0 + card.2)).abs() < 0.5 && (card.2 - comma_tokens::meeting_recorder_width).abs() < 0.5,
+    "the card at the window's top right, 370 wide: \{umd_r(card)}",
+  )
+  debug_assert(shows(t, msg("upcoming_meeting_in_minutes", args=[("minutes", "12")])), "its countdown as Electron says it")
+  // (Join: primary sm (36) across the card's `xl` padding; Record locally under it, 4xl (32), as wide)
+  let join = t.get(view::Role::Button, label=msg("upcoming_meeting_join_google_meet")).rect
+  let rec = t.get(view::Role::Button, label=msg("upcoming_meeting_record_locally")).rect
+  let inner = comma_tokens::meeting_recorder_width - 2.0 * comma_tokens::space_xl
+  debug_assert((join.2 - inner).abs() < 0.5 && (join.3 - comma_ui::tw(9.0)).abs() < 0.5, "Join across the card, 36 high: \{umd_r(join)}")
+  debug_assert((rec.2 - inner).abs() < 0.5 && (rec.3 - comma_tokens::space_4xl).abs() < 0.5 && rec.1 >= join.1 + join.3, "Record locally under Join, as wide, 32 high: \{umd_r(rec)}")
+  // (its X: a 3xl square `xxs` up and `xs` out of the card's top right padding)
+  let x = t.get(view::Role::Button, label=msg("upcoming_meeting_dismiss")).rect
+  debug_assert((x.2 - comma_tokens::space_3xl).abs() < 0.5 && (x.3 - comma_tokens::space_3xl).abs() < 0.5, "the X a 24 square: \{umd_r(x)}")
+  debug_assert((x.1 - (card.1 + comma_tokens::space_xl - comma_tokens::space_xxs)).abs() < 0.5 && (card.0 + card.2 - comma_tokens::space_xl + comma_tokens::space_xs - (x.0 + x.2)).abs() < 0.5, "the X at the card's top right: \{umd_r(x)} in \{umd_r(card)}")
+  t.click(view::Role::Button, label=msg("upcoming_meeting_dismiss"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Region, label="Team stand-up") is None, "dismissed, the card goes")
+  t.dispose()
+}
+
+test "upcoming meeting: more due, the next peeks under the card and brings itself to the front" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let now = m.clock.get()
+  let a = comma_app_state::UpcomingMeetingItem::{ id: "a", occurrence_key: "a:1", title: "Alpha sync", start_ms: now + 5L * 60000L, end_ms: now + 35L * 60000L, meeting_url: "https://zoom.us/j/1", meeting_platform: "zoom", html_link: "", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0 }
+  let b = comma_app_state::UpcomingMeetingItem::{ ..a, id: "b", occurrence_key: "b:1", title: "Beta review", start_ms: now + 9L * 60000L }
+  let c = comma_app_state::UpcomingMeetingItem::{ ..a, id: "c", occurrence_key: "c:1", title: "Gamma plan", start_ms: now + 14L * 60000L }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [a, b, c], loading: false, error: false }))
+  let t = page(m)
+  t.run_for(600.0)
+  let card = t.get(view::Role::Region, label="Alpha sync").rect
+  let peek = t.get(view::Role::Button, label=msg("upcoming_meeting_stack_switch", args=[("title", "Beta review")])).rect
+  // (`.comma-upcoming-meeting-peek`: `lg` in either side, its top `xl` under the card's foot)
+  debug_assert((peek.0 - (card.0 + comma_tokens::space_lg)).abs() < 0.5 && (peek.2 - (card.2 - 2.0 * comma_tokens::space_lg)).abs() < 0.5 && (card.1 + card.3 - peek.1 - comma_tokens::space_xl).abs() < 0.5, "the peek under the card: \{umd_r(peek)} \{umd_r(card)}")
+  debug_assert(shows(t, msg("upcoming_meeting_stack_more", args=[("count", "1")])), "+1 more past the peek")
+  debug_assert(t.all(view::Role::Button, label=msg("upcoming_meeting_join_zoom")).length() == 1, "one Join, the front card's")
+  t.click(view::Role::Button, label=msg("upcoming_meeting_stack_switch", args=[("title", "Beta review")]))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Region, label="Beta review") is Some(_) && t.query(view::Role::Region, label="Alpha sync") is None, "the peek brought Beta to the front")
+  t.dispose()
+}
+
+test "dock: of two open questions the newest leads it, as useChatAttentionCards sorts them" {
+  set_locale(comma_i18n::Locale::En)
+  let q = fn(id : String, prompt : String) {
+    comma_app_state::Card::Question(id, prompt, [
+      comma_app_state::Choice::{ id: "y", label: "Yes", detail: "", recommended: true },
+      comma_app_state::Choice::{ id: "n", label: "No", detail: "", recommended: false },
+    ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true })
+  }
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "m1", from: "Comma", at_ms: now - 60000L, parts: [comma_app_state::Part::Card(q("q-old", "Older question?"))] },
+    comma_app_state::Message::{ id: "m2", from: "Comma", at_ms: now - 30000L, parts: [comma_app_state::Part::Card(q("q-new", "Newer question?"))] },
+  ]
+  let cards = open_question_cards(msgs, fn(_c) { comma_app_state::card_state_blank() })
+  debug_assert(cards.length() == 2 && cards[0].title == "Newer question?" && cards[1].title == "Older question?", "newest first: \{cards.length()}")
+}
+
+test "dock: a Task to review leads it with the same +N toggle as a card's, its chevron after the count" {
+  let review : Array[comma_app_state::TaskItem] = []
+  for i in 0..<9 {
+    review.push(comma_app_state::TaskItem::{ id: "t-r\{i}", title: "Review item \{i}", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - (i + 1).to_int64() * 1000L, report: "" })
+  }
+  review.push(comma_app_state::TaskItem::{ id: "t-run", title: "Running item", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" })
+  let m = comma_app_state::AppModel::new(tasks=review)
+  let t = page(m)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "h1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Hello."), comma_app_state::Part::TaskCard("t-run")] }]))
+  t.run_for(600.0)
+  let more = t.get(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "9")])).rect
+  let count_w = umd_drawn_w(t, "+8")
+  // (`.comma-chat-dock-more-btn`: 3xl high, `px-sm`, the count then `xxs` and its xl chevron)
+  debug_assert((more.3 - comma_tokens::space_3xl).abs() < 0.5, "the toggle 24 high: \{umd_r(more)}")
+  debug_assert(count_w > 0.0 && (more.2 - (2.0 * comma_tokens::space_sm + count_w + comma_tokens::space_xxs + comma_tokens::space_xl)).abs() < 1.0, "+8 and its chevron in the pill: \{umd_r(more)} (count \{count_w})")
+  // (the running pill: as tall as the focus bubble, `3xl + lg`)
+  let pill = t.get(view::Role::Button, label="1 in progress").rect
+  debug_assert((pill.3 - (comma_tokens::space_3xl + comma_tokens::space_lg)).abs() < 0.5, "1 in progress 36 high: \{umd_r(pill)}")
+  t.dispose()
+}
+
+test "upcoming meeting: one with no meeting link (a room on the calendar) is still recorded from its card; invitees follow the countdown" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let now = m.clock.get()
+  let room = comma_app_state::UpcomingMeetingItem::{ id: "room", occurrence_key: "room:1", title: "Design crit in room 4", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "", meeting_platform: "", html_link: "https://calendar.google.com/calendar/event?eid=r1", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 14 }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [room], loading: false, error: false }))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  let t = page(m)
+  t.run_for(600.0)
+  let meta = msg("upcoming_meeting_in_minutes", args=[("minutes", "12")]) + " • " + msg("upcoming_meeting_people_invited", args=[("count", "14")])
+  debug_assert(shows(t, meta), "the countdown and the invitees: \{meta}")
+  debug_assert(t.query(view::Role::Button, label=msg("upcoming_meeting_open_calendar")) is Some(_), "Join opens it in the calendar")
+  t.click(view::Role::Button, label=msg("upcoming_meeting_record_locally"))
+  t.run_for(300.0)
+  debug_assert(m.more.meeting_occurrence_key.get() == "room:1", "recorded for this meeting: \{m.more.meeting_occurrence_key.get()}")
+  t.dispose()
+}
+
+test "upcoming meeting: with the keyboard on the peek, the arrows go through the deck" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let now = m.clock.get()
+  let a = comma_app_state::UpcomingMeetingItem::{ id: "a", occurrence_key: "a:1", title: "Alpha sync", start_ms: now + 5L * 60000L, end_ms: now + 35L * 60000L, meeting_url: "https://zoom.us/j/1", meeting_platform: "zoom", html_link: "", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 1 }
+  let b = comma_app_state::UpcomingMeetingItem::{ ..a, id: "b", occurrence_key: "b:1", title: "Beta review", start_ms: now + 9L * 60000L }
+  let c = comma_app_state::UpcomingMeetingItem::{ ..a, id: "c", occurrence_key: "c:1", title: "Gamma plan", start_ms: now + 14L * 60000L }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [a, b, c], loading: false, error: false }))
+  let t = page(m)
+  t.run_for(600.0)
+  debug_assert(shows(t, msg("upcoming_meeting_in_minutes", args=[("minutes", "5")]) + " • " + msg("upcoming_meeting_one_person_invited")), "one person invited")
+  // (Tab to the peek)
+  let peek = msg("upcoming_meeting_stack_switch", args=[("title", "Beta review")])
+  let mut tabs = 0
+  while !focused_is(t, view::Role::Button, peek) && tabs < 80 {
+    t.key(ui::key_tab)
+    t.run_for(16.0)
+    tabs += 1
+  }
+  debug_assert(focused_is(t, view::Role::Button, peek), "Tab reached the peek: " + t.focus_said())
+  t.key(ui::key_code_right)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Region, label="Beta review") is Some(_), "→ brought Beta to the front")
+  // (the peek, now Gamma's, keeps the keyboard)
+  debug_assert(focused_is(t, view::Role::Button, msg("upcoming_meeting_stack_switch", args=[("title", "Gamma plan")])), "the peek kept the keyboard: " + t.focus_said())
+  t.key(ui::key_code_left)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Region, label="Alpha sync") is Some(_), "← took the deck back to Alpha")
+  t.dispose()
+}

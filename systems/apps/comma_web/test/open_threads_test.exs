@@ -846,4 +846,44 @@ defmodule CommaWeb.OpenThreadsTest do
     refute replied_thread_url in evidence_urls
     refute replied_dm_url in evidence_urls
   end
+
+  test "partition_verification only marks quiet or judged threads as read so LLM failures retry instead of waiting 12h" do
+    t_quiet = %Comma.Data.OpenThread{id: "t-quiet", summary: "No new replies"}
+    t_judged = %Comma.Data.OpenThread{id: "t-judged", summary: "Judged still open"}
+    t_unjudged = %Comma.Data.OpenThread{id: "t-unjudged", summary: "LLM timed out"}
+
+    read_result =
+      {:ok,
+       %{
+         "t-quiet" => [],
+         "t-judged" => [%{"ts" => "1796900100.000100", "text" => "Still checking"}],
+         "t-unjudged" => [%{"ts" => "1796900200.000100", "text" => "Done!"}]
+       }}
+
+    # Judge returns only t-judged (simulating t-unjudged omitted / timed out).
+    result =
+      OpenThreads.partition_verification(
+        [t_quiet, t_judged, t_unjudged],
+        [],
+        read_result,
+        fn _news, _tracked -> {["t-judged"], []} end
+      )
+
+    assert Enum.sort(result.read_ids) == ["t-judged", "t-quiet"]
+    refute "t-unjudged" in result.read_ids
+    assert result.checked == %{"t-judged" => "1796900100.000100"}
+  end
+
+  test "Comma.OpenThreads supports assigned kind while Slack own-message extraction stays scoped to outgoing kinds" do
+    assert "assigned" in Comma.OpenThreads.kinds()
+    refute "assigned" in Comma.OpenThreads.extraction_kinds()
+
+    enum =
+      get_in(
+        CommaWeb.RecommendationRenderer.open_threads_schema(),
+        ["properties", "threads", "items", "properties", "kind", "enum"]
+      )
+
+    assert enum == Comma.OpenThreads.extraction_kinds()
+  end
 end

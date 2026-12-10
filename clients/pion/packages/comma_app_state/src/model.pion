@@ -93,6 +93,7 @@ pub enum PermStatus {
   PermUnknown
   PermDenied
   PermGranted
+  PermUnreadable
 }
 
 #derive(Eq, Debug)
@@ -101,6 +102,10 @@ pub struct HostPermissions {
   pub accessibility : PermStatus
   pub screen_recording : PermStatus
   pub notifications : PermStatus
+  pub microphone : PermStatus
+  pub camera : PermStatus
+  pub calendar : PermStatus
+  pub location : PermStatus
 }
 
 pub let host_permissions_default : HostPermissions = HostPermissions::{
@@ -108,6 +113,10 @@ pub let host_permissions_default : HostPermissions = HostPermissions::{
   accessibility: PermStatus::PermUnknown,
   screen_recording: PermStatus::PermUnknown,
   notifications: PermStatus::PermUnknown,
+  microphone: PermStatus::PermUnknown,
+  camera: PermStatus::PermUnknown,
+  calendar: PermStatus::PermUnknown,
+  location: PermStatus::PermUnknown,
 }
 
 ///|
@@ -153,6 +162,8 @@ pub enum Effect {
   RenameAssistant(Int, String)
   // Ask the desktop host to open/request a system permission or refresh local compute status.
   RequestHostPermission(String)
+  // Toggle workspace Share location (P1-267): host must authorize OS location & read coordinates before enabling.
+  SetLocationSharing(Bool)
   LocalComputeRefresh
   OpenSearch
   SendMessage(String, String)
@@ -172,6 +183,12 @@ pub enum Effect {
   // A new Task in Comma's cloud on the model the New task window chose (new_task.pion): its key, its first message
   // and the model (a catalog model's id; "" Comma's built-in one, named).
   StartCloudTask(String, String, String, String)
+  // A new Task on one of the account's own computers, over the device mesh (`stations.newTask`): its key, its first
+  // message, the station, and the run chosen (runtime, profile, model; "" its default).
+  StartComputerTask(String, String, String, String, String, String)
+  // A Team Workspace's cloud Task bound to one of the member's computers (#7034): its key, its first message, the
+  // computer's Connector device, and the cloud model (as `StartCloudTask`).
+  StartWorkDeviceTask(String, String, String, String, String)
   // The New task window's Request: its key, the grant it goes through and its words.
   SendTaskRequest(String, String, String)
   // The New task window's place and model chosen, kept for the workspace (`new_task_place_code`, `new_task_model_code`).
@@ -219,6 +236,10 @@ pub enum Effect {
   // A Routines row handled or dismissed: its source id and URL.
   HandleRecommendation(String, String)
   DismissRecommendation(String, String)
+  // Send the personal meeting bot to an upcoming meeting: meet_url and title.
+  JoinPersonalMeeting(String, String)
+  // Ask the personal meeting bot to leave an active meeting: meeting_id.
+  LeavePersonalMeeting(String)
   // Tasks narrowed to these facets; Tasks' next page.
   SetTaskFacets(TaskFacetChoice)
   LoadMoreTasks
@@ -249,6 +270,8 @@ pub enum Effect {
   WatchCreditWarning(Bool)
   // What the Mac apps ask of the host (mac_apps.pion).
   MacApps(MacAppsFx)
+  // What nearby and AirDrop ask of the desktop host (nearby_state.pion).
+  Nearby(NearbyFx)
   // What Quick Chat asks of the core and desktop host (quick_chat.pion).
   QuickChat(QuickChatFx)
   // Remote Agent Browser commands to the host/core (agent_browser.pion).
@@ -277,7 +300,6 @@ pub enum AppAction {
   ToggleLeftRail
   ToggleRightSidebar
   SetTasksView(TasksView)
-  TasksSplit(TasksSplitAct)
   SetTaskFilter(Option[TaskState])
   SelectTask(Option[String])
   SetScheme(Scheme)
@@ -316,9 +338,15 @@ pub enum AppAction {
   AccountSwitched(String)
   // Router assistant rename confirmed/refused by server (P1-6), tagged by monotonic req_id.
   AssistantRenamed(Int, Bool, String)
-  // Host OS permission status & local compute state (P1-8, P1-10).
+  // The workspace's Router Agent's stored name, as read (RouterIdentityProvider.tsx): what the assistant goes by
+  // (`routerDisplayName(name, "Comma")`). A read made while a rename is in flight is not shown (it may name the one
+  // replaced).
+  RouterNamed(String)
+  // Host OS permission status & local compute state (P1-8, P1-10, P1-187, P1-267).
   HostPermissionsLoaded(HostPermissions)
   RequestHostPermission(String)
+  SetLocationSharing(Bool)
+  LocationSharingLoaded(Bool, Bool)
   LocalComputeLoaded(LocalComputeState)
   LocalComputeRefresh
   // Device preferences have been loaded from the host store (guards first-run desktop onboarding auto-trigger).
@@ -347,7 +375,6 @@ pub enum AppAction {
   MarkReadMany(Array[String])
   HideLocalSentRequests(Array[(String, Int64)])
   SetJoinedGrantTimes(Array[(String, Int64)])
-  NotificationsPopover(NotificationsPopoverAct)
   OpenPalette
   ClosePalette
   PaletteType(String)
@@ -422,6 +449,8 @@ pub enum AppAction {
   CardsLoaded(Array[CardMark])
   // Drive's spaces and entries as the host lists them.
   DriveLoaded(Array[DriveSpace], Array[DriveFile])
+  // Local Synchronicity spaces and entries merged by space id without clearing loaded remote spaces/files.
+  DriveLocalSpacesLoaded(Array[DriveSpace], Array[DriveFile])
   // The plugins as the host lists them.
   PluginsLoaded(Array[Plugin])
   // The plugins with where their read is and what each is at, as the host knows them, taken at once (a plugin is never
@@ -430,6 +459,8 @@ pub enum AppAction {
   ReloadPlugins
   // The Mac apps plugin of Comma on a Mac (mac_apps.pion).
   MacApps(MacAppsAct)
+  // Nearby and AirDrop as the desktop host says them, and the pages' asks (nearby_state.pion).
+  Nearby(NearbyAct)
   // Quick Chat overlay state and actions (quick_chat.pion).
   QuickChat(QuickChatAct)
   // The Mini Apps as the host lists them.
@@ -458,6 +489,8 @@ pub enum AppAction {
   // The still.fail runtime and model chosen (`provider`, `model`: "" = workspace default / runtime default).
   NewTaskStillfailModel(String, String)
   NewTaskModelsLoaded(Array[NewTaskModel])
+  // Whether the cloud models are still being read with none to show yet (the model chip spins).
+  NewTaskModelsLoading(Bool)
   NewTaskRestore(String, String)
   NewTaskStillfailRunsRestore(Array[(String, String, String)])
   NewTaskRetry(String)
@@ -469,21 +502,25 @@ pub enum AppAction {
   // --- The follow-ups (followups.pion) ---
   // The settled turn's follow-ups for a thread: the thread, the turn ("" none settled) and its suggestions.
   SuggestionsLoaded(String, String, Array[ChatSuggestion])
-  // Tab or Right-Arrow in an empty composer: a suggestion's words ("" the first's) put in the composer.
-  AcceptSuggestion(String)
-  // A suggestion's chip chosen: its words sent.
-  ChooseSuggestion(String)
+  // Tab or Right-Arrow in a thread's empty composer: one of its suggestions' words ("" the first's) put there.
+  AcceptSuggestion(String, String)
+  // A thread's suggestion's chip chosen: its words sent.
+  ChooseSuggestion(String, String)
   // The message the next send of its thread replies to, or none.
   SetReplyTarget(ReplyTarget)
   ClearReplyTarget
   // Home's Routines as the core reads them; started (first GET); refreshed; a row (its id) handled or dismissed.
   RecommendationsLoaded(RoutinesFeed)
+  UpcomingMeetingsLoaded(UpcomingMeetingsFeed)
+  PersonalMeetingBotsLoaded(Array[PersonalMeetingBot])
+  PersonalMeetingJoiningLoaded(Array[String])
   StartRecommendations
   RefreshRecommendations
   // The window came back to the front: Routines read again when a minute old.
   RevisitRecommendations
   HandleRecommendation(String)
   DismissRecommendation(String)
+  RecommendationDismissSettled
   // Tasks' facets chosen; the ids of the tasks they let through (None: no facet); its paging; its next page asked.
   SetTaskFacets(TaskFacetChoice)
   TaskFacetHits(Option[Array[String]])
@@ -498,6 +535,11 @@ pub enum AppAction {
   // Where the New task panel's Task runs; the devices it can run on.
   NewTaskSetTarget(NewTaskTarget)
   NewTaskDevicesLoaded(Array[NewTaskDevice])
+  // What can run a new Task on a computer, as its station said (`stations.profiles`); the one chosen (its key).
+  NewTaskComputerRunsLoaded(NewTaskComputerRuns)
+  NewTaskComputerRun(String)
+  // Each of the account's computers' station and its Connector device (`deviceOfStation`).
+  NewTaskComputerDevices(Array[(String, String)])
   // An OAuth resume handle the app was opened with (resumed once signed in; anything not a UUID dropped).
   OauthHandleCaptured(String)
   // The core's remaining capabilities and the app's lifecycles (more_state.pion).
@@ -587,7 +629,6 @@ pub struct AppModel {
   inbox_unread : signals::Signal[Array[String]]
   inbox_hidden_sent : signals::Signal[Array[(String, Int64)]]
   joined_grant_times : signals::Signal[Array[(String, Int64)]]
-  notifications_popover : signals::Signal[NotificationsPopoverMode]
   palette : signals::Signal[Option[Palette]]
   sidebar_width : signals::Signal[Double]
   sidebar_tab : signals::Signal[SidebarTab]
@@ -596,6 +637,9 @@ pub struct AppModel {
   asks : signals::Signal[Array[(String, AskLocal)]]
   // The workspace worked in is a Team Workspace (`AppAction::WorkspaceKind`).
   workspace_team : signals::Signal[Bool]
+  // The host's local Drive node as it last said it (its state, its spaces and files): shown only in a Standard workspace
+  // (drive/index.ts:278-281: a Team Workspace's Drive has no node, `#useNode` false and `status: "off"`).
+  local_drive_said : signals::Ref[Option[(DriveLocalState, Array[DriveSpace], Array[DriveFile])]]
   // The host's clock as last told for the request cards' countdowns (`AskAct::AskClock`; 0: not told).
   asks_now : signals::Signal[Int64]
   spaces : Array[DriveSpace]
@@ -626,6 +670,8 @@ pub struct AppModel {
   // Signed in and still where it landed: the default Home view this device keeps is gone to once known
   // (`defaultHomeView`, read with the preferences after sign-in), unless the person moved first.
   mut landing : Bool
+  // The Drive files a sidebar tab held as the last action ended (`drive_follow`): one no tab holds now is let go.
+  drive_held : Array[String]
   // The Router chat's unread replies were counted once since sign-in (the first count notifies nothing).
   mut router_known : Bool
   // The host's live Inbox (None: the Inbox lists the tasks), how often its next page was asked for, Home's Router
@@ -650,7 +696,9 @@ pub struct AppModel {
   settings_net : signals::Signal[SettingsNet]
   // Settings › Devices as the core read it (devices_state.pion).
   devices : signals::Signal[DevicesFeed]
+  local_models : signals::Signal[LocalModelsFeed]
   prefs : signals::Signal[Array[(String, String)]]
+  pref_by : Map[String, signals::Signal[Option[String]]]
   settings_query : signals::Signal[String]
   settings_dialog : signals::Signal[SettingsDialog]
   // A picture picked for the avatar was not one it can be (Settings › Profile's avatar row says so).
@@ -665,15 +713,17 @@ pub struct AppModel {
   rich : RichCardState
   // Remote Agent Browser (agent_browser.pion).
   agent_browser : signals::Signal[AgentBrowserState]
-  // The follow-ups (followups.pion): the settled turn's suggestions, the thread they are for, the turn and the turn
-  // whose were chosen or accepted (hidden until another), what a composer is to hold (serial, thread, words).
-  suggestions : signals::Signal[Array[ChatSuggestion]]
-  suggestions_for : signals::Signal[String]
-  mut suggestions_turn : String
-  mut suggestions_hidden : String
+  // The follow-ups (followups.pion): each shown thread's settled turn and its suggestions (Home's Router chat and the
+  // open Task's at once, as each ConversationView asks its own), each thread's turn whose were chosen or accepted
+  // (hidden until another), what a composer is to hold (serial, thread, words).
+  suggestions : signals::Signal[Array[ThreadSuggestions]]
+  suggestions_hidden : Map[String, String]
   composer_fill : signals::Signal[(Int, String, String)]
   reply_target : signals::Signal[Option[ReplyTarget]]
   recommendations : signals::Signal[RoutinesFeed]
+  upcoming_meetings : signals::Signal[UpcomingMeetingsFeed]
+  personal_meeting_bots : signals::Signal[Array[PersonalMeetingBot]]
+  personal_meeting_joining_urls : signals::Signal[Array[String]]
   routines_hidden : Array[String]
   task_facets : signals::Signal[TaskFacetChoice]
   task_facet_hits : signals::Signal[Option[Array[String]]]
@@ -682,6 +732,10 @@ pub struct AppModel {
   task_paging : signals::Signal[TaskPaging]
   chat_loading : signals::Signal[Bool]
   new_task_devices : signals::Signal[Array[NewTaskDevice]]
+  // The computer's runs the window shows, and the one chosen ("" its first).
+  new_task_computer : signals::Signal[NewTaskComputerRuns]
+  new_task_computer_pick : signals::Signal[String]
+  new_task_computer_devices : signals::Signal[Array[(String, String)]]
   // Per-device still.fail runtime+model choices `(device_id, provider, model)` kept for the workspace (capped at 32).
   new_task_stillfail_models : signals::Signal[Array[(String, String, String)]]
   // The reasoning effort chosen for the active cloud model ("" = default), kept per workspace.
@@ -690,7 +744,10 @@ pub struct AppModel {
   // closed (a sandbox's); whether a Task made stays where it was asked from (the desktop's window: its toast opens it)
   // or opens (the phone's sheet) (new_task.pion).
   new_task_models : signals::Signal[Array[NewTaskModel]]
+  // (none of them read yet: the model chip spins in place of its mark, NewStationTaskDialog.tsx PropertyChip `loading`)
+  new_task_models_loading : signals::Signal[Bool]
   new_task_pending : signals::Signal[Array[NewTaskPending]]
+  new_task_sandbox_run : signals::Signal[String]
   mut new_task_stays : Bool
   // The station chosen per device (device, station), the least recently chosen first.
   station_choices : Array[(String, String)]
@@ -699,6 +756,8 @@ pub struct AppModel {
   more : MoreState
   // The Mac apps plugin of Comma on a Mac (mac_apps.pion).
   mac : MacAppsModel
+  // Nearby and AirDrop (nearby_state.pion).
+  nearby : NearbyModel
   // Kept accounts on this device (`(user_id, email)`), available even while signed out on the login screen.
   kept_accounts : signals::Signal[Array[(String, String)]]
   switching_account : signals::Signal[String]
@@ -714,15 +773,18 @@ pub struct AppModel {
   // Monotonic request identity for onboarding rename saves so out-of-order/stale replies are dropped.
   onboarding_name_next_req : signals::Ref[Int]
   onboarding_name_active_req : signals::Ref[Int]
-  // Host OS permissions & local compute status (P1-8, P1-10).
+  // Host OS permissions & local compute status (P1-8, P1-10, P1-187, P1-267).
   host_permissions : signals::Signal[HostPermissions]
+  location_sharing : signals::Signal[Bool]
+  location_sharing_pending : signals::Signal[Bool]
+  location_sharing_denied : signals::Signal[Bool]
   local_compute : signals::Signal[LocalComputeState]
   // Incremented when desktop onboarding finishes via "Start chatting" (P2-1 focus handoff).
   onboarding_handoff_rev : signals::Signal[Int]
-  // Tasks Split (`inbox`) view controlled selection, inline new-task composer, and rail width state (tasks_split.pion).
-  split : TasksSplitState
   // Quick Chat floating voice & text capture overlay (quick_chat.pion).
   quick_chat : QuickChatModel
+  // Whether the New Task dialog is open (isolated Bool so overlay observers never subscribe to draft edits).
+  new_task_open : signals::Signal[Bool]
 }
 
 ///|
@@ -780,8 +842,7 @@ pub fn AppModel::new(
     tasks: signals::signal(tasks),
     tasks_view: signals::signal(match route {
       Route::Tasks(v, _, _) => v
-      Route::Login => TasksView::Board
-      _ => TasksView::Inbox
+      _ => TasksView::Board
     }),
     chat: signals::signal(chat),
     account: signals::signal(account),
@@ -792,7 +853,6 @@ pub fn AppModel::new(
     inbox_unread: signals::signal(unread),
     inbox_hidden_sent: signals::signal([]),
     joined_grant_times: signals::signal([]),
-    notifications_popover: signals::signal(NotificationsPopoverMode::Closed),
     palette: signals::signal(None),
     sidebar_width: signals::signal(chat_sidebar_default_width),
     sidebar_tab: signals::signal(SidebarTab::Context),
@@ -800,6 +860,7 @@ pub fn AppModel::new(
     cards: signals::signal([]),
     asks: signals::signal([]),
     workspace_team: signals::signal(false),
+    local_drive_said: signals::ref_new(None),
     asks_now: signals::signal(0L),
     spaces: spaces.copy(),
     known_people: people.copy(),
@@ -823,6 +884,7 @@ pub fn AppModel::new(
     link_held: None,
     tasks_known: false,
     landing: false,
+    drive_held: [],
     router_known: false,
     inbox_feed: signals::signal(None),
     inbox_more: signals::signal(0),
@@ -837,7 +899,9 @@ pub fn AppModel::new(
     settings_feed: signals::signal(settings_feed_empty),
     settings_net: signals::signal(settings_net_empty),
     devices: signals::signal(devices_feed_empty),
+    local_models: signals::signal(local_models_feed_empty),
     prefs: signals::signal([]),
+    pref_by: Map::new(),
     settings_query: signals::signal(""),
     settings_dialog: signals::signal(SettingsDialog::NoDialog),
     avatar_refused: signals::signal(false),
@@ -846,12 +910,13 @@ pub fn AppModel::new(
     rich: RichCardState::new(),
     agent_browser: signals::signal(agent_browser_empty()),
     suggestions: signals::signal([]),
-    suggestions_for: signals::signal(""),
-    suggestions_turn: "",
-    suggestions_hidden: "",
+    suggestions_hidden: Map::new(),
     composer_fill: signals::signal((0, "", "")),
     reply_target: signals::signal(None),
     recommendations: signals::signal(routines_none),
+    upcoming_meetings: signals::signal(upcoming_meetings_none),
+    personal_meeting_bots: signals::signal([]),
+    personal_meeting_joining_urls: signals::signal([]),
     routines_hidden: [],
     task_facets: signals::signal(task_facets_none),
     task_facet_hits: signals::signal(None),
@@ -860,16 +925,22 @@ pub fn AppModel::new(
     task_paging: signals::signal(TaskPaging::{ has_more: false, loading_more: false }),
     chat_loading: signals::signal(false),
     new_task_devices: signals::signal([]),
+    new_task_computer: signals::signal(new_task_computer_none),
+    new_task_computer_pick: signals::signal(""),
+    new_task_computer_devices: signals::signal([]),
     new_task_stillfail_models: signals::signal([]),
     new_task_cloud_effort: signals::signal(""),
     new_task_models: signals::signal([]),
+    new_task_models_loading: signals::signal(false),
     new_task_pending: signals::signal([]),
+    new_task_sandbox_run: signals::signal(""),
     new_task_stays: false,
     station_choices: [],
     oauth_held: None,
     thread_titles: signals::signal([]),
     more: MoreState::new(),
     mac: MacAppsModel::new(),
+    nearby: NearbyModel::new(),
     kept_accounts: signals::signal([]),
     switching_account: signals::signal(""),
     forgetting_account: signals::signal(""),
@@ -881,10 +952,13 @@ pub fn AppModel::new(
     onboarding_name_next_req: signals::ref_new(0),
     onboarding_name_active_req: signals::ref_new(0),
     host_permissions: signals::signal(host_permissions_default),
+    location_sharing: signals::signal(false),
+    location_sharing_pending: signals::signal(false),
+    location_sharing_denied: signals::signal(false),
     local_compute: signals::signal(local_compute_default),
     onboarding_handoff_rev: signals::signal(0),
-    split: tasks_split_new(),
     quick_chat: QuickChatModel::new(),
+    new_task_open: signals::signal(false),
   }
   m.refold()
   m
@@ -902,12 +976,12 @@ pub fn AppModel::clamped_sidebar_width(self : AppModel) -> Double {
 
 ///|
 /// The route's width now: the window less the rail's column (when the rail keeps it) and the content panel's insets
-/// (`space-md` on its right; the Chat Sidebar's clamped width while open).
+/// (`space-xs` on its right; the Chat Sidebar's clamped width and the gap before its card while open).
 pub fn AppModel::route_width(self : AppModel) -> Double {
   let (w, _) = self.window.get()
   let r = self.route.get()
   let rail = self.left_rail_open.get() && rail_fits_frame(w, r.content_min_width(), chat_sidebar_open=self.right_sidebar_open.get())
-  let side = if self.right_sidebar_open.get() { self.clamped_sidebar_width() } else { 0.0 }
+  let side = if self.right_sidebar_open.get() { self.clamped_sidebar_width() + split_panel_gap } else { 0.0 }
   route_width_for(w, rail, comma_tokens::space_xs) - side
 }
 
@@ -967,6 +1041,11 @@ pub fn AppModel::rail_shown(self : AppModel) -> Bool {
 
 // (send `words` with any staged attachments to an explicit `thread`, never depending on the background route)
 fn AppModel::send_to_thread(self : AppModel, thread : String, words : String) -> Array[Effect] {
+  // (files AirDrop is still bringing to this draft: it is not sent without them (core `attachment_not_ready`))
+  if self.intake_in_flight(thread) {
+    self.say("Wait for the attachments to upload", title_zh="附件还在上传，请稍候")
+    return []
+  }
   match self.pending_send_files {
     Some((t, real_words, files)) if t == thread => {
       self.pending_send_files = None
@@ -1001,13 +1080,26 @@ fn AppModel::send_to_thread(self : AppModel, thread : String, words : String) ->
   }
 }
 
-// (Home's folds for the width now)
+// (Home's preferred left greeting rail width on this device: 300px default, clamped to rail_min floor)
+pub fn AppModel::home_greet_width(self : AppModel) -> Double {
+  match self.pref("homeGreetWidth", "").to_int() {
+    Some(v) if v >= home_rail_min_width.to_int() => v.to_double()
+    _ => home_greet_preferred_min_width
+  }
+}
+
+// (Home's folds for the width now: 3-column Home — Greet | Router Chat | Decision Desk)
 fn AppModel::refold(self : AppModel) -> Unit {
   let prev = signals::untracked(fn() { self.folds.get() })
   let w = signals::untracked(fn() { self.route_width() })
-  // (Home is the desk (HomeFirstPrinciples.tsx): Router Chat has no Greeting rail, so only the deck, Home's Tasks rail,
-  // folds, once the desk is 820 or narrower)
-  let next = resolve_desk_folds(prev, w, tasks_first=signals::untracked(fn() { self.right_sidebar_open.get() }))
+  let next = resolve_rail_folds(
+    prev,
+    w,
+    greet_width=signals::untracked(fn() { self.home_greet_width() }),
+    greet_collapsed=signals::untracked(fn() { self.pref_on(home_greet_collapsed_pref, false) }),
+    tasks_collapsed=signals::untracked(fn() { self.pref_on(home_desk_collapsed_pref, false) }),
+    tasks_first=signals::untracked(fn() { self.right_sidebar_open.get() }),
+  )
   if next != prev {
     self.folds.set(next)
   }
@@ -1033,6 +1125,9 @@ fn AppModel::go(self : AppModel, r : Route) -> Unit {
   self.back_stack.push(now)
   self.forward_stack.clear()
   self.route.set(r)
+  if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
+    self.ui.router_open.set(false)
+  }
   match r {
     Route::Tasks(_, _, Some(id)) | Route::Chat(id) =>
       match find_task(signals::untracked(fn() { self.tasks.get() }), id) {
@@ -1124,10 +1219,7 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
   let tasks_view = signals::untracked(fn() { self.tasks_view.get() })
   match s {
     Shortcut::GoSettings => self.dispatch(AppAction::OpenSettings(SettingsTab::General))
-    Shortcut::GoCommaAssistant => {
-      self.notifications_popover.set(NotificationsPopoverMode::Closed)
-      self.dispatch(AppAction::Navigate(Route::Home))
-    }
+    Shortcut::GoCommaAssistant => self.dispatch(AppAction::Navigate(Route::Home))
     Shortcut::GoSearch => {
       // (the palette is the app's own; the host is told too, for a search it keeps of its own)
       // (the shortcut again while the palette shows closes it, the focus given back: CommandPaletteContext `toggle`)
@@ -1137,36 +1229,17 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
       let _ = self.dispatch(AppAction::OpenPalette)
       [Effect::OpenSearch]
     }
-    Shortcut::GoInbox =>
-      if signals::untracked(fn() { self.notifications_popover_enabled() }) {
-        self.dispatch(AppAction::NotificationsPopover(NotificationsPopoverAct::TogglePinned))
-      } else {
-        self.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
-      }
-    Shortcut::GoDrive => {
-      self.notifications_popover.set(NotificationsPopoverMode::Closed)
-      self.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
-    }
-    Shortcut::GoTasks => {
-      self.notifications_popover.set(NotificationsPopoverMode::Closed)
-      self.dispatch(AppAction::Navigate(route_of_nav(Nav::Tasks, view=tasks_view)))
-    }
-    Shortcut::GoPlugins => {
-      self.notifications_popover.set(NotificationsPopoverMode::Closed)
-      self.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
-    }
+    Shortcut::GoInbox => self.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+    Shortcut::GoDrive => self.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+    Shortcut::GoTasks => self.dispatch(AppAction::Navigate(route_of_nav(Nav::Tasks, view=tasks_view)))
+    Shortcut::GoPlugins => self.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
     Shortcut::NewTask => self.dispatch(AppAction::OpenNewTask)
     Shortcut::ToggleLeftSidebar => self.dispatch(AppAction::ToggleLeftRail)
     Shortcut::HistoryBack => self.dispatch(AppAction::Back)
     Shortcut::HistoryForward => self.dispatch(AppAction::Forward)
     Shortcut::ToggleRightSidebar => self.dispatch(AppAction::ToggleRightSidebar)
-    // (the floating Router opened or closed from any page; with the floating layout off, Home: useAppShortcutListener)
-    Shortcut::ToggleCommaChat =>
-      if signals::untracked(fn() { self.floating_router_on() }) {
-        self.dispatch(AppAction::Surface(SurfaceAct::RouterToggle))
-      } else {
-        self.dispatch(AppAction::Navigate(Route::Home))
-      }
+    // (on Home focuses embedded Router Chat; on other routes opens or closes floating Router: useAppShortcutListener)
+    Shortcut::ToggleCommaChat => self.dispatch(AppAction::Surface(SurfaceAct::RouterToggle))
     Shortcut::Escape =>
       // (Escape closes what is open: the palette, the New task dialog, Settings, a reply thread, then a task open beside
       // the board)
@@ -1179,9 +1252,6 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
         self.dispatch(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::NoDialog)))
       } else if signals::untracked(fn() { self.settings.get() }) != None {
         self.dispatch(AppAction::CloseSettings)
-      } else if signals::untracked(fn() { self.notifications_popover.get() }) != NotificationsPopoverMode::Closed {
-        // (#6870: global Escape closes Notifications popover after higher overlays)
-        self.dispatch(AppAction::NotificationsPopover(NotificationsPopoverAct::Close))
       } else if self.reply_open_here() {
         // (an open reply thread on the conversation shown: ConversationView.tsx closes it on Escape)
         self.dispatch(AppAction::ClearReplyTarget)
@@ -1204,11 +1274,10 @@ pub fn AppModel::reply_open_here(self : AppModel) -> Bool {
   match signals::untracked(fn() { self.reply_target.get() }) {
     Some(t) =>
       match signals::untracked(fn() { self.route.get() }) {
-        // (Router Chat's: in the floating window while it is open, else on Home)
+        // (Router Chat's: on Home embedded, or in the floating window while open on another route)
         _ if t.thread == "home" && signals::untracked(fn() { self.router_open() }) => true
-        Route::Home => t.thread == "home" && !signals::untracked(fn() { self.floating_router_on() })
+        Route::Home => t.thread == "home"
         Route::Tasks(_, _, Some(id)) => t.thread == id
-        Route::Tasks(TasksView::Inbox, _, None) => signals::untracked(fn() { self.split.selected.get() }) == Some(t.thread)
         Route::InboxOpen(id) => t.thread == id
         _ => false
       }
@@ -1219,13 +1288,26 @@ pub fn AppModel::reply_open_here(self : AppModel) -> Bool {
 ///|
 /// Changes the model by `a`; the effects the host is to carry out.
 pub fn AppModel::dispatch(self : AppModel, a : AppAction) -> Array[Effect] {
+  self.dispatch_said(a).0
+}
+
+///|
+/// Changes the model by `a`, as `dispatch` does; the effects the host is to carry out, and whether `a` changed a signal
+/// (the model's own or one its changes set). `rev` moves with every dispatch and is not counted.
+pub fn AppModel::dispatch_said(self : AppModel, a : AppAction) -> (Array[Effect], Bool) {
+  let sets = signals::sets_said()
   let fx = self.apply(a)
   // (a route gone to another conversation shows that conversation's sidebar)
   for x in self.sidebar_follow() {
     fx.push(x)
   }
+  // (Drive's preview is the Drive tab the sidebar shows; a file no tab holds any more let go of)
+  for x in self.drive_follow() {
+    fx.push(x)
+  }
+  let changed = signals::sets_said() != sets
   self.rev.set(signals::untracked(fn() { self.rev.get() }) + 1)
-  fx
+  (fx, changed)
 }
 
 fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
@@ -1235,8 +1317,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       // (People is a Team Workspace's, or this device's Debug choice: elsewhere `/people` lands on Home
       // (activeWorkspace.ts `usePeopleEnabledState`))
       let r = if asked == Route::Place(Nav::People) && !signals::untracked(fn() { self.people_enabled() }) { Route::Home } else { asked }
-      if signals::untracked(fn() { self.route.get() }) != r {
+      let was = signals::untracked(fn() { self.route.get() })
+      if was != r {
         self.landing = false
+      }
+      // (People opened from elsewhere shows no one chosen, "Select a person.": its pane is the page's own and its
+      // address names no one (PeopleRoute.tsx `pane` `{ kind: "none" }`); a Task together being started stays)
+      if r == Route::Place(Nav::People) && was != r {
+        self.person_open.set(None)
+        match signals::untracked(fn() { self.together.get() }) {
+          Some(d) => if d.stage != TogetherStage::TogetherStarting { self.together.set(None) }
+          None => ()
+        }
       }
       let thread = self.thread_now()
       self.go(r)
@@ -1249,16 +1341,21 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       // Replaces the active detail route without pushing history or firing Back (preserves pinned popover: D05).
       self.landing = false
       self.route.set(r)
+  if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
+    self.ui.router_open.set(false)
+  }
       self.refold()
       self.note_route()
       none
     }
     AppAction::Back => {
-      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       match self.back_stack.pop() {
         Some(r) => {
           self.forward_stack.push(signals::untracked(fn() { self.route.get() }))
           self.route.set(r)
+  if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
+    self.ui.router_open.set(false)
+  }
           self.refold()
           self.note_route()
           none
@@ -1267,11 +1364,13 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
     }
     AppAction::Forward => {
-      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       match self.forward_stack.pop() {
         Some(r) => {
           self.back_stack.push(signals::untracked(fn() { self.route.get() }))
           self.route.set(r)
+  if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
+    self.ui.router_open.set(false)
+  }
           self.refold()
           self.note_route()
           none
@@ -1283,7 +1382,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
         return none
       }
-      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       let mut resolved = if signals::untracked(fn() { self.settings_feed.get().team }) {
         team_unavailable_redirect(t).unwrap_or(t)
       } else {
@@ -1304,27 +1402,23 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::Settings(sa) => {
-      let prev_default = signals::untracked(fn() { self.tasks_default_view() })
       let fx = self.apply_settings(sa)
-      // (the Tasks view last chosen on this device, as its preferences come: tasksSearch.ts readStoredTaskView;
-      // priority: explicit ?view= -> stored comma.tasks.view/tasksView -> floating layout on ? Split : Board)
+      // (the Tasks view last chosen on this device, as its preferences come: tasksSearch.ts readStoredTaskView)
       match sa {
         SettingsAction::PrefsLoaded(ps) => {
           let was = signals::untracked(fn() { self.tasks_view.get() })
-          let default_v = signals::untracked(fn() { self.tasks_default_view() })
-          let kept = tasks_view_kept(ps, default_v)
+          let kept = tasks_view_kept(ps, TasksView::Board)
           if kept != was {
             self.tasks_view.set(kept)
-            if !signals::untracked(fn() { self.split.explicit_view_param.get() }) {
-              match signals::untracked(fn() { self.route.get() }) {
-                Route::Tasks(v, f, sel) => if v == was { self.route.set(Route::Tasks(kept, f, sel)) }
-                _ => ()
-              }
+            match signals::untracked(fn() { self.route.get() }) {
+              Route::Tasks(v, f, sel) => if v == was { self.route.set(Route::Tasks(kept, f, sel)) }
+              _ => ()
             }
           }
+          self.refold()
         }
-        SettingsAction::Do(SettingsCmd::SetPref(k, _)) if k == floating_layout_pref || k == floating_layout_legacy_pref => {
-          self.sync_tasks_default_view(prev_default)
+        SettingsAction::Do(SettingsCmd::SetPref(k, _)) if k == home_greet_collapsed_pref || k == home_desk_collapsed_pref || k == "homeGreetWidth" => {
+          self.refold()
         }
         _ => ()
       }
@@ -1355,21 +1449,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
             }
             if plain && !typing && signals::untracked(fn() { self.keys.get() }) == keys_idle && (press.code == "KeyM" || press.code == "KeyK") {
               return self.dispatch(AppAction::InboxStep(if press.code == "KeyM" { 1 } else { -1 }))
-            }
-          }
-        Route::Tasks(TasksView::Inbox, _, None) =>
-          if !bg_blocked {
-            if press.code == "KeyF" && (press.meta || press.control) && !press.alt && !press.shift {
-              match signals::untracked(fn() { self.split.selected.get() }) {
-                Some(open) => return self.apply_more(MoreAct::SearchOpen(open))
-                None => ()
-              }
-            }
-            if plain && !typing && signals::untracked(fn() { self.keys.get() }) == keys_idle && (press.code == "KeyM" || press.code == "KeyK") {
-              if signals::untracked(fn() { self.split.selected.get() }) is Some(_) {
-                let ids = signals::untracked(fn() { self.tasks_split_sequence() })
-                return self.apply_tasks_split(TasksSplitAct::Step(if press.code == "KeyM" { 1 } else { -1 }, ids))
-              }
             }
           }
         _ => ()
@@ -1429,12 +1508,22 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::ToggleRightSidebar => {
-      self.sidebar_opened(!signals::untracked(fn() { self.right_sidebar_open.get() }))
-      self.sidebar_read()
+      let opening = !signals::untracked(fn() { self.right_sidebar_open.get() })
+      // (ChatSidebarContext.tsx `toggleActive`: a host with nothing in its sidebar yet opens on a blank browser page,
+      // its New tab with the address bar, not on nothing open)
+      let fx = if opening && self.sidebar_now().panel == SidebarPanel::PanelEmpty {
+        self.surface(SurfaceAct::OpenBrowserTab(""))
+      } else {
+        []
+      }
+      self.sidebar_opened(opening)
+      for e in self.sidebar_read() {
+        fx.push(e)
+      }
+      fx
     }
     AppAction::SetTasksView(v) => {
       self.tasks_view.set(v)
-      self.split.explicit_view_param.set(false)
       match signals::untracked(fn() { self.route.get() }) {
         Route::Tasks(_, f, sel) => self.route.set(Route::Tasks(v, f, sel))
         _ => ()
@@ -1447,7 +1536,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       fx
     }
-    AppAction::TasksSplit(act) => self.apply_tasks_split(act)
     AppAction::SetTaskFilter(f) => {
       match signals::untracked(fn() { self.route.get() }) {
         Route::Tasks(v, _, sel) => self.route.set(Route::Tasks(v, f, sel))
@@ -1667,6 +1755,16 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.user_id.set(uid)
       none
     }
+    AppAction::RouterNamed(name) => {
+      if self.onboarding_name_active_req.v > 0 {
+        return none
+      }
+      let shown = router_display_name(name, ASSISTANT_BRAND_NAME)
+      if signals::untracked(fn() { self.assistant_name.get() }) != shown {
+        self.assistant_name.set(shown)
+      }
+      none
+    }
     AppAction::AssistantRenamed(req_id, ok, value) => {
       let active = self.onboarding_name_active_req.v
       if active <= 0 || req_id != active {
@@ -1697,6 +1795,17 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::RequestHostPermission(id) => [Effect::RequestHostPermission(id)]
+    AppAction::SetLocationSharing(on) => {
+      self.location_sharing_pending.set(true)
+      self.location_sharing_denied.set(false)
+      [Effect::SetLocationSharing(on)]
+    }
+    AppAction::LocationSharingLoaded(enabled, denied) => {
+      self.location_sharing.set(enabled)
+      self.location_sharing_denied.set(denied)
+      self.location_sharing_pending.set(false)
+      none
+    }
     AppAction::LocalComputeLoaded(lc) => {
       if signals::untracked(fn() { self.local_compute.get() }) != lc {
         self.local_compute.set(lc)
@@ -1768,11 +1877,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.settings_net.set(settings_net_empty)
       self.palette.set(None)
       self.new_task.set(None)
+      self.new_task_open.set(false)
       self.new_task_pending.set([])
       self.new_task_models.set([])
+      self.new_task_models_loading.set(false)
       self.new_task_stillfail_models.set([])
       self.new_task_cloud_effort.set("")
-      self.reset_tasks_split()
       self.back_stack.clear()
       self.forward_stack.clear()
       self.route.set(Route::Login)
@@ -1806,6 +1916,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.transfers_open.set(false)
       self.ui.review_done.set([])
       self.ui.review_snoozed.set([])
+      self.ui.upcoming_dismissed.set([])
+      self.personal_meeting_bots.set([])
+      self.personal_meeting_joining_urls.set([])
+      self.new_task_sandbox_run.set("")
       self.forget_deck()
       self.ui.recent.set([])
       self.ui.draft.set((0, ""))
@@ -1817,6 +1931,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.sidebar_forget()
       self.ui.notice.set(None)
       self.ui.notice_queue.set([])
+      self.ui.notices_gone.set([])
       self.ui.sent_backfill_suppressed = []
       self.ui.voice.set(VoiceState::VoiceIdle)
       self.keys.set(keys_idle)
@@ -1824,7 +1939,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.inbox_unread_only.set(false)
       self.inbox_hidden_sent.set([])
       self.joined_grant_times.set([])
-      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       self.ui.drive_filter.set(DriveFilter::FilterAll)
       self.ui.plugins_manage.set(false)
       self.ui.outline.set(false)
@@ -1837,8 +1951,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.more.forget(false)
       self.mac.forget(false)
       self.rich.forget()
-      self.reset_tasks_split()
       self.new_task_models.set([])
+      self.new_task_models_loading.set(false)
       self.new_task_stillfail_models.set([])
       self.new_task_cloud_effort.set("")
       self.station_choices.clear()
@@ -1876,6 +1990,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.transfers_open.set(false)
       self.ui.review_done.set([])
       self.ui.review_snoozed.set([])
+      self.personal_meeting_bots.set([])
+      self.personal_meeting_joining_urls.set([])
+      self.new_task_sandbox_run.set("")
       self.forget_deck()
       self.ui.recent.set([])
       self.ui.draft.set((0, ""))
@@ -1894,6 +2011,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       match next {
         Some(r) => {
           self.route.set(r)
+  if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
+    self.ui.router_open.set(false)
+  }
           self.refold()
         }
         None => ()
@@ -1915,15 +2035,15 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       self.tasks_known = true
       self.tasks.set(ts)
-      match signals::untracked(fn() { self.split.pending_created.get() }) {
-        Some(p) if find_task(ts, p.conversation_id) is Some(_) => self.split.pending_created.set(None)
-        _ => ()
-      }
       fx
     }
     AppAction::SendTo(thread, words) => self.send_to_thread(thread, words)
     AppAction::SignOut => [Effect::SignOut]
     AppAction::AccountLoaded(a) => {
+      let prev = signals::untracked(fn() { self.account.get() })
+      if prev.email != "" && a.email != "" && prev.email != a.email {
+        self.ui.upcoming_dismissed.set([])
+      }
       self.account.set(a)
       none
     }
@@ -2022,20 +2142,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.joined_grant_times.set(times)
       none
     }
-    AppAction::NotificationsPopover(act) => {
-      let enabled = signals::untracked(fn() { self.notifications_popover_enabled() })
-      let cur = signals::untracked(fn() { self.notifications_popover.get() })
-      let next = notifications_popover_step(cur, act, enabled)
-      if next != cur {
-        self.notifications_popover.set(next)
-      }
-      none
-    }
     AppAction::OpenPalette => {
       if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
         return none
       }
-      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       self.palette.set(Some(Palette::{ query: "", active: 0 }))
       self.more.palette_preview.set("")
       none
@@ -2137,16 +2247,14 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         }
         PaletteEntry::PaletteMenu(c) => self.run_menu_command(c)
         PaletteEntry::PaletteAction(s) => shortcut_effect(self, s)
-        PaletteEntry::PaletteFile(id) => {
+        PaletteEntry::PaletteFile(id) =>
           match find_file(signals::untracked(fn() { self.files.get() }), id) {
             Some(f) => {
-              self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), space: f.space, path: f.path, preview: Some(id) })
-              self.go(Route::Place(Nav::Drive))
+              self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), space: f.space, path: f.path })
+              self.apply(AppAction::PreviewFile(Some(id)))
             }
-            None => ()
+            None => none
           }
-          none
-        }
       }
       for x in ran {
         fx.push(x)
@@ -2171,6 +2279,14 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::WorkspaceKind(team) => {
       if signals::untracked(fn() { self.workspace_team.get() }) != team {
         self.workspace_team.set(team)
+        // (the node's spaces and state go with a Team Workspace and come back with a Standard one: drive/index.ts:787-790)
+        match self.local_drive_said.v {
+          Some((state, spaces, files)) => {
+            self.show_local_drive(spaces, files)
+            self.ui.drive_local.set(if team { drive_local_off() } else { state })
+          }
+          None => ()
+        }
       }
       none
     }
@@ -2264,17 +2380,33 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), view: v })
       none
     }
-    AppAction::PreviewFile(id) => {
-      self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), preview: id })
+    // (a file opened in Drive's tab of the sidebar, or brought to the front (ChatSidebarContext.tsx
+    // `openDrivePreview`), Drive shown first where another page is; None: the Drive tab shown closed)
+    AppAction::PreviewFile(id) =>
       match id {
-        Some(i) =>
+        Some(i) => {
+          let fx : Array[Effect] = []
+          if signals::untracked(fn() { self.route.get() }) != Route::Place(Nav::Drive) {
+            self.go(Route::Place(Nav::Drive))
+            for x in self.sidebar_follow() {
+              fx.push(x)
+            }
+          }
+          for x in self.sidebar_open_tab(SideTab::Drive(i)) {
+            fx.push(x)
+          }
           match find_file(signals::untracked(fn() { self.files.get() }), i) {
-            Some(f) => if f.kind == FileKind::KindPdf || f.kind == FileKind::KindOffice { [Effect::OpenDocument(i)] } else { none }
+            Some(f) => if f.kind == FileKind::KindPdf || f.kind == FileKind::KindOffice { fx.push(Effect::OpenDocument(i)) }
+            None => ()
+          }
+          fx
+        }
+        None =>
+          match signals::untracked(fn() { self.drive.get() }).preview {
+            Some(i) => self.sidebar_close([SideTab::Drive(i).id()])
             None => none
           }
-        None => none
       }
-    }
     AppAction::PluginsQuery(q) => {
       self.plugin_query.set(q)
       none
@@ -2351,8 +2483,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
     AppAction::NoticeOpened(id) => {
       self.settings.set(None)
-      // (a Router reply's notification opens Home's chat)
+      // (a Router reply's notification opens and expands the floating Router chat when enabled; else Home, #6911)
       if id == ROUTER_NOTICE {
+        if signals::untracked(fn() { self.floating_router_on() }) {
+          self.set_router_open(true)
+          return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(router_expanded_pref, "true")))
+        }
         self.go(Route::Home)
         return none
       }
@@ -2435,23 +2571,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         self.route.set(Route::Place(Nav::Inbox))
         self.refold()
       }
-      let mut split_cleared = false
-      if signals::untracked(fn() { self.split.selected.get() }) == Some(id) {
-        self.split.selected.set(None)
-        split_cleared = true
-      }
-      match signals::untracked(fn() { self.split.pending_created.get() }) {
-        Some(p) if p.conversation_id == id => {
-          self.split.pending_created.set(None)
-          split_cleared = true
-        }
-        _ => ()
-      }
-      if split_cleared {
-        self.sidebar_follow()
-      } else {
-        none
-      }
+      none
     }
     AppAction::InboxSaid(key, title, detail, retry) => {
       self.say(title, detail~, tone=if title == "" { NoticeTone::NoticeInfo } else { NoticeTone::NoticeFailed }, actions=if retry { [("common_retry", AppAction::LoadMoreInbox)] } else { [] }, key~, stays=title != "")
@@ -2523,6 +2643,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       none
     }
+    AppAction::DriveLocalSpacesLoaded(local_spaces, local_files) => {
+      let state = match self.local_drive_said.v { Some((st, _, _)) => st; None => drive_local_off() }
+      self.local_drive_said.v = Some((state, local_spaces, local_files))
+      self.show_local_drive(local_spaces, local_files)
+      none
+    }
     AppAction::PluginsLoaded(ps) => {
       signals::batch(fn() {
         self.plugins.set(ps)
@@ -2540,6 +2666,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     // (the catalog's read is the channels' too)
     AppAction::ReloadPlugins => [Effect::RefreshChannels]
     AppAction::MacApps(x) => self.mac_apps(x)
+    AppAction::Nearby(x) => self.nearby_act(x)
     AppAction::AppsLoaded(xs) => {
       self.apps.set(xs)
       none
@@ -2564,6 +2691,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         recipient_name: "",
         model: None,
       }))
+      self.new_task_open.set(true)
       none
     }
     AppAction::OpenCollaborationTask(workspace, person_id, person_name) => {
@@ -2585,10 +2713,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         recipient_name: "",
         model: None,
       }))
+      self.new_task_open.set(true)
       none
     }
     AppAction::CloseNewTask => {
       self.new_task.set(None)
+      self.new_task_open.set(false)
       // (its files go with the window)
       self.let_go_new_task_files()
     }
@@ -2606,14 +2736,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::NewTaskStarted(key, conv) => self.new_task_made(key, conv)
     AppAction::NewTaskFailed(key, why) => self.new_task_refused(key, why)
     AppAction::NewTaskKind(_) | AppAction::NewTaskRecipient(_, _) | AppAction::NewTaskPerson(_, _) | AppAction::NewTaskModel(_) |
-    AppAction::NewTaskModelEffort(_, _) | AppAction::NewTaskStillfailModel(_, _) | AppAction::NewTaskModelsLoaded(_) | AppAction::NewTaskRestore(_, _) | AppAction::NewTaskStillfailRunsRestore(_) | AppAction::NewTaskRetry(_) | AppAction::NewTaskEdit(_) =>
+    AppAction::NewTaskModelEffort(_, _) | AppAction::NewTaskStillfailModel(_, _) | AppAction::NewTaskModelsLoaded(_) | AppAction::NewTaskModelsLoading(_) | AppAction::NewTaskRestore(_, _) | AppAction::NewTaskStillfailRunsRestore(_) | AppAction::NewTaskRetry(_) | AppAction::NewTaskEdit(_) =>
     self.new_task_act(a)
     AppAction::Surface(sa) => self.surface(sa)
-    AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_) | AppAction::ChooseSuggestion(_) |
+    AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_, _) | AppAction::ChooseSuggestion(_, _) |
     AppAction::SetReplyTarget(_) | AppAction::ClearReplyTarget | AppAction::RecommendationsLoaded(_) |
-    AppAction::StartRecommendations | AppAction::RefreshRecommendations | AppAction::RevisitRecommendations | AppAction::HandleRecommendation(_) | AppAction::DismissRecommendation(_) |
+    AppAction::UpcomingMeetingsLoaded(_) |
+    AppAction::PersonalMeetingBotsLoaded(_) |
+    AppAction::PersonalMeetingJoiningLoaded(_) |
+    AppAction::StartRecommendations | AppAction::RefreshRecommendations | AppAction::RevisitRecommendations | AppAction::HandleRecommendation(_) | AppAction::DismissRecommendation(_) | AppAction::RecommendationDismissSettled |
     AppAction::SetTaskFacets(_) | AppAction::TaskFacetHits(_) | AppAction::TaskFacetOptionsLoaded(_) | AppAction::McpServersLoaded(_) | AppAction::TasksPaging(_) | AppAction::LoadMoreTasks |
     AppAction::ChatLoading(_) | AppAction::NewTaskSetTarget(_) | AppAction::NewTaskDevicesLoaded(_) |
+    AppAction::NewTaskComputerRunsLoaded(_) | AppAction::NewTaskComputerRun(_) | AppAction::NewTaskComputerDevices(_) |
     AppAction::OauthHandleCaptured(_) => self.followups(a)
     AppAction::More(x) => self.apply_more(x)
     AppAction::Rich(x) => self.apply_rich(x)
@@ -3142,4 +3276,60 @@ fn last_agent_words(msgs : Array[Message]) -> String {
     i = i - 1
   }
   ""
+}
+
+///|
+/// The host's local Drive spaces and files merged into Drive's, none of them in a Team Workspace (drive/index.ts
+/// `#useNode`): the workspace's own spaces kept, the space open kept where it still is.
+fn AppModel::show_local_drive(self : AppModel, said_spaces : Array[DriveSpace], said_files : Array[DriveFile]) -> Unit {
+  let team = signals::untracked(fn() { self.workspace_team.get() })
+  let local_spaces = if team { [] } else { said_spaces }
+  let local_files = if team { [] } else { said_files }
+  let existing_spaces = signals::untracked(fn() { self.drive_spaces.get() })
+  let existing_files = signals::untracked(fn() { self.files.get() })
+  let local_ids : Array[String] = []
+  for sp in local_spaces {
+    if !local_ids.contains(sp.id) {
+      local_ids.push(sp.id)
+    }
+  }
+  for sp in existing_spaces {
+    if !sp.remote && !local_ids.contains(sp.id) {
+      local_ids.push(sp.id)
+    }
+  }
+  let merged_spaces : Array[DriveSpace] = []
+  for sp in local_spaces {
+    merged_spaces.push(sp)
+  }
+  for sp in existing_spaces {
+    if sp.remote {
+      merged_spaces.push(sp)
+    }
+  }
+  let merged_files : Array[DriveFile] = []
+  for f in existing_files {
+    if !local_ids.contains(f.space) {
+      merged_files.push(f)
+    }
+  }
+  for f in local_files {
+    merged_files.push(f)
+  }
+  self.spaces.clear()
+  for sp in merged_spaces {
+    self.spaces.push(sp)
+  }
+  self.drive_spaces.set(merged_spaces)
+  self.files.set(merged_files)
+  let at = signals::untracked(fn() { self.drive.get() })
+  let mut known = false
+  for sp in merged_spaces {
+    if sp.id == at.space {
+      known = true
+    }
+  }
+  if !known && merged_spaces.length() > 0 {
+    self.drive.set(DriveAt::{ ..at, space: merged_spaces[0].id, path: [], preview: None })
+  }
 }

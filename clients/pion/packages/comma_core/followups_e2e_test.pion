@@ -415,6 +415,47 @@ test "tasks e2e: the next page once; facets narrow the list; a new Task on a sta
   debug_assert(h.core.task_devices().devices.length() == 1 && h.core.task_devices().devices[0].stations.length() == 2, "devices listed")
 }
 
+test "still.fail catalog GET: stillfail_catalog_gen drops late out-of-order response across workspace A->B->A switch" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\"}}"), "bootstrap")
+
+  // 1. Start GET #1 for ws_1 still.fail catalog and leave it in flight.
+  let sf_ws1 = "/v1/comma/workspaces/ws_1/plugins/stillfail/stillfail-stations"
+  h.cmd(CoreCmd::ListTaskDevices("stillfail"))
+  let req1_id = match h.find("GET", sf_ws1) {
+    Some(r) => r.id
+    None => -1
+  }
+  debug_assert(req1_id >= 0, "first ws_1 GET issued")
+
+  // 2. Switch workspace ws_1 -> ws_2 -> ws_1, then start GET #2 for ws_1.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::ListTaskDevices("stillfail"))
+  let mut req2_id = -1
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == sf_ws1 && r.id != req1_id {
+      req2_id = r.id
+    }
+  }
+  debug_assert(req2_id >= 0 && req2_id != req1_id, "second ws_1 GET issued after A->B->A switch")
+
+  // 3. Deliver GET #2 first (fresh catalog), then deliver stale GET #1 late: stale response must be ignored.
+  let fresh_body = "{\"stations\":[{\"id\":\"dev_fresh\",\"connected\":true,\"task_models\":{\"codex\":[\"gpt-fresh\"]},\"workspace\":{\"name\":\"Fresh\",\"station\":\"st_f\",\"stations\":[{\"id\":\"st_f\",\"name\":\"gt2\"}]}}]}"
+  let stale_body = "{\"stations\":[{\"id\":\"dev_stale\",\"connected\":true,\"task_models\":{\"codex\":[\"gpt-stale\"]},\"workspace\":{\"name\":\"Stale\",\"station\":\"st_s\",\"stations\":[{\"id\":\"st_s\",\"name\":\"gt1\"}]}}]}"
+  h.answer_id(req2_id, 200, [], fresh_body.to_bytes())
+  debug_assert(h.core.task_devices().devices.length() == 1 && h.core.task_devices().devices[0].id == "dev_fresh", "fresh catalog applied")
+  h.answer_id(req1_id, 200, [], stale_body.to_bytes())
+  debug_assert(h.core.task_devices().devices.length() == 1 && h.core.task_devices().devices[0].id == "dev_fresh", "stale out-of-order catalog response discarded")
+}
+
 test "chat e2e: a reply's target goes with the send and its retry, once; the runtime's notes hidden; loading is not empty" {
   let h = fu_host()
   h.cmd(CoreCmd::OpenChat("g_1", "c_1"))

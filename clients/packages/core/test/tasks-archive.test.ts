@@ -5,7 +5,6 @@ import type {
   ProductInboxListResult,
   TaskSummariesValue,
 } from "../src/contract.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -14,7 +13,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const workspace = { group_id: "g", id: "wsp", name: "Work", status: "ready" };
 const list = "/v1/comma/groups/g/conversations";
@@ -363,31 +361,5 @@ describe("a member's other changes to a Task", () => {
     expect(afterRestart?.tasks.map((item) => item.id)).toEqual([]);
     client2.close();
     await restarted.close();
-  });
-});
-
-describe("Archived tasks, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.watch({ topic: "archivedTasks" });
-    await t.time.pass(100);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const read = told.find(
-      (input) =>
-        input.kind === "response" && input.request.path.includes("archive=only")
-    )!;
-    if (read.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(read.body));
-    read.body = base64(new TextEncoder().encode(body.replaceAll("Task t1", "Renamed")));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

@@ -26,6 +26,13 @@ defmodule SalixEnv.StillfailDevices do
   The token is in the line only, never kept.
   """
   def connect_line(group_id, tenant_id, meta \\ %{}, opts \\ []) when is_map(meta) do
+    with {:ok, line, _device_id} <- connect_line_with_device(group_id, tenant_id, meta, opts) do
+      {:ok, line}
+    end
+  end
+
+  @doc false
+  def connect_line_with_device(group_id, tenant_id, meta \\ %{}, opts \\ []) when is_map(meta) do
     with :ok <- StillfailStations.room_for(tenant_id, group_id, opts),
          {:ok, token} <-
            ConnectorTokens.create_group_connector_token(group_id, tenant_id, %{
@@ -35,7 +42,7 @@ defmodule SalixEnv.StillfailDevices do
            }) do
       case StillfailStations.register(tenant_id, group_id, token["device_id"], opts) do
         {:ok, _station} ->
-          {:ok, "comma " <> token["server"] <> " " <> token["token"]}
+          {:ok, "comma " <> token["server"] <> " " <> token["token"], token["device_id"]}
 
         {:error, _reason} = error ->
           _ = rollback_minted_device(tenant_id, group_id, token["device_id"])

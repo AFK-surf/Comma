@@ -86,12 +86,12 @@ defmodule SalixAnalytics.AgentTelemetryQueriesTest do
     Mock.respond_with(200, ~s({"rounds":1,"completed":1,"llm_failed":0,"actor_failed":0}\n))
     assert {:ok, [_]} = Queries.run_outcomes("t1", @window)
 
-    assert_receive {:signal, %{duration: duration},
-                    %{
-                      component: "salix_analytics",
-                      operation: "run_outcomes",
-                      outcome: "ok"
-                    }}
+    assert_received {:signal, %{duration: duration},
+                     %{
+                       component: "salix_analytics",
+                       operation: "run_outcomes",
+                       outcome: "ok"
+                     }}
 
     assert duration > 0
 
@@ -100,7 +100,7 @@ defmodule SalixAnalytics.AgentTelemetryQueriesTest do
     Mock.respond_with(500, "boom")
     assert {:error, _} = Queries.tool_rates("t1", @window)
 
-    assert_receive {:signal, _measurements, %{operation: "tool_rates", outcome: "error"}}
+    assert_received {:signal, _measurements, %{operation: "tool_rates", outcome: "error"}}
   end
 
   test "a failing dashboard read is visible through the catalog's own series" do
@@ -130,17 +130,17 @@ defmodule SalixAnalytics.AgentTelemetryQueriesTest do
 
     Mock.respond_with(200, ~s({"rounds":1,"completed":1,"llm_failed":0,"actor_failed":0}\n))
     assert {:ok, [_]} = Queries.run_outcomes("t1", @window)
-    assert_receive {:sample, _, %{component: "salix_analytics", operation: "run_outcomes"}}
+    assert_received {:sample, _, %{component: "salix_analytics", operation: "run_outcomes"}}
 
     Mock.respond_with(500, "boom")
     assert {:error, _} = Queries.tool_rates("t1", @window)
 
-    assert_receive {:sample, %{duration: duration},
-                    %{
-                      component: "salix_analytics",
-                      operation: "tool_rates",
-                      outcome: "error"
-                    } = failing}
+    assert_received {:sample, %{duration: duration},
+                     %{
+                       component: "salix_analytics",
+                       operation: "tool_rates",
+                       outcome: "error"
+                     } = failing}
 
     # Exactly the dimensions the documented PromQL groups by, with the
     # component selector the catalog entry uses.

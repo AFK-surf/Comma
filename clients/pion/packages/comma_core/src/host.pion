@@ -112,6 +112,33 @@ pub enum StoreOp {
   DeletePrefix(String)
 }
 
+///|
+/// A request to a station over this device's mesh (`Effect::MeshAsk`): its link (`station@workspace`, one connection
+/// each), where the station may be found (relays, `ip:port` addresses), the member credential it takes, and the
+/// request (`body` JSON, or none).
+pub struct MeshAskRequest {
+  pub link : String
+  pub station : String
+  pub relays : Array[String]
+  pub ips : Array[String]
+  pub credential : String
+  pub method : String
+  pub path : String
+  pub headers : Array[(String, String)]
+  pub body : Option[String]
+}
+
+///|
+/// How a request to a station ended (`Input::MeshDone`).
+pub enum MeshResult {
+  // status, headers, body
+  MeshAnswered(Int, Array[(String, String)], Bytes)
+  // The station refused the credential: its code and words.
+  MeshRefused(String, String)
+  // No answer: `unreachable`, `timeout`, `disconnected`, `unavailable` (no mesh here), …, and why.
+  MeshFailed(String, String)
+}
+
 pub enum Effect {
   Http(Int, HttpRequest, Int64)
   // A request whose body is a part of a file on this device (a meeting recording's part, meeting_tasks.pion), its
@@ -155,6 +182,14 @@ pub enum Effect {
   VoiceCallSend(Int, String)
   // Ends the call's socket and desktop audio devices (`graceful = true` drains queued `session.end` + Close(1000) first).
   VoiceCallClose(Int, Bool)
+  // This device's endpoint on the mesh (id, its 32-byte key in hex ("" the host makes one), the control plane's
+  // relays, its route policy): answered by `MeshOpened`.
+  MeshOpen(Int, String, Array[String], String)
+  // A request to a station, given up after the timeout (ms): answered by `MeshDone`.
+  MeshAsk(Int, MeshAskRequest, Int)
+  MeshCancel(Int)
+  // The account changed: every station link let go (the endpoint, this device's, stays).
+  MeshReset
 }
 
 pub enum Input {
@@ -178,6 +213,9 @@ pub enum Input {
   VoiceCallOpened(Int)
   VoiceCallMessage(Int, String)
   VoiceCallClosed(Int, Int, String)
+  // The endpoint is bound: its id and the key it was bound with (hex), or why not.
+  MeshOpened(Int, Result[(String, String), String])
+  MeshDone(Int, MeshResult)
 }
 
 pub enum Theme {
@@ -209,6 +247,10 @@ pub enum CoreCmd {
   OpenChat(String, String)
   CloseChat(String)
   LoadOlder(String)
+  // A Task's history before what its transcript holds, read for its Activity alone (`chatView.readTaskActivity`).
+  ReadTaskActivity(String)
+  // The messages around a message the transcript does not hold (conversation, message id) (`chat.messageContext`).
+  MessageContext(String, String)
   SetComposer(String, String)
   Send(String)
   RetrySend(String, String)
@@ -255,6 +297,9 @@ pub enum CoreCmd {
   MarkInboxRead(ImmArray[String])
   MarkInboxUnread(ImmArray[String])
   MarkAllInboxRead
+  // A Task's conversation shown with its history loaded: its needs-review dot read at the row's revision
+  // (useMarkLoadedTaskReviewSeen.ts), wherever it was opened.
+  MarkTaskReviewSeen(String)
   DeleteInboxItems(ImmArray[String])
   LoadMoreInbox
   // --- Cards (cards.pion) ---
@@ -279,6 +324,8 @@ pub enum CoreCmd {
   OpenDrive
   RefreshDrive
   ReadDriveFile(String)
+  // A file's read let go (its preview closed): its bytes and a read of it in flight.
+  ForgetDriveFile(String)
   // Upload/overwrite a file in a writable hosted Drive space (Team Workspace Organization Drive):
   // (key, relative_path, bytes, expected_etag).
   UploadDriveFile(String, String, ImmArray[Byte], Option[String])
@@ -376,6 +423,11 @@ pub enum CoreCmd {
   RefreshRecommendations
   HandleRecommendation(String, String)
   DismissRecommendation(String, String)
+  // --- Upcoming calendar meetings (upcoming_meetings.pion, #6856 / #6908) ---
+  OpenUpcomingMeetings(String)
+  CloseUpcomingMeetings
+  RefreshUpcomingMeetings
+  DismissUpcomingMeeting(String)
   // --- Tasks and a new Task's place (task_places.pion) ---
   // The Task list narrowed to labels, origins and client platforms (empty: none); its next page.
   SetTaskFacets(ImmArray[String], ImmArray[String], ImmArray[String])
@@ -389,6 +441,11 @@ pub enum CoreCmd {
   LoadTaskFiles(String)
   // A new Task: its key, its workspace ("" the current), its first message and where it runs.
   StartTaskAt(String, String, String, comma_protocol::TaskPlace)
+  // A new Task on the person's own computer's station, over the mesh (`stations.newTask`): its key, its workspace (""
+  // the current), its first message, the station, the runtime, and the profile, model, effort and title ("" none).
+  StartStationTask(String, String, String, String, String, String, String, String, String)
+  // The profiles a new Task can run on at a station of a workspace ("" the current), read again (`stations.profiles`).
+  ReadStationProfiles(String, String)
   // The still.fail devices a plugin connected, with their stations.
   ListTaskDevices(String)
   // The models a Task in Comma's cloud can run on, read again for the current workspace (the New task window opened).
@@ -406,8 +463,11 @@ pub enum CoreCmd {
   MoreCodingRepos
   // A repository's branches (owner, name).
   ReadCodingBranches(String, String)
-  // The account's machines in the current workspace: its enrolled stations and its own computers.
+  // The account's machines in the current workspace: its own computers (its enrolled stations are the held list's).
   ReadTaskMachines
+  // A workspace's stations held by a view (its name), or let go (`stations` topic shown, hidden): listed, kept, and
+  // their presence followed while any holds them (station_list.pion).
+  HoldStations(String, String, Bool)
   // --- Chat (chat.pion) ---
   // The message a conversation's next send replies to, or none.
   SetReplyTo(String, Option[String])
@@ -436,6 +496,17 @@ pub enum CoreCmd {
   BeginGuestSignUp
   // --- Desktop Voice Call (voice_call.pion) ---
   VoiceCall(VoiceCallCmd)
+  // --- Desktop Local Station / Connector / Local File Snapshots (local_station.pion) ---
+  HostRpc(HostRpcCmd)
+  // Send a chat message carrying registered `local_file` snapshot blocks: (conv, text, [(ref, name, media_type, size)]).
+  SendLocalFiles(String, String, ImmArray[(String, String, String, Int64)])
+  // --- Location sharing (P1-267) ---
+  // Persisted per workspace (`location_share:<workspace_id>`); `(account_key, workspace_id, enabled)` binds async
+  // authorization results to the initiating account/workspace so switching A -> B never leaks A into B.
+  SetLocationSharing(String, String, Bool)
+  // Latest device coordinates read by the host off the render thread, bound to `(account_key, workspace_id)`, or None
+  // to clear immediately when OS location permission is revoked/denied/unavailable.
+  ReportClientLocation(String, String, Option[comma_protocol::ClientLocation])
 }
 
 // What the host tells the core about itself at construction.

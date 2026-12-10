@@ -482,7 +482,10 @@ defmodule SalixIM.CodingTurnReviewTest do
 
     assert {:ok, forged_task} = Conversations.get_group_conversation(ctx.group_id, forged)
     refute SalixIM.ChildTaskReport.reports_to_parent?(forged_task)
-    assert :ok = SalixIM.ChildTaskReport.notify_parent_stopped(forged_task, "station_left", 1)
+
+    assert :unchanged =
+             SalixIM.ChildTaskReport.notify_parent_stopped(forged_task, "station_left", 1)
+
     assert child_reports(ctx, unrelated) == []
 
     # Its Router is not silenced by them either.
@@ -611,8 +614,9 @@ defmodule SalixIM.CodingTurnReviewTest do
 
     assert :ok = SalixIM.ChildTaskReport.notify_parent_stopped(conversation, "cannot_start", 1)
     assert :ok = SalixIM.ChildTaskReport.notify_parent_stopped(conversation, "station_left", 2)
-    # The same stall again is the same report.
-    assert :ok = SalixIM.ChildTaskReport.notify_parent_stopped(conversation, "cannot_start", 1)
+    # The same stall again is the same report: nothing new is appended.
+    assert :unchanged =
+             SalixIM.ChildTaskReport.notify_parent_stopped(conversation, "cannot_start", 1)
 
     assert [pending, stopped] =
              Enum.map(

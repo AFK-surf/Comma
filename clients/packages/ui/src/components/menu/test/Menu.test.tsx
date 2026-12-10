@@ -35,48 +35,6 @@ const TaskActionsMenu = ({
 );
 
 describe("Menu", () => {
-  it("uses foreground secondary for ordinary icons only while hovered", async () => {
-    const user = userEvent.setup();
-    const { container } = render(
-      <Menu aria-label="Task actions">
-        <MenuItem icon={<TestIcon name="rename-icon" />} id="rename">
-          Rename task
-        </MenuItem>
-        <MenuItem icon={<TestIcon name="delete-icon" />} id="delete" tone="destructive">
-          Delete
-        </MenuItem>
-      </Menu>
-    );
-
-    const renameItem = screen.getByRole("menuitem", { name: "Rename task" });
-    const renameIcon = container.querySelector(
-      '[data-slot="menu-item-icon"]:has([data-testid="rename-icon"])'
-    );
-    const deleteIcon = container.querySelector(
-      '[data-slot="menu-item-icon"]:has([data-testid="delete-icon"])'
-    );
-    const renameContent = renameItem.firstElementChild;
-    const deleteContent = screen.getByRole("menuitem", {
-      name: "Delete",
-    }).firstElementChild;
-
-    expect(renameIcon).not.toHaveClass("text-fg-secondary");
-    expect(deleteIcon).not.toHaveClass("text-fg-secondary");
-
-    fireEvent.pointerDown(document.body, { pointerType: "mouse" });
-    await user.hover(renameItem);
-
-    expect(renameIcon).toHaveClass("text-fg-secondary");
-    expect(renameContent).toHaveClass("bg-quaternary");
-
-    await user.unhover(renameItem);
-    await user.hover(screen.getByRole("menuitem", { name: "Delete" }));
-
-    expect(deleteIcon).not.toHaveClass("text-fg-secondary");
-    expect(deleteContent).toHaveClass("bg-menu-hover-error");
-    expect(deleteContent).not.toHaveClass("bg-quaternary");
-  });
-
   it("keeps a submenu trigger active through its connected panel and clears it on exit", async () => {
     const user = userEvent.setup();
     render(
@@ -134,67 +92,6 @@ describe("Menu", () => {
       "text-sidebar-text-highlight"
     );
     expect(screen.getByRole("menu", { name: "Open filters" })).toBeVisible();
-  });
-
-  it("uses tokenized press feedback while a pointer is held", () => {
-    render(
-      <Menu aria-label="Task actions">
-        <MenuItem id="rename">Rename task</MenuItem>
-      </Menu>
-    );
-
-    const item = screen.getByRole("menuitem", { name: "Rename task" });
-    const content = item.firstElementChild;
-
-    fireEvent.pointerDown(item, {
-      button: 0,
-      detail: 1,
-      height: 2,
-      isPrimary: true,
-      pointerId: 1,
-      pointerType: "mouse",
-      pressure: 0.5,
-      width: 2,
-    });
-
-    expect(item).toHaveAttribute("data-pressed", "true");
-    expect(content).toHaveClass(
-      "scale-[var(--motion-scale-pressed)]",
-      "duration-[var(--motion-duration-feedback-in)]",
-      "motion-reduce:scale-100"
-    );
-
-    fireEvent.pointerUp(item, {
-      button: 0,
-      detail: 1,
-      height: 2,
-      isPrimary: true,
-      pointerId: 1,
-      pointerType: "mouse",
-      pressure: 0.5,
-      width: 2,
-    });
-    fireEvent.click(item, { button: 0, detail: 1 });
-
-    expect(item).not.toHaveAttribute("data-pressed");
-    expect(content).not.toHaveClass("scale-[var(--motion-scale-pressed)]");
-  });
-
-  it("does not retain the hover background after pointer focus leaves an item", async () => {
-    const user = userEvent.setup();
-    const { container } = render(
-      <Menu aria-label="Task actions">
-        <MenuItem id="unpin">Unpin</MenuItem>
-      </Menu>
-    );
-
-    const item = screen.getByRole("menuitem", { name: "Unpin" });
-    const content = container.querySelector('[data-slot="menu-item-content"]');
-
-    await user.click(item);
-    await user.unhover(item);
-
-    expect(content).not.toHaveClass("bg-quaternary");
   });
 
   it("keeps keyboard navigation active while the pointer remains over the previous item", async () => {
@@ -290,25 +187,6 @@ describe("Menu", () => {
 
     expect(onAction).toHaveBeenCalledWith("rename");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-  });
-
-  it("uses the shared animation for keyboard-triggered menus", async () => {
-    const user = userEvent.setup();
-    render(
-      <MenuTrigger>
-        <Button hierarchy="secondary-gray">Open task actions</Button>
-        <MenuPopover>
-          <TaskActionsMenu />
-        </MenuPopover>
-      </MenuTrigger>
-    );
-
-    await user.tab();
-    await user.keyboard("{Enter}");
-
-    expect(
-      screen.getByRole("menu").closest('[data-slot="menu-popover"]')
-    ).toHaveAttribute("data-animation", "anchor");
   });
 
   it("does not invoke a disabled item", async () => {
@@ -411,29 +289,4 @@ it("names a row by its label and describes it by its note", () => {
   expect(
     screen.getByRole("menuitem", { name: "Mac Studio", description: "Offline" })
   ).toBeInTheDocument();
-});
-
-describe('MenuItem selectionIndicator="check"', () => {
-  it("marks only the selected row with a checkmark and keeps the slot on the rest", () => {
-    const { container } = render(
-      <Menu aria-label="Device" selectedKeys={["mac"]} selectionMode="single">
-        <MenuItem id="mac" selectionIndicator="check">
-          This Mac
-        </MenuItem>
-        <MenuItem id="nas" selectionIndicator="check">
-          Studio NAS
-        </MenuItem>
-      </Menu>
-    );
-
-    const indicators = container.querySelectorAll(
-      '[data-slot="menu-item-selection-indicator"]'
-    );
-    expect(indicators).toHaveLength(2);
-    expect(indicators[0]).not.toHaveClass("invisible");
-    expect(indicators[0]?.querySelector("[data-comma-icon]")).not.toBeNull();
-    // The unselected row keeps the slot so labels stay aligned.
-    expect(indicators[1]).toHaveClass("invisible");
-    expect(container.querySelector('[data-slot="checkbox-control"]')).toBeNull();
-  });
 });

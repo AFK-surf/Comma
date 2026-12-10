@@ -9,6 +9,7 @@
 // comes back as `Effect::Surface`.
 
 import "signals"
+import "url"
 
 ///|
 /// Drive's type filter (the toolbar's Filter menu).
@@ -114,7 +115,6 @@ pub enum PickFor {
   PickCardImages(String)
   // The New task window's paperclip: the files go with the Task's first message (`new_task_thread`).
   PickNewTask
-  PickSplitNewTask
   // Settings › Profile's avatar (one picture: AppSettingsRoute.tsx's `accept="image/jpeg,image/png,image/webp,image/gif"`).
   PickAvatar
   // Explicit re-selection of one missing attachment on a failed outgoing message: (conv_id, client_request_id, att_id).
@@ -194,7 +194,8 @@ pub struct Notice {
 ///|
 /// A workspace the account works in: its id and name, its kind as the server lists it (`standard` a person's own,
 /// `team`, `guest`), its organization's name ("" none) and its org icon's revision (`org_icon_hash`, "" none): what
-/// its face shows (SidebarChrome.tsx `WorkspaceAvatar`, TeamWorkspaceAvatar.tsx).
+/// its face shows (SidebarChrome.tsx `WorkspaceAvatar`, TeamWorkspaceAvatar.tsx); its status and its organization's
+/// (contract.ts `WorkspaceSummary.status`, `orgStatus`).
 #derive(Eq, Debug)
 pub struct WorkspaceRef {
   id : String
@@ -202,6 +203,17 @@ pub struct WorkspaceRef {
   kind : String
   org_name : String
   icon_hash : String
+  // Where it is not yet ready (`WorkspaceSummary.status`: provisioning, failed or suspended; "" ready or none said).
+  status : String
+  // Its organization's status (`WorkspaceSummary.orgStatus`): None where none was said, else what was, "" too.
+  org_status : Option[String]
+}
+
+///|
+/// Whether a Team Workspace is in use (ForwardToCollaborationDialog.tsx `isActiveTeamWorkspace`): a team's, ready,
+/// and its organization active or saying nothing (a status said empty is not active).
+pub fn is_active_team_workspace(w : WorkspaceRef) -> Bool {
+  w.kind == "team" && w.status == "" && (w.org_status is None || w.org_status == Some("active"))
 }
 
 ///|
@@ -268,6 +280,10 @@ pub let review_snoozed_pref : String = "homeReviewSnoozed"
 pub let home_desk_collapsed_pref : String = "homeDeskCollapsed"
 
 ///|
+/// The preference that keeps the left greeting rail folded on this device (`comma.home.greetCollapsed`).
+pub let home_greet_collapsed_pref : String = "homeGreetCollapsed"
+
+///|
 /// Everything that changes the surfaces' state (`AppAction::Surface`).
 #derive(Eq, Debug)
 pub enum SurfaceAct {
@@ -296,6 +312,8 @@ pub enum SurfaceAct {
   RefreshDrive
   // A file's bytes (image, Office) came: the preview reads them again.
   FilesRead
+  // A preview's Try again: the file's bytes read again (its read failed).
+  ReadFileAgain(String)
   RemoveAttachment(Int)
   AttachmentSaid(Int, AttachStage)
   ToggleVoice
@@ -316,6 +334,13 @@ pub enum SurfaceAct {
   RestoreSnooze(String)
   // A briefing row's Mark as done (its id, title): hidden at once, dismissed on the server once its Undo window ends.
   DismissDeck(String, String)
+  DismissUpcomingMeeting(String)
+  // Focus and highlight a briefing card inside Home's deck (its review item id).
+  FocusDeckItem(String)
+  // Send the personal meeting bot to an upcoming meeting (meet_url, title).
+  JoinPersonalMeeting(String, String)
+  // Ask the personal meeting bot to leave an active meeting (meeting_id).
+  LeavePersonalMeeting(String)
   // A card's main action done (its id, what was done, its title): said in the settled note.
   SettleDeck(String, SettleKind, String)
   // A Task's Mark as done (its id): its review accepted on the server; the core's answer (accepted, else refused).
@@ -328,6 +353,7 @@ pub enum SurfaceAct {
   FlushDeck
   RefreshHome
   Notify(String, String, NoticeTone)
+  NotifyBotJoined(String, String, String, String, String)
   // A task's link copied (the task's id): the host makes the link (`comma://task?workspace=…&group=…&task=…`).
   CopyLink(String)
   CopiedCode
@@ -340,6 +366,8 @@ pub enum SurfaceAct {
   ToggleOutline
   TogglePluginsManage
   WorkspacesLoaded(Array[WorkspaceRef], String)
+  // What the account menu offers in the workspace worked in: Invite and manage members, Create team workspace….
+  WorkspaceRights(Bool, Bool)
   SelectWorkspace(String)
   // The floating Router's window opened or closed (RouterChatFloatingContext.tsx `open` / `close`), or turned over
   // (`toggle`: the launcher, ⌘J / Ctrl+J, the palette's Open Comma).
@@ -347,6 +375,25 @@ pub enum SurfaceAct {
   RouterToggle
   // User clicked, focused, typed or scrolled inside the open Router (useMarkHomeRouterRead).
   RouterInteract
+  // Desktop local Drive node (Synchronicity thin control-plane client).
+  DriveLocalUpdated(DriveLocalState)
+  DriveLocalSetSpacesSynced(Array[(String, Bool)])
+  DriveLocalOpenRoot
+  DriveLocalRetrySync
+  DriveLocalKeepVersion(String, String)
+  // On-demand single-file multi-device version query (when DriveVersionsPanel opens for a file).
+  DriveLocalLoadVersions(String)
+  DriveLocalKeepOffline(Array[String], Bool)
+  DriveLocalNewFile(String, Array[String], String, String)
+  DriveLocalNewFolder(String, Array[String], String)
+  DriveLocalRename(String, String)
+  DriveLocalMove(Array[String], Array[String])
+  DriveLocalDelete(Array[String])
+  DriveLocalAddSpace
+  DriveLocalRenameSpace(String, String)
+  DriveLocalRemoveSpace(String)
+  DriveLocalSetView(String, DriveVersionPolicy)
+  DriveLocalRestart
 }
 
 ///|
@@ -367,6 +414,8 @@ pub enum SurfaceFx {
   CancelAttachment(Int)
   // A file's bytes for its preview (an image or an Office document).
   ReadFile(String)
+  // A file no preview holds any more (its Drive tab closed): its bytes and its pictures let go of.
+  ForgetFile(String)
   // Drive's listing read again (`drive.refresh`).
   RefreshDrive
   // Home asked again: its tasks and the Router chat's unread replies.
@@ -377,6 +426,23 @@ pub enum SurfaceFx {
   // A task's link onto the clipboard (its id).
   CopyTaskLink(String)
   SelectWorkspace(String)
+  // Desktop local Drive node commands carried out by the Synchronicity host.
+  LocalDriveSync(Array[(String, Bool)])
+  LocalDriveOpenRoot
+  LocalDriveRetrySync
+  LocalDriveKeepVersion(String, String)
+  LocalDriveLoadVersions(String)
+  LocalDriveKeepOffline(Array[String], Bool)
+  LocalDriveNewFile(String, Array[String], String, String)
+  LocalDriveNewFolder(String, Array[String], String)
+  LocalDriveRename(String, String)
+  LocalDriveMove(Array[String], Array[String])
+  LocalDriveDelete(Array[String])
+  LocalDriveAddSpace
+  LocalDriveRenameSpace(String, String)
+  LocalDriveRemoveSpace(String)
+  LocalDriveSetView(String, DriveVersionPolicy)
+  LocalDriveRestart
 }
 
 ///|
@@ -389,6 +455,8 @@ pub struct SurfaceState {
   mut transfers_dismissed : Bool
   // Drive's listing: being read, failed, cut short.
   drive_load : signals::Signal[DriveLoad]
+  // Desktop local Drive node (Synchronicity) state projection.
+  drive_local : signals::Signal[DriveLocalState]
   // One more each time a file's bytes came (the previews follow it).
   reads : signals::Signal[Int]
   attachments : signals::Signal[Array[Attachment]]
@@ -402,12 +470,18 @@ pub struct SurfaceState {
   // and the Tasks whose review is being accepted.
   settled : signals::Signal[Option[DeckSettled]]
   deck_hidden : signals::Signal[Array[String]]
-  pending_dismiss : Array[(Int, String)]
+  pending_dismiss : Array[(Int, String, String, String, String)]
+  mut dismisses_in_flight : Int
+  mut refresh_after_dismiss : Bool
+  upcoming_dismissed : signals::Signal[Array[String]]
   accepting : signals::Signal[Array[String]]
   // The tasks opened, the newest first (at most `recent_tasks_kept`).
   recent : signals::Signal[Array[String]]
   notice : signals::Signal[Option[Notice]]
   notice_queue : signals::Signal[Array[Notice]]
+  // The keys of toasts said with `stays` let go since the shell last took them (`AppModel::unsay`: sonner's
+  // `toast.dismiss(id)`).
+  notices_gone : signals::Signal[Array[String]]
   mut sent_backfill_suppressed : Array[String]
   // What the Router chat's composer is to hold (one more `serial` each time), taken once.
   draft : signals::Signal[(Int, String)]
@@ -419,6 +493,11 @@ pub struct SurfaceState {
   plugins_manage : signals::Signal[Bool]
   workspaces : signals::Signal[Array[WorkspaceRef]]
   workspace_id : signals::Signal[String]
+  // What the account menu offers (SidebarChrome.tsx): Invite and manage members, in a Team Workspace the account is an
+  // owner or an admin of (`manageMembers`); Create team workspace…, where the server lets the account create one
+  // (`canCreateTeamWorkspace`).
+  manage_members : signals::Signal[Bool]
+  can_create_team : signals::Signal[Bool]
   // Whether the floating Router's window is open (in memory only: closed at each start).
   router_open : signals::Signal[Bool]
   // Incremented each time an entry asks to focus the floating Router's composer (even when already open).
@@ -430,6 +509,8 @@ pub struct SurfaceState {
   // Incremented only on explicit user deck actions (dismiss, handle, snooze, approve) so background
   // refreshes returning an empty snapshot never trigger the "All caught up" confetti burst.
   deck_user_act : signals::Signal[Int]
+  // Briefing card focused from Home's daily schedule (turn, review_item_id).
+  deck_focus_id : signals::Signal[(Int, String)]
   // Pre-mount / rapid sequential drafts queued for the floating Router composer so none are overwritten.
   draft_queue : Array[String]
   mut serial : Int
@@ -448,6 +529,7 @@ pub fn SurfaceState::new() -> SurfaceState {
     transfers_open: signals::signal(false),
     transfers_dismissed: false,
     drive_load: signals::signal(DriveLoad::{ loading: false, error: "", truncated: false }),
+    drive_local: signals::signal(drive_local_off()),
     reads: signals::signal(0),
     attachments: signals::signal([]),
     voice: signals::signal(VoiceState::VoiceIdle),
@@ -458,10 +540,14 @@ pub fn SurfaceState::new() -> SurfaceState {
     settled: signals::signal(None),
     deck_hidden: signals::signal([]),
     pending_dismiss: [],
+    dismisses_in_flight: 0,
+    refresh_after_dismiss: false,
+    upcoming_dismissed: signals::signal([]),
     accepting: signals::signal([]),
     recent: signals::signal([]),
     notice: signals::signal(None),
     notice_queue: signals::signal([]),
+    notices_gone: signals::signal([]),
     sent_backfill_suppressed: [],
     draft: signals::signal((0, "")),
     glint: signals::signal(0),
@@ -470,11 +556,14 @@ pub fn SurfaceState::new() -> SurfaceState {
     plugins_manage: signals::signal(false),
     workspaces: signals::signal([]),
     workspace_id: signals::signal(""),
+    manage_members: signals::signal(false),
+    can_create_team: signals::signal(false),
     router_open: signals::signal(false),
     router_focus_req: signals::signal(0),
     router_interact_rev: signals::signal(0),
     workspace_gen: signals::signal(0),
     deck_user_act: signals::signal(0),
+    deck_focus_id: signals::signal((0, "")),
     draft_queue: [],
     serial: 0,
   }
@@ -553,11 +642,6 @@ pub fn AppModel::recent_tasks(self : AppModel) -> Array[TaskItem] {
 fn AppModel::note_route(self : AppModel) -> Unit {
   let id = match signals::untracked(fn() { self.route.get() }) {
     Route::Tasks(_, _, Some(i)) | Route::InboxOpen(i) => i
-    Route::Tasks(TasksView::Inbox, _, None) =>
-      match signals::untracked(fn() { self.split.selected.get() }) {
-        Some(i) => i
-        None => return
-      }
     _ => return
   }
   let now = signals::untracked(fn() { self.ui.recent.get() })
@@ -600,6 +684,17 @@ pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", ton
 }
 
 ///|
+/// The toast said under `key` let go (sonner's `toast.dismiss(id)`): one that `stays` until what it says is over.
+pub fn AppModel::unsay(self : AppModel, key : String) -> Unit {
+  if key == "" {
+    return
+  }
+  let gone = signals::untracked(fn() { self.ui.notices_gone.get() }).copy()
+  gone.push(key)
+  self.ui.notices_gone.set(gone)
+}
+
+///|
 /// `text` with the files attached listed after it, as the message carries them (core chat/model/protocol.ts
 /// composeMessageWithAttachments: workspace files under "Attached files in your workspace:", one line each; the text
 /// "I've attached some files:" when there is none).
@@ -634,11 +729,6 @@ pub fn AppModel::thread_now(self : AppModel) -> String {
   match signals::untracked(fn() { self.route.get() }) {
     Route::Chat(id) => id
     Route::Tasks(_, _, Some(id)) => id
-    Route::Tasks(TasksView::Inbox, _, None) =>
-      match signals::untracked(fn() { self.split.selected.get() }) {
-        Some(id) => id
-        None => "home"
-      }
     Route::InboxOpen(id) => id
     _ => "home"
   }
@@ -729,7 +819,7 @@ fn AppModel::admit_picked(self : AppModel, thread : String, p : PickFor, files :
   }
   let ui = self.ui
   match p {
-    PickFor::PickCardImages(_) | PickFor::PickNewTask | PickFor::PickSplitNewTask | PickFor::PickAvatar | PickFor::PickRebindAttachment(_, _, _) => []
+    PickFor::PickCardImages(_) | PickFor::PickNewTask | PickFor::PickAvatar | PickFor::PickRebindAttachment(_, _, _) => []
     PickFor::PickAttach => {
       let used = self.attachments_for(thread).length() + self.pasted_for(thread).items.length()
       let room = if used >= ATTACHMENTS_MAX { 0 } else { ATTACHMENTS_MAX - used }
@@ -755,8 +845,9 @@ fn AppModel::admit_picked(self : AppModel, thread : String, p : PickFor, files :
         )
       }
       if ids.length() > 0 {
-        if quick_chat_thread_workspace(thread).is_some() {
-          self.bump_quick_chat_draft_epoch()
+        match quick_chat_thread_workspace(thread) {
+          Some(ws_id) => self.bump_quick_chat_draft_epoch(ws_id~)
+          None => ()
         }
         [Effect::Surface(SurfaceFx::UploadAttachments(ids))]
       } else {
@@ -943,14 +1034,25 @@ fn AppModel::unhide_row(self : AppModel, id : String) -> Unit {
   self.ui.deck_hidden.set(keep)
 }
 
+///|
+/// Stable identity for local dismissal tracking (#6938): `(source_id, source_url)` survives briefing refreshes where
+/// positional row IDs (`item-1`, `item-2`) get reassigned to newer items.
+pub fn dismiss_key_of(it : RoutineItem) -> String {
+  if it.source_id != "" && it.source_url != "" {
+    it.source_id + "\u{0}" + it.source_url
+  } else {
+    it.id
+  }
+}
+
 // (the dismiss waiting under note `serial` sent, or every one (`serial` -1))
 fn AppModel::send_dismisses(self : AppModel, serial : Int) -> Array[Effect] {
   let out : Array[Effect] = []
-  let keep : Array[(Int, String)] = []
-  let due : Array[String] = []
+  let keep : Array[(Int, String, String, String, String)] = []
+  let due : Array[(String, String, String, String)] = []
   for p in self.ui.pending_dismiss {
     if serial < 0 || p.0 == serial {
-      due.push(p.1)
+      due.push((p.1, p.2, p.3, p.4))
     } else {
       keep.push(p)
     }
@@ -959,11 +1061,11 @@ fn AppModel::send_dismisses(self : AppModel, serial : Int) -> Array[Effect] {
   for p in keep {
     self.ui.pending_dismiss.push(p)
   }
-  for id in due {
-    for e in self.mark_routine(id, false) {
+  for item in due {
+    for e in self.mark_routine_source(item.0, item.1, item.2, item.3, false) {
       out.push(e)
     }
-    self.unhide_row(id)
+    self.unhide_row(item.1)
   }
   out
 }
@@ -974,6 +1076,9 @@ fn AppModel::forget_deck(self : AppModel) -> Unit {
   self.ui.settled.set(None)
   self.ui.deck_hidden.set([])
   self.ui.pending_dismiss.clear()
+  self.ui.dismisses_in_flight = 0
+  self.ui.refresh_after_dismiss = false
+  self.ui.deck_focus_id.set((0, ""))
   self.ui.accepting.set([])
   self.ui.review_done.set([])
 }
@@ -988,9 +1093,26 @@ fn AppModel::without_accepting(self : AppModel, id : String) -> Unit {
   self.ui.accepting.set(keep)
 }
 
+///|
+/// Whether `a` changes the local Drive node (its spaces, files, sync or view): none of it in a Team Workspace, whose
+/// Drive has no node (drive/index.ts:278-281), whatever a sheet opened before the switch still asks.
+pub fn SurfaceAct::local_drive_write(self : SurfaceAct) -> Bool {
+  match self {
+    SurfaceAct::DriveLocalSetSpacesSynced(_) | SurfaceAct::DriveLocalRetrySync | SurfaceAct::DriveLocalKeepVersion(_, _)
+    | SurfaceAct::DriveLocalKeepOffline(_, _) | SurfaceAct::DriveLocalNewFile(_, _, _, _) | SurfaceAct::DriveLocalNewFolder(_, _, _)
+    | SurfaceAct::DriveLocalRename(_, _) | SurfaceAct::DriveLocalMove(_, _) | SurfaceAct::DriveLocalDelete(_)
+    | SurfaceAct::DriveLocalAddSpace | SurfaceAct::DriveLocalRenameSpace(_, _) | SurfaceAct::DriveLocalRemoveSpace(_)
+    | SurfaceAct::DriveLocalSetView(_, _) => true
+    _ => false
+  }
+}
+
 fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
   let none : Array[Effect] = []
   let ui = self.ui
+  if a.local_drive_write() && signals::untracked(fn() { self.workspace_team.get() }) {
+    return none
+  }
   match a {
     SurfaceAct::SetDriveFilter(f) => {
       ui.drive_filter.set(f)
@@ -1033,6 +1155,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       none
     }
     SurfaceAct::RefreshDrive => [Effect::Surface(SurfaceFx::RefreshDrive)]
+    SurfaceAct::ReadFileAgain(id) => [Effect::Surface(SurfaceFx::ReadFile(id))]
     SurfaceAct::AskPick(p) => [Effect::Surface(SurfaceFx::PickFiles(p))]
     SurfaceAct::AskPickFor(thread, p) => [Effect::Surface(SurfaceFx::PickFilesFor(thread, p))]
     SurfaceAct::Picked(p, files) => self.admit_picked(self.thread_now(), p, files)
@@ -1099,19 +1222,20 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
     SurfaceAct::RemoveAttachment(id) => {
       let keep : Array[Attachment] = []
       let mut found = false
-      let mut qc_removed = false
+      let mut qc_ws = ""
       for x in signals::untracked(fn() { ui.attachments.get() }) {
         if x.id == id {
           found = true
-          if quick_chat_thread_workspace(x.thread).is_some() {
-            qc_removed = true
+          match quick_chat_thread_workspace(x.thread) {
+            Some(ws_id) => qc_ws = ws_id
+            None => ()
           }
         } else {
           keep.push(x)
         }
       }
-      if qc_removed {
-        self.bump_quick_chat_draft_epoch()
+      if qc_ws != "" {
+        self.bump_quick_chat_draft_epoch(ws_id=qc_ws)
       }
       ui.attachments.set(keep)
       self.forget_attachment_order(picked_key(id))
@@ -1159,9 +1283,10 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
     SurfaceAct::CloseBrowserTab(id) => self.sidebar_close(["page:\{id}"])
     SurfaceAct::BrowseTo(id, url) => {
       let next : Array[BrowserTab] = []
+      // (an address that is none goes nowhere: the bar says so, ChatSidebar.tsx `submitAddress`)
+      let to = browser_address(url)
       for t in signals::untracked(fn() { ui.browser_tabs.get() }) {
-        let to = browser_address(url)
-        next.push(if t.id == id && t.url != to { BrowserTab::{ ..t, url: to, title: "" } } else { t })
+        next.push(if t.id == id && to != "" && t.url != to { BrowserTab::{ ..t, url: to, title: "" } } else { t })
       }
       ui.browser_tabs.set(next)
       none
@@ -1226,17 +1351,52 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       }
       self.keep_snoozes(keep)
     }
+    SurfaceAct::DismissUpcomingMeeting(occ_key) => {
+      if occ_key != "" {
+        let cur = signals::untracked(fn() { ui.upcoming_dismissed.get() }).copy()
+        if !cur.contains(occ_key) {
+          cur.push(occ_key)
+          ui.upcoming_dismissed.set(cur)
+        }
+      }
+      none
+    }
+    SurfaceAct::FocusDeckItem(item_id) => {
+      if item_id != "" {
+        let (turn, _) = signals::untracked(fn() { ui.deck_focus_id.get() })
+        ui.deck_focus_id.set((turn + 1, item_id))
+      }
+      none
+    }
+    SurfaceAct::JoinPersonalMeeting(meet_url, title) => {
+      if meet_url.trim(" ").to_string() != "" {
+        [Effect::JoinPersonalMeeting(meet_url, title)]
+      } else {
+        none
+      }
+    }
+    SurfaceAct::LeavePersonalMeeting(meeting_id) => {
+      if meeting_id.trim(" ").to_string() != "" {
+        [Effect::LeavePersonalMeeting(meeting_id)]
+      } else {
+        none
+      }
+    }
     SurfaceAct::DismissDeck(id, title) => {
+      let (key, src_id, src_url) = match self.find_routine(id) {
+        Some(it) => (dismiss_key_of(it), it.source_id, it.source_url)
+        None => (id, "", "")
+      }
       let hidden = signals::untracked(fn() { ui.deck_hidden.get() }).copy()
-      if !hidden.contains(id) {
-        hidden.push(id)
+      if !hidden.contains(key) {
+        hidden.push(key)
       }
       ui.deck_hidden.set(hidden)
       self.bump_deck_user_act()
       // (a second dismiss of the same row starts its window again; another row's keeps its own)
-      let keep : Array[(Int, String)] = []
+      let keep : Array[(Int, String, String, String, String)] = []
       for p in ui.pending_dismiss {
-        if p.1 != id {
+        if p.2 != key {
           keep.push(p)
         }
       }
@@ -1244,8 +1404,8 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       for p in keep {
         ui.pending_dismiss.push(p)
       }
-      let serial = self.settle(id, SettleKind::SettledDismissed, title)
-      ui.pending_dismiss.push((serial, id))
+      let serial = self.settle(id, SettleKind::SettledDismissed, title, snooze_key=key)
+      ui.pending_dismiss.push((serial, id, key, src_id, src_url))
       none
     }
     SurfaceAct::SettleDeck(id, kind, title) => {
@@ -1309,7 +1469,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
               if !waiting {
                 return none
               }
-              let keep : Array[(Int, String)] = []
+              let keep : Array[(Int, String, String, String, String)] = []
               for p in ui.pending_dismiss {
                 if p.0 != r.serial {
                   keep.push(p)
@@ -1319,7 +1479,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
               for p in keep {
                 ui.pending_dismiss.push(p)
               }
-              self.unhide_row(r.id)
+              self.unhide_row(if r.snooze_key != "" { r.snooze_key } else { r.id })
               ui.settled.set(None)
               none
             }
@@ -1339,9 +1499,34 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       }
       out
     }
-    SurfaceAct::RefreshHome => [Effect::Surface(SurfaceFx::RefreshHome)]
+    SurfaceAct::RefreshHome => {
+      let out = self.surface(SurfaceAct::FlushDeck)
+      out.push(Effect::Surface(SurfaceFx::RefreshHome))
+      out
+    }
     SurfaceAct::Notify(title, detail, tone) => {
       self.say(title, detail~, tone~)
+      none
+    }
+    SurfaceAct::NotifyBotJoined(mid, bot_name, ws_id, group_id, cid) => {
+      let actions : Array[(String, AppAction)] = if cid != "" {
+        if ws_id != "" {
+          [("personal_meeting_bot_view_task", AppAction::OpenLink(AppLink::LinkTask(ws_id, group_id, cid)))]
+        } else {
+          let tv = signals::untracked(fn() { self.tasks_view.get() })
+          [("personal_meeting_bot_view_task", AppAction::Navigate(Route::Tasks(tv, None, Some(cid))))]
+        }
+      } else {
+        []
+      }
+      self.say(
+        "",
+        said="personal_meeting_bot_joined_toast",
+        said_args=[("botName", bot_name)],
+        actions~,
+        tone=NoticeTone::NoticeDone,
+        key="personal-meeting-joined-" + mid,
+      )
       none
     }
     SurfaceAct::CopyLink(id) => [Effect::Surface(SurfaceFx::CopyTaskLink(id))]
@@ -1356,11 +1541,10 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         Route::Place(Nav::Plugins) => true
         _ => false
       }
-      if on_plugins || !signals::untracked(fn() { self.floating_router_on() }) {
+      if on_plugins {
         self.go(Route::Home)
       }
-      // (the Router's composer is the floating window's: it opens to take the words, FloatingRouterChat.tsx
-      // `requestedDraft`; Plugins navigates Home first, while Tasks stays in place)
+      // (on Home, focuses Home's embedded composer; on other pages, opens the floating Router window in place)
       self.set_router_open(true)
       none
     }
@@ -1379,9 +1563,6 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       }
       ui.draft.set((n, words))
       ui.glint.set(n)
-      if !signals::untracked(fn() { self.floating_router_on() }) {
-        self.go(Route::Home)
-      }
       self.set_router_open(true)
       none
     }
@@ -1390,7 +1571,11 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       none
     }
     SurfaceAct::RouterToggle => {
-      self.set_router_open(!signals::untracked(fn() { ui.router_open.get() }))
+      if signals::untracked(fn() { self.route.get() }) == Route::Home {
+        self.set_router_open(true)
+      } else {
+        self.set_router_open(!signals::untracked(fn() { ui.router_open.get() }))
+      }
       none
     }
     SurfaceAct::RouterInteract => {
@@ -1412,6 +1597,15 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
     }
     SurfaceAct::TogglePluginsManage => {
       ui.plugins_manage.set(!signals::untracked(fn() { ui.plugins_manage.get() }))
+      none
+    }
+    SurfaceAct::WorkspaceRights(manage, create) => {
+      if signals::untracked(fn() { ui.manage_members.get() }) != manage {
+        ui.manage_members.set(manage)
+      }
+      if signals::untracked(fn() { ui.can_create_team.get() }) != create {
+        ui.can_create_team.set(create)
+      }
       none
     }
     SurfaceAct::WorkspacesLoaded(ws, current) => {
@@ -1464,6 +1658,51 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         out
       }
     }
+    SurfaceAct::DriveLocalUpdated(state) => {
+      let (spaces, files) = match self.local_drive_said.v { Some((_, sp, fl)) => (sp, fl); None => ([], []) }
+      self.local_drive_said.v = Some((state, spaces, files))
+      // (a Team Workspace's Drive has no node: drive/index.ts:278-281 `status: "off"`)
+      let shown = if signals::untracked(fn() { self.workspace_team.get() }) { drive_local_off() } else { state }
+      if signals::untracked(fn() { ui.drive_local.get() }) != shown {
+        ui.drive_local.set(shown)
+      }
+      none
+    }
+    SurfaceAct::DriveLocalSetSpacesSynced(changes) => {
+      if changes.length() == 0 {
+        none
+      } else {
+        [Effect::Surface(SurfaceFx::LocalDriveSync(changes))]
+      }
+    }
+    SurfaceAct::DriveLocalOpenRoot => [Effect::Surface(SurfaceFx::LocalDriveOpenRoot)]
+    SurfaceAct::DriveLocalRetrySync => [Effect::Surface(SurfaceFx::LocalDriveRetrySync)]
+    SurfaceAct::DriveLocalKeepVersion(fid, vid) => [Effect::Surface(SurfaceFx::LocalDriveKeepVersion(fid, vid))]
+    SurfaceAct::DriveLocalLoadVersions(fid) =>
+      if fid == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveLoadVersions(fid))] }
+    SurfaceAct::DriveLocalKeepOffline(fids, keep) =>
+      if fids.length() == 0 { none } else { [Effect::Surface(SurfaceFx::LocalDriveKeepOffline(fids, keep))] }
+    SurfaceAct::DriveLocalNewFile(space, folder, name, content) =>
+      if name == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveNewFile(space, folder, name, content))] }
+    SurfaceAct::DriveLocalNewFolder(space, folder, name) =>
+      if name == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveNewFolder(space, folder, name))] }
+    SurfaceAct::DriveLocalRename(fid, name) =>
+      if fid == "" || name == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveRename(fid, name))] }
+    SurfaceAct::DriveLocalMove(fids, target_folder) =>
+      if fids.length() == 0 { none } else { [Effect::Surface(SurfaceFx::LocalDriveMove(fids, target_folder))] }
+    SurfaceAct::DriveLocalDelete(fids) =>
+      if fids.length() == 0 { none } else { [Effect::Surface(SurfaceFx::LocalDriveDelete(fids))] }
+    SurfaceAct::DriveLocalAddSpace => [Effect::Surface(SurfaceFx::LocalDriveAddSpace)]
+    SurfaceAct::DriveLocalRenameSpace(space, name) =>
+      if space == "" || name == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveRenameSpace(space, name))] }
+    SurfaceAct::DriveLocalRemoveSpace(space) =>
+      if space == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveRemoveSpace(space))] }
+    SurfaceAct::DriveLocalSetView(origin, policy) => {
+      let cur = signals::untracked(fn() { ui.drive_local.get() })
+      ui.drive_local.set(DriveLocalState::{ ..cur, origin_device_id: origin, version_policy: policy })
+      [Effect::Surface(SurfaceFx::LocalDriveSetView(origin, policy))]
+    }
+    SurfaceAct::DriveLocalRestart => [Effect::Surface(SurfaceFx::LocalDriveRestart)]
   }
 }
 
@@ -1478,34 +1717,39 @@ pub fn AppModel::take_glint(self : AppModel, serial : Int) -> Bool {
 }
 
 ///|
-/// An address typed in the browser's bar as it is opened: as it is with a scheme, else https; words with a space or no
-/// dot a search.
+/// An address typed in the browser's bar as it is opened (ChatSidebar.tsx `normalizeBrowserAddress`): trimmed; as it
+/// is where it starts with a scheme (`/^[a-z][a-z\d+.-]*:/i`), else `https://` before it; parsed as the URL Standard
+/// parses it (`new URL`) and serialized; only `http:` and `https:`. Anything else, an empty address included, is none
+/// (""): the bar says "Enter a valid http or https address." and goes nowhere.
 pub fn browser_address(typed : String) -> String {
-  let t = typed.trim(" ").to_string()
-  if t == "" {
+  // (`value.trim()`: followups.pion's `js_trim`, JavaScript's white space and line terminators)
+  let candidate = js_trim(typed)
+  if candidate == "" {
     return ""
   }
-  if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("about:") {
-    return t
+  let with_protocol = if starts_with_scheme(candidate) { candidate } else { "https://" + candidate }
+  match url::Url::parse(with_protocol) {
+    Ok(u) => if u.protocol() == "http:" || u.protocol() == "https:" { u.href() } else { "" }
+    Err(_) => ""
   }
-  if t.contains(" ") || !t.contains(".") {
-    let q = StringBuilder()
-    for i in 0..<t.length() {
-      let c = t.code_unit_at(i)
-      if c == 0x20 {
-        q.write_string("+")
-      } else if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D || c == 0x2E || c == 0x5F || c == 0x7E {
-        q.write_string(t.slice(i, i + 1))
-      } else {
-        let h = "0123456789ABCDEF"
-        let b = t.slice(i, i + 1).to_bytes()
-        for j in 0..<b.length() {
-          let v = b[j].to_int()
-          q.write_string("%" + h.slice(v / 16, v / 16 + 1) + h.slice(v % 16, v % 16 + 1))
-        }
-      }
+}
+
+// (`/^[a-z][a-z\d+.-]*:/i`: a letter, then letters, digits, `+`, `.` or `-`, then a colon)
+fn starts_with_scheme(s : String) -> Bool {
+  let letter = fn(c : Int) { (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) }
+  if s.length() == 0 || !letter(s.code_unit_at(0)) {
+    return false
+  }
+  let mut i = 1
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x3A {
+      return true
     }
-    return "https://duckduckgo.com/?q=" + q.to_string()
+    if !(letter(c) || (c >= 0x30 && c <= 0x39) || c == 0x2B || c == 0x2E || c == 0x2D) {
+      return false
+    }
+    i += 1
   }
-  "https://" + t
+  false
 }

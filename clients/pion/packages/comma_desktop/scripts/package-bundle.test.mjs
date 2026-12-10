@@ -1,0 +1,495 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
+const checkScript = join(scriptsDir, "check-package-bundle.sh");
+const packageScript = join(scriptsDir, "package.sh");
+
+function makeWav({ channels = 2, rate = 48000, bits = 16, samples = 16 } = {}) {
+  const bytesPerSample = bits / 8;
+  const dataSize = samples * channels * bytesPerSample;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(rate, 24);
+  buf.writeUInt32LE(rate * channels * bytesPerSample, 28);
+  buf.writeUInt16LE(channels * bytesPerSample, 32);
+  buf.writeUInt16LE(bits, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
+function writeFile(path, content, { exec = false } = {}) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+  if (exec) chmodSync(path, 0o755);
+}
+
+function writeCommonResources(resDir) {
+  writeFile(join(resDir, "fonts/InterVariable.ttf"), "ttf");
+  writeFile(join(resDir, "fonts/GeistMono-Variable.ttf"), "ttf");
+  writeFile(join(resDir, "fonts/LICENSE.txt"), "OFL");
+  writeFile(join(resDir, "build.json"), '{"version":"0.1.1","versionCode":1,"channel":"staging","feedBase":""}\n');
+  const wav = makeWav();
+  writeFile(join(resDir, "sounds/notification.wav"), wav);
+  writeFile(join(resDir, "sounds/request.wav"), wav);
+  writeFile(join(resDir, "sounds/onboarding-intro.wav"), wav);
+  writeFile(join(resDir, "sounds/onboarding-click.wav"), wav);
+}
+
+function makeMacBundle(root, { full = false, includeNotch = false, badSleepGuardProg = false } = {}) {
+  const app = join(root, "Comma Staging.app");
+  const res = join(app, "Contents/Resources");
+  writeFile(join(app, "Contents/MacOS/comma_desktop"), "#!/bin/sh\nexit 0\n", { exec: true });
+  writeFile(join(res, "AppIcon.icns"), "icns");
+  writeFile(
+    join(app, "Contents/Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>comma_desktop</string>
+  <key>CFBundleIdentifier</key><string>surf.comma.desktop.pion.staging</string>
+  <key>CFBundleShortVersionString</key><string>0.1.1</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>NSMicrophoneUsageDescription</key><string>mic</string>
+  <key>NSCameraUsageDescription</key><string>cam</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>cal</string>
+  <key>NSRemindersFullAccessUsageDescription</key><string>rem</string>
+  <key>NSContactsUsageDescription</key><string>con</string>
+  <key>NSAppleEventsUsageDescription</key><string>ae</string>
+</dict></plist>\n`
+  );
+  writeCommonResources(res);
+  writeFile(join(res, "native/darwin/arm64/MacAppsHost"), "#!/bin/sh\n", { exec: true });
+
+  if (full) {
+    writeFile(join(res, "mesh/target/release/comma-station"), "#!/bin/sh\n", { exec: true });
+    writeFile(join(res, "node/bin/node"), "#!/bin/sh\n", { exec: true });
+    writeFile(join(res, "station/main.js"), "export {};\n");
+    writeFile(join(res, "native/darwin/arm64/synch"), "#!/bin/sh\n", { exec: true });
+    writeFile(join(res, "native/darwin/arm64/opendropkit"), "#!/bin/sh\n", { exec: true });
+    writeFile(join(res, "native/macos/CommaSleepGuard"), "#!/bin/sh\n", { exec: true });
+    const prog = badSleepGuardProg
+      ? "Contents/Resources/native/macos/MissingDaemon"
+      : "Contents/Resources/native/macos/CommaSleepGuard";
+    writeFile(
+      join(app, "Contents/Library/LaunchDaemons/surf.comma.desktop.pion.staging.sleep-guard.plist"),
+      `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>surf.comma.desktop.pion.staging.sleep-guard</string>
+  <key>BundleProgram</key><string>${prog}</string>
+</dict></plist>\n`
+    );
+  }
+  if (includeNotch) {
+    writeFile(join(res, "native/darwin/arm64/NotchHost"), "#!/bin/sh\n", { exec: true });
+  }
+  return app;
+}
+
+function makeLinuxBundle(root, { full = false, includeNotch = false } = {}) {
+  const pkg = join(root, "comma-desktop-staging");
+  const res = join(pkg, "resources");
+  writeFile(join(pkg, "comma_desktop"), "#!/bin/sh\nexit 0\n", { exec: true });
+  writeFile(join(pkg, "install.sh"), "#!/bin/sh\nexit 0\n", { exec: true });
+  writeFile(join(pkg, "VERSION"), "0.1.1\n");
+  writeFile(join(res, "comma.png"), "png");
+  writeCommonResources(res);
+  if (full) {
+    writeFile(join(res, "native/linux/x64/synch"), "#!/bin/sh\n", { exec: true });
+    writeFile(join(res, "mesh/target/release/comma-station"), "#!/bin/sh\n", { exec: true });
+    writeFile(join(res, "node/bin/node"), "#!/bin/sh\n", { exec: true });
+    writeFile(join(res, "station/main.js"), "export {};\n");
+  }
+  if (includeNotch) {
+    writeFile(join(res, "native/linux/x64/NotchHost"), "#!/bin/sh\n", { exec: true });
+  }
+  return pkg;
+}
+
+function makeWindowsBundle(root, { full = false, omitCuaCompanion = false, exe = "Comma.exe" } = {}) {
+  const pkg = join(root, "Comma-windows-x86_64");
+  const res = join(pkg, "resources");
+  writeFile(join(pkg, exe), "MZ");
+  writeCommonResources(res);
+  if (full) {
+    writeFile(join(res, "mesh/target/release/comma-station.exe"), "MZ");
+    writeFile(join(res, "node/node.exe"), "MZ");
+    writeFile(join(res, "station/main.js"), "export {};\n");
+    writeFile(join(res, "native/win32/x64/synch.exe"), "MZ");
+    writeFile(join(res, "native/win32/x64/cua-driver.exe"), "MZ");
+    if (!omitCuaCompanion) {
+      writeFile(join(res, "native/win32/x64/cua-driver-uia.exe"), "MZ");
+      writeFile(join(res, "native/win32/x64/cua-cursor-theme.exe"), "MZ");
+      writeFile(join(res, "native/win32/x64/cursor-themes/comma.brand.cua-theme"), "cua-theme");
+    }
+  }
+  return pkg;
+}
+
+function runCheck(args) {
+  return spawnSync("bash", [checkScript, ...args], { encoding: "utf8" });
+}
+
+test("check-package-bundle: macOS default mode stays lightweight while --staging-full enforces daemons and rejects NotchHost", () => {
+  const root = mkdtempSync(join(tmpdir(), "comma-bundle-mac-"));
+  try {
+    const light = makeMacBundle(join(root, "light"));
+    assert.equal(runCheck([light, "--arch", "arm64"]).status, 0);
+
+    const lightStrict = runCheck([light, "--arch", "arm64", "--staging-full"]);
+    assert.notEqual(lightStrict.status, 0);
+    assert.match(lightStrict.stderr, /comma-station launcher/);
+    assert.match(lightStrict.stderr, /synch \(arm64\)/);
+    assert.match(lightStrict.stderr, /opendropkit \(arm64\)/);
+    assert.match(lightStrict.stderr, /CommaSleepGuard daemon/);
+
+    const full = makeMacBundle(join(root, "full"), { full: true });
+    assert.equal(runCheck([full, "--arch", "arm64", "--staging-full"]).status, 0);
+
+    const withNotch = makeMacBundle(join(root, "notch"), { full: true, includeNotch: true });
+    const notchRes = runCheck([withNotch, "--arch", "arm64", "--staging-full"]);
+    assert.notEqual(notchRes.status, 0);
+    assert.match(notchRes.stderr, /NotchHost/);
+
+    const badSg = makeMacBundle(join(root, "badsg"), { full: true, badSleepGuardProg: true });
+    const badSgRes = runCheck([badSg, "--arch", "arm64", "--staging-full"]);
+    assert.notEqual(badSgRes.status, 0);
+    assert.match(badSgRes.stderr, /SleepGuard BundleProgram/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("check-package-bundle: Linux and Windows --staging-full enforce bundled station and daemons", () => {
+  const root = mkdtempSync(join(tmpdir(), "comma-bundle-linwin-"));
+  try {
+    const linLight = makeLinuxBundle(join(root, "lin-light"));
+    assert.equal(runCheck([linLight, "--arch", "x64"]).status, 0);
+    const linLightStrict = runCheck([linLight, "--arch", "x64", "--staging-full"]);
+    assert.notEqual(linLightStrict.status, 0);
+    assert.match(linLightStrict.stderr, /synch \(x64\)/);
+    assert.match(linLightStrict.stderr, /comma-station launcher/);
+
+    const linFull = makeLinuxBundle(join(root, "lin-full"), { full: true });
+    assert.equal(runCheck([linFull, "--arch", "x64", "--staging-full"]).status, 0);
+
+    const linNotch = makeLinuxBundle(join(root, "lin-notch"), { full: true, includeNotch: true });
+    assert.notEqual(runCheck([linNotch, "--arch", "x64", "--staging-full"]).status, 0);
+
+    const winLight = makeWindowsBundle(join(root, "win-light"));
+    assert.equal(runCheck([winLight, "--arch", "x64"]).status, 0);
+    const winLightStrict = runCheck([winLight, "--arch", "x64", "--staging-full"]);
+    assert.notEqual(winLightStrict.status, 0);
+    assert.match(winLightStrict.stderr, /synch\.exe/);
+    assert.match(winLightStrict.stderr, /cua-driver\.exe/);
+
+    const winFull = makeWindowsBundle(join(root, "win-full"), { full: true });
+    assert.equal(runCheck([winFull, "--arch", "x64", "--staging-full"]).status, 0);
+
+    // (an inheriting build's program has the Electron app's name: still a Windows folder, never a Linux one)
+    for (const exe of ["comma-staging.exe", "comma.exe"]) {
+      const winInherit = makeWindowsBundle(join(root, `win-${exe}`), { full: true, exe });
+      const r = runCheck([winInherit, "--arch", "x64", "--staging-full"]);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /OK \(windows:/);
+    }
+
+    const winMissingCua = makeWindowsBundle(join(root, "win-miss-cua"), { full: true, omitCuaCompanion: true });
+    const winMissingCuaRes = runCheck([winMissingCua, "--arch", "x64", "--staging-full"]);
+    assert.notEqual(winMissingCuaRes.status, 0);
+    assert.match(winMissingCuaRes.stderr, /cua-driver-uia\.exe/);
+    assert.match(winMissingCuaRes.stderr, /cua-cursor-theme\.exe/);
+    assert.match(winMissingCuaRes.stderr, /comma\.brand\.cua-theme/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function findHostTrueBin() {
+  for (const p of ["/usr/bin/true", "/bin/true"]) {
+    if (existsSync(p)) return p;
+  }
+  return "";
+}
+
+test("package.sh --staging-full fails fast on missing daemons and succeeds with complete daemons", () => {
+  if (process.platform !== "linux" && process.platform !== "darwin") return;
+  const hostBin = findHostTrueBin();
+  if (!hostBin) return;
+  const root = mkdtempSync(join(tmpdir(), "comma-pkg-e2e-"));
+  try {
+    const fontDir = join(root, "fonts");
+    writeFile(join(fontDir, "InterVariable.ttf"), "ttf");
+    writeFile(join(fontDir, "GeistMono-Variable.ttf"), "ttf");
+    const prebuilt = join(root, "comma_desktop");
+    copyFileSync(hostBin, prebuilt);
+    chmodSync(prebuilt, 0o755);
+
+    const fakeFfmpeg = join(root, "ffmpeg");
+    const wavB64 = makeWav().toString("base64");
+    writeFile(
+      fakeFfmpeg,
+      `#!/bin/sh
+out=""
+for a in "$@"; do out="$a"; done
+node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2], "base64"))' "$out" "${wavB64}"
+`,
+      { exec: true }
+    );
+
+    const baseEnv = {
+      ...process.env,
+      COMMA_CHANNEL: "",
+      FONT_DIR: fontDir,
+      COMMA_FFMPEG: fakeFfmpeg,
+      COMMA_STATION_BUNDLE: "",
+      COMMA_STATION_BIN: "",
+      COMMA_SYNCH_BIN: "",
+      COMMA_OPENDROPKIT: "",
+      COMMA_SLEEP_GUARD_DAEMON: "",
+      COMMA_SLEEP_GUARD_PLIST: "",
+      APPLE_SIGN_IDENTITY: "",
+      COMMA_MACOS_SIGN_IDENTITY: "",
+      APPLE_NOTARY_PROFILE: "",
+      COMMA_MACOS_NOTARY_PROFILE: "",
+    };
+
+    const macArgs = [];
+    if (process.platform === "darwin") {
+      const macApps = join(root, "MacAppsHost");
+      copyFileSync(hostBin, macApps);
+      chmodSync(macApps, 0o755);
+      macArgs.push("--mac-apps-host", macApps, "--notarize", "none");
+    }
+
+    // 1. Missing station bundle fails fast under --staging-full.
+    const missStation = spawnSync(
+      "bash",
+      [packageScript, join(root, "out-miss-station"), "--prebuilt", prebuilt, "--staging-full", ...macArgs],
+      { encoding: "utf8", env: baseEnv }
+    );
+    assert.notEqual(missStation.status, 0);
+    assert.match(missStation.stderr, /COMMA_STATION_REQUIRED=1/);
+
+    // 2. With station bundle but missing synch fails fast under --staging-full.
+    const stationDir = join(root, "station-bundle");
+    mkdirSync(join(stationDir, "mesh/target/release"), { recursive: true });
+    mkdirSync(join(stationDir, "node/bin"), { recursive: true });
+    mkdirSync(join(stationDir, "station"), { recursive: true });
+    mkdirSync(join(stationDir, "bin"), { recursive: true });
+    copyFileSync(hostBin, join(stationDir, "mesh/target/release/comma-station"));
+    chmodSync(join(stationDir, "mesh/target/release/comma-station"), 0o755);
+    copyFileSync(hostBin, join(stationDir, "node/bin/node"));
+    chmodSync(join(stationDir, "node/bin/node"), 0o755);
+    copyFileSync(hostBin, join(stationDir, "station/comma-runner"));
+    chmodSync(join(stationDir, "station/comma-runner"), 0o755);
+    writeFile(join(stationDir, "station/main.js"), "export {};\n");
+    writeFile(join(stationDir, "bin/comma-station"), "#!/bin/sh\nexit 0\n", { exec: true });
+    writeFile(join(stationDir, "VERSION"), "7295f04cca\n");
+
+    const missSynch = spawnSync(
+      "bash",
+      [
+        packageScript,
+        join(root, "out-miss-synch"),
+        "--prebuilt",
+        prebuilt,
+        "--station-bundle",
+        stationDir,
+        "--staging-full",
+        ...macArgs,
+      ],
+      { encoding: "utf8", env: baseEnv }
+    );
+    assert.notEqual(missSynch.status, 0);
+    assert.match(missSynch.stderr, /COMMA_SYNCH_REQUIRED=1/);
+
+    // 3. Complete --staging-full bundle succeeds for both staging and prod channels (even when COMMA_CHANNEL is set in parent env).
+    const synchBin = join(root, "synch");
+    copyFileSync(hostBin, synchBin);
+    chmodSync(synchBin, 0o755);
+    const extraDaemonArgs = [];
+    if (process.platform === "darwin") {
+      const odk = join(root, "opendropkit");
+      const sg = join(root, "CommaSleepGuard");
+      copyFileSync(hostBin, odk);
+      chmodSync(odk, 0o755);
+      copyFileSync(hostBin, sg);
+      chmodSync(sg, 0o755);
+      extraDaemonArgs.push("--opendropkit", odk, "--sleep-guard", sg);
+    }
+    for (const [channel, appName, plistName] of [
+      ["staging", "Comma Staging.app", "surf.comma.desktop.pion.staging.sleep-guard.plist"],
+      ["prod", "Comma.app", "surf.comma.desktop.pion.sleep-guard.plist"],
+    ]) {
+      const outDir = join(root, `out-full-${channel}`);
+      const ok = spawnSync(
+        "bash",
+        [
+          packageScript,
+          outDir,
+          "--channel",
+          channel,
+          "--prebuilt",
+          prebuilt,
+          "--station-bundle",
+          stationDir,
+          "--synch",
+          synchBin,
+          "--staging-full",
+          ...macArgs,
+          ...extraDaemonArgs,
+        ],
+        { encoding: "utf8", env: baseEnv }
+      );
+      assert.equal(ok.status, 0, `package.sh (${channel}) failed:\nstdout:\n${ok.stdout}\nstderr:\n${ok.stderr}`);
+      assert.match(ok.stdout, /^synch \d+$/m);
+      assert.match(ok.stdout, /^comma_station \d+$/m);
+      if (process.platform === "darwin") {
+        assert.match(ok.stdout, /^opendropkit \d+$/m);
+        assert.match(ok.stdout, /^sleep_guard \d+$/m);
+        const appDir = join(outDir, appName);
+        assert.equal(existsSync(appDir), true, `expected ${appName}`);
+        assert.equal(existsSync(join(appDir, "Contents/Resources/native/darwin/arm64/NotchHost")), false);
+        assert.equal(existsSync(join(appDir, "Contents/Library/LaunchDaemons", plistName)), true, `expected ${plistName}`);
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The usage strings and Bonjour services in the Info.plist of the Electron app (`electron-forge package`, macOS arm64,
+// clients/apps/electron at 6070c29aa0: forge.config.ts `extendInfo` over Electron's own plist): what macOS shows when
+// it asks for a permission. The app that replaces it asks in the same words.
+const ELECTRON_INFO_PLIST_USAGE = {
+  NSAppleEventsUsageDescription: "When you turn on Messages, Mail, Notes, Music or System Control in Plugins, Comma's Agent can use that app for you.",
+  NSAudioCaptureUsageDescription: "Comma records meeting audio playing on this Mac so it can transcribe and summarize it.",
+  NSBluetoothAlwaysUsageDescription: "Comma uses Bluetooth to connect devices you choose in mini-apps, set up Comma devices, and sign in with a passkey from your phone.",
+  NSBluetoothPeripheralUsageDescription: "This app needs access to Bluetooth",
+  NSBonjourServices: ["_comma-nearby._tcp"],
+  NSCalendarsFullAccessUsageDescription: "When you turn on Calendar in Plugins, Comma's Agent can read and create events for you.",
+  NSCameraUsageDescription: "Websites you allow can use your camera for video meetings.",
+  NSContactsUsageDescription: "When you turn on Contacts in Plugins, Comma's Agent can look up people's phone numbers and email addresses for you.",
+  NSDesktopFolderUsageDescription: "Comma's Agent reads and edits files on your Desktop when you ask it to work on them.",
+  NSDocumentsFolderUsageDescription: "Comma's Agent reads and edits files in your Documents folder when you ask it to work on them.",
+  NSDownloadsFolderUsageDescription: "Comma's Agent reads and edits files in your Downloads folder when you ask it to work on them.",
+  NSLocalNetworkUsageDescription: "Comma finds people with Comma open on the same Wi-Fi when you add someone nearby, and receives their invites.",
+  NSLocationUsageDescription: "Comma shares your location with an Agent when you allow its request.",
+  NSLocationWhenInUseUsageDescription: "Comma shares your location with an Agent when you allow its request.",
+  NSMicrophoneUsageDescription: "Comma uses your microphone for recording and for websites you allow, including meeting calls.",
+  NSRemindersFullAccessUsageDescription: "When you turn on Reminders in Plugins, Comma's Agent can read and create reminders for you.",
+  NSScreenCaptureUsageDescription: "Comma lists the apps playing audio so a recording can be scoped to one of them.",
+};
+
+// A stand-in comma_desktop that answers as the real one does where the packing asks it: Velopack's hooks (exit 0) and
+// `--build-identity` (the identifier of the bundle it runs from, src/release.pion packed_identity_report).
+function fakeMacProgram(root) {
+  const src = join(root, "fake.c");
+  writeFile(
+    src,
+    `#include <CoreFoundation/CoreFoundation.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+  if (argc > 1 && strcmp(argv[1], "--build-identity") == 0) {
+    char id[256] = "";
+    CFBundleRef b = CFBundleGetMainBundle();
+    CFStringRef s = b ? CFBundleGetIdentifier(b) : NULL;
+    if (s) CFStringGetCString(s, id, sizeof id, kCFStringEncodingUTF8);
+    printf("app_id=%s\\n", id);
+  }
+  return 0;
+}
+`
+  );
+  const exe = join(root, "comma_desktop");
+  const cc = spawnSync("cc", ["-o", exe, src, "-framework", "CoreFoundation"], { encoding: "utf8" });
+  return cc.status === 0 ? exe : "";
+}
+
+function plistJson(path) {
+  return JSON.parse(spawnSync("plutil", ["-convert", "json", "-o", "-", path], { encoding: "utf8" }).stdout);
+}
+
+test("package.sh --identity: build.json's identity is the program's, an inheriting build makes no installer, both ask in the Electron app's words", () => {
+  const root = mkdtempSync(join(tmpdir(), "comma-pkg-identity-"));
+  try {
+    if (process.platform === "linux") {
+      const r = spawnSync("bash", [packageScript, join(root, "out"), "--identity", "inherit", "--prebuilt", "/bin/true"], { encoding: "utf8" });
+      assert.equal(r.status, 2, "no inheriting Linux build: the Electron app has none");
+      assert.match(r.stderr, /macOS build/);
+      return;
+    }
+    if (process.platform !== "darwin") return;
+    const prebuilt = fakeMacProgram(root);
+    if (!prebuilt) return;
+    const fontDir = join(root, "fonts");
+    writeFile(join(fontDir, "InterVariable.ttf"), "ttf");
+    writeFile(join(fontDir, "GeistMono-Variable.ttf"), "ttf");
+    const macApps = join(root, "MacAppsHost");
+    copyFileSync(prebuilt, macApps);
+    const fakeFfmpeg = join(root, "ffmpeg");
+    writeFile(fakeFfmpeg, `#!/bin/sh\nout=""\nfor a in "$@"; do out="$a"; done\nnode -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2], "base64"))' "$out" "${makeWav().toString("base64")}"\n`, { exec: true });
+    const env = {
+      ...process.env,
+      COMMA_CHANNEL: "",
+      COMMA_IDENTITY: "",
+      COMMA_FFMPEG: fakeFfmpeg,
+      FONT_DIR: fontDir,
+      COMMA_STATION_BUNDLE: "",
+      COMMA_STATION_BIN: "",
+      COMMA_SYNCH_BIN: "",
+      COMMA_OPENDROPKIT: "",
+      COMMA_SLEEP_GUARD_DAEMON: "",
+      COMMA_SLEEP_GUARD_PLIST: "",
+      APPLE_SIGN_IDENTITY: "",
+      COMMA_MACOS_SIGN_IDENTITY: "",
+      APPLE_NOTARY_PROFILE: "",
+      COMMA_MACOS_NOTARY_PROFILE: "",
+    };
+    const out = join(root, "out");
+    const pack = (identity, program = prebuilt) =>
+      spawnSync("bash", [packageScript, out, "--identity", identity, "--prebuilt", program, "--mac-apps-host", macApps, "--notarize", "none"], { encoding: "utf8", env });
+    const app = join(out, "Comma Staging.app");
+    const buildJson = () => JSON.parse(readFileSync(join(app, "Contents/Resources/build.json"), "utf8"));
+    const delivered = () => readdirSync(out).filter((f) => /\.(dmg|zip|tar\.gz)$/.test(f));
+
+    let r = pack("own");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(buildJson().identity, "own");
+    assert.equal(plistJson(join(app, "Contents/Info.plist")).CFBundleIdentifier, "surf.comma.desktop.pion.staging");
+    assert.equal(delivered().length, 3, `the disk image, zip and tar: ${delivered()}`);
+
+    // (in the same folder: none of the own build's files is left to be delivered with it)
+    r = pack("inherit");
+    assert.equal(r.status, 0, r.stderr);
+    const plist = plistJson(join(app, "Contents/Info.plist"));
+    assert.equal(plist.CFBundleIdentifier, "surf.comma.desktop.staging");
+    assert.equal(buildJson().identity, "inherit");
+    assert.deepEqual(delivered(), [], "no disk image, zip or tar of this build left beside the app");
+    assert.match(r.stdout, new RegExp(`^app ${app.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"), "the app's path, said last");
+    const usage = Object.fromEntries(Object.entries(plist).filter(([k]) => k.endsWith("UsageDescription") || k === "NSBonjourServices"));
+    assert.deepEqual(usage, ELECTRON_INFO_PLIST_USAGE);
+
+    // a program that does not say it is the Electron app's is not packed as it
+    r = pack("inherit", "/usr/bin/true");
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /says it is ''/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

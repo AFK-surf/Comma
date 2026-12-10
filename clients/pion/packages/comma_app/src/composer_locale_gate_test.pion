@@ -12,13 +12,13 @@ fn two_tasks() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), threads=[("t-q4", [said("m-a", "thread A")]), ("t-trip", [said("m-b", "thread B")])])
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   (m, fx, t)
 }
 
 fn open_task(m : comma_app_state::AppModel, t : ui::Tester, id : String) -> Unit {
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id))))
-  t.run_shown(400.0)
+  t.run_for(400.0)
 }
 
 fn send_button(t : ui::Tester) -> Bool {
@@ -51,16 +51,16 @@ test "P1-196: x.png pasted in Task A stays A's; B's composer is empty with the m
   debug_assert(keys == ["paste-1"], "let in")
   let a = a.uploaded("paste-1", Ok("/uploads/x.png"))
   more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("t-q4", a)))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(tile_of(t, "x.png") && send_button(t), "A shows x.png and Send: \{joined(drawn_words(t))}")
   open_task(m, t, "t-trip")
   debug_assert(shows(t, "thread B") && !tile_of(t, "x.png"), "B's strip is empty: \{joined(drawn_words(t))}")
   debug_assert(mic_button(t) && !send_button(t), "B's composer offers the microphone, not Send")
   t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
   t.type_text("only words")
-  t.run_shown(150.0)
+  t.run_for(150.0)
   t.click(view::Role::Button, label=msg("ui_ai_send_message"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let mut b_sent = ""
   for e in fx {
     match e {
@@ -79,27 +79,27 @@ test "P1-202: 未发送 typed in Task A comes back to A only, after a restart to
   let (m, fx, t) = two_tasks()
   t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
   t.type_text("未发送")
-  t.run_shown(150.0)
+  t.run_for(150.0)
   debug_assert(m.draft_for("t-q4") == "未发送" && asked_more(fx, comma_app_state::MoreCmd::SetDraft("t-q4", "未发送")), "A's draft kept and handed to the host to keep")
   open_task(m, t, "t-trip")
   debug_assert(mic_button(t) && !send_button(t) && m.draft_for("t-trip") == "", "B's composer is empty: the microphone, no Send")
   open_task(m, t, "t-q4")
   debug_assert(send_button(t), "back in A the composer holds words again")
   t.click(view::Role::Button, label=msg("ui_ai_send_message"))
-  t.run_shown(200.0)
+  t.run_for(200.0)
   debug_assert(fx.contains(comma_app_state::Effect::SendMessage("t-q4", "未发送")), "and they are A's words: sent as typed")
   debug_assert(m.draft_for("t-q4") == "" && asked_more(fx, comma_app_state::MoreCmd::SetDraft("t-q4", "")) && mic_button(t), "sent: the draft goes, kept nowhere")
   t.dispose()
   // (a restart: a new model, told what the device kept for this account)
   let (m2, fx2, t2) = two_tasks()
   more_fed(m2, comma_app_state::MoreFeed::Drafts([("t-q4", "未发送"), ("home", "router words")]))
-  t2.run_shown(300.0)
+  t2.run_for(300.0)
   debug_assert(send_button(t2), "the kept words fill A's composer")
   open_task(m2, t2, "t-trip")
   debug_assert(mic_button(t2) && !send_button(t2), "B has none of them")
   open_task(m2, t2, "t-q4")
   t2.click(view::Role::Button, label=msg("ui_ai_send_message"))
-  t2.run_shown(200.0)
+  t2.run_for(200.0)
   debug_assert(fx2.contains(comma_app_state::Effect::SendMessage("t-q4", "未发送")), "A's words after the restart, sent")
   debug_assert(m2.draft_for("t-q4") == "" && m2.draft_for("home") == "router words", "only A's let go")
   t2.dispose()
@@ -113,7 +113,7 @@ test "P1-290: a Chinese system's sign-in page speaks Chinese before any choice; 
   debug_assert(system_locale() == comma_i18n::Locale::ZhCn && locale() == comma_i18n::Locale::ZhCn, "spoken from now on")
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
   let t = page(m, reset_locale=false)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let zh_title = match comma_i18n::key_named("auth_welcome_title") { Some(k) => comma_i18n::format(comma_i18n::Locale::ZhCn, k, []); None => "" }
   let en_title = match comma_i18n::key_named("auth_welcome_title") { Some(k) => comma_i18n::format(comma_i18n::Locale::En, k, []); None => "" }
   debug_assert(zh_title != en_title && shows(t, zh_title) && !shows(t, en_title), "the sign-in page in Chinese: \{joined(drawn_words(t))}")

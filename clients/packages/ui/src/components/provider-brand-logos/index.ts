@@ -47,7 +47,11 @@ export { StripeProviderLogo } from "./StripeProviderLogo";
 export { WeChatProviderLogo } from "./WeChatProviderLogo";
 export { WeComProviderLogo } from "./WeComProviderLogo";
 export { SignalProviderLogo, SignalProviderMark } from "./SignalProviderLogo";
-export { IMessageProviderLogo, IMessageProviderMark } from "./IMessageProviderLogo";
+export {
+  IMessageBubbleMark,
+  IMessageProviderLogo,
+  IMessageProviderMark,
+} from "./IMessageProviderLogo";
 export { LineProviderLogo } from "./LineProviderLogo";
 export {
   SignalAppTileLogo,

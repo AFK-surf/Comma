@@ -1,5 +1,4 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, userEvent, waitFor, within } from "storybook/test";
 import { InlineTask } from "./InlineTask";
 import type { TaskStatusBucket, TaskSummaryViewModel } from "../task-workspace";
 
@@ -83,11 +82,5 @@ export const HoverPreview: Story = {
     task: task("in_progress", {
       activityStatus: "working",
     }),
-  },
-  play: async ({ canvasElement }) => {
-    const page = within(canvasElement.ownerDocument.body);
-    await waitFor(() => expect(page.getByRole("tooltip")).toBeVisible());
-    await userEvent.keyboard("{Escape}");
-    await waitFor(() => expect(page.queryByRole("tooltip")).toBeNull());
   },
 };

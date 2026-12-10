@@ -1,0 +1,877 @@
+import CoreGraphics
+import Foundation
+
+// The decisions of the proactivity sensor (`CommaComputerUseDaemon --proactivity-sensor`), apart from the AppKit and
+// Accessibility calls that feed them so they can be tested without a desktop. The runtime is
+// `CommaComputerUseDaemon/ProactivitySensorRuntime.swift`; the wire is
+// `clients/apps/electron/src/main/proactivity/sensor-protocol.ts`, whose field names this file writes.
+
+public enum ProactivitySensor {
+    public static let protocolVersion = 2
+    /// `SENSOR_MAX_VALUE_CHARS` of the wire: the longest field text sent.
+    public static let maxValueChars = 2_000
+    /// Process-wide Accessibility messaging timeout of the sensor (150 ms), never the daemon's 1.5 s.
+    public static let axMessagingTimeout: Float = 0.15
+    /// Samples of one focus are at least this far apart.
+    public static let minSampleIntervalMs = 50
+    public static let maxClipboardPaths = 8
+
+    /// Apps whose fields the sensor never reads, whatever the person configured.
+    public static let builtInBlockedBundleIds: Set<String> = [
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.apple.keychainaccess",
+        "com.apple.systempreferences",
+        "com.apple.Settings",
+    ]
+
+    /// Pasteboard types (nspasteboard.org) that mark content as secret or short-lived.
+    public static let concealedPasteboardTypes: Set<String> = [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+    ]
+
+    /// Window titles browsers and apps give private windows: the field's privacy cannot be judged, so no value.
+    public static let privateWindowTitleMarkers: [String] = [
+        "private browsing", "incognito", "inprivate", "private window", "无痕", "隐私浏览", "隱私瀏覽",
+    ]
+
+    /// Roles the sensor treats as text input (never AXComboBox: address bars and autocomplete fields).
+    public static let editableRoles: Set<String> = ["AXTextField", "AXTextArea"]
+}
+
+public enum ProactivitySensorVeto: String, Sendable, Equatable {
+    case secureField = "secure_field"
+    case unknownPrivacy = "unknown_privacy"
+    case blockedApp = "blocked_app"
+    case fullscreen
+    case screenLocked = "screen_locked"
+    case screenSharing = "screen_sharing"
+    case imeComposing = "ime_composing"
+    case noFocus = "no_focus"
+    case axTimeout = "ax_timeout"
+    case axDenied = "ax_denied"
+    /// Not an allowlisted composer (or a browser page without composer evidence, or before Main configured the
+    /// sensor): no value is read at all.
+    case notAllowlisted = "not_allowlisted"
+    case blockedWindow = "blocked_window"
+}
+
+// MARK: - Composer allowlist
+
+/// Where the sensor may read a field's value at all, as Main configured it (`configure`). Default-deny: until Main
+/// sent its first `configure` the sensor reads no value anywhere.
+public struct ProactivityComposerPolicy: Sendable, Equatable {
+    /// The person's exclusion limits, the same as Main's (`PROACTIVITY_MAX_BLOCKED_*` in the native bridge).
+    public static let maxBundleIds = 256
+    public static let maxHosts = 128
+    public static let maxPatterns = 128
+
+    public var configured: Bool
+    public var allowedBundleIds: Set<String>
+    public var browserBundleIds: Set<String>
+    /// Lower-case hosts of web mail, chat and issue pages; a subdomain of one counts too.
+    public var allowedBrowserOriginHosts: [String]
+    /// The person's excluded windows and sites (lower-case), matched against the title and the page origin.
+    public var blockedWindowPatterns: [String]
+
+    public init(
+        configured: Bool = false,
+        allowedBundleIds: Set<String> = [],
+        browserBundleIds: Set<String> = [],
+        allowedBrowserOriginHosts: [String] = [],
+        blockedWindowPatterns: [String] = []
+    ) {
+        self.configured = configured
+        self.allowedBundleIds = allowedBundleIds
+        self.browserBundleIds = browserBundleIds
+        self.allowedBrowserOriginHosts = allowedBrowserOriginHosts
+        self.blockedWindowPatterns = blockedWindowPatterns
+    }
+
+    public func isBrowser(_ bundleId: String?) -> Bool {
+        bundleId.map { browserBundleIds.contains($0) } ?? false
+    }
+
+    static func host(of origin: String?) -> String? {
+        guard let origin, let components = URLComponents(string: origin), let host = components.host?.lowercased(),
+              !host.isEmpty
+        else { return nil }
+        return host
+    }
+
+    static func host(_ host: String, isIn list: [String]) -> Bool {
+        list.contains { host == $0 || host.hasSuffix(".\($0)") }
+    }
+
+    /// The person excluded this window: its title or page origin contains a pattern, or the origin's host is (a
+    /// subdomain of) the pattern's host. Main's `windowExcluded` applies the same rule.
+    public func excludes(windowTitle: String?, pageOrigin: String?) -> Bool {
+        let title = (windowTitle ?? "").lowercased()
+        let origin = pageOrigin?.lowercased()
+        let host = Self.host(of: origin)
+        return blockedWindowPatterns.contains { raw in
+            let pattern = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            if pattern.isEmpty { return false }
+            if title.contains(pattern) { return true }
+            guard let origin else { return false }
+            if origin.contains(pattern) { return true }
+            let patternHost = Self.host(of: pattern) ?? String(pattern.split(separator: "/").first ?? "")
+            return host.map { Self.host($0, isIn: [patternHost]) } ?? false
+        }
+    }
+
+    /// The veto that applies before any element read: a private window, unconfigured, an excluded window or site,
+    /// an app that is neither an allowlisted composer nor a browser, or a browser page whose origin is missing or not
+    /// an allowed composer site.
+    public func preElementVeto(bundleId: String?, windowTitle: String?, pageOrigin: String?) -> ProactivitySensorVeto? {
+        let title = (windowTitle ?? "").lowercased()
+        if ProactivitySensor.privateWindowTitleMarkers.contains(where: { title.contains($0) }) {
+            return .unknownPrivacy
+        }
+        guard configured, let bundleId else { return .notAllowlisted }
+        if excludes(windowTitle: windowTitle, pageOrigin: pageOrigin) { return .blockedWindow }
+        if allowedBundleIds.contains(bundleId) { return nil }
+        if browserBundleIds.contains(bundleId), let host = Self.host(of: pageOrigin),
+           Self.host(host, isIn: allowedBrowserOriginHosts)
+        {
+            return nil
+        }
+        return .notAllowlisted
+    }
+
+    /// The veto that applies once the role is known, still before the value: search fields, and in a browser any
+    /// field that is not a multiline text area.
+    public func roleVeto(bundleId: String?, role: String, subrole: String?) -> ProactivitySensorVeto? {
+        if subrole == "AXSearchField" { return .notAllowlisted }
+        if isBrowser(bundleId), role != "AXTextArea" { return .notAllowlisted }
+        return nil
+    }
+}
+
+// MARK: - Safe read order
+
+/// What one Accessibility read returned.
+public enum ProactivityAXRead<Value: Sendable>: Sendable {
+    case value(Value)
+    case missing
+    case timedOut
+    case denied
+    /// The call, or one of its attributes, failed with an error other than "unsupported" or "no value": nothing it
+    /// returned may be trusted.
+    case failed
+}
+
+/// What one attribute of a batched Accessibility read came back as.
+public enum ProactivityAXAttribute: Sendable, Equatable {
+    case value
+    /// `kAXErrorAttributeUnsupported` or `kAXErrorNoValue`: the element has no such attribute; reading on is fine.
+    case absent
+    /// Any other per-attribute error: fail closed.
+    case error
+}
+
+public enum ProactivityAXBatch {
+    /// A batch counts only when no attribute failed for another reason than being absent.
+    public static func trustworthy(_ attributes: [ProactivityAXAttribute]) -> Bool {
+        !attributes.contains(.error)
+    }
+}
+
+public struct ProactivityRoleRead: Sendable, Equatable {
+    public var role: String?
+    public var subrole: String?
+    public init(role: String?, subrole: String?) {
+        self.role = role
+        self.subrole = subrole
+    }
+}
+
+public struct ProactivityValueRead: Sendable, Equatable {
+    public var value: String?
+    public var frame: CGRect?
+    /// Length of `AXMarkedTextRange`; nil when the app does not expose it.
+    public var markedTextLength: Int?
+    public init(value: String?, frame: CGRect?, markedTextLength: Int?) {
+        self.value = value
+        self.frame = frame
+        self.markedTextLength = markedTextLength
+    }
+}
+
+/// The three Accessibility IPCs of one sample, in the order the planner asks for them. A reader is never asked for
+/// values before the role read proved the element is not secure.
+public protocol ProactivityElementReader {
+    /// IPC 1: the focused element of the app.
+    mutating func readFocusedElement() -> ProactivityAXRead<Void>
+    /// IPC 2: `AXRole` and `AXSubrole` in one batched call.
+    mutating func readRoles() -> ProactivityAXRead<ProactivityRoleRead>
+    /// IPC 3: `AXValue`, `AXPosition`, `AXSize` and `AXMarkedTextRange` in one batched call.
+    mutating func readValues() -> ProactivityAXRead<ProactivityValueRead>
+}
+
+/// What the sensor knows before it touches the focused element.
+public struct ProactivitySampleContext: Sendable, Equatable {
+    public var bundleId: String?
+    public var blockedBundleIds: Set<String>
+    public var accessibilityTrusted: Bool
+    public var screenLocked: Bool
+    public var sessionActive: Bool
+    public var screenSharing: Bool
+    public var windowFullscreen: Bool
+    /// The focused window's title and full-screen state read cleanly; false (an AX error) is privacy unknown.
+    public var windowMetadataTrusted: Bool = true
+    /// Some process holds secure keyboard input (a password field has focus somewhere): privacy cannot be judged.
+    public var secureEventInput: Bool
+
+    public init(
+        bundleId: String?,
+        blockedBundleIds: Set<String> = [],
+        accessibilityTrusted: Bool = true,
+        screenLocked: Bool = false,
+        sessionActive: Bool = true,
+        screenSharing: Bool = false,
+        windowFullscreen: Bool = false,
+        secureEventInput: Bool = false
+    ) {
+        self.bundleId = bundleId
+        self.blockedBundleIds = blockedBundleIds
+        self.accessibilityTrusted = accessibilityTrusted
+        self.screenLocked = screenLocked
+        self.sessionActive = sessionActive
+        self.screenSharing = screenSharing
+        self.windowFullscreen = windowFullscreen
+        self.secureEventInput = secureEventInput
+    }
+}
+
+public struct ProactivityElementSample: Sendable, Equatable {
+    public var role: String?
+    public var subrole: String?
+    public var editable: Bool
+    public var value: String?
+    public var frame: CGRect?
+    public var markedTextLength: Int?
+
+    public init(
+        role: String? = nil,
+        subrole: String? = nil,
+        editable: Bool = false,
+        value: String? = nil,
+        frame: CGRect? = nil,
+        markedTextLength: Int? = nil
+    ) {
+        self.role = role
+        self.subrole = subrole
+        self.editable = editable
+        self.value = value
+        self.frame = frame
+        self.markedTextLength = markedTextLength
+    }
+}
+
+public struct ProactivitySampleResult: Sendable, Equatable {
+    public var element: ProactivityElementSample?
+    public var veto: ProactivitySensorVeto?
+    /// Accessibility IPCs this sample made (at most 3).
+    public var axCalls: Int
+
+    public init(element: ProactivityElementSample?, veto: ProactivitySensorVeto?, axCalls: Int) {
+        self.element = element
+        self.veto = veto
+        self.axCalls = axCalls
+    }
+}
+
+public enum ProactivitySafeReadOrder {
+    /// Vetoes that need no Accessibility call: checked first, so a blocked app or a locked screen costs no IPC.
+    public static func contextVeto(_ context: ProactivitySampleContext) -> ProactivitySensorVeto? {
+        if let bundleId = context.bundleId,
+           ProactivitySensor.builtInBlockedBundleIds.contains(bundleId)
+            || context.blockedBundleIds.contains(bundleId)
+        {
+            return .blockedApp
+        }
+        if context.screenLocked || !context.sessionActive { return .screenLocked }
+        if context.screenSharing { return .screenSharing }
+        if !context.accessibilityTrusted { return .axDenied }
+        if !context.windowMetadataTrusted { return .unknownPrivacy }
+        if context.windowFullscreen { return .fullscreen }
+        if context.secureEventInput { return .unknownPrivacy }
+        return nil
+    }
+
+    /// Role first; a secure or unjudgeable element ends the sample before its value is ever asked for.
+    /// The composer allowlist and the private-window check run before the focused element is touched; the role read
+    /// (secure field, search field, browser composer role) runs before the value is ever asked for.
+    public static func sample<Reader: ProactivityElementReader>(
+        context: ProactivitySampleContext,
+        policy: ProactivityComposerPolicy,
+        windowTitle: String?,
+        pageOrigin: String? = nil,
+        reader: inout Reader
+    ) -> ProactivitySampleResult {
+        if let veto = contextVeto(context) {
+            return ProactivitySampleResult(element: nil, veto: veto, axCalls: 0)
+        }
+        if let veto = policy.preElementVeto(bundleId: context.bundleId, windowTitle: windowTitle, pageOrigin: pageOrigin) {
+            return ProactivitySampleResult(element: nil, veto: veto, axCalls: 0)
+        }
+        switch reader.readFocusedElement() {
+        case .value: break
+        case .missing: return ProactivitySampleResult(element: nil, veto: .noFocus, axCalls: 1)
+        case .timedOut: return ProactivitySampleResult(element: nil, veto: .axTimeout, axCalls: 1)
+        case .denied: return ProactivitySampleResult(element: nil, veto: .axDenied, axCalls: 1)
+        case .failed: return ProactivitySampleResult(element: nil, veto: .unknownPrivacy, axCalls: 1)
+        }
+        let roles: ProactivityRoleRead
+        switch reader.readRoles() {
+        case let .value(read): roles = read
+        // A role that cannot be read cannot be proved non-secure.
+        case .missing, .denied, .failed:
+            return ProactivitySampleResult(element: nil, veto: .unknownPrivacy, axCalls: 2)
+        case .timedOut: return ProactivitySampleResult(element: nil, veto: .axTimeout, axCalls: 2)
+        }
+        guard let role = roles.role, !role.isEmpty else {
+            return ProactivitySampleResult(element: nil, veto: .unknownPrivacy, axCalls: 2)
+        }
+        if isSecure(role: role, subrole: roles.subrole) {
+            return ProactivitySampleResult(
+                element: ProactivityElementSample(role: role, subrole: roles.subrole),
+                veto: .secureField,
+                axCalls: 2
+            )
+        }
+        if let veto = policy.roleVeto(bundleId: context.bundleId, role: role, subrole: roles.subrole) {
+            return ProactivitySampleResult(
+                element: ProactivityElementSample(role: role, subrole: roles.subrole),
+                veto: veto,
+                axCalls: 2
+            )
+        }
+        let editable = ProactivitySensor.editableRoles.contains(role)
+        guard editable else {
+            return ProactivitySampleResult(
+                element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: false),
+                veto: nil,
+                axCalls: 2
+            )
+        }
+        let values: ProactivityValueRead
+        switch reader.readValues() {
+        case let .value(read): values = read
+        // A failed value read never yields a value: the element may have changed under it.
+        case .missing, .denied, .failed:
+            return ProactivitySampleResult(
+                element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: true),
+                veto: .unknownPrivacy,
+                axCalls: 3
+            )
+        case .timedOut:
+            return ProactivitySampleResult(
+                element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: true),
+                veto: .axTimeout,
+                axCalls: 3
+            )
+        }
+        var element = ProactivityElementSample(
+            role: role,
+            subrole: roles.subrole,
+            editable: true,
+            value: values.value.map(truncated),
+            frame: values.frame,
+            markedTextLength: values.markedTextLength
+        )
+        if let marked = values.markedTextLength, marked > 0 {
+            // Mid-composition text is not what the person means yet.
+            element.value = nil
+            return ProactivitySampleResult(element: element, veto: .imeComposing, axCalls: 3)
+        }
+        return ProactivitySampleResult(element: element, veto: nil, axCalls: 3)
+    }
+
+    public static func isSecure(role: String, subrole: String?) -> Bool {
+        role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    }
+
+    /// At most `maxValueChars` UTF-16 code units (what JavaScript's `length` counts, Main's schema limit), cut
+    /// between whole scalars so a surrogate pair is never split.
+    public static func truncated(_ value: String) -> String {
+        if value.utf16.count <= ProactivitySensor.maxValueChars { return value }
+        var units = 0
+        var scalars = String.UnicodeScalarView()
+        for scalar in value.unicodeScalars {
+            let width = scalar.utf16.count
+            if units + width > ProactivitySensor.maxValueChars { break }
+            units += width
+            scalars.append(scalar)
+        }
+        return String(scalars)
+    }
+}
+
+// MARK: - Window identity
+
+public struct ProactivityCGWindow: Sendable, Equatable {
+    public var windowId: Int
+    public var ownerPid: Int32
+    public var bounds: CGRect
+    public var layer: Int
+    public init(windowId: Int, ownerPid: Int32, bounds: CGRect, layer: Int = 0) {
+        self.windowId = windowId
+        self.ownerPid = ownerPid
+        self.bounds = bounds
+        self.layer = layer
+    }
+
+    /// One `CGWindowListCopyWindowInfo` entry; nil when it lacks a number, owner or bounds.
+    public init?(info: [String: Any]) {
+        guard let number = info[kCGWindowNumber as String] as? Int,
+              let pid = info[kCGWindowOwnerPID as String] as? Int,
+              let boundsInfo = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: boundsInfo as CFDictionary)
+        else { return nil }
+        self.init(
+            windowId: number,
+            ownerPid: Int32(pid),
+            bounds: bounds,
+            layer: info[kCGWindowLayer as String] as? Int ?? 0
+        )
+    }
+}
+
+public enum ProactivityWindowMatcher {
+    /// Bounds equal within this, to absorb the half-point rounding between AX and CoreGraphics.
+    public static let tolerance: CGFloat = 0.5
+
+    /// The CGWindowID of the AX window: the one normal window of `pid` whose bounds equal `axFrame`. Two such
+    /// windows, or none, give nil; there is no nearest-frame fallback, so a same-frame sibling is never picked.
+    public static func match(pid: Int32, axFrame: CGRect, candidates: [ProactivityCGWindow]) -> Int? {
+        let matches = candidates.filter {
+            $0.ownerPid == pid && $0.layer == 0 && sameBounds($0.bounds, axFrame)
+        }
+        return matches.count == 1 ? matches[0].windowId : nil
+    }
+
+    static func sameBounds(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) <= tolerance && abs(a.minY - b.minY) <= tolerance
+            && abs(a.width - b.width) <= tolerance && abs(a.height - b.height) <= tolerance
+    }
+}
+
+// MARK: - Screen sharing heuristic
+
+public enum ProactivityScreenSharing {
+    /// Owners of on-screen windows that point to this screen being shared or recorded. A heuristic, and honest about
+    /// it: owner names need no Screen Recording permission (window titles would), so only processes whose on-screen
+    /// windows mostly exist while sharing or recording are listed:
+    /// - `ScreenSharingAgent`: someone is viewing or controlling this Mac (macOS Screen Sharing / Remote Management);
+    /// - `CptHost`: Zoom's screen-share host process;
+    /// - `OBS`: OBS Studio with a window on screen, treated as recording.
+    /// Loom is not listed: its menu-bar item is an on-screen window of the same owner whenever it runs.
+    /// Meet, Teams and Slack huddles sharing from a browser or the app itself are not visible this way; Main's manual
+    /// pause covers them. `screencaptureui` is deliberately not listed: it also owns the thumbnail every screenshot
+    /// shows for a few seconds, exactly when the person wants to send that screenshot.
+    public static let sharingWindowOwners: Set<String> = ["ScreenSharingAgent", "CptHost", "OBS"]
+    /// Session-dictionary keys some macOS versions set while the screen is shared; read when present.
+    public static let sessionSharingKeys: [String] = ["CGSSessionScreenIsShared", "kCGSSessionScreenIsShared"]
+
+    public static func isSharing(ownerNames: [String], session: [String: Any] = [:]) -> Bool {
+        if sessionSharingKeys.contains(where: { (session[$0] as? Bool) == true }) { return true }
+        return ownerNames.contains { sharingWindowOwners.contains($0) }
+    }
+}
+
+// MARK: - Computer Use activity
+
+public enum ProactivityComputerUse {
+    /// A Computer Use run is driving this Mac when another process of this same helper app (the Computer Use daemon)
+    /// has a window on screen: the daemon is an accessory app that shows windows (its border, cursor and overlays)
+    /// only while it works. The sensor itself never shows one.
+    public static func isActive(windowOwners: [(pid: Int32, bundleId: String?)], ownPid: Int32, ownBundleId: String?)
+        -> Bool
+    {
+        guard let ownBundleId else { return false }
+        return windowOwners.contains { $0.pid != ownPid && $0.bundleId == ownBundleId }
+    }
+}
+
+// MARK: - Page origin
+
+public enum ProactivityPageOrigin {
+    /// A browser page's `scheme://host[:port]`, lower-case, with path, query, fragment and user info dropped; nil for
+    /// anything that is not an http or https URL with a host. It never leaves Main and is never logged.
+    public static func normalize(_ raw: String) -> String? {
+        guard let components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = components.host?.lowercased(), !host.isEmpty,
+              !host.contains(where: { $0 == "/" || $0 == "?" || $0 == "#" || $0.isWhitespace })
+        else { return nil }
+        let hostPart = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        let origin = components.port.map { "\(scheme)://\(hostPart):\($0)" } ?? "\(scheme)://\(hostPart)"
+        return origin.utf8.count <= 300 ? origin : nil
+    }
+}
+
+// MARK: - Clipboard snapshot
+
+public enum ProactivityClipboardSnapshot {
+    /// The most clipboard bytes the sensor keeps in memory for one paste; a larger clipboard is not snapshotted and
+    /// the paste is refused rather than lose the person's clipboard.
+    public static let maxBytes = 8 * 1024 * 1024
+    /// Types whose presence makes an item secret or short-lived. The sensor never copies such an item, and so never
+    /// replaces a clipboard holding one: restoring without it would lose the person's secret.
+    public static let excludedTypes: Set<String> = [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+        "org.nspasteboard.AutoGeneratedType",
+        "com.agilebits.onepassword",
+    ]
+
+    static func isSensitive(_ type: String) -> Bool {
+        excludedTypes.contains(type) || type.lowercased().contains("password")
+    }
+
+    /// True when any item carries a secret or short-lived type: judged from the types alone, before any data is read,
+    /// so a password's bytes are never brought into this process.
+    public static func holdsSensitive(_ itemTypes: [[String]]) -> Bool {
+        itemTypes.contains { types in types.contains(where: isSensitive) }
+    }
+
+    /// The whole clipboard to keep for the restore, or nil when it may not be replaced at all: it holds a secret or
+    /// short-lived item, or it is over `maxBytes`. A nil refuses the paste and leaves the clipboard untouched.
+    public static func filter(
+        _ items: [[(type: String, data: Data)]], maxBytes: Int = maxBytes
+    ) -> [[(type: String, data: Data)]]? {
+        if items.contains(where: { item in item.contains { isSensitive($0.type) } }) { return nil }
+        let total = items.reduce(0) { sum, item in sum + item.reduce(0) { $0 + $1.data.count } }
+        return total <= maxBytes ? items : nil
+    }
+}
+
+// MARK: - Wire
+
+public struct ProactivityWindowInfo: Sendable, Equatable {
+    public var windowId: Int?
+    public var title: String?
+    public var frame: CGRect?
+    public var documentPath: String?
+    /// A browser page's normalized origin (`ProactivityPageOrigin`); nil elsewhere.
+    public var pageOrigin: String?
+    public var fullscreen: Bool
+    /// The window's title and full-screen state were read without an Accessibility error. When false nothing about
+    /// the window can be judged, so no value is read (never sent).
+    public var metadataTrusted: Bool = true
+    public init(
+        windowId: Int?, title: String?, frame: CGRect?, documentPath: String?, pageOrigin: String? = nil,
+        fullscreen: Bool, metadataTrusted: Bool = true
+    ) {
+        self.metadataTrusted = metadataTrusted
+        self.windowId = windowId
+        self.title = title
+        self.frame = frame
+        self.documentPath = documentPath
+        self.pageOrigin = pageOrigin
+        self.fullscreen = fullscreen
+    }
+}
+
+public struct ProactivityAppInfo: Sendable, Equatable {
+    public var bundleId: String
+    public var name: String
+    public var pid: Int32
+    /// `CFBundleShortVersionString`, for a paste adapter's verified version range.
+    public var appVersion: String?
+    public init(bundleId: String, name: String, pid: Int32, appVersion: String? = nil) {
+        self.bundleId = bundleId
+        self.name = name
+        self.pid = pid
+        self.appVersion = appVersion
+    }
+}
+
+public struct ProactivityFocus: Sendable, Equatable {
+    public var requestId: String?
+    public var seq: Int
+    public var app: ProactivityAppInfo?
+    public var window: ProactivityWindowInfo?
+    public var element: ProactivityElementSample?
+    public var cjkInputSource: Bool
+    /// Moves on every focused-element, focused-window or main-window change and app activation.
+    public var focusChangeEpoch: Int
+    /// `CFHash` of the focused element, masked to 53 bits so JavaScript reads it exactly; nil without one.
+    public var elementHash: Int?
+    public var veto: ProactivitySensorVeto?
+
+    public init(
+        requestId: String? = nil,
+        seq: Int,
+        app: ProactivityAppInfo?,
+        window: ProactivityWindowInfo?,
+        element: ProactivityElementSample?,
+        cjkInputSource: Bool,
+        focusChangeEpoch: Int = 0,
+        elementHash: Int? = nil,
+        veto: ProactivitySensorVeto?
+    ) {
+        self.requestId = requestId
+        self.seq = seq
+        self.app = app
+        self.window = window
+        self.element = element
+        self.cjkInputSource = cjkInputSource
+        self.focusChangeEpoch = focusChangeEpoch
+        self.elementHash = elementHash
+        self.veto = veto
+    }
+
+    /// The same focus apart from its sequence number and request, to send only what changed.
+    public func sameContent(as other: ProactivityFocus) -> Bool {
+        app == other.app && window == other.window && element == other.element
+            && cjkInputSource == other.cjkInputSource && veto == other.veto
+            && focusChangeEpoch == other.focusChangeEpoch && elementHash == other.elementHash
+    }
+
+    /// An element identity that fits a JavaScript number exactly.
+    public static func elementHash(_ hash: UInt) -> Int {
+        Int(hash & 0x1F_FFFF_FFFF_FFFF)
+    }
+}
+
+public enum ProactivitySensorOutbound: Sendable, Equatable {
+    case hello(token: String, pid: Int32, accessibilityGranted: Bool)
+    case focus(ProactivityFocus)
+    case clipboard(changeCount: Int, filePaths: [String])
+    case environment(
+        locked: Bool, sessionActive: Bool, screenSharing: Bool, accessibilityGranted: Bool, computerUseActive: Bool
+    )
+    case pasteResult(
+        requestId: String, posted: Bool, reason: PasteRejection?, snapshotId: String?, writtenChangeCount: Int?
+    )
+    case restoreResult(requestId: String, restored: Bool)
+    case copyResult(requestId: String, ok: Bool, changeCount: Int)
+
+    public enum PasteRejection: String, Sendable {
+        case clipboardChanged = "clipboard_changed"
+        case focusMoved = "focus_moved"
+        case elementMoved = "element_moved"
+        case appMoved = "app_moved"
+        case writeFailed = "write_failed"
+        case notTrusted = "not_trusted"
+    }
+}
+
+public enum ProactivitySensorCommand: Sendable, Equatable {
+    case sample(requestId: String)
+    case pasteFile(
+        requestId: String, path: String, expectedPid: Int32, expectedWindowId: Int, expectedElementHash: Int,
+        expectedFocusChangeEpoch: Int, expectedChangeCount: Int
+    )
+    case restoreClipboard(requestId: String, snapshotId: String)
+    case discardClipboard(snapshotId: String)
+    case copyFile(requestId: String, path: String)
+    case configure(
+        blockedBundleIds: [String], allowedBundleIds: [String], browserBundleIds: [String],
+        allowedBrowserOriginHosts: [String], blockedWindowPatterns: [String]
+    )
+    /// A configure whose lists are over their limits: the sensor stops reading values until a valid one.
+    case configureRejected
+    case shutdown
+}
+
+public enum ProactivitySensorWire {
+    /// One line (no newline) for an outbound message. Nullable fields are written as `null`, never left out: the
+    /// Main schema requires them.
+    public static func encode(_ message: ProactivitySensorOutbound) -> Data {
+        let object: [String: Any]
+        switch message {
+        case let .hello(token, pid, granted):
+            object = [
+                "type": "hello", "token": token, "protocol": ProactivitySensor.protocolVersion,
+                "pid": Int(pid), "accessibilityGranted": granted,
+            ]
+        case let .focus(focus):
+            object = focusObject(focus)
+        case let .clipboard(changeCount, filePaths):
+            object = [
+                "type": "clipboard", "changeCount": changeCount,
+                "filePaths": Array(filePaths.prefix(ProactivitySensor.maxClipboardPaths)),
+            ]
+        case let .environment(locked, sessionActive, screenSharing, granted, computerUse):
+            object = [
+                "type": "environment", "locked": locked, "sessionActive": sessionActive,
+                "screenSharing": screenSharing, "accessibilityGranted": granted, "computerUseActive": computerUse,
+            ]
+        case let .pasteResult(requestId, posted, reason, snapshotId, written):
+            object = [
+                "type": "paste_result", "requestId": requestId, "status": posted ? "posted" : "rejected",
+                "reason": reason?.rawValue ?? NSNull(), "snapshotId": snapshotId ?? NSNull(),
+                "writtenChangeCount": written ?? NSNull(),
+            ]
+        case let .restoreResult(requestId, restored):
+            object = ["type": "restore_result", "requestId": requestId, "restored": restored]
+        case let .copyResult(requestId, ok, changeCount):
+            object = ["type": "copy_result", "requestId": requestId, "ok": ok, "changeCount": changeCount]
+        }
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
+    }
+
+    static func focusObject(_ focus: ProactivityFocus) -> [String: Any] {
+        var object: [String: Any] = [
+            "type": "focus",
+            "seq": focus.seq,
+            "cjkInputSource": focus.cjkInputSource,
+            "focusChangeEpoch": max(0, focus.focusChangeEpoch),
+            "elementHash": focus.elementHash ?? NSNull(),
+            "veto": focus.veto?.rawValue ?? NSNull(),
+        ]
+        if let requestId = focus.requestId { object["requestId"] = requestId }
+        if let app = focus.app {
+            object["app"] = [
+                "bundleId": app.bundleId, "name": String(app.name.prefix(160)), "pid": Int(app.pid),
+                "appVersion": app.appVersion.map { String($0.prefix(64)) } ?? NSNull(),
+            ]
+        } else {
+            object["app"] = NSNull()
+        }
+        if let window = focus.window {
+            // A vetoed focus carries neither the document nor the page it is on.
+            let vetoed = focus.veto != nil
+            object["window"] = [
+                "windowId": window.windowId ?? NSNull(),
+                "title": window.title.map { String($0.prefix(512)) } ?? NSNull(),
+                "frame": rectObject(window.frame),
+                "documentPath": vetoed
+                    ? NSNull() : (window.documentPath.flatMap { $0.utf8.count <= 1024 ? $0 : nil } ?? NSNull()),
+                "pageOrigin": vetoed
+                    ? NSNull()
+                    : (window.pageOrigin.flatMap(ProactivityPageOrigin.normalize).map { $0 as Any } ?? NSNull()),
+                "fullscreen": window.fullscreen,
+            ] as [String: Any]
+        } else {
+            object["window"] = NSNull()
+        }
+        if let element = focus.element {
+            // A vetoed focus never carries a value.
+            let value: Any = focus.veto == nil ? (element.value.map(ProactivitySafeReadOrder.truncated) ?? NSNull()) : NSNull()
+            object["element"] = [
+                "role": element.role.map { String($0.prefix(64)) } ?? NSNull(),
+                "subrole": element.subrole.map { String($0.prefix(64)) } ?? NSNull(),
+                "editable": element.editable,
+                "value": value,
+                "frame": rectObject(element.frame),
+                "markedTextLength": element.markedTextLength ?? NSNull(),
+            ] as [String: Any]
+        } else {
+            object["element"] = NSNull()
+        }
+        return object
+    }
+
+    static func rectObject(_ rect: CGRect?) -> Any {
+        guard let rect, rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.width.isFinite, rect.height.isFinite
+        else { return NSNull() }
+        return [
+            "x": Double(rect.origin.x), "y": Double(rect.origin.y),
+            "width": Double(max(0, rect.width)), "height": Double(max(0, rect.height)),
+        ]
+    }
+
+    /// One line from Main; nil for anything malformed or unknown, which the sensor ignores.
+    public static func decode(_ line: Data) -> ProactivitySensorCommand? {
+        guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+              let type = object["type"] as? String
+        else { return nil }
+        let requestId = object["requestId"] as? String
+        switch type {
+        case "sample":
+            return requestId.map { .sample(requestId: $0) }
+        case "paste_file":
+            guard let requestId,
+                  let path = object["path"] as? String,
+                  let pid = object["expectedPid"] as? Int,
+                  let windowId = object["expectedWindowId"] as? Int,
+                  let elementHash = object["expectedElementHash"] as? Int,
+                  let focusEpoch = object["expectedFocusChangeEpoch"] as? Int,
+                  let changeCount = object["expectedChangeCount"] as? Int
+            else { return nil }
+            return .pasteFile(
+                requestId: requestId, path: path, expectedPid: Int32(pid),
+                expectedWindowId: windowId, expectedElementHash: elementHash,
+                expectedFocusChangeEpoch: focusEpoch, expectedChangeCount: changeCount
+            )
+        case "restore_clipboard":
+            guard let requestId, let snapshotId = object["snapshotId"] as? String else { return nil }
+            return .restoreClipboard(requestId: requestId, snapshotId: snapshotId)
+        case "discard_clipboard":
+            return (object["snapshotId"] as? String).map { .discardClipboard(snapshotId: $0) }
+        case "copy_file":
+            guard let requestId, let path = object["path"] as? String else { return nil }
+            return .copyFile(requestId: requestId, path: path)
+        case "configure":
+            guard let blocked = object["blockedBundleIds"] as? [String],
+                  let allowed = object["allowedBundleIds"] as? [String],
+                  let browsers = object["browserBundleIds"] as? [String],
+                  let hosts = object["allowedBrowserOriginHosts"] as? [String],
+                  let patterns = object["blockedWindowPatterns"] as? [String]
+            else { return nil }
+            let ids = ProactivityComposerPolicy.maxBundleIds
+            // A list over its limit is never cut to fit: the sensor could not apply the person's exclusions whole,
+            // so it reads nothing until a configure that fits arrives.
+            guard blocked.count <= ids, allowed.count <= ids, browsers.count <= ids,
+                  hosts.count <= ProactivityComposerPolicy.maxHosts,
+                  patterns.count <= ProactivityComposerPolicy.maxPatterns
+            else { return .configureRejected }
+            return .configure(
+                blockedBundleIds: blocked, allowedBundleIds: allowed, browserBundleIds: browsers,
+                allowedBrowserOriginHosts: hosts.map { String($0.lowercased().prefix(255)) },
+                blockedWindowPatterns: patterns.map { String($0.lowercased().prefix(255)) }
+            )
+        case "shutdown":
+            return .shutdown
+        default:
+            return nil
+        }
+    }
+}
+
+/// Splits a byte stream into lines; a line longer than `maxLine` is dropped whole.
+/// One framed item from Main: a line, or a line over the limit that was dropped (its command is unknown, so the
+/// sensor must not keep acting on what it had before: see the reader).
+public enum ProactivityFrame: Sendable, Equatable {
+    case line(Data)
+    case overlong
+}
+
+public struct ProactivityLineBuffer: Sendable {
+    private var pending = Data()
+    private var discarding = false
+    public let maxLine: Int
+
+    /// The same limit as Main's `SENSOR_MAX_LINE_BYTES`.
+    public init(maxLine: Int = 64 * 1024) {
+        self.maxLine = maxLine
+    }
+
+    public mutating func append(_ bytes: Data) -> [ProactivityFrame] {
+        var frames: [ProactivityFrame] = []
+        for byte in bytes {
+            if byte == 0x0A {
+                if !discarding, !pending.isEmpty { frames.append(.line(pending)) }
+                pending.removeAll(keepingCapacity: true)
+                discarding = false
+            } else if !discarding {
+                pending.append(byte)
+                if pending.count > maxLine {
+                    pending.removeAll()
+                    discarding = true
+                    frames.append(.overlong)
+                }
+            }
+        }
+        return frames
+    }
+}

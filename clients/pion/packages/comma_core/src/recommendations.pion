@@ -69,6 +69,12 @@ struct RecState {
   mut refresh_hold_read : Bool
   // Bumped at each open, close and restart: a timer or an answer of another epoch is dropped.
   mut epoch : Int
+  // Bumped whenever a mutation (dismiss or settings change) adopts a server envelope:
+  // a stale in-flight GET started before the mutation cannot overwrite it (#6938).
+  mut mutation_seq : Int
+  // Incremented when a `recommendations.dismiss` request fails so UI surfaces an error toast.
+  mut dismiss_failed_seq : Int
+  mut dismiss_settled_seq : Int
   mut poll_timer : Option[Int]
   mut marks : Array[RecMark]
   mut marks_for : String
@@ -94,6 +100,9 @@ fn new_rec_state() -> RecState {
     reading: false,
     refresh_hold_read: false,
     epoch: 0,
+    mutation_seq: 0,
+    dismiss_failed_seq: 0,
+    dismiss_settled_seq: 0,
     poll_timer: None,
     marks: [],
     marks_for: "",
@@ -109,6 +118,8 @@ pub struct RecommendationsView {
   pub failure : Option[String]
   pub discovering : Bool
   pub refreshing : Bool
+  pub dismiss_failed_seq : Int
+  pub dismiss_settled_seq : Int
 }
 
 pub fn Core::version_recommendations(self : Core) -> Int {
@@ -157,7 +168,7 @@ pub fn Core::recommendations(self : Core) -> RecommendationsView {
     }
     None => None
   }
-  RecommendationsView::{ workspace: r.workspace, envelope, failure: r.failure, discovering: r.discovering, refreshing: r.manual_refresh.is_active() }
+  RecommendationsView::{ workspace: r.workspace, envelope, failure: r.failure, discovering: r.discovering, refreshing: r.manual_refresh.is_active(), dismiss_failed_seq: r.dismiss_failed_seq, dismiss_settled_seq: r.dismiss_settled_seq }
 }
 
 // The workspace a showing reads ("" asked: the current one).
@@ -299,7 +310,7 @@ fn Core::read_recommendations(self : Core) -> Unit {
     return
   }
   let path = comma_protocol::recommendations_read_path(r.workspace, r.timezone)
-  if self.live_request("GET", path, None, LiveReq::RecRead(r.workspace, r.epoch)) {
+  if self.live_request("GET", path, None, LiveReq::RecRead(r.workspace, r.epoch, r.mutation_seq)) {
     r.reading = true
     r.refresh_hold_read = false
   }
@@ -347,11 +358,12 @@ fn Core::on_rec_timer(self : Core, epoch : Int) -> Unit {
   }
 }
 
-fn Core::on_rec_read(self : Core, gen : Int, ws : String, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_rec_read(self : Core, gen : Int, ws : String, epoch : Int, seq_before : Int, r : HttpResult, timed_out : Bool) -> Unit {
   if epoch != self.rec.epoch || ws != self.rec.workspace || !self.rec.open {
     return
   }
   let predated_refresh = self.rec.refresh_hold_read
+  let predated_mutation = self.rec.mutation_seq != seq_before
   self.rec.reading = false
   self.rec.refresh_hold_read = false
   if gen != self.lease_gen() {
@@ -359,10 +371,22 @@ fn Core::on_rec_read(self : Core, gen : Int, ws : String, epoch : Int, r : HttpR
   }
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_recommendation_envelope(v, "$") {
-      Ok(e) => self.rec_merge_envelope(ws, e, v, RecSource::Read(predated_refresh))
-      Err(_) => self.rec_read_failed()
+      Ok(e) => {
+        // A newer mutation (dismiss or settings change) adopted a server envelope while this GET was
+        // in flight (#6938): drop same-or-older generation reads so stale data cannot overwrite it,
+        // while still allowing a strictly newer generation GET to advance the snapshot.
+        let is_newer_gen = match (self.rec.generation, e.snapshot) {
+          (Some(cur), Some(next)) => next.generation > cur
+          (None, Some(_)) => true
+          _ => false
+        }
+        if !predated_mutation || is_newer_gen {
+          self.rec_merge_envelope(ws, e, v, RecSource::Read(predated_refresh))
+        }
+      }
+      Err(_) => if !predated_mutation { self.rec_read_failed() }
     }
-  }, fn(_e : comma_protocol::ApiError) { self.rec_read_failed() })
+  }, fn(_e : comma_protocol::ApiError) { if !predated_mutation { self.rec_read_failed() } })
   match self.rec.manual_refresh {
     ManualRefresh::RefusalReading(read_epoch, f) if read_epoch == epoch => {
       self.rec.manual_refresh = ManualRefresh::Idle
@@ -674,6 +698,9 @@ fn Core::keep_rec_envelope(self : Core, ws : String, v : json::Json) -> Unit {
 
 // A server-confirmed briefing envelope from a settings PATCH: routed through the single 3-axis merge.
 fn Core::adopt_rec_envelope(self : Core, ws : String, e : comma_protocol::RecommendationEnvelope, raw : json::Json) -> Unit {
+  if ws == self.rec.workspace {
+    self.rec.mutation_seq = self.rec.mutation_seq + 1
+  }
   self.rec_merge_envelope(ws, e, raw, RecSource::SettingsPatch)
 }
 
@@ -746,23 +773,44 @@ fn Core::mark_recommendation(self : Core, source_id : String, source_url : Strin
     "POST",
     comma_protocol::recommendations_dismiss_path(ws),
     Some(comma_protocol::recommendation_dismiss_body(source_id, source_url, reason)),
-    LiveReq::RecDismiss(ws),
+    LiveReq::RecDismiss(ws, source_id, source_url, handled),
   )
   self.bump_rec()
 }
 
-// The server's answer to a mark: routed through the single 3-axis merge.
-fn Core::on_rec_dismiss(self : Core, gen : Int, ws : String, r : HttpResult, timed_out : Bool) -> Unit {
+// The server's answer to a mark: routed through the single 3-axis merge; a rejected dismiss restores the card (#6938).
+fn Core::on_rec_dismiss(self : Core, gen : Int, ws : String, source_id : String, source_url : String, handled : Bool, r : HttpResult, timed_out : Bool) -> Unit {
   if gen != self.lease_gen() {
     return
   }
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_recommendation_envelope(v, "$") {
-      Ok(e) => self.rec_merge_envelope(ws, e, v, RecSource::Dismiss)
+      Ok(e) => {
+        if ws == self.rec.workspace {
+          self.rec.mutation_seq = self.rec.mutation_seq + 1
+        }
+        self.rec_merge_envelope(ws, e, v, RecSource::Dismiss)
+      }
       Err(_) => ()
     }
-    // (a refusal keeps the mark on this device: the row stays hidden, as Home's optimistic completion does)
-  }, fn(_e : comma_protocol::ApiError) { () })
+  }, fn(_e : comma_protocol::ApiError) {
+    if !handled && ws == self.rec.workspace {
+      let kept : Array[RecMark] = []
+      for m in self.rec.marks {
+        if m.source_id != source_id || m.source_url != source_url {
+          kept.push(m)
+        }
+      }
+      self.rec.marks = kept
+      self.keep_rec_marks()
+      self.rec.dismiss_failed_seq = self.rec.dismiss_failed_seq + 1
+      self.bump_rec()
+    }
+  })
+  if !handled && ws == self.rec.workspace {
+    self.rec.dismiss_settled_seq = self.rec.dismiss_settled_seq + 1
+    self.bump_rec()
+  }
 }
 
 // The lease closed: the read under way is dropped.

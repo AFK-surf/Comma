@@ -11,18 +11,20 @@ import "comma_app_state"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "headless"
 import "markdown"
 import "motion"
+import "paint"
 import "signals"
 import "text"
 import "ui"
 import "view"
 
 ///|
-/// HomeFirstPrinciples.tsx initialDeckWidth: a little under half the window it first opened in, 420 to 640.
+/// HomeFirstPrinciples.tsx initialDeckWidth: right rail default width in the three-column Home layout, 400 to 460.
 pub fn initial_deck_width(viewport : Double) -> Double {
-  let w = (viewport - 96.0) * 0.42
-  let c = if w < 420.0 { 420.0 } else if w > 640.0 { 640.0 } else { w }
+  let w = (viewport - 96.0) * 0.31
+  let c = if w < 400.0 { 400.0 } else if w > 460.0 { 460.0 } else { w }
   c.round()
 }
 
@@ -642,8 +644,8 @@ fn editable_draft(parent : view::View, value : String, label : String, edited : 
 
 // What the deck keeps for its cards while Home shows it (HomeFirstPrinciples.tsx's own state, by card): the option
 // chosen, the words edited (by card and option), the cards whose Original is open and whose words are shown in full,
-// one more `reset` each time a card's words go back to its own, and whether the deck is narrow (under 400: a card's
-// actions fold into More).
+// one more `reset` each time a card's words go back to its own, whether the deck is narrow (under 400: a card's
+// actions fold into More), and what leaving the deck for Router Chat does (Edit in chat closes the deck's sheet).
 pub struct DeckLocal {
   option : signals::Signal[Array[(String, Int)]]
   edits : signals::Signal[Array[(String, String)]]
@@ -651,10 +653,11 @@ pub struct DeckLocal {
   unfolded : signals::Signal[Array[String]]
   resets : signals::Signal[Array[(String, Int)]]
   narrow : () -> Bool
+  leave : () -> Unit
 }
 
-fn DeckLocal::new(narrow : () -> Bool) -> DeckLocal {
-  DeckLocal::{ option: signals::signal([]), edits: signals::signal([]), originals: signals::signal([]), unfolded: signals::signal([]), resets: signals::signal([]), narrow }
+fn DeckLocal::new(narrow : () -> Bool, leave~ : () -> Unit = fn() { () }) -> DeckLocal {
+  DeckLocal::{ option: signals::signal([]), edits: signals::signal([]), originals: signals::signal([]), unfolded: signals::signal([]), resets: signals::signal([]), narrow, leave }
 }
 
 fn pair_get[T](xs : Array[(String, T)], key : String) -> Option[T] {
@@ -809,11 +812,11 @@ pub fn deck_task_card(parent : view::View, f : Frame, t : comma_app_state::TaskI
       }
       open_task(tid)
     })
-    // (head: `gap 10px; padding 12px 18px`, `color-mix(bg-secondary 70%, card)`)
+    // (head: `gap 10px; padding 12px 18px; align-items: flex-start`, `color-mix(bg-secondary 70%, card)`)
     let _ = card.box(fn(head : view::View) -> Unit {
       let _ = head
       .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
       .gap(view::Live::Is(10.0))
       .padding(view::Live::Is((card_pad_x, comma_tokens::space_lg, card_pad_x, comma_tokens::space_lg)))
       .ground(view::Live::By(fn() { card_head_ground("") }))
@@ -824,12 +827,23 @@ pub fn deck_task_card(parent : view::View, f : Frame, t : comma_app_state::TaskI
         comma_ui::face(badge, fn() { 6.0 }, card_bg, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().border_primary, 0.75)) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
         let _ = comma_ui::icon_node(badge, ic("BubbleAlertIcon"), 14.0, fn() { comma_ui::colors().text_secondary })
       })
+      // (`.comma-fp-feed-card-head > :not(.comma-fp-card-icon-badge) { margin-block: 1px }`)
       let _ = head.box(fn(ti : view::View) -> Unit {
-        let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((0.0, 1.0, 0.0, 1.0)))
         let _ = words_node(ti, fn() { t.title }, role_of(13.0, 19.0), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
       })
+      // (`.comma-fp-card-time`: 13px/20 tabular-nums quaternary, beside Details; full time on hover)
+      if t.updated_ms > 0L {
+        let time_look = view::WordsLook::{ ..comma_ui::words_in(role_of(13.0, 20.0), max_lines=1), tabular: Some(true) }
+        let tm = head.box(fn(tv : view::View) -> Unit {
+          let _ = tv.shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 1.0, 0.0, 1.0)))
+          let _ = tv.words(view::Live::By(fn() { comma_app_state::deck_relative_date(t.updated_ms, m.clock.get(), locale() == comma_i18n::Locale::ZhCn) }), look=time_look).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+        })
+        comma_ui::tooltip_node(f.layer, tm, fn() { comma_app_state::deck_full_stamp(t.updated_ms, locale() == comma_i18n::Locale::ZhCn) })
+      }
       // (`.comma-fp-card-details-btn`: 12px/18 tertiary, text-primary under the pointer)
-      let _ = text_button(head, fn() { msg("home_review_task_details") }, fn() { open_task(tid) }, role_of(12.0, 18.0), fn() { comma_ui::colors().text_tertiary })
+      let details_btn = text_button(head, fn() { msg("home_review_task_details") }, fn() { open_task(tid) }, role_of(12.0, 18.0), fn() { comma_ui::colors().text_tertiary })
+      let _ = details_btn.margin(view::Live::Is((0.0, 1.0, 0.0, 1.0)))
     })
     // (sections: `padding-block 14px 2px`)
     let _ = card.box(fn(secs : view::View) -> Unit {
@@ -1136,6 +1150,8 @@ pub fn deck_review_card(parent : view::View, f : Frame, r : comma_app_state::Rou
     if staged != "" { staged } else { r.discuss_prompt }
   }
   let discuss = fn() {
+    // (the deck's sheet closes so the reader is back at Router Chat (`setDeckSheetOpen(false)`))
+    (lc.leave)()
     // (staged in Router Chat's composer, the floating Router opening on it (`stagePrompt`))
     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
     m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageSnippet("home", discuss_text(), source, r.app_id, r.source_url))))
@@ -1153,7 +1169,7 @@ pub fn deck_review_card(parent : view::View, f : Frame, r : comma_app_state::Rou
   parent.box(fn(card : view::View) -> Unit {
     let _ = card.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
     card_face(card, lifted=fn() {
-      clickable && card.pointed() && !(match foot_ref.v { Some(ft) => ft.pointed(); None => false })
+      m.ui.deck_focus_id.get().1 == id || (clickable && card.pointed() && !(match foot_ref.v { Some(ft) => ft.pointed(); None => false }))
     })
     if clickable {
       let _ = card.cursor(view::Live::By(fn() { comma_ui::interactive_cursor() })).presses(view::Live::Is(true)).on_press(fn() {
@@ -1180,7 +1196,7 @@ pub fn deck_review_card(parent : view::View, f : Frame, r : comma_app_state::Rou
       let _ = head.by_room(fn(head : view::View, room : view::Room) {
         let _ = head
         .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(if is_brief { view::Along::Start } else { view::Along::Middle })))
+        .lines_up(view::Live::Is(Some(view::Along::Start)))
         .gap(view::Live::Is(if is_brief { comma_tokens::space_lg } else { 10.0 }))
         // (`.comma-fp-card-icon-badge`: `--fp-card-badge-size` square, rounded sm, the card's ground on a 0.5px
         // border-primary ring and shadow-xs; a briefed card's, 24 on the title's 20px line, 2px over it each way)
@@ -1208,7 +1224,7 @@ pub fn deck_review_card(parent : view::View, f : Frame, r : comma_app_state::Rou
         })
         // (`.comma-fp-feed-card-title { flex: 1; min-width: 0 }`: from nothing, the room the source leaves it)
         let _ = head.box(fn(ti : view::View) -> Unit {
-          let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+          let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((0.0, 1.0, 0.0, 1.0)))
           if is_brief {
             let _ = words_node(ti, fn() { title }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true, max_lines=2)
           } else {
@@ -1228,7 +1244,7 @@ pub fn deck_review_card(parent : view::View, f : Frame, r : comma_app_state::Rou
             })
           }
           let label = fn(v : view::View, lit : () -> Bool) {
-            let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if is_brief { comma_tokens::space_sm } else { 5.0 })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::By(fn() { Some(room.width() * 0.48) }))
+            let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if is_brief { comma_tokens::space_sm } else { 5.0 })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::By(fn() { Some(room.width() * 0.48) })).margin(view::Live::Is((0.0, 1.0, 0.0, 1.0)))
             if is_brief {
               let _ = v.height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line)))
             }
@@ -1656,7 +1672,7 @@ pub fn deck_routines(m : comma_app_state::AppModel) -> Array[(String, comma_app_
   for r in routine_rows(m.recommendations.get()) {
     let it = r.1
     let key = routine_key(if it.detail.link_href != "" { it.detail.link_href } else { it.id })
-    if hidden.contains(it.id) || done.contains(routine_key(it.id)) || m.deck_snoozed(key) {
+    if hidden.contains(comma_app_state::dismiss_key_of(it)) || done.contains(routine_key(it.id)) || m.deck_snoozed(key) {
       continue
     }
     out.push(r)
@@ -1733,7 +1749,7 @@ pub fn settled_summary(r : comma_app_state::DeckSettled) -> String {
 
 ///|
 /// The decision deck in `parent` (`.comma-fp-deck-hemisphere`): its header and the feed.
-pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task~ : (String) -> Unit, resize? : (Double) -> Unit, resize_commit? : (Double) -> Unit, collapse? : () -> Unit, desk~ : Bool = false, scrolls~ : Bool = true) -> view::View {
+pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task~ : (String) -> Unit, resize? : (Double) -> Unit, resize_commit? : (Double) -> Unit, collapse? : () -> Unit, close? : () -> Unit, drafts? : () -> DeckLocal, desk~ : Bool = false, sheet~ : Bool = false, scrolls~ : Bool = true, interactive? : () -> Bool) -> view::View {
   let m = f.model
   // (the deck's own width is `.comma-fp-deck-hemisphere`'s, the container the query reads; read once for all the cards:
   // a change of width reaches one reader, not each card's every part)
@@ -1741,74 +1757,31 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
   // Outer wrapper holds the `space_xl` gutter as positive left padding so the 16px resize splitter stays entirely
   // within positive coordinates instead of hanging off a negative left edge.
   parent.box(fn(outer : view::View) -> Unit {
-    // (as the Decision Desk's right column (`desk`): no seam, its eyebrow on the greeting's date line)
-    let _ = outer.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((if desk { 0.0 } else { comma_tokens::space_xl }, 0.0, 0.0, 0.0)))
-    if desk && scrolls {
+    // (as the Decision Desk's right column (`desk`): no seam, its eyebrow on the greeting's date line; in the deck's
+    // sheet (`sheet`, `.comma-fp-deck-sheet`), the sheet's own `xl` round it, its feed `xl` above its foot)
+    let bare = desk || sheet
+    let _ = outer.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((if bare { 0.0 } else { comma_tokens::space_xl }, 0.0, 0.0, 0.0)))
+    if bare && scrolls {
       let _ = outer.fill()
-    }
-    match resize {
-      Some(on_resize) => {
-        let start : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
-        // (a drag of under 3px is a press: the seam folds the deck (HomeRailCollapseHandle), Router Chat takes the desk)
-        let moved : signals::Ref[Bool] = signals::ref_new(false)
-        let _ = outer.box(fn(h : view::View) -> Unit {
-          let _ = h.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::space_xl))).cursor(view::Live::Is(Some(view::Cursor::ResizeX))).says(view::Live::Is(Some(view::said(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])))))
-          // (the seam's hairline and its short bar, shown under the pointer (home-rail-handles.css))
-          let hand = comma_ui::eased_by(h, fn() { comma_ui::lit(h, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-          let _ = h.box(fn(line : view::View) -> Unit {
-            let _ = line.over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl / 2.0 - 0.5), Some(comma_tokens::space_2xl), None, Some(comma_tokens::space_2xl))).width(view::Live::Is(Some(1.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().fg_quinary_hover, 0.6 * hand.shown(h)) }))
-          })
-          let _ = h.box(fn(bar : view::View) -> Unit {
-            let _ = bar.over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl / 2.0 - comma_tokens::space_xs / 2.0), None, None, None)).width(view::Live::Is(Some(comma_tokens::space_xs))).height(view::Live::Is(Some(comma_tokens::space_6xl))).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().fg_quinary, hand.shown(h)) }))
-            let _ = bar.margin(view::Live::By(fn() { let (_x, _y, _w, hh) = h.rect(); (0.0, (hh - comma_tokens::space_6xl) / 2.0, 0.0, 0.0) }))
-          })
-          let _ = h.on_drag(fn(d : view::Drag) {
-            match d.kind {
-              view::DragIs::Down => {
-                moved.v = false
-                start.set((signals::untracked(width), d.wx))
-              }
-              view::DragIs::Moved | view::DragIs::Up => {
-                let (w0, x0) = signals::untracked(fn() { start.get() })
-                if (d.wx - x0).abs() >= 3.0 {
-                  moved.v = true
-                }
-                if !moved.v {
-                  if d.kind == view::DragIs::Up {
-                    match collapse {
-                      Some(c) => c()
-                      None => ()
-                    }
-                  }
-                  return
-                }
-                let want = w0 + (x0 - d.wx)
-                on_resize(want)
-                let actual = signals::untracked(width)
-                if (actual - want).abs() > 0.5 {
-                  start.set((actual, d.wx))
-                }
-                if d.kind == view::DragIs::Up {
-                  match resize_commit {
-                    Some(on_commit) => on_commit(actual)
-                    None => ()
-                  }
-                }
-              }
-              view::DragIs::Off => ()
-            }
-          })
-        })
-      }
-      None => ()
     }
     // (key the entire deck subtree and its interactive local state — drafts, chosen options, expanded cards, snoozed
     // tray, leaving cards, and cleared celebration — on workspace identity so switching workspaces resets all of them
     // atomically with zero cross-workspace carryover, matching HomeFirstPrinciples.tsx's workspace boundary)
-    outer.switch_by(fn() { (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get()) }, fn(deck : view::View, _ws : (Int, String, Bool)) -> Unit {
+    let deck_content = outer.box(fn(content : view::View) -> Unit {
+      let _ = content.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      if bare && scrolls {
+        let _ = content.fill()
+      }
+      content.switch_by(fn() { (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get()) }, fn(deck : view::View, _ws : (Int, String, Bool)) -> Unit {
       let snoozed_open = signals::signal(false)
-      let local = DeckLocal::new(deck_narrow)
-      let _ = deck.width(view::Live::By(fn() { Some(width()) })).shrink(view::Live::Is(0.0)).padding(view::Live::Is(if desk { (0.0, 0.0, 0.0, 0.0) } else { (0.0, comma_tokens::space_xl, 0.0, comma_tokens::space_xl) }))
+      // (the cards' drafts and choices are Home's (`drafts`), shared by its rail and its sheet, so neither a sheet shut
+      // and opened again nor the route's fold changing loses a word not sent yet; this deck's own width and leaving)
+      let leave = match close { Some(c) => c; None => fn() { () } }
+      let local = match drafts {
+        Some(d) => DeckLocal::{ ..signals::untracked(d), narrow: deck_narrow, leave }
+        None => DeckLocal::new(deck_narrow, leave~)
+      }
+      let _ = deck.width(view::Live::By(fn() { Some(width()) })).shrink(view::Live::Is(0.0)).padding(view::Live::Is(if bare { (0.0, 0.0, 0.0, 0.0) } else { (0.0, comma_tokens::space_xl, 0.0, comma_tokens::space_xl) }))
       // (`.comma-fp-deck-header`: one 20px row (the greeting date's line), `padding 0 (xxs + pad-x - 5px) 0 xxs`: its words
       // on the cards' left edge, the refresh glyph ending on the cards' content edge; To decide (sm semibold primary)
       // and its count (sm medium quaternary, tabular) `sm` apart on one baseline; the snoozed link; Refresh)
@@ -1844,7 +1817,7 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
         }
         let no_source = fn() {
           let f0 = m.recommendations.get()
-          f0.state != "" && f0.failure != "unavailable" && briefing_sources(m).length() == 0 && m.settings_feed.get().briefing.is_some()
+          f0.state != "" && f0.failure != "unavailable" && f0.sources.length() == 0
         }
         let refresh = plain_button(head, fn() { msg("home_review_refresh_briefing") }, fn() {
           if !signals::untracked(refreshing) {
@@ -1864,6 +1837,18 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
           })
         }, disabled=fn() { refreshing() || no_source() })
         comma_ui::tooltip_node(f.layer, refresh, fn() { msg("home_review_refresh_briefing") }, side=view::Side::Bottom)
+        // (in the deck's sheet, its Close (`fp-deck-sheet-close`): `.comma-fp-refresh-btn`'s look round the X)
+        match close {
+          Some(c) => {
+            let _ = plain_button(head, fn() { msg("common_close") }, fn() { comma_ui::cause(c) }, fn(b : view::View) {
+              let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+              comma_ui::press_scale(b, 0.95)
+              let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
+              let _ = comma_ui::icon_node(b, ic("XIcon"), 14.0, fn() { let c0 = comma_ui::colors(); comma_ui::mix(c0.text_primary, hand.shown(b), c0.text_tertiary) })
+            })
+          }
+          None => ()
+        }
       })
       // (a refresh refused by the hourly budget, said under the header (RouteScreens.tsx: `recommendations_rate_limited`))
       deck.show(fn() { m.recommendations.get().failure == "rate_limited" }, fn(n : view::View) -> Unit {
@@ -1898,6 +1883,8 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
         if scrolls {
           let _ = scroll.fill()
         }
+        let deck_scroll = view::Scroll::new()
+        let card_views : Map[String, view::View] = Map::new()
         // (each card drawn off where it is laid out by its glide's way (FLIP, down), back to its place; also tracked
         // so an empty overlay waits for leaving cards to finish fading out before appearing over the rail)
         let rows : Array[(view::View, motion::Eased)] = []
@@ -1971,13 +1958,16 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
                     break
                   }
                 }
-                let _ = deck_task_card(c, f, t, open_task=open_task_of(m), eager=idx < 8)
+                let _ = deck_task_card(c, f, t, open_task~, eager=idx < 8)
               })
             }, leave=card_exit_ms, pop_leave=true)
             // (the briefing's rows, a card each)
             feed.each(fn() { deck_routines(m) }, fn(r : (String, comma_app_state::RoutineItem)) { r.1.id }, fn(r : view::View, item : signals::Signal[(String, comma_app_state::RoutineItem)]) {
               card_row(r)
+              let init_id = signals::untracked(fn() { item.get().1.id })
+              card_views.set(init_id, r)
               r.switch_by(fn() { item.get() }, fn(c : view::View, row : (String, comma_app_state::RoutineItem)) -> Unit {
+                card_views.set(row.1.id, r)
                 let _ = deck_routine_card(c, f, row.0, row.1, local~)
               })
             }, leave=card_exit_ms, pop_leave=true)
@@ -2016,7 +2006,40 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
           })
         }
         if scrolls {
-          let _ = comma_ui::scroll_area_node(scroll, feed_body, label=en_zh("Decisions", "待拍板"))
+          let _ = comma_ui::scroll_area_node(scroll, feed_body, label=en_zh("Decisions", "待拍板"), scroll=deck_scroll, by_hand=true)
+          let focus_hook : signals::Ref[Int] = signals::ref_new(-1)
+          let last_focus_turn : signals::Ref[Int] = signals::ref_new(0)
+          focus_hook.v = ui::on_before_frame(fn() {
+            if !scroll.alive() {
+              ui::remove_before_frame(focus_hook.v)
+              return
+            }
+            let (turn, target_id) = signals::untracked(fn() { m.ui.deck_focus_id.get() })
+            if turn == 0 || turn == last_focus_turn.v || target_id == "" {
+              return
+            }
+            match card_views.get(target_id) {
+              Some(r) if r.alive() => {
+                let (_, ry, _, rh) = r.rect()
+                let (_, cy, _, ch) = scroll.rect()
+                if rh <= 0.0 || ch <= 0.0 {
+                  hostapi::request_frame()
+                  return
+                }
+                let at = deck_scroll.at(scroll.tree)
+                let most = deck_scroll.reach()
+                let above = ry - cy - 12.0
+                let below = (ry + rh) - (cy + ch) + 12.0
+                let delta = if above < 0.0 { above } else if below > 0.0 { if below < above { below } else { above } } else { 0.0 }
+                if delta != 0.0 {
+                  let to = at + delta
+                  deck_scroll.put(if to < 0.0 { 0.0 } else if to > most { most } else { to })
+                }
+                last_focus_turn.v = turn
+              }
+              _ => ()
+            }
+          })
         } else {
           let _ = scroll.box(feed_body)
         }
@@ -2093,6 +2116,37 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
         })
       })
     })
+    })
+    match resize {
+      Some(on_resize) => {
+        let _ = home_rail_handle_node(
+          outer,
+          f,
+          fn() { msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))]) },
+          true,
+          view::Side::Left,
+          fn() {
+            match collapse {
+              Some(c) => c()
+              None => ()
+            }
+          },
+          overlay=true,
+          rail_content=deck_content,
+          width=width,
+          drag_sign=-1.0,
+          on_resize=on_resize,
+          on_resize_commit=fn(actual : Double) {
+            match resize_commit {
+              Some(on_commit) => on_commit(actual)
+              None => ()
+            }
+          },
+          interactive?=interactive,
+        )
+      }
+      None => ()
+    }
   })
 }
 
@@ -2133,13 +2187,10 @@ let card_glide_ms : Double = 220.0
 
 let fp_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
 
-// (HomeFirstPrinciples.tsx `revokedToNoBriefing`: personal workspace has no loaded snapshot or an empty envelope,
+// (HomeFirstPrinciples.tsx `revokedToNoBriefing`: the workspace has no loaded snapshot or an empty envelope,
 // so a N -> 0 drop is NOT a user-cleared celebration; an active Refresh over an existing snapshot is NOT revoked,
 // so genuinely clearing the last card while Refresh runs still celebrates)
 fn revoked_to_no_briefing(m : comma_app_state::AppModel) -> Bool {
-  if m.workspace_team.get() {
-    return false
-  }
   let f = m.recommendations.get()
   !f.has_snapshot || f.state == ""
 }
@@ -2151,9 +2202,7 @@ fn deck_empty_state(m : comma_app_state::AppModel) -> Int {
   if deck_count(m) > 0 {
     return 0
   }
-  if m.workspace_team.get() {
-    return 5
-  }
+  // (a Team Workspace's briefing as a personal one's since #6904: RecommendationsNoBriefing for both)
   let f = m.recommendations.get()
   if f.refreshing || (f.state == "refreshing" && !f.has_snapshot && f.failure == "") {
     return 1
@@ -2170,20 +2219,10 @@ fn deck_empty_state(m : comma_app_state::AppModel) -> Int {
   if briefing_sources(m).length() > 0 { 3 } else { 4 }
 }
 
-// (the briefing's sources turned on, by their app's name, as Settings › Briefing read them)
-fn briefing_sources(m : comma_app_state::AppModel) -> Array[String] {
-  let out : Array[String] = []
-  match m.settings_feed.get().briefing {
-    Some(b) => {
-      for s in b.sources {
-        if s.2 {
-          out.push(s.1)
-        }
-      }
-    }
-    None => ()
-  }
-  out
+// (the briefing's sources turned on, by their app's name: the Routines envelope's own settings, read with Home's
+// briefing (HomeDailyReminders.tsx `envelope.settings.sources`), never waiting for Settings › Briefing to be opened)
+fn briefing_sources(m : comma_app_state::AppModel) -> Array[comma_app_state::RoutineSource] {
+  m.recommendations.get().sources
 }
 
 // (RecommendationsEmptyState: `gap md; padding lg md`, centred: a row of the apps' marks (each on a 20 round tile,
@@ -2197,7 +2236,7 @@ fn deck_empty_node(e : view::View, m : comma_app_state::AppModel, which : Int, c
     let _ = cleared_node(e, msg("home_deck_cleared_title"), msg("home_deck_cleared_detail"), celebrate)
     return
   }
-  let names = { let own = daily_sources(m); if own.length() > 0 { own } else { ["Linear", "Slack", "GitHub", "Google Drive"] } }
+  let names = { let own = daily_source_logos(m); if own.length() > 0 { own } else { ["Linear", "Slack", "GitHub", "Google Drive"] } }
   let _ = e.box(fn(logos : view::View) -> Unit {
     let _ = logos.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
     let mut first = true
@@ -2249,7 +2288,7 @@ pub fn empty_thread(parent : view::View) -> view::View {
 // Chat, a message sent following its foot again. Its composer lit
 // while files are held over it (ConversationView.tsx `conversationDrop`); words the host gave back (its chat could not
 // be resolved) put back in its composer.
-fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::Message], live : Bool, narrow~ : () -> Bool = fn() { false }, focus_when~ : () -> Bool = fn() { false }) -> Unit {
+fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::Message], live : Bool, narrow~ : () -> Bool = fn() { false }, focus_when~ : () -> Bool = fn() { false }, refocus_when~ : () -> Bool = fn() { false }) -> Unit {
   let m = f.model
   chat_narrow.provide_by(col, narrow)
   let messages = if live { fn() { m.chat.get() } } else { fn() { chat } }
@@ -2313,25 +2352,24 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
     }
   })
   col.reacts(fn() { m.ui.router_focus_req.get() }, fn(_ : Int) -> Unit {
-    if signals::untracked(focus_when) {
+    if signals::untracked(focus_when) || signals::untracked(refocus_when) {
       field.focus()
     }
   }, at_start=false)
 }
 
 ///|
-/// The Tasks Home's dock shows (useChatCreatedTasks.ts with `workspaceReview`): those an agent's message in Router Chat
-/// announced (its Task cards and chips: `createdTasksOf`; a person's mention of a Task is none), and every Task in the
-/// workspace waiting for review.
+/// The Tasks Home's dock shows (useChatCreatedTasks.ts with `workspaceReview`): those Router Chat announced (an
+/// agent's message's Task cards and chips, and the Task cards of a person's Quick Chat: `createdTasksOf`; a person's
+/// mention of a Task is none), and every Task in the workspace waiting for review.
 pub fn home_dock_tasks(tasks : Array[comma_app_state::TaskItem], chat : Array[comma_app_state::Message]) -> Array[comma_app_state::TaskItem] {
   let made : Array[String] = []
   for said in chat {
-    if said.from == "" {
-      continue
-    }
+    let agent = said.from != ""
     for p in said.parts {
       match p {
-        comma_app_state::Part::TaskCard(id) | comma_app_state::Part::TaskMention(_, id, _) => if id != "" && !made.contains(id) { made.push(id) }
+        comma_app_state::Part::TaskCard(id) => if id != "" && !made.contains(id) { made.push(id) }
+        comma_app_state::Part::TaskMention(_, id, _) => if agent && id != "" && !made.contains(id) { made.push(id) }
         _ => ()
       }
     }
@@ -2378,33 +2416,58 @@ fn composer_drop_room(a : view::View, held : () -> Bool) -> Unit {
 }
 
 ///|
-/// Home in `parent` (the desk): Router Chat (empty, or `chat`'s thread with the running bar and Back to bottom) beside
-/// the deck, `deck_viewport` the window width the deck's first width was taken in. The deck's seam resizes it and,
-/// pressed, folds it (homeDeskCollapse.ts, kept on this device): Router Chat then centres in Home and a handle at the
-/// right edge brings the deck back. A desk the route made too narrow folds the deck without a handle. The deck's
-/// settled note ends on its own (`DeckSettled::lasts_ms`), sending the dismiss it waited for.
-pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::Message], deck_viewport~ : Double = 1440.0, live~ : Bool = false) -> Unit {
+/// Home in `parent` (three-column layout, matching prod HomeLayout + HomeFirstPrinciples):
+/// Left rail: Greeting + Daily Reminders (collapsible/resizable, folds second).
+/// Center column: Embedded Router Chat (393px floor).
+/// Right rail: Decision Desk ("To decide", collapsible/resizable, folds first).
+pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::Message], deck_viewport~ : Double = 1440.0, live~ : Bool = false, active~ : () -> Bool = fn() { true }) -> Unit {
   let m = f.model
-  // (RouteScreens.tsx HomeRoute: with the floating Router on, Home is the Decision Desk (HomeFloatingDeskRoute); off,
-  // Router Chat beside the deck (HomeEmbeddedRoute))
-  parent.switch_by(fn() { m.floating_router_on() }, fn(v : view::View, floating : Bool) -> Unit {
-    let _ = v.fill()
-    if floating {
-      home_desk_page(v, f)
-    } else {
-      home_embedded_page(v, f, chat, deck_viewport, live)
+  let onboarding_hold = fn() {
+    match m.more.onboarding.get() {
+      Some(o) => o.desktop && o.phase != comma_app_state::OnboardingPhase::Exit
+      None => false
     }
-  })
-}
-
-// (Home with Router Chat in it: the floating layout off)
-fn home_embedded_page(parent : view::View, f : Frame, chat : Array[comma_app_state::Message], deck_viewport : Double, live : Bool) -> Unit {
-  let m = f.model
-  let _ = parent.box(fn(desk : view::View) -> Unit {
-    let _ = desk.fill().row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
-    // (the Chat Sidebar takes its room beside Home and gives it back in one step (RightSidebar.tsx), as does the deck beside
-    // Router Chat (below): what each holds is laid out anew at its width in that frame)
-    let _ = desk.lays_anew(view::Live::By(fn() { m.route_width() }))
+  }
+  let _ = parent.box(fn(host : view::View) -> Unit {
+    let was_held = signals::ref_new(signals::untracked(onboarding_hold))
+    let desk_held : signals::Signal[Bool] = signals::signal(was_held.v)
+    host.reacts(onboarding_hold, fn(on : Bool) -> Unit {
+      if on {
+        was_held.v = true
+        desk_held.set(true)
+      } else {
+        let _ = ui::after(host, comma_tokens::ms_dialog_exit + 32.0, fn() {
+          if !signals::untracked(onboarding_hold) {
+            desk_held.set(false)
+          }
+        })
+      }
+    }, at_start=false)
+    let _ = host.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    host.show(fn() { !desk_held.get() }, at_once=true, fn(desk : view::View) -> Unit {
+    if was_held.v {
+      was_held.v = false
+      let fade = comma_ui::opening(desk, fn() { true }, comma_tokens::ms_state_swap_enter, comma_tokens::ms_state_swap_enter, in_ease=comma_tokens::ease_surface_smooth_out)
+      let _ = desk.alpha(view::Live::By(fn() { fade.shown(desk) }))
+    }
+    // (Home's own route width: Home's content minimum width is constant (`home_content_min_width`), so computing it from
+    // `window`, `left_rail_open`, `right_sidebar_open`, and `sidebar_width` avoids transitively subscribing every
+    // decision card and composer binding on Home to `m.route`)
+    let last_rw = signals::ref_new(0.0)
+    let route_w = desk.memo_by(fn() {
+      if !active() && last_rw.v > 0.0 {
+        return last_rw.v
+      }
+      let (w, _) = m.window.get()
+      let side_open = m.right_sidebar_open.get()
+      let rail = m.left_rail_open.get() && comma_app_state::rail_fits_frame(w, comma_app_state::home_content_min_width, chat_sidebar_open=side_open)
+      let side = if side_open { comma_app_state::sidebar_drawn_width(m.sidebar_width.get(), w, rail, comma_app_state::home_content_min_width) + comma_app_state::split_panel_gap } else { 0.0 }
+      let rw = comma_app_state::route_width_for(w, rail, comma_tokens::space_xs) - side
+      last_rw.v = rw
+      rw
+    }, fn(a, b) { a == b })
+    let _ = desk.fill().row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = desk.lays_anew(view::Live::By(route_w))
     // (each settled note's time, from when it is shown; a newer note does not stop an older one's dismiss)
     desk.reacts(fn() { m.ui.settled.get() }, fn(rec : Option[comma_app_state::DeckSettled]) -> Unit {
       match rec {
@@ -2415,37 +2478,167 @@ fn home_embedded_page(parent : view::View, f : Frame, chat : Array[comma_app_sta
         None => ()
       }
     })
-    let chat_col = desk.box(fn(chat_col : view::View) -> Unit { let _ = chat_col.fill() })
+    let saved_greet = signals::untracked(fn() { m.home_greet_width() })
+    let greet_pref : signals::Signal[Double] = signals::signal(saved_greet)
     let saved_deck = match signals::untracked(fn() { m.pref("homeDeckWidth", "") }).to_int() {
       Some(v) if v >= comma_app_state::home_rail_min_width.to_int() => v.to_double()
       _ => initial_deck_width(deck_viewport)
     }
     let deck_pref : signals::Signal[Double] = signals::signal(saved_deck)
-    let clamped_deck = fn() -> Double {
-      let room = m.route_width() - comma_app_state::home_content_min_width - comma_tokens::space_xl
-      let hi = if room < home_deck_max_width { room } else { home_deck_max_width }
-      let pref = deck_pref.get()
-      let w = if pref > hi { hi } else { pref }
-      if w < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else { w }
+    let greet_folded = fn() { m.pref_on(comma_app_state::home_greet_collapsed_pref, false) }
+    let set_greet_folded = fn(on : Bool) {
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::home_greet_collapsed_pref, if on { "true" } else { "false" }))))
     }
     let folded = fn() { m.pref_on(comma_app_state::home_desk_collapsed_pref, false) }
     let set_folded = fn(on : Bool) {
       m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::home_desk_collapsed_pref, if on { "true" } else { "false" }))))
     }
-    let _ = chat_col.lays_anew(view::Live::By(fn() {
-      let beside = if !m.home_desk_enabled() || m.folds.get().tasks { 0.0 } else if folded() { comma_tokens::space_xl } else { clamped_deck() }
-      m.route_width() - beside
-    }))
-    // (Router Chat's own width: the desk's less its `xl` sides and what stands beside it (the deck with its `xl` seam, or
-    // the folded deck's handle): narrower than `--container-md` it keeps one `xl` edge and no avatar gutter)
-    home_chat_column(chat_col, f, chat, live, narrow=fn() {
-      let beside = if !m.home_desk_enabled() || m.folds.get().tasks { 0.0 } else if folded() { comma_tokens::space_xl } else { comma_tokens::space_xl + clamped_deck() }
-      m.route_width() - 2.0 * comma_tokens::space_xl - beside < home_chat_narrow_width
+    let greet_open = fn() { !m.folds.get().greet && !greet_folded() }
+    let deck_open = fn() { !m.folds.get().tasks && !folded() }
+    // (the deck's sheet (HomeFirstPrinciples.tsx `deckSheetOpen`): what waits under the greeting brings the folded deck
+    // back: the reader's fold opens again in place; the route's own fold (too narrow for the rail) opens the deck in a
+    // sheet from the bottom instead, gone as the route widens enough for the rail again)
+    let sheet_open : signals::Signal[Bool] = signals::signal(false)
+    // (the cards' drafts and choices, Home's own (HomeFirstPrinciples.tsx's state), one set per workspace)
+    let drafts = desk.memo_by(fn() {
+      let _ = (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get())
+      DeckLocal::new(fn() { false })
+    }, fn(_a, _b) { false })
+    desk.reacts(fn() { m.folds.get().tasks }, fn(auto : Bool) -> Unit {
+      if !auto {
+        sheet_open.set(false)
+      }
+    }, at_start=false)
+    desk.reacts(active, fn(on : Bool) -> Unit {
+      if !on {
+        sheet_open.set(false)
+      }
+    }, at_start=false)
+    let expand_deck = fn() {
+      if signals::untracked(fn() { m.folds.get().tasks }) {
+        comma_ui::cause(fn() { sheet_open.set(true) })
+      } else if signals::untracked(folded) {
+        set_folded(false)
+      }
+    }
+    let inner_w = fn() -> Double { route_w() - 2.0 * comma_tokens::space_xl }
+    let bounded_deck_pref = fn() -> Double {
+      let p = deck_pref.get()
+      if p > home_deck_max_width { home_deck_max_width } else if p < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else { p }
+    }
+    let clamped_greet = fn() -> Double {
+      let rw = inner_w()
+      let deck_w = if deck_open() { bounded_deck_pref() } else { 0.0 }
+      let tasks_clearance = if !deck_open() && !m.folds.get().tasks { comma_tokens::space_xl } else { 0.0 }
+      let hi = comma_app_state::greet_max_width(rw, comma_app_state::home_rail_min_width, !deck_open(), deck_w, tasks_clearance)
+      let pref = greet_pref.get()
+      let w = if pref > hi { hi } else { pref }
+      if w < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else { w }
+    }
+    let clamped_deck = fn() -> Double {
+      let greet_taken = if greet_open() { clamped_greet() + comma_tokens::space_xl } else if !m.folds.get().greet && greet_folded() { comma_tokens::space_xl } else { 0.0 }
+      let room = inner_w() - comma_app_state::home_content_min_width - comma_tokens::space_xl - greet_taken
+      let hi = if room < home_deck_max_width { room } else { home_deck_max_width }
+      let pref = deck_pref.get()
+      let w = if pref > hi { hi } else { pref }
+      if w < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else { w }
+    }
+    // Hoist a single `active()`-gated interactive memo across all Home rail handles so non-Home route switches
+    // do not wake multiple 8-signal modal/route watchers while Home is parked.
+    let home_interactive = desk.memo_by(fn() -> Bool {
+      if !active() {
+        return false
+      }
+      m.route.get() == comma_app_state::Route::Home &&
+      m.settings.get() is None &&
+      m.palette.get() is None &&
+      m.new_task.get() is None &&
+      m.more.route.get() is None &&
+      m.more.onboarding.get() is None &&
+      m.more.reset.get() == comma_app_state::AppReset::Idle &&
+      (match m.more.lost.get() { comma_app_state::LostWorkspace::Lost(_, _, _) => false; _ => true })
+    }, fn(a, b) { a == b })
+    // (Left rail collapsed by the reader: expand handle at the leading edge)
+    desk.show(fn() { !m.folds.get().greet && greet_folded() }, fn(slot : view::View) -> Unit {
+      let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      let _ = home_rail_handle_node(
+        slot,
+        f,
+        fn() { msg("home_expand_panel", args=[("panel", msg("home_greet_panel"))]) },
+        false,
+        view::Side::Right,
+        fn() { set_greet_folded(false) },
+        pointer_scope=desk,
+        interactive=home_interactive,
+      )
     })
-    desk.show(fn() { m.home_desk_enabled() && !m.folds.get().tasks && !folded() }, fn(d : view::View) -> Unit {
+    // (Left rail open: Greeting + Daily Reminders + trailing drag/collapse seam handle)
+    desk.show(greet_open, fn(g : view::View) -> Unit {
+      let _ = g.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      let rail = g.box(fn(rail : view::View) -> Unit {
+        let _ = rail
+        .width(view::Live::By(fn() { Some(clamped_greet()) }))
+        .shrink(view::Live::Is(0.0))
+        .min_height(view::Live::Is(Some(0.0)))
+        .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl)))
+        .clips(view::Live::Is(true))
+        .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("home_greet_panel")))))
+        greeting_node(
+          rail,
+          f,
+          false,
+          route_w,
+          deck_folded=fn() { (folded() || m.folds.get().tasks) },
+          deck_shown=fn() { m.folds.get().tasks && sheet_open.get() },
+          expand_deck~,
+        )
+      })
+      let _ = home_rail_handle_node(
+        g,
+        f,
+        fn() { msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))]) },
+        true,
+        view::Side::Right,
+        fn() { set_greet_folded(true) },
+        rail_content=rail,
+        width=clamped_greet,
+        drag_sign=1.0,
+        on_resize=fn(want : Double) {
+          let rw = signals::untracked(inner_w)
+          let deck_is_open = signals::untracked(deck_open)
+          let deck_w = if deck_is_open { signals::untracked(bounded_deck_pref) } else { 0.0 }
+          let tasks_clearance = if !deck_is_open && signals::untracked(fn() { !m.folds.get().tasks }) { comma_tokens::space_xl } else { 0.0 }
+          let hi = comma_app_state::greet_max_width(rw, comma_app_state::home_rail_min_width, !deck_is_open, deck_w, tasks_clearance)
+          let c = if want < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else if want > hi { hi } else { want }
+          greet_pref.set(c)
+        },
+        on_resize_commit=fn(actual : Double) {
+          m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("homeGreetWidth", "\{actual.to_int()}"))))
+        },
+        interactive=home_interactive,
+      )
+    })
+    let chat_col = desk.box(fn(chat_col : view::View) -> Unit { let _ = chat_col.fill() })
+    let last_bw = signals::ref_new(-1.0)
+    let beside_width = desk.memo_by(fn() -> Double {
+      if !active() && last_bw.v >= 0.0 {
+        return last_bw.v
+      }
+      let left = if greet_open() { clamped_greet() + comma_tokens::space_xl } else if !m.folds.get().greet && greet_folded() { comma_tokens::space_xl } else { 0.0 }
+      let right = if deck_open() { clamped_deck() + comma_tokens::space_xl } else if !m.folds.get().tasks && folded() { comma_tokens::space_xl } else { 0.0 }
+      let bw = left + right
+      last_bw.v = bw
+      bw
+    }, fn(a, b) { a == b })
+    let _ = chat_col.lays_anew(view::Live::By(fn() {
+      route_w() - beside_width()
+    }))
+    // (Router Chat's own width: the desk's less its `xl` sides and both rails beside it)
+    home_chat_column(chat_col, f, chat, live, narrow=fn() {
+      route_w() - 2.0 * comma_tokens::space_xl - beside_width() < home_chat_narrow_width
+    }, refocus_when=active)
+    desk.show(deck_open, fn(d : view::View) -> Unit {
       let _ = d.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-      // (shell-layout.css, the Tasks rail with Greeting folded: `clamp(rail-min, 100cqw - 425px - clearance - xl,
-      // preferred)`, drag-resizable on its leading edge)
       let _ = deck_node(
         d,
         f,
@@ -2454,7 +2647,8 @@ fn home_embedded_page(parent : view::View, f : Frame, chat : Array[comma_app_sta
           m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
         },
         resize=fn(want : Double) {
-          let room = signals::untracked(fn() { m.route_width() }) - comma_app_state::home_content_min_width - comma_tokens::space_xl
+          let greet_taken = if signals::untracked(greet_open) { signals::untracked(clamped_greet) + comma_tokens::space_xl } else if !signals::untracked(fn() { m.folds.get().greet }) && signals::untracked(greet_folded) { comma_tokens::space_xl } else { 0.0 }
+          let room = signals::untracked(inner_w) - comma_app_state::home_content_min_width - comma_tokens::space_xl - greet_taken
           let hi = if room < home_deck_max_width { room } else { home_deck_max_width }
           let c = if want < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else if want > hi { if hi < comma_app_state::home_rail_min_width { comma_app_state::home_rail_min_width } else { hi } } else { want }
           deck_pref.set(c)
@@ -2463,20 +2657,104 @@ fn home_embedded_page(parent : view::View, f : Frame, chat : Array[comma_app_sta
           m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("homeDeckWidth", "\{actual.to_int()}"))))
         },
         collapse=fn() { set_folded(true) },
+        interactive=home_interactive,
+        drafts~,
       )
     })
-    // (folded by the reader: the seam rests at the desk's right edge, the gutter the deck's own (so Router Chat sits in
-    // Home's middle); its short bar shows under the pointer, and a press brings the deck back)
-    desk.show(fn() { m.home_desk_enabled() && !m.folds.get().tasks && folded() }, fn(h : view::View) -> Unit {
-      let label = msg("home_expand_panel", args=[("panel", en_zh("Decisions", "待拍板"))])
-      let _ = plain_button(h, fn() { label }, fn() { set_folded(false) }, fn(b : view::View) {
-        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-        let _ = b.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        let _ = b.box(fn(bar : view::View) -> Unit {
-          let _ = bar.width(view::Live::Is(Some(comma_tokens::space_xs))).height(view::Live::By(fn() { Some(comma_tokens::space_3xl + (comma_tokens::space_6xl - comma_tokens::space_3xl) * hand.shown(b)) })).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::mix(comma_ui::colors().fg_quinary_hover, hand.shown(b), comma_ui::colors().fg_quinary) }))
-        })
+    // (Right rail folded by the reader: expand handle at the trailing edge)
+    desk.show(fn() { !m.folds.get().tasks && folded() }, fn(slot : view::View) -> Unit {
+      let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      let _ = home_rail_handle_node(
+        slot,
+        f,
+        fn() { msg("home_expand_panel", args=[("panel", en_zh("Decisions", "待拍板"))]) },
+        false,
+        view::Side::Left,
+        fn() { set_folded(false) },
+        pointer_scope=desk,
+        interactive=home_interactive,
+      )
+    })
+    deck_sheet_node(f, fn() { sheet_open.get() && m.folds.get().tasks }, fn() { sheet_open.set(false) }, drafts)
+    })
+  })
+}
+
+// The deck in a sheet from the bottom (HomeFirstPrinciples.tsx's `ModalOverlay`, home-desk.css
+// `.comma-fp-deck-sheet*`) while `open` says: over the dialog's scrim (`comma-dialog-scrim`), `3xl` under the window's
+// top and `lg` in from its sides, the sheet at the bottom at most 560 wide and min(82% of the window, 720) high (its
+// room at most), rounded 2xl on top, a 0.5px border-primary on its top and sides, main-panel ground, shadow-3xl, `xl`
+// in on top and the sides. The scrim fades in over dialog-enter (surface-smooth-out) and out over dialog-exit
+// (sharp-in); the sheet rises from below its height over dialog-enter (drawer) and falls over dialog-exit (sharp-in),
+// fading as it goes; with motion reduced only the fade. Modal: a press on the scrim, Escape or its Close shut it, and
+// so does leaving it for Router Chat or a Task.
+fn deck_sheet_node(f : Frame, open : () -> Bool, close : () -> Unit, drafts : () -> DeckLocal) -> Unit {
+  let m = f.model
+  let shut = fn() { comma_ui::cause(close) }
+  let _ = f.layer.node().box(fn(h : view::View) -> Unit {
+    let _ = h.over(view::Live::Is(true))
+    h.show(open, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
+      let _ = s.on_key(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_escape && signals::untracked(open) {
+          shut()
+          true
+        } else {
+          false
+        }
       })
-      comma_ui::tooltip_node(f.layer, h, fn() { msg("home_panel_click_to_expand") }, side=view::Side::Left)
+      let e = comma_ui::opening(s, open, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit)
+      let rise = comma_ui::opening(s, open, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit, in_ease=comma_tokens::ease_drawer)
+      let _ = s
+      .over(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::End))
+      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_3xl, comma_tokens::space_lg, 0.0)))
+      .modal(view::Live::Is(true))
+      let _ = s.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
+      let _ = headless::button(s, fn() { "Close dialog" }, fn(_v : view::View) { shut() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+        let _ = c
+        .over(view::Live::Is(true))
+        .ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
+        .alpha(view::Live::By(fn() { e.shown(c) }))
+      })
+      // (`width: min(560px, 100%)`, `height: min(82dvh, 720px)` within the overlay's room)
+      let size = s.memo_by(fn() {
+        let (w, wh) = m.window.get()
+        let room_w = w - 2.0 * comma_tokens::space_lg
+        let room_h = wh - comma_tokens::space_3xl
+        let want_h = if wh * 0.82 < 720.0 { wh * 0.82 } else { 720.0 }
+        (if room_w < 560.0 { room_w } else { 560.0 }, if room_h < want_h { room_h } else { want_h })
+      }, fn(a, b) { a == b })
+      let _ = s.box(fn(p : view::View) -> Unit {
+        let _ = p
+        .width(view::Live::By(fn() { Some(size().0) }))
+        .height(view::Live::By(fn() { Some(size().1) }))
+        .shrink(view::Live::Is(0.0))
+        // (`border-bottom: 0`: its bottom edge under the window's)
+        .margin(view::Live::Is((0.0, 0.0, 0.0, -comma_tokens::border_width_0_5)))
+        .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0)))
+        .clips(view::Live::Is(true))
+        .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=en_zh("Decisions", "待拍板")))))
+        comma_ui::face(p, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_3xl, comma_tokens::shadow_dark_3xl) })
+        let _ = p.corners(view::Live::Is(Some((comma_tokens::radius_2xl, comma_tokens::radius_2xl, 0.0, 0.0))))
+        // (its ground whole before its words come, going after them: never its words over the page's)
+        let _ = p
+        .alpha(view::Live::By(fn() { comma_ui::ground_share(rise.shown(p)) }))
+        .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { (1.0 - rise.shown(p)) * size().1 }) }))
+        let deck = deck_node(
+          p,
+          f,
+          fn() { size().0 - 2.0 * comma_tokens::space_xl },
+          open_task=fn(id : String) {
+            shut()
+            m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
+          },
+          close=shut,
+          drafts~,
+          sheet=true,
+        )
+        let _ = deck.alpha(view::Live::By(fn() { comma_ui::words_share(rise.shown(p)) }))
+      })
     })
   })
 }
@@ -2491,4 +2769,392 @@ fn draft_field(m : comma_app_state::AppModel) -> ui::Field {
   } else {
     ui::Field::new()
   }
+}
+
+// (HomeRailHandle.tsx + shell-layout.css `.comma-home-rail-handle` + home-rail-handles.css)
+let rail_handle_hairline_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
+let rail_handle_region_hint_ms : Double = 3000.0
+let rail_handle_mouse_idle_ms : Double = 1000.0
+let rail_handle_hairline_ms : Double = 140.0
+let rail_handle_drag_slop : Double = 3.0
+
+// (Unified full-height Home rail collapse/expand/resize handle matching Electron's HomeRailCollapseHandle 1:1)
+fn home_rail_handle_node(
+  parent : view::View,
+  f : Frame,
+  label : () -> String,
+  expanded : Bool,
+  tip_side : view::Side,
+  on_toggle : () -> Unit,
+  overlay~ : Bool = false,
+  pointer_scope? : view::View,
+  rail_content? : view::View,
+  width? : () -> Double,
+  drag_sign~ : Double = 1.0,
+  on_resize? : (Double) -> Unit,
+  on_resize_commit? : (Double) -> Unit,
+  interactive? : () -> Bool,
+) -> view::View {
+  parent.box(fn(h : view::View) -> Unit {
+    if overlay {
+      let _ = h.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::space_xl)))
+    } else {
+      let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0))
+    }
+    let _ = h
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .focusable(view::Live::Is(true))
+    .cursor(view::Live::Is(Some(if expanded { view::Cursor::ResizeX } else { view::Cursor::Hand })))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), expanded=expanded)) }))
+
+    let resizing : signals::Signal[Bool] = signals::signal(false)
+    let down : signals::Signal[Bool] = signals::signal(false)
+    let region_hint : signals::Signal[Bool] = signals::signal(false)
+    let mouse_active : signals::Signal[Bool] = signals::signal(!expanded)
+    let hint_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    let idle_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+
+    let home_interactive = match interactive {
+      Some(pred) => pred
+      None => fn() -> Bool {
+        let m = f.model
+        m.route.get() == comma_app_state::Route::Home &&
+        m.settings.get() is None &&
+        m.palette.get() is None &&
+        m.new_task.get() is None &&
+        m.more.route.get() is None &&
+        m.more.onboarding.get() is None &&
+        m.more.reset.get() == comma_app_state::AppReset::Idle &&
+        (match m.more.lost.get() { comma_app_state::LostWorkspace::Lost(_, _, _) => false; _ => true })
+      }
+    }
+
+    if expanded {
+      match rail_content {
+        Some(rail) => {
+          let visiting : signals::Ref[Bool] = signals::ref_new(false)
+          let hide_hint = fn() {
+            (hint_cancel.v)()
+            hint_cancel.v = fn() { () }
+            if signals::untracked(fn() { region_hint.get() }) {
+              comma_ui::cause(fn() { region_hint.set(false) })
+            }
+          }
+          let reveal_hint = fn() {
+            visiting.v = true
+            (hint_cancel.v)()
+            if !signals::untracked(fn() { region_hint.get() }) {
+              comma_ui::cause(fn() { region_hint.set(true) })
+            }
+            hint_cancel.v = h.at_moment(h.cause_at() + rail_handle_region_hint_ms, fn() {
+              hint_cancel.v = fn() { () }
+              if signals::untracked(fn() { region_hint.get() }) {
+                comma_ui::cause(fn() { region_hint.set(false) })
+              }
+            })
+          }
+          h.reacts(fn() { home_interactive() && ui::pointing() == ui::Pointing::Mouse && rail.pointer_within() }, fn(inside : Bool) -> Unit {
+            if inside {
+              if !visiting.v {
+                reveal_hint()
+              }
+            } else {
+              visiting.v = false
+              hide_hint()
+            }
+          })
+          h.reacts(fn() { h.window_downs() }, fn(_n : Int) -> Unit {
+            if signals::untracked(fn() { home_interactive() && rail.pointer_within() }) {
+              hide_hint()
+            }
+          }, at_start=false)
+        }
+        None => ()
+      }
+    } else {
+      let schedule_idle = fn() {
+        (idle_cancel.v)()
+        idle_cancel.v = h.at_moment(h.cause_at() + rail_handle_mouse_idle_ms, fn() {
+          idle_cancel.v = fn() { () }
+          comma_ui::cause(fn() { mouse_active.set(false) })
+        })
+      }
+      schedule_idle()
+      match pointer_scope {
+        Some(p_scope) => {
+          h.reacts(fn() {
+            if home_interactive() && ui::pointing() == ui::Pointing::Mouse {
+              // Shift by +16384 before packing so negative coords outside `desk` (e.g. window chrome/rail at (5,5))
+              // still produce >= 0; -1 stays reserved for Tree::piece_in when the pointer leaves the window.
+              p_scope.pointer_piece(fn(x : Double, y : Double) -> Int {
+                (x.round().to_int() + 16384) * 65536 + (y.round().to_int() + 16384)
+              })
+            } else {
+              -1
+            }
+          }, fn(pos : Int) -> Unit {
+            if pos >= 0 {
+              comma_ui::cause(fn() { mouse_active.set(true) })
+              schedule_idle()
+            }
+          }, at_start=false)
+        }
+        None => ()
+      }
+    }
+
+    let _ = h.owns(fn() {
+      (hint_cancel.v)()
+      hint_cancel.v = fn() { () }
+      (idle_cancel.v)()
+      idle_cancel.v = fn() { () }
+    })
+
+    let direct_hover = fn() -> Bool { ui::pointing() == ui::Pointing::Mouse && h.pointed() }
+    let active = fn() -> Bool { h.pressed() || down.get() || resizing.get() }
+    let visible = fn() -> Bool {
+      if expanded {
+        region_hint.get() || direct_hover() || h.focus_shown() || resizing.get()
+      } else {
+        mouse_active.get() || h.focus_shown()
+      }
+    }
+    let grown = fn() -> Bool {
+      h.focus_shown() || (if expanded { direct_hover() || resizing.get() } else { mouse_active.get() && direct_hover() })
+    }
+
+    let bar_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let ring = h.box(fn(ring : view::View) -> Unit {
+      let _ = ring
+      .points(view::Live::Is(false))
+      .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .edge(view::Live::Is((0.0, 0L)))
+      let bar = ring.box(fn(bar : view::View) -> Unit {
+        let _ = bar
+        .points(view::Live::Is(false))
+        .width(view::Live::Is(Some(comma_tokens::space_xs)))
+        .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::Is(0L))
+      })
+      bar_ref.v = Some(bar)
+    })
+
+    // Defer mounting the 5-node hairline gradient overlay and 4 Eased animations until the handle first becomes
+    // visible, grown, focused, or pressed so idle Home mounts zero hidden gradient nodes and zero Eased watchers.
+    let visuals_mounted = signals::ref_new(false)
+    let mount_visuals = fn(initial : Bool) -> Unit {
+      if visuals_mounted.v {
+        return
+      }
+      visuals_mounted.v = true
+      let init_vis = signals::untracked(visible)
+      let init_gro = signals::untracked(grown)
+      let init_act = signals::untracked(active)
+      let fade = comma_ui::Eased::new(if initial && init_vis { 1.0 } else { 0.0 })
+      if !initial && init_vis {
+        fade.go(h, 1.0, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+      }
+      h.reacts(visible, fn(on : Bool) -> Unit {
+        fade.go(h, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_feedback_in } else { comma_tokens::ms_feedback_out }, comma_tokens::ease_smooth_out)
+      }, at_start=false)
+
+      let grow = comma_ui::Eased::new(if initial && init_gro { 1.0 } else { 0.0 })
+      if !initial && init_gro {
+        grow.go(h, 1.0, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+      }
+      h.reacts(grown, fn(on : Bool) -> Unit {
+        grow.go(h, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_feedback_in } else { comma_tokens::ms_feedback_out }, comma_tokens::ease_smooth_out)
+      }, at_start=false)
+
+      let press = comma_ui::Eased::new(if initial && init_act { 1.0 } else { 0.0 })
+      if !initial && init_act {
+        press.go(h, 1.0, comma_tokens::ms_press_travel, comma_tokens::ease_press_travel)
+      }
+      h.reacts(active, fn(on : Bool) -> Unit {
+        press.go(h, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_press_travel } else { comma_tokens::ms_press_recoil }, if on { comma_tokens::ease_press_travel } else { comma_tokens::ease_press_recoil })
+      }, at_start=false)
+
+      let _ = ring.edge(view::Live::By(fn() { if h.focus_shown() { (comma_tokens::border_width_default, comma_ui::colors().border_brand) } else { (0.0, 0L) } }))
+      match bar_ref.v {
+        Some(bar) => {
+          let _ = bar
+          .height(view::Live::By(fn() { Some(comma_tokens::space_3xl + (comma_tokens::space_6xl - comma_tokens::space_3xl) * grow.shown(h)) }))
+          .ground(view::Live::By(fn() {
+            let a = fade.shown(h)
+            if a <= 0.001 {
+              0L
+            } else {
+              let c = comma_ui::colors()
+              comma_ui::alpha(comma_ui::mix(c.fg_quinary_hover, press.shown(h), c.fg_quinary), a)
+            }
+          }))
+        }
+        None => ()
+      }
+
+      if expanded {
+        let hairline_on = fn() { direct_hover() || h.focus_shown() || resizing.get() }
+        let hairline = comma_ui::Eased::new(if initial && signals::untracked(hairline_on) { 1.0 } else { 0.0 })
+        if !initial && signals::untracked(hairline_on) {
+          hairline.go(h, 1.0, rail_handle_hairline_ms, rail_handle_hairline_ease)
+        }
+        h.reacts(hairline_on, fn(on : Bool) -> Unit {
+          hairline.go(h, if on { 1.0 } else { 0.0 }, rail_handle_hairline_ms, rail_handle_hairline_ease)
+        }, at_start=false)
+        let _ = h.box(fn(line : view::View) -> Unit {
+          let _ = line
+          .over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl / 2.0 - 0.5), Some(comma_tokens::radius_xl), None, Some(comma_tokens::radius_xl)))
+          .width(view::Live::Is(Some(1.0)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .points(view::Live::Is(false))
+          .alpha(view::Live::By(fn() { hairline.shown(h) }))
+          let part = fn(share : Double, ink : () -> Option[paint::LinearGradient]) {
+            let _ = line.box(fn(p : view::View) -> Unit { let _ = p.grow(view::Live::Is(share)).basis(view::Live::Is(Some(0.0))).gradient(view::Live::By(ink)) })
+          }
+          part(0.1, fn() { None })
+          part(0.4, fn() { let c = comma_ui::colors().fg_quinary_hover; Some(paint::linear_gradient(from=comma_ui::alpha(c, 0.0), to=c)) })
+          part(0.4, fn() { let c = comma_ui::colors().fg_quinary_hover; Some(paint::linear_gradient(from=c, to=comma_ui::alpha(c, 0.0))) })
+          part(0.1, fn() { None })
+        })
+      }
+    }
+    let want_visuals = fn() -> Bool { visible() || grown() || active() }
+    if signals::untracked(want_visuals) {
+      mount_visuals(true)
+    } else {
+      h.reacts(want_visuals, fn(on : Bool) -> Unit {
+        if on {
+          mount_visuals(false)
+        }
+      }, at_start=false)
+    }
+
+    if expanded {
+      match (on_resize, width) {
+        (Some(resize_fn), Some(width_fn)) => {
+          let start : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
+          let moved : signals::Ref[Bool] = signals::ref_new(false)
+          let collapsed_by_drag : signals::Ref[Bool] = signals::ref_new(false)
+          let previewed : signals::Ref[Option[Double]] = signals::ref_new(None)
+          let _ = h.on_drag(fn(d : view::Drag) {
+            match d.kind {
+              view::DragIs::Down => {
+                moved.v = false
+                collapsed_by_drag.v = false
+                previewed.v = None
+                comma_ui::cause(fn() { down.set(true) })
+                start.set((signals::untracked(width_fn), d.wx))
+              }
+              view::DragIs::Moved | view::DragIs::Up => {
+                if collapsed_by_drag.v {
+                  return
+                }
+                let (w0, x0) = signals::untracked(fn() { start.get() })
+                if (d.wx - x0).abs() >= rail_handle_drag_slop {
+                  if !moved.v {
+                    moved.v = true
+                    comma_ui::cause(fn() { resizing.set(true) })
+                  }
+                }
+                if !moved.v {
+                  if d.kind == view::DragIs::Up {
+                    comma_ui::cause(fn() { down.set(false) })
+                    on_toggle()
+                  }
+                  return
+                }
+                let want = w0 + (d.wx - x0) * drag_sign
+                if want < comma_app_state::home_rail_min_width {
+                  collapsed_by_drag.v = true
+                  comma_ui::cause(fn() {
+                    down.set(false)
+                    resizing.set(false)
+                  })
+                  match (previewed.v, on_resize_commit) {
+                    (Some(w), Some(commit)) => commit(w)
+                    _ => ()
+                  }
+                  previewed.v = None
+                  on_toggle()
+                  return
+                }
+                resize_fn(want)
+                let actual = signals::untracked(width_fn)
+                previewed.v = Some(actual)
+                if (actual - want).abs() > 0.5 {
+                  start.set((actual, d.wx))
+                }
+                if d.kind == view::DragIs::Up {
+                  previewed.v = None
+                  comma_ui::cause(fn() {
+                    down.set(false)
+                    resizing.set(false)
+                  })
+                  match on_resize_commit {
+                    Some(commit) => commit(actual)
+                    None => ()
+                  }
+                }
+              }
+              view::DragIs::Off => {
+                match (previewed.v, on_resize_commit) {
+                  (Some(w), Some(commit)) => commit(w)
+                  _ => ()
+                }
+                previewed.v = None
+                comma_ui::cause(fn() {
+                  down.set(false)
+                  resizing.set(false)
+                })
+              }
+            }
+          })
+          let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
+            if k.mods != 0 {
+              return false
+            }
+            if k.code == ui::key_code_enter || k.code == 32 {
+              on_toggle()
+              return true
+            }
+            let current = signals::untracked(width_fn)
+            let want = if k.code == ui::key_code_left {
+              current - comma_tokens::space_xl * drag_sign
+            } else if k.code == ui::key_code_right {
+              current + comma_tokens::space_xl * drag_sign
+            } else if k.code == ui::key_code_home {
+              comma_app_state::home_rail_min_width
+            } else {
+              return false
+            }
+            resize_fn(want)
+            let actual = signals::untracked(width_fn)
+            match on_resize_commit {
+              Some(commit) => commit(actual)
+              None => ()
+            }
+            true
+          })
+        }
+        _ => {
+          let _ = h.on_press(on_toggle)
+        }
+      }
+      comma_ui::tooltip_node(f.layer, h, fn() { msg("home_panel_click_to_collapse") }, side=tip_side, supporting=fn() { msg("shell_sidebar_drag_to_resize") }, disabled=fn() { resizing.get() })
+    } else {
+      let _ = h.on_press(on_toggle)
+      let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
+        if k.mods == 0 && (k.code == ui::key_code_enter || k.code == 32) {
+          on_toggle()
+          true
+        } else {
+          false
+        }
+      })
+      comma_ui::tooltip_node(f.layer, h, fn() { msg("home_panel_click_to_expand") }, side=tip_side)
+    }
+  })
 }

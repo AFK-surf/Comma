@@ -84,6 +84,7 @@ class TriggerMenuTest {
         val value = JSONObject().put("catalog", JSONObject()).put("error", false).put("models", JSONArray()
             .put(model("gpt-5.5", "GPT 5.5", "openai", listOf("low", "high"), serving = listOf("prof1")))
             .put(model("unserved", "Unserved", "openai", emptyList(), serving = emptyList()))
+            .put(model("gpt-4o", "GPT-4o", "openai", emptyList(), serving = listOf("prof1")).put("listed", false))
             .put(model("claude-opus", "Claude Opus", "anthropic", emptyList(), serving = listOf("prof2"))))
         assertEquals(listOf(MentionModel("gpt-5.5", "GPT 5.5", "openai", listOf("low", "high")),
             MentionModel("claude-opus", "Claude Opus", "anthropic", emptyList())), MentionModel.fromTopic(value))

@@ -1,0 +1,86 @@
+// `comma/mesh/1` frames as `clients/packages/mesh/src/wire.ts` writes and reads them.
+
+import "json"
+
+fn frame_bytes(text : String) -> Bytes {
+  let body = text.to_bytes()
+  let n = body.length()
+  let out = Bytes::new(4 + n)
+  out[2] = ((n >> 8) & 0xFF).to_byte()
+  out[3] = (n & 0xFF).to_byte()
+  for i in 0..<n {
+    out[4 + i] = body[i]
+  }
+  out
+}
+
+test "mesh frames: a hello is a big-endian length and its JSON, and reads back the same in pieces with the body after it" {
+  let hello = match mesh_encode_frame(mesh_control_json(MeshControl::Hello("cred-1"))) {
+    Ok(b) => b
+    Err(_) => abort("encode")
+  }
+  let text = "{\"type\":\"hello\",\"version\":1,\"credential\":\"cred-1\"}"
+  debug_assert(hello.length() == 4 + text.length(), "length prefix and body")
+  debug_assert(hello[0].to_int() == 0 && hello[3].to_int() == text.length(), "big-endian length")
+  let r = MeshFrameReader::new()
+  r.feed(hello.slice(0, 3))
+  debug_assert(r.next_frame() is Ok(MeshRead::NeedMore), "inside the length")
+  r.feed(hello.slice(3, hello.length()).concat("body".to_bytes()))
+  match r.next_frame() {
+    Ok(MeshRead::Frame(v)) => debug_assert(mesh_control_frame(v) == Ok(MeshControl::Hello("cred-1")), "hello read back")
+    _ => abort("a frame")
+  }
+  debug_assert(r.take_rest().to_string() == "body", "the body's first bytes stay for the body")
+  r.end()
+  debug_assert(r.next_frame() is Ok(MeshRead::Ended), "ended between frames")
+}
+
+test "mesh frames: a stream that ends inside a frame, a frame over 64 KiB and a frame without a type are protocol errors" {
+  let r = MeshFrameReader::new()
+  r.feed(frame_bytes("{\"type\":\"welcome\"}").slice(0, 8))
+  r.end()
+  match r.next_frame() {
+    Err(e) => debug_assert(e == MeshError::new("protocol", "The stream ended inside a frame."), "ended inside")
+    _ => abort("ended inside")
+  }
+  let big = Bytes::new(8)
+  big[1] = 1.to_byte()
+  big[2] = 0.to_byte()
+  big[3] = 1.to_byte()
+  let r2 = MeshFrameReader::new()
+  r2.feed(big)
+  match r2.next_frame() {
+    Err(e) => debug_assert(e.code == "frame_too_large", "65537 bytes is over")
+    _ => abort("over the limit")
+  }
+  let r3 = MeshFrameReader::new()
+  r3.feed(frame_bytes("{\"kind\":1}"))
+  match r3.next_frame() {
+    Err(e) => debug_assert(e.code == "protocol", "no type")
+    _ => abort("no type")
+  }
+  let huge = StringBuilder::new()
+  for _ in 0..<70000 {
+    huge.write_string("a")
+  }
+  match mesh_encode_frame(json::Json::obj([("type", json::Json::Str("credential")), ("credential", json::Json::Str(huge.to_string()))])) {
+    Err(e) => debug_assert(e.code == "frame_too_large", "the sender refuses one too")
+    Ok(_) => abort("over the limit sent")
+  }
+}
+
+test "mesh frames: requests and replies keep their headers and say a refusal, an error and a bad status apart" {
+  let req = MeshRequest::{ method: "POST", path: "/sessions", headers: [("content-type", "application/json")] }
+  debug_assert(mesh_request_frame(mesh_request_json(req)) == Ok(req), "request round trip")
+  debug_assert(mesh_request_frame(mesh_request_json(MeshRequest::{ method: "GET", path: "sessions", headers: [] })) is Err(_), "a path starts with /")
+  let ok = MeshReply::Response(204, [])
+  debug_assert(mesh_reply_frame(mesh_reply_json(ok)) == Ok(ok), "204 round trip")
+  let failed = MeshReply::Failed(MeshError::new("credential_expired", "Renew it."))
+  debug_assert(mesh_reply_frame(mesh_reply_json(failed)) == Ok(failed), "error round trip")
+  let bad = json::Json::obj([("type", json::Json::Str("response")), ("status", json::Json::Int(700L)), ("headers", json::Json::Array([]))])
+  debug_assert(mesh_reply_frame(bad) is Err(_), "a status past 599")
+  let refused = MeshControl::Refused("unauthorized", "The credential was refused.")
+  debug_assert(mesh_control_frame(mesh_control_json(refused)) == Ok(refused), "refused round trip")
+  let old = json::Json::obj([("type", json::Json::Str("hello")), ("version", json::Json::Int(2L)), ("credential", json::Json::Str("c"))])
+  debug_assert(mesh_control_frame(old) is Err(_), "only version 1")
+}

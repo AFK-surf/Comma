@@ -166,7 +166,7 @@ export function taskRunOptions(
     { id: "salix", run: { runsOn: salix, model: null }, place: salix, vendor: "comma" },
   ];
   for (const model of models?.models ?? [])
-    if (model.serving.length > 0)
+    if (model.serving.length > 0 && model.listed !== false)
       options.push({
         id: `salix:${model.id}`,
         run: { runsOn: salix, model: { kind: "catalog", model: model.id } },

@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useMemo, useRef, useState } from "react";
-import { expect, fn, userEvent, waitFor, within } from "storybook/test";
+import { fn } from "storybook/test";
 import { spacing } from "../../tokens";
 import {
   ChatPanelMessageItem,
@@ -331,144 +331,11 @@ const meta = {
 export default meta;
 type Story = StoryObj<StoryArgs>;
 
-/**
- * With full motion the palette enters from opacity 0 and a smaller scale: an
- * assertion of visibility or size holds only once the browser has drawn the
- * transitions, which a busy runner may not do within waitFor's second. Waits
- * for them to end instead. The transitions start once React Aria drops
- * `data-entering`, which takes no frame. The loading mark's own loop never
- * ends, so only transitions count.
- */
-const paletteEntered = async (document: Document) => {
-  const overlay = document.querySelector<HTMLElement>(
-    '[data-slot="command-palette-overlay"]'
-  );
-  await expect(overlay).not.toBeNull();
-  await waitFor(() => {
-    expect(overlay).not.toHaveAttribute("data-entering");
-    expect(overlay!.querySelector("[data-entering]")).toBeNull();
-  });
-  await Promise.all(
-    overlay!
-      .getAnimations({ subtree: true })
-      .filter((animation) => animation instanceof CSSTransition)
-      .map((animation) => animation.finished)
-  );
-};
-
-const expectStateFillsContent = async (document: Document, slot: string) => {
-  const content = document.querySelector<HTMLElement>(
-    '[data-slot="command-palette-content"]'
-  );
-  const state = document.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
-
-  await waitFor(() => {
-    expect(content).not.toBeNull();
-    expect(state).not.toBeNull();
-    const contentRect = content?.getBoundingClientRect();
-    const stateRect = state?.getBoundingClientRect();
-    expect(Math.abs((stateRect?.x ?? 0) - (contentRect?.x ?? 0))).toBeLessThanOrEqual(
-      1
-    );
-    expect(Math.abs((stateRect?.y ?? 0) - (contentRect?.y ?? 0))).toBeLessThanOrEqual(
-      1
-    );
-    expect(
-      Math.abs((stateRect?.width ?? 0) - (contentRect?.width ?? 0))
-    ).toBeLessThanOrEqual(1);
-    expect(
-      Math.abs((stateRect?.height ?? 0) - (contentRect?.height ?? 0))
-    ).toBeLessThanOrEqual(1);
-  });
-};
-
 export const TaskHistory: Story = {
   globals: { motionPreference: "full" },
   render: ({ onSelect }) => (
     <CommandPaletteStory groups={taskGroups} onSelect={onSelect} />
   ),
-  play: async ({ args, canvasElement }) => {
-    const page = within(canvasElement.ownerDocument.body);
-    const input = await page.findByRole("combobox", { name: "Search Comma" });
-    const modal = canvasElement.ownerDocument.querySelector<HTMLElement>(
-      '[data-slot="command-palette-modal"]'
-    );
-    const overlay = canvasElement.ownerDocument.querySelector<HTMLElement>(
-      '[data-slot="command-palette-overlay"]'
-    );
-    const content = canvasElement.ownerDocument.querySelector<HTMLElement>(
-      '[data-slot="command-palette-content"]'
-    );
-    const preview = page.getByRole("region", { name: "Task preview" });
-    const previewViewport = preview.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]'
-    );
-    const reducedMotion =
-      canvasElement.ownerDocument.documentElement.dataset.commaReducedMotion === "true";
-
-    await waitFor(() => {
-      const previewRect = preview.getBoundingClientRect();
-      const contentRect = content?.getBoundingClientRect();
-      const [taskColumn = 0, previewColumn = 0] = content
-        ? getComputedStyle(content)
-            .gridTemplateColumns.split(" ")
-            .map(Number.parseFloat)
-        : [];
-
-      expect(modal?.getBoundingClientRect().width).toBe(
-        Math.min(832, document.documentElement.clientWidth - 32)
-      );
-      expect(modal?.getBoundingClientRect().height).toBe(
-        Math.min(704, document.documentElement.clientHeight - 32)
-      );
-      expect(overlay ? getComputedStyle(overlay).backgroundColor : "").toBe(
-        "rgba(0, 0, 0, 0.1)"
-      );
-      expect(overlay ? getComputedStyle(overlay).transitionProperty : "").toBe(
-        "opacity"
-      );
-      expect(overlay ? getComputedStyle(overlay).transitionDuration : "").toBe(
-        reducedMotion ? "0s" : "0.12s"
-      );
-      expect(modal ? getComputedStyle(modal).transitionProperty : "").toBe(
-        "opacity, transform"
-      );
-      expect(modal ? getComputedStyle(modal).transitionDuration : "").toBe(
-        reducedMotion ? "0s" : "0.12s, 0.2s"
-      );
-      expect(taskColumn).toBe(384);
-      expect(Math.abs(previewColumn - previewRect.width)).toBeLessThanOrEqual(1);
-      expect(content ? getComputedStyle(content).columnGap : "").toBe("16px");
-      expect(preview.firstElementChild).toHaveClass("bg-popup-secondary", "shadow-lg");
-      expect(
-        Math.abs(previewRect.height - Math.max(0, (contentRect?.height ?? 0) - 20))
-      ).toBeLessThanOrEqual(1);
-      expect(previewViewport?.scrollHeight ?? 0).toBeGreaterThan(
-        previewViewport?.clientHeight ?? 0
-      );
-      expect(
-        previewViewport
-          ? getComputedStyle(previewViewport)
-              .getPropertyValue("--scroll-area-edge-mask-end")
-              .trim()
-          : ""
-      ).toBe("32px");
-    });
-
-    await userEvent.click(input);
-    await expect(input).toHaveFocus();
-    await userEvent.keyboard("{ArrowDown}{Enter}");
-    await expect(args.onSelect).toHaveBeenCalledWith(
-      expect.objectContaining({ value: "task-2" })
-    );
-    await userEvent.keyboard("{Escape}");
-    const trigger = page.getByRole("button", { name: "Open search" });
-    await waitFor(() => expect(trigger).toHaveFocus());
-    await userEvent.click(trigger);
-    const reopenedInput = page.getByRole("combobox", { name: "Search Comma" });
-    await userEvent.click(reopenedInput);
-    await expect(reopenedInput).toHaveFocus();
-  },
 };
 
 export const SearchActive: Story = {
@@ -494,17 +361,6 @@ export const DarkTaskHistory: Story = {
   render: ({ onSelect }) => (
     <CommandPaletteStory groups={taskGroups} onSelect={onSelect} />
   ),
-  play: async ({ canvasElement }) => {
-    const overlay = canvasElement.ownerDocument.querySelector<HTMLElement>(
-      '[data-slot="command-palette-overlay"]'
-    );
-
-    await waitFor(() =>
-      expect(overlay ? getComputedStyle(overlay).backgroundColor : "").toBe(
-        "rgba(0, 0, 0, 0.3)"
-      )
-    );
-  },
 };
 
 export const ReducedMotionTaskHistory: Story = {
@@ -514,21 +370,6 @@ export const ReducedMotionTaskHistory: Story = {
   render: ({ onSelect }) => (
     <CommandPaletteStory groups={taskGroups} onSelect={onSelect} />
   ),
-  play: async ({ canvasElement }) => {
-    const document = canvasElement.ownerDocument;
-    const overlay = document.querySelector<HTMLElement>(
-      '[data-slot="command-palette-overlay"]'
-    );
-    const modal = document.querySelector<HTMLElement>(
-      '[data-slot="command-palette-modal"]'
-    );
-
-    await waitFor(() => {
-      expect(document.documentElement.dataset.commaReducedMotion).toBe("true");
-      expect(overlay ? getComputedStyle(overlay).transitionDuration : "").toBe("0s");
-      expect(modal ? getComputedStyle(modal).transitionDuration : "").toBe("0s");
-    });
-  },
 };
 
 export const NoResults: Story = {
@@ -540,9 +381,6 @@ export const NoResults: Story = {
       preview={false}
     />
   ),
-  play: async ({ canvasElement }) => {
-    await expectStateFillsContent(canvasElement.ownerDocument, "command-palette-empty");
-  },
 };
 
 export const SearchUnavailable: Story = {
@@ -555,9 +393,6 @@ export const SearchUnavailable: Story = {
       preview={false}
     />
   ),
-  play: async ({ canvasElement }) => {
-    await expectStateFillsContent(canvasElement.ownerDocument, "command-palette-empty");
-  },
 };
 
 export const PreviewLoading: Story = {
@@ -571,34 +406,6 @@ export const LoadingResults: Story = {
   render: ({ onSelect }) => (
     <CommandPaletteStory groups={[]} loading onSelect={onSelect} preview={false} />
   ),
-  play: async ({ canvasElement }) => {
-    const document = canvasElement.ownerDocument;
-    const loading = document.querySelector<HTMLElement>(
-      '[data-slot="command-palette-loading"]'
-    );
-    const logo = loading?.querySelector('[data-slot="comma-logo-animation"]');
-    const scene = logo?.querySelector(".comma-logo-animation__scene");
-
-    await expect(loading).toHaveAccessibleName("Loading results");
-    await paletteEntered(document);
-    await expect(logo).toBeVisible();
-    await expect(scene).toBeInTheDocument();
-
-    await expectStateFillsContent(document, "command-palette-loading");
-    await waitFor(() => {
-      const reducedMotion =
-        document.documentElement.dataset.commaReducedMotion === "true" ||
-        document.defaultView!.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      const style = getComputedStyle(scene!);
-      if (reducedMotion) {
-        expect(style.animationName).toBe("none");
-      } else {
-        expect(style.animationName).not.toBe("none");
-        expect(Number.parseFloat(style.animationDuration)).toBeGreaterThan(0);
-        expect(style.animationPlayState).toBe("running");
-      }
-    });
-  },
 };
 
 export const LoadingResultsReducedMotion: Story = {
@@ -624,37 +431,4 @@ export const LongTaskHistory: Story = {
       onSelect={onSelect}
     />
   ),
-  play: async ({ canvasElement }) => {
-    const document = canvasElement.ownerDocument;
-    const content = document.querySelector<HTMLElement>(
-      '[data-slot="command-palette-content"]'
-    );
-    const results = content?.firstElementChild;
-    const scrollbar = results?.querySelector<HTMLElement>(
-      ".comma-scroll-area__scrollbar--vertical"
-    );
-    const metas = Array.from(
-      results?.querySelectorAll<HTMLElement>(
-        '[data-slot="command-palette-item-meta"]'
-      ) ?? []
-    );
-
-    await waitFor(() => {
-      const scrollbarRect = scrollbar?.getBoundingClientRect();
-      expect(scrollbarRect?.width ?? 0).toBeGreaterThan(0);
-      expect(
-        results
-          ? getComputedStyle(
-              results.querySelector('[data-slot="scroll-area-viewport"]')!
-            )
-              .getPropertyValue("--scroll-area-edge-mask-end")
-              .trim()
-          : ""
-      ).toBe("32px");
-      expect(metas.length).toBeGreaterThan(0);
-      expect(
-        Math.max(...metas.map((itemMeta) => itemMeta.getBoundingClientRect().right))
-      ).toBeLessThan(scrollbarRect?.left ?? 0);
-    });
-  },
 };

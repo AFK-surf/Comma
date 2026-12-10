@@ -69,11 +69,13 @@ s="$0.sh"
 exec /bin/sh "$s" "$@"
 `;
 
+let fakeSeq = 0;
+
 /// The launcher shared by the stand-ins (made once, never written again: stand-ins are links to it).
 export function launcher(): string {
   const path = join(tmpdir(), "station-test-launcher-1");
   if (existsSync(path)) return path;
-  const made = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}`;
+  const made = `${path}.${process.pid}.${++fakeSeq}`;
   writeFileSync(made, LAUNCHER, { mode: 0o755 });
   try {
     linkSync(made, path);
@@ -118,7 +120,7 @@ export function script(path: string, text: string) {
 
 /// An approval a stand-in waits for (a fifo it reads a line from): `approve` lets it go on.
 export function approval(dir: string): { path: string; approve: () => Promise<void> } {
-  const path = join(dir, `approval-${Math.random().toString(36).slice(2)}`);
+  const path = join(dir, `approval-${++fakeSeq}`);
   // Windows has no fifos: the stand-in waits for the file instead (fakeLogin).
   if (!WINDOWS) execFileSync("/usr/bin/mkfifo", [path]);
   return { path, approve: () => writeFile(path, "approved\n") };

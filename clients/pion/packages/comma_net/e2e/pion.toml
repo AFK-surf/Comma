@@ -10,4 +10,4 @@ comma_core = { path = "../../comma_core" }
 comma_store = { path = "../../comma_store" }
 comma_net = { path = ".." }
 comma_tls = { path = "../../comma_tls" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.6.2", subdir = "packages/crypto" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.1", subdir = "packages/crypto" }

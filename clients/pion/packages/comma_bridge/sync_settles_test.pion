@@ -1,0 +1,43 @@
+// A sync with nothing new from the core or the model changes nothing: Home's Router chat shown with its history and
+// Tasks running, as the desktop's window is between a core's steps. Each core step and each frame the model moved in
+// syncs (`Bridge::follow_model`), so a sync that dispatches when nothing changed goes round again and again and costs
+// every one of them.
+
+import "comma_app_state"
+import "comma_core"
+
+// The demo signed in at Home, its Router chat holding `n` turns, three of its Tasks running.
+fn home_with_router(n : Int) -> Bridge {
+  let hist : Array[(String, String)] = []
+  for i in 0..<n {
+    hist.push(if i % 2 == 0 { ("user", "question " + i.to_string()) } else { ("agent", "**answer** " + i.to_string() + "\n\n- a point\n- another") })
+  }
+  let more = [demo_task("t-run1", "Running one", "active", 1719999960L), demo_task("t-run2", "Running two", "active", 1719999950L)]
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, more_tasks=more, router_history=hist)
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) { app.dispatch(c) },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  b
+}
+
+test "a sync with nothing new dispatches nothing to the model, Home's Router chat shown" {
+  let b = home_with_router(40)
+  debug_assert(b.ports.core.home_chat().chat is Some(_), "Home's Router chat is read")
+  b.sync()
+  let rev = b.model.rev.untracked()
+  b.sync()
+  debug_assert(b.model.rev.untracked() == rev, "the model's rev moved by \{b.model.rev.untracked() - rev} in a sync with nothing new")
+  debug_assert(b.sync_rounds == 1, "a sync with nothing new took \{b.sync_rounds} rounds")
+}

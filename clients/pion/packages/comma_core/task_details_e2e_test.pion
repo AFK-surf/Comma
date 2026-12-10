@@ -193,3 +193,256 @@ test "task details e2e: task_turn_failed stands until a switch, a newer run_bloc
   debug_assert(h5.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed, td_msg("m7", 7, "agent", "", "", td_text("Build completed"))])), "history read")
   debug_assert(h5.core.task_turn_failed("t1") is None, "unlabeled non-delegator agent reply clears standing turn failure")
 }
+
+fn td_older_page(rows : Array[String], covered : String, has_older : Bool) -> String {
+  let p = td_page(rows)
+  p.slice(0, p.length() - 1).to_string() + (if covered != "" { ",\"covered\":" + covered } else { "" }) + ",\"has_older\":" + has_older.to_string() + "}"
+}
+
+fn td_milestone(id : String, seq : Int, title : String) -> String {
+  td_msg(id, seq, "agent", "worker", "", "[{\"type\":\"milestone\",\"title\":\"" + title + "\"}]")
+}
+
+test "task details e2e: its Activity reads the history before the transcript, page by page back to its first message; a stopped read reads on" {
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_older_page([td_milestone("m300", 300, "Shipped")], "", true)), "history read")
+  debug_assert(h.core.task_activity_earlier("t1") == "", "nothing read yet")
+  h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  match h.find("GET", "/v1/comma/groups/g_1/conversations/t1/messages") {
+    Some(r) => debug_assert(r.req.path == "/v1/comma/groups/g_1/conversations/t1/messages?limit=200&before=300&view=activity", "the page before the transcript, cut for the Activity: \{r.req.path}")
+    None => debug_assert(false, "no read for the Activity")
+  }
+  debug_assert(h.core.task_activity_earlier("t1") == "reading", "reading")
+  h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  let mut reads = 0
+  for r in h.waiting() {
+    if r.req.path.contains("view=activity") {
+      reads += 1
+    }
+  }
+  debug_assert(reads == 1, "one read at a time")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_older_page([td_milestone("m150", 150, "Drafted")], "{\"first\":100,\"last\":299}", true)), "a page")
+  match h.find("GET", "/v1/comma/groups/g_1/conversations/t1/messages") {
+    Some(r) => debug_assert(r.req.path.contains("before=100&view=activity"), "on from where the page reached: \{r.req.path}")
+    None => debug_assert(false, "no next page")
+  }
+  // (a failure keeps what was read; the Activity says it stopped short)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 500, "{\"error\":\"internal\"}"), "failed")
+  debug_assert(h.core.task_activity_earlier("t1") == "unread", "stopped short")
+  let mid = h.core.task_activity("t1")
+  debug_assert(mid.length() == 1 && mid[0].entries.length() == 2 && mid[0].entries[0].0 == "Drafted" && mid[0].entries[1].0 == "Shipped", "what was read kept, before the transcript's")
+  h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  match h.find("GET", "/v1/comma/groups/g_1/conversations/t1/messages") {
+    Some(r) => debug_assert(r.req.path.contains("before=100&view=activity"), "read on: \{r.req.path}")
+    None => debug_assert(false, "no read on")
+  }
+  let first = td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", td_text("Plan the launch"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_older_page([first, td_milestone("m2", 2, "Read the brief")], "{\"first\":1,\"last\":99}", false)), "its first page")
+  debug_assert(h.core.task_activity_earlier("t1") == "", "read to its first message")
+  let act = h.core.task_activity("t1")
+  debug_assert(act.length() == 1 && act[0].request == "brief" && act[0].entries.length() == 3 && act[0].entries[0].0 == "Read the brief", "its whole Activity under its brief: \{act.length()}")
+  // (the transcript holds only what it held)
+  match h.core.chat_view("t1") {
+    Some(v) => debug_assert(v.rows.length() == 1, "the transcript unchanged: \{v.rows.length()}")
+    None => debug_assert(false, "no chat")
+  }
+  h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t1/messages"), "read once")
+}
+
+test "task details e2e: the messages around one the transcript does not hold are read and shown before it; an answer without it changes nothing" {
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_older_page([td_milestone("m300", 300, "Shipped")], "", true)), "history read")
+  h.cmd(CoreCmd::MessageContext("t1", "m42"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m42/context", 200, td_page([td_msg("m41", 41, "user", "", "", td_text("Older ask"))])), "answered without it")
+  let rows = fn() -> Array[String] {
+    let out : Array[String] = []
+    match h.core.chat_view("t1") {
+      Some(v) => {
+        for r in v.rows {
+          match r {
+            ChatRow::Message(m) => out.push(m.message_id)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    out
+  }
+  debug_assert(rows() == ["m300"], "nothing changed")
+  h.cmd(CoreCmd::MessageContext("t1", "m42"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m42/context", 200, td_page([td_msg("m41", 41, "user", "", "", td_text("Older ask")), td_milestone("m42", 42, "Checked"), td_milestone("m300", 300, "Shipped")])), "answered")
+  debug_assert(rows() == ["m41", "m42", "m300"], "shown before what it held, each once")
+  h.cmd(CoreCmd::CloseChat("t1"))
+  debug_assert(rows() == ["m300"], "gone with the thread")
+}
+
+test "task details e2e: an Activity history read whose answer an older session left is over; reopened, it reads again" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set("acct:u_1:workspaces", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  h.store.set("acct:u_1:current_ws", "ws_1")
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let path = "/v1/comma/groups/g_1/conversations/t1/messages"
+  debug_assert(h.respond("GET", path, 200, td_older_page([td_milestone("m300", 300, "Recent")], "", true)), "loaded transcript")
+  h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  let route = path + "?limit=200&before=300&view=activity"
+  let first = match h.find("GET", route) {
+    Some(r) => r.id
+    None => {
+      debug_assert(false, "first read")
+      return
+    }
+  }
+  // (the session changes under the read; its answer comes after and is dropped: conversationChannel.ts
+  // `readActivityHistory` lets `readingActivity` go in `ensuring` however the read ends)
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_9\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "session rotates")
+  h.answer_id(first, 200, [], td_older_page([td_milestone("m1", 1, "Old")], "{\"first\":1,\"last\":299}", false).to_bytes())
+  debug_assert(h.core.task_activity_earlier("t1") != "reading", "no longer reading")
+  h.cmd(CoreCmd::CloseChat("t1"))
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  let mut fresh = false
+  for r in h.sent {
+    if r.req.path == route && r.id != first {
+      fresh = true
+    }
+  }
+  debug_assert(fresh, "read again after reopening: " + h.core.task_activity_earlier("t1"))
+}
+
+test "task details e2e: where the held messages begin after the messages read around one not held" {
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([td_msg("m5", 5, "user", "", "", td_text("Now"))])), "transcript")
+  debug_assert(h.core.history_boundary("t1") == "", "no context, no boundary")
+  h.cmd(CoreCmd::MessageContext("t1", "m2"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m2/context", 200, td_page([td_msg("m2", 2, "user", "", "", td_text("Then")), td_msg("m5", 5, "user", "", "", td_text("Now"))])), "context")
+  debug_assert(h.core.history_boundary("t1") == "m5", "the first held message: " + h.core.history_boundary("t1"))
+}
+
+// (a host signed in as u_1 in ws_1, the Task t1 open)
+fn td_lease_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.store.set("acct:u_1:workspaces", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  h.store.set("acct:u_1:current_ws", "ws_1")
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  h
+}
+
+fn td_rotate(h : FakeHost) -> Unit {
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_9\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "session rotates")
+}
+
+// (the id of the request to `path` sent after `after`, -1 none)
+fn td_sent_after(h : FakeHost, path : String, after : Int) -> Int {
+  let mut id = -1
+  for r in h.sent {
+    if r.req.path == path && r.id > after {
+      id = r.id
+    }
+  }
+  id
+}
+
+test "task details e2e: an older session's answer to the messages around a message leaves the read made again for it" {
+  // (useReplyHistory.ts `loadReplyTarget`: each read has its own AbortController; the thread's scope changing aborts
+  // the first, the second keeps its own. Electron, with the first answer before the second: aborted [true, false],
+  // the thread [old, held])
+  let h = td_lease_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let base = "/v1/comma/groups/g_1/conversations/t1/messages"
+  let route = base + "/old/context"
+  debug_assert(h.respond("GET", base, 200, td_page([td_msg("held", 300, "user", "", "", td_text("Current"))])), "open")
+  h.cmd(CoreCmd::MessageContext("t1", "old"))
+  let first = td_sent_after(h, route, -1)
+  h.cmd(CoreCmd::CloseChat("t1"))
+  td_rotate(h)
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  h.cmd(CoreCmd::MessageContext("t1", "old"))
+  let second = td_sent_after(h, route, first)
+  debug_assert(first >= 0 && second > first, "read again")
+  let page = td_page([td_msg("old", 1, "user", "", "", td_text("Older"))])
+  h.answer_id(first, 200, [], page.to_bytes())
+  h.answer_id(second, 200, [], page.to_bytes())
+  let ids : Array[String] = []
+  match h.core.chat_view("t1") {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Message(m) => ids.push(m.message_id)
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  debug_assert(ids == ["old", "held"], "the second read's messages before the held: " + ids.join(","))
+}
+
+test "task details e2e: the held messages begin at the first one shown, not at a milestone alone" {
+  // (useReplyHistory.ts `historyBoundaryMessageId` is `currentMessages[0]`, the transcript's messages
+  // (taskActivity.ts `transcriptMessages`): a milestone alone is not among them)
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let base = "/v1/comma/groups/g_1/conversations/t1/messages"
+  debug_assert(h.respond("GET", base, 200, td_page([td_milestone("marker", 299, "Working"), td_msg("held", 300, "user", "", "", td_text("Current"))])), "open")
+  h.cmd(CoreCmd::MessageContext("t1", "old"))
+  debug_assert(h.respond("GET", base + "/old/context", 200, td_page([td_msg("old", 1, "user", "", "", td_text("Older"))])), "context")
+  debug_assert(h.core.history_boundary("t1") == "held", "the boundary: " + h.core.history_boundary("t1"))
+}
+
+test "task details e2e: an Activity page an older session left leaves the read made after signing in again" {
+  // (conversationChannel.ts: signing out stops the Task's channel and signing in makes a new one; the old read's answer
+  // ends only its own. Electron, the old answer first: the new read still `reading`, a second ask joined to it, one
+  // GET and one `Earlier`)
+  let h = signed_in_host()
+  let base = "/v1/comma/groups/g_1/conversations/t1/messages"
+  let route = base + "?limit=200&before=300&view=activity"
+  let open = fn() {
+    h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+    let mut request = -1
+    for r in h.waiting() {
+      if r.req.path.starts_with(base) && !r.req.path.contains("view=activity") {
+        request = r.id
+      }
+    }
+    debug_assert(request >= 0, "the transcript read")
+    h.answer_id(request, 200, [], td_older_page([td_msg("held", 300, "user", "", "", td_text("Current"))], "", true).to_bytes())
+    h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  }
+  let reads = fn() -> Array[Int] {
+    let ids : Array[Int] = []
+    for r in h.sent {
+      if r.req.path == route {
+        ids.push(r.id)
+      }
+    }
+    ids
+  }
+  open()
+  debug_assert(reads().length() == 1, "the first session's read")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(phase(h) == "signed_out", "signed out")
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\"}"), "challenge")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_2", "bearer-2")), "verify")
+  answer_account(h)
+  open()
+  debug_assert(reads().length() == 2, "the new session's read")
+  let body = td_older_page([td_milestone("early", 1, "Earlier")], "{\"first\":1,\"last\":299}", false).to_bytes()
+  h.answer_id(reads()[0], 200, [], body)
+  debug_assert(h.core.task_activity_earlier("t1") == "reading", "the new read still under way")
+  h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  let ids = reads()
+  debug_assert(ids.length() == 2, "a second ask joins the read under way: " + (ids.length() - 1).to_string() + " GETs")
+  h.answer_id(ids[1], 200, [], body)
+  let groups = h.core.task_activity("t1")
+  debug_assert(groups.length() == 1 && groups[0].entries.length() == 1, "one Earlier")
+}

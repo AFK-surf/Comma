@@ -1,0 +1,1719 @@
+// Nearby and AirDrop on the desktop, on the render thread (the Electron app's Main `modules/airdrop`: index.ts's
+// `AirDropService`, reception.ts's `AirDropReception`, chat-intake.ts, sender.ts's `AirDropSender`, nearby.ts's
+// `NearbyService`, lan-nearby.ts's `LanNearby`). It owns both states the pages read (`NearbyAct::Said`,
+// `AirDropSaid`); what touches the system runs on its nearby workers (nearby_io.pion), one lane each:
+//
+// - Receive: this Mac's AirDrop receiver (`opendropkit receive … --require-approval`), on while signed in and shown in
+//   AirDrop (General › Show in AirDrop, desk.pion). Every offer needs the person's consent: an invite link someone
+//   nearby sent goes to the connect card; files go to the conversation the window shows, asked in a toast first. One
+//   offer is asked at a time, at most four are held, each declined after 25 seconds unanswered and given up five
+//   minutes after it was accepted.
+// - Send: scans and sends (`opendropkit find`, `send --url`), one at a time; a scan's receivers are good for two
+//   minutes.
+// - Advertise and Serve: this computer's receiver on the local network (`_comma-nearby._tcp`, the system's Bonjour
+//   `dns-sd -R`), on while the AirDrop one is, named as it is and naming its AirDrop id, so a scan that finds both
+//   lists it once.
+// - Browse and Post: Comma receivers on the local network looked for, and an invite posted to one.
+//
+// A Mac without OpenDropKit, or a computer without the system's mDNS tools, offers what it has and nothing more
+// (`available`): nothing is pretended. A session change forgets every scan, ask and held offer, and ends each transfer
+// without showing a failure.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The nearby workers, one per lane.
+pub enum NearbyLane {
+  Receive
+  Send
+  Advertise
+  Serve
+  Browse
+  Post
+}
+
+///|
+/// What the host does beyond its own state: a lane's worker asked, a timer, the conversation receiving AirDrop's files
+/// and their attaching, Finder, the main window brought forward. Tests give their own.
+pub struct NearbyPorts {
+  run : (NearbyLane, NearbyCmd) -> Unit
+  after : (Double, () -> Unit) -> (() -> Unit)
+  now : () -> Double
+  // (the conversation the window shows: its thread ("" none), its title, the workspace it is in)
+  chat : () -> (String, String, String)
+  // (a workspace's name as an offer names it while the account has several, "" otherwise: workspace-label.ts)
+  label : (String) -> String
+  // (paths put on a conversation's draft: whether any was, and how many were not)
+  attach : (String, Array[ui::DroppedPath], (Bool, Int) -> Unit) -> Unit
+  reveal : (String) -> Unit
+  present : () -> Unit
+  random : () -> String
+}
+
+// --- AirDrop reception (reception.ts) -------------------------------------------------------------------------------
+
+// (a transfer as the toast shows it, and what decides it: the person's answer while it is an offer; held while the
+// pointer or focus is on it; its received paths and previews; when it settled)
+struct Reception {
+  mut transfer : comma_app_state::AirDropTransfer
+  mut decide : Option[(Bool) -> Unit]
+  mut held : Bool
+  mut paths : Array[String]
+  mut settled : Bool
+  mut cancel_timer : () -> Unit
+  // (previews still being rendered, and a completion waiting for them: the unattached count)
+  mut previews_due : Int
+  mut completing : Option[Int]
+}
+
+let RECEPTION_MAX : Int = 4
+let COMPLETED_LINGER_MS : Double = 6000.0
+let FAILED_LINGER_MS : Double = 10000.0
+
+// (sender-provided names are display text: one line, bounded)
+fn display_name(name : String, max : Int) -> String {
+  let one = name.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+  if one.length() > max { one.slice(0, max) } else { one }
+}
+
+// --- The AirDrop receiver (index.ts) --------------------------------------------------------------------------------
+
+// (an offer of the receiver's: its timer, what takes its files once accepted, and how to call off its asking)
+struct PendingOffer {
+  mut cancel_timer : () -> Unit
+  mut intake : Option[Intake]
+  mut aborts : Array[() -> Unit]
+  mut aborted : Bool
+  // (its saved paths checked as they come, until it completes)
+  items : Array[(String, String, Int64, Bool)]
+}
+
+// (what takes an accepted offer's files: the saved paths checked (path, kind, size, empty) once complete; a cancel
+// with or without why; a fraction of the bytes)
+struct Intake {
+  complete : (Array[(String, String, Int64, Bool)]) -> Unit
+  cancel : (String) -> Unit
+  progress : (Double) -> Unit
+}
+
+// --- AirDrop sends (sender.ts) and nearby asks (nearby.ts) ---------------------------------------------------------
+
+// (a scan or a send running: its kind, its tag, its peers, the peer and link sent, how it ended, its timer)
+struct SendOp {
+  id : String
+  kind : String
+  tag : Int
+  link : ChildLink
+  peers : Array[(String, String, String, String)]
+  peer : String
+  url : String
+  mut status : String
+  mut completed : Bool
+  mut bad : Bool
+  mut cancel_timer : () -> Unit
+}
+
+// (a receiver found on the local network)
+struct LanService {
+  id : String
+  name : String
+  air_drop : String
+  addresses : Array[String]
+  port : Int
+}
+
+// (an invite someone nearby sent this computer, held for the connect card; how it ends)
+struct HeldOffer {
+  value : comma_app_state::NearbyOffer
+  decide : (Bool, Bool) -> Unit
+}
+
+///|
+/// Nearby and AirDrop on this desktop.
+pub struct NearbyHost {
+  model : comma_app_state::AppModel
+  ports : NearbyPorts
+  // (the helper OpenDropKit where it was found ("" none), the mDNS tools, curl, the data directory)
+  mut odk : String
+  mut mdns : String
+  mut advertiser : String
+  mut curl : String
+  dir : String
+  // AirDrop reception.
+  receptions : Array[Reception]
+  mut airdrop_rev : Int
+  // The receiver.
+  mut phase : String
+  mut rx_tag : Int
+  mut rx_link : Option[ChildLink]
+  mut rx_name : String
+  mut rx_dir : String
+  mut rx_id_dir : String
+  mut rx_service : String
+  mut rx_error : String
+  mut rx_startup : () -> Unit
+  mut prompting : Bool
+  offers : Map[String, PendingOffer]
+  // (what the desk hears as the receiver starts or fails: desk.pion's `AirDropResult`)
+  mut on_receiver : (String, Bool) -> Unit
+  // AirDrop scans and sends.
+  mut next_tag : Int
+  mut op : Option[SendOp]
+  queued : Array[() -> Unit]
+  mut scanned : Array[String]
+  mut scanned_until : Double
+  // Nearby.
+  mut state : comma_app_state::NearbySnapshot
+  mut airdrop_peers : Array[comma_app_state::NearbyPeer]
+  lan_peers : Array[LanService]
+  mut scanning_airdrop : Bool
+  mut scanning_lan : Bool
+  mut scan_failed : Bool
+  mut operation : String
+  ask_rows : Map[String, String]
+  held : Array[HeldOffer]
+  mut generation : Int
+  posts : Map[Int, (String, LanService, String, String, ChildLink)]
+  // (browses asked and not yet answered, and how many of those a session change left behind: theirs are dropped)
+  mut browses : Int
+  mut browses_stale : Int
+  // (receivers asked for on the Serve lane, and how many have said they serve)
+  mut serves : Int
+  mut servings : Int
+  // The local network receiver: its id, link, port, the name and AirDrop id it advertises, its advertisement.
+  lan_id : String
+  mut lan_link : Option[LanLink]
+  mut lan_port : Int
+  mut lan_name : String
+  mut lan_air : String
+  mut adv_link : Option[ChildLink]
+  lan_invites : Map[Int, String]
+  // (the window's root given: the timers set before it are set then)
+  mut mounted : (view::View) -> Unit
+}
+
+///|
+/// The host for `model`, its files under `dir` (`<dir>/airdrop`), its lanes and timers through `ports`.
+pub fn NearbyHost::new(model : comma_app_state::AppModel, ports : NearbyPorts, dir~ : String = "") -> NearbyHost {
+  NearbyHost::{
+    model,
+    ports,
+    odk: "",
+    mdns: "",
+    advertiser: "",
+    curl: "",
+    dir,
+    receptions: [],
+    airdrop_rev: 0,
+    phase: "idle",
+    rx_tag: 0,
+    rx_link: None,
+    rx_name: "",
+    rx_dir: "",
+    rx_id_dir: "",
+    rx_service: "",
+    rx_error: "",
+    rx_startup: fn() { () },
+    prompting: false,
+    offers: Map::new(),
+    on_receiver: fn(_k : String, _ok : Bool) { () },
+    next_tag: 1,
+    op: None,
+    queued: [],
+    scanned: [],
+    scanned_until: 0.0,
+    state: comma_app_state::nearby_empty(),
+    airdrop_peers: [],
+    lan_peers: [],
+    scanning_airdrop: false,
+    scanning_lan: false,
+    scan_failed: false,
+    operation: "",
+    ask_rows: Map::new(),
+    held: [],
+    generation: 0,
+    posts: Map::new(),
+    browses: 0,
+    browses_stale: 0,
+    serves: 0,
+    servings: 0,
+    lan_id: (ports.random)(),
+    lan_link: None,
+    lan_port: 0,
+    lan_name: "",
+    lan_air: "",
+    adv_link: None,
+    lan_invites: Map::new(),
+    mounted: fn(_r : view::View) { () },
+  }
+}
+
+///|
+/// The helpers as the desk probed them (desk.pion `DeskHost::helper_program`): OpenDropKit, the mDNS tool
+/// (`dns-sd` on a Mac, `avahi-browse` on Linux), curl. Nearby is available once either way to look is.
+pub fn NearbyHost::helpers(self : NearbyHost, odk~ : String, mdns~ : String, curl~ : String) -> Unit {
+  self.odk = odk
+  self.mdns = mdns
+  self.advertiser = if mdns.ends_with("dns-sd") { mdns } else if mdns.ends_with("avahi-browse") { mdns.slice(0, mdns.length() - 12) + "avahi-publish-service" } else { "" }
+  self.curl = curl
+  self.publish()
+  self.sync_lan()
+}
+
+// --- The pages' asks ------------------------------------------------------------------------------------------------
+
+///|
+/// What nearby and AirDrop ask (`Effect::Nearby`).
+pub fn NearbyHost::effect(self : NearbyHost, fx : comma_app_state::NearbyFx) -> Unit {
+  match fx {
+    comma_app_state::NearbyFx::NearbyFind => self.find()
+    comma_app_state::NearbyFx::NearbyAsk(url, peer) => self.ask(url, peer)
+    comma_app_state::NearbyFx::NearbyAnswer(accept, id) => self.answer(accept, id)
+    comma_app_state::NearbyFx::AirDropAct(action, id) => self.act(action, id)
+  }
+}
+
+///|
+/// What a lane's worker said.
+pub fn NearbyHost::heard(self : NearbyHost, lane : NearbyLane, ev : NearbyEv) -> Unit {
+  match (lane, ev) {
+    (NearbyLane::Receive, NearbyEv::ChildLine(tag, line)) => if tag == self.rx_tag { self.receiver_line(line) }
+    (NearbyLane::Receive, NearbyEv::ChildEnded(tag, code, err)) => if tag == self.rx_tag { self.receiver_ended(code, err) }
+    (NearbyLane::Send, NearbyEv::ChildLine(tag, line)) => self.sender_line(tag, line)
+    (NearbyLane::Send, NearbyEv::ChildEnded(tag, code, err)) => self.sender_ended(tag, code, err)
+    (NearbyLane::Browse, NearbyEv::Browsed(ok, said)) => self.browsed(ok, said)
+    (NearbyLane::Browse, NearbyEv::Stated(id, said)) => self.stated(id, said)
+    (NearbyLane::Browse, NearbyEv::Previewed(id, index, png, w, h)) => self.previewed(id, index, png, w, h)
+    (NearbyLane::Post, NearbyEv::Posted(tag, result)) => self.posted(tag, result)
+    (NearbyLane::Serve, NearbyEv::Serving(port)) => self.serving(port)
+    (NearbyLane::Serve, NearbyEv::LanInvite(conn, body)) => self.lan_invite(conn, body)
+    (NearbyLane::Serve, NearbyEv::LanGone(conn)) =>
+      match self.lan_invites.get(conn) {
+        Some(id) => {
+          let _ = self.lan_invites.remove(conn)
+          self.hold_end(id)
+        }
+        None => ()
+      }
+    _ => ()
+  }
+}
+
+///|
+/// A session change (signed out, another account): every scan, ask and held offer forgotten, each transfer ended
+/// without a failure shown, the receivers off until they are wanted again.
+pub fn NearbyHost::reset(self : NearbyHost) -> Unit {
+  // (reception.ts `reset`)
+  let entries = self.receptions.copy()
+  self.receptions.clear()
+  for e in entries {
+    self.model.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::IntakeEnded(e.transfer.request_id)))
+    (e.cancel_timer)()
+    match e.decide {
+      Some(d) => d(false)
+      None => ()
+    }
+  }
+  self.airdrop_changed()
+  // (nearby.ts `reset`)
+  self.generation += 1
+  for h in self.held.copy() {
+    (h.decide)(false, false)
+  }
+  self.operation = ""
+  self.ask_rows.clear()
+  self.airdrop_peers = []
+  self.lan_peers.clear()
+  self.scanning_airdrop = false
+  self.scanning_lan = false
+  self.scan_failed = false
+  for tag in self.posts.keys() {
+    match self.posts.get(tag) {
+      Some(x) => x.4.end()
+      None => ()
+    }
+  }
+  self.posts.clear()
+  self.browses_stale = self.browses
+  self.queued.clear()
+  // (sender.ts `reset`: the running operation cancelled, the scan forgotten)
+  match self.op {
+    Some(o) => self.send_cancel(o, "cancelled")
+    None => ()
+  }
+  self.scanned = []
+  self.scanned_until = 0.0
+  self.change(scan="idle", peers=[], asks=[])
+  // (the receivers are the account's: stopped, and started again for the next as it wants them)
+  self.receive_stop()
+  self.lan_stop()
+  self.sync_lan()
+}
+
+// --- AirDrop reception ----------------------------------------------------------------------------------------------
+
+fn NearbyHost::reception(self : NearbyHost, id : String) -> Option[Reception] {
+  for e in self.receptions {
+    if e.transfer.request_id == id {
+      return Some(e)
+    }
+  }
+  None
+}
+
+fn NearbyHost::airdrop_changed(self : NearbyHost) -> Unit {
+  self.airdrop_rev += 1
+  let xs : Array[comma_app_state::AirDropTransfer] = []
+  for e in self.receptions {
+    xs.push(e.transfer)
+  }
+  self.model.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDropSaid(comma_app_state::AirDropSnapshot::{ revision: self.airdrop_rev, transfers: xs })))
+}
+
+// (an offer shown: the oldest settled results make room for it, at most four)
+fn NearbyHost::reception_add(self : NearbyHost, t : comma_app_state::AirDropTransfer) -> Reception {
+  let keep : Array[Reception] = []
+  let mut room = self.receptions.length()
+  for e in self.receptions {
+    if room >= RECEPTION_MAX && e.settled {
+      (e.cancel_timer)()
+      room -= 1
+    } else {
+      keep.push(e)
+    }
+  }
+  self.receptions.clear()
+  self.receptions.extend(keep)
+  let e = Reception::{ transfer: t, decide: None, held: false, paths: [], settled: false, cancel_timer: fn() { () }, previews_due: 0, completing: None }
+  self.receptions.push(e)
+  e
+}
+
+fn NearbyHost::reception_remove(self : NearbyHost, e : Reception) -> Unit {
+  let keep : Array[Reception] = []
+  let mut gone = false
+  for x in self.receptions {
+    if physical_equal(x, e) {
+      gone = true
+    } else {
+      keep.push(x)
+    }
+  }
+  if gone {
+    self.model.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::IntakeEnded(e.transfer.request_id)))
+    (e.cancel_timer)()
+    self.receptions.clear()
+    self.receptions.extend(keep)
+    self.airdrop_changed()
+  }
+}
+
+// (a settled result leaves on its own: six seconds once completed, ten once failed; one with files still on this Mac
+// waits to be revealed or dismissed, and one the person is looking at until they look away)
+fn NearbyHost::linger(self : NearbyHost, e : Reception) -> Unit {
+  (e.cancel_timer)()
+  e.cancel_timer = fn() { () }
+  if e.settled && !e.transfer.can_reveal && !e.held {
+    e.cancel_timer = (self.ports.after)(if e.transfer.phase == "completed" { COMPLETED_LINGER_MS } else { FAILED_LINGER_MS }, fn() { self.reception_remove(e) })
+  }
+}
+
+fn NearbyHost::settle(self : NearbyHost, e : Reception, t : comma_app_state::AirDropTransfer) -> Unit {
+  self.model.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::IntakeEnded(t.request_id)))
+  e.settled = true
+  e.transfer = t
+  self.airdrop_changed()
+  self.linger(e)
+}
+
+///|
+/// A toast's act (reception.ts `act`): hold or release a result, accept or decline an offer, dismiss a result, reveal
+/// what stayed on this Mac in Finder.
+pub fn NearbyHost::act(self : NearbyHost, action : String, id : String) -> Unit {
+  match self.reception(id) {
+    Some(e) =>
+      if action == "hold" || action == "release" {
+        let on = action == "hold"
+        if e.held != on {
+          e.held = on
+          self.linger(e)
+        }
+      } else if e.decide is Some(_) && action != "reveal" {
+        match e.decide {
+          Some(d) => d(action == "accept")
+          None => ()
+        }
+      } else if e.settled && action == "dismiss" {
+        self.reception_remove(e)
+      } else if e.transfer.can_reveal && action == "reveal" && e.paths.length() > 0 {
+        (self.ports.reveal)(e.paths[0])
+      }
+    None => ()
+  }
+}
+
+fn transfer_of(offer : json::Json, id : String, sender : String, chat : String, phase : String, failure : String, label~ : String = "") -> comma_app_state::AirDropTransfer {
+  let files : Array[comma_app_state::AirDropFile] = []
+  for f in offer.get_array("files").unwrap_or([]) {
+    let name = f.get_str("name").unwrap_or("")
+    files.push(comma_app_state::AirDropFile::{
+      kind: if f.get_bool("isDirectory").unwrap_or(false) { "folder" } else { comma_app_state::airdrop_file_kind(name) },
+      name: display_name(name, 512),
+      size: f.get_i64("size").unwrap_or(-1L),
+      preview: "",
+      preview_w: 0,
+      preview_h: 0,
+    })
+  }
+  comma_app_state::AirDropTransfer::{
+    request_id: id,
+    phase,
+    sender_name: display_name(sender, 160),
+    chat_title: if chat.length() > 512 { chat.slice(0, 512) } else { chat },
+    workspace_label: display_name(label, 256),
+    files,
+    link_count: offer.get_i64("linkCount").unwrap_or(0L).to_int(),
+    progress: None,
+    can_reveal: false,
+    unattached: 0,
+    failure,
+  }
+}
+
+// (an offer shown in the toast, resolved with the person's answer, or false once called off: reception.ts `confirm`)
+fn NearbyHost::confirm(self : NearbyHost, t : comma_app_state::AirDropTransfer, pending : PendingOffer, answered : (Bool) -> Unit) -> Unit {
+  let e = self.reception_add(t)
+  self.airdrop_changed()
+  let decide = fn(accept : Bool) {
+    if e.decide is None {
+      return
+    }
+    e.decide = None
+    if accept {
+      e.transfer = { ..e.transfer, phase: "receiving" }
+      self.airdrop_changed()
+    } else {
+      self.reception_remove(e)
+    }
+    answered(accept)
+  }
+  e.decide = Some(decide)
+  pending.aborts.push(fn() { decide(false) })
+}
+
+// (files landed: their previews render while they are attached)
+fn NearbyHost::received(self : NearbyHost, id : String, paths : Array[String]) -> Unit {
+  match self.reception(id) {
+    Some(e) =>
+      if !e.settled {
+        e.paths = paths
+        let files : Array[comma_app_state::AirDropFile] = []
+        let px = if paths.length() == 1 { 348 } else { 192 }
+        for i, p in paths {
+          if i >= 50 {
+            break
+          }
+          let name = display_name(file_name_of(p), 512)
+          files.push(comma_app_state::AirDropFile::{ kind: comma_app_state::airdrop_file_kind(name), name, size: -1L, preview: "", preview_w: 0, preview_h: 0 })
+          if self.odk != "" {
+            e.previews_due += 1
+            (self.ports.run)(NearbyLane::Browse, NearbyCmd::Preview(id, i, p, px, self.dir + "/airdrop/previews"))
+          }
+        }
+        e.transfer = { ..e.transfer, files }
+      }
+    None => ()
+  }
+}
+
+fn NearbyHost::previewed(self : NearbyHost, id : String, index : Int, png : String, w : Int, h : Int) -> Unit {
+  match self.reception(id) {
+    Some(e) => {
+      if png != "" && index < e.transfer.files.length() && w > 0 && h > 0 {
+        let key = "airdrop-preview:" + id + ":" + index.to_string()
+        ui::add_image(key, png.to_bytes())
+        let files = e.transfer.files.copy()
+        // (rendered at twice its size: half of it is how big it shows)
+        files[index] = { ..files[index], preview: key, preview_w: w / 2, preview_h: h / 2 }
+        e.transfer = { ..e.transfer, files }
+      }
+      if e.previews_due > 0 {
+        e.previews_due -= 1
+      }
+      match e.completing {
+        Some(n) => if e.previews_due == 0 { self.complete(id, n) }
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+// (the result once attached: what did not reach the draft stays on this Mac and can be revealed; nothing attached is a
+// failure; it waits for its previews)
+fn NearbyHost::complete(self : NearbyHost, id : String, unattached : Int) -> Unit {
+  match self.reception(id) {
+    Some(e) =>
+      if !e.settled {
+        if e.previews_due > 0 {
+          e.completing = Some(unattached)
+          return
+        }
+        e.completing = None
+        if unattached >= e.transfer.files.length() {
+          self.fail(id, "attach")
+          return
+        }
+        self.settle(e, { ..e.transfer, phase: "completed", can_reveal: unattached > 0, unattached })
+      }
+    None => ()
+  }
+}
+
+fn NearbyHost::fail(self : NearbyHost, id : String, failure : String) -> Unit {
+  match self.reception(id) {
+    Some(e) => if !e.settled { self.settle(e, { ..e.transfer, phase: "failed", failure, can_reveal: e.paths.length() > 0 }) }
+    None => ()
+  }
+}
+
+fn NearbyHost::progress(self : NearbyHost, id : String, fraction : Double) -> Unit {
+  match self.reception(id) {
+    Some(e) =>
+      if e.transfer.phase == "receiving" {
+        e.transfer = { ..e.transfer, progress: Some(fraction) }
+        self.airdrop_changed()
+      }
+    None => ()
+  }
+}
+
+// --- The receiver ---------------------------------------------------------------------------------------------------
+
+///|
+/// The receiver on under `name` (desk.pion asks; `--name` read again each start), its files in `recv_dir/<id>` and its
+/// identity in `id_dir`; a running one renamed is started again, which ends a transfer in flight.
+pub fn NearbyHost::receive_start(self : NearbyHost, prog : String, name : String, recv_dir : String, id_dir : String) -> Unit {
+  if self.rx_link is Some(_) && self.rx_name == name && (self.phase == "receiving" || self.phase == "starting") {
+    if self.phase == "receiving" {
+      (self.on_receiver)(prog + "\n" + name, true)
+    }
+    return
+  }
+  self.receive_stop()
+  self.rx_name = name
+  self.rx_tag = self.next_tag
+  self.next_tag += 1
+  self.rx_dir = recv_dir + "/" + (self.ports.random)()
+  self.rx_id_dir = id_dir
+  self.rx_error = ""
+  self.rx_service = ""
+  self.phase = "starting"
+  let link = ChildLink::new()
+  self.rx_link = Some(link)
+  let argv : ImmArray[String] = [prog, "receive", "--name", name, "--model", "Comma", "--directory", self.rx_dir, "--identity-directory", id_dir, "--port", "0", "--json", "--require-approval", "--exit-on-stdin-close", "--max-connections", "4"]
+  (self.ports.run)(NearbyLane::Receive, NearbyCmd::Child(self.rx_tag, argv, link, [self.rx_dir, id_dir], 1048576))
+  let tag = self.rx_tag
+  self.rx_startup = (self.ports.after)(8000.0, fn() {
+    if self.rx_tag == tag && self.phase == "starting" {
+      self.receiver_fail("AirDrop did not start within 8 seconds.")
+    }
+  })
+}
+
+///|
+/// The receiver off; every offer it held ended.
+pub fn NearbyHost::receive_stop(self : NearbyHost) -> Unit {
+  self.cancel_all("AirDrop receiver stopped before the transfer completed.")
+  (self.rx_startup)()
+  self.rx_startup = fn() { () }
+  match self.rx_link {
+    Some(l) => {
+      self.phase = "stopping"
+      l.end()
+    }
+    None => ()
+  }
+  self.rx_link = None
+  // (the stopped receiver's events are another tag's from here on)
+  self.rx_tag = 0
+  self.phase = "idle"
+  self.rx_service = ""
+  self.sync_lan()
+}
+
+fn NearbyHost::receiver_fail(self : NearbyHost, why : String) -> Unit {
+  self.rx_error = why
+  match self.rx_link {
+    Some(l) => l.end()
+    None => ()
+  }
+  self.rx_link = None
+  self.rx_tag = 0
+  self.phase = "failed"
+  self.cancel_all("AirDrop receiver stopped before the transfer completed.")
+  (self.on_receiver)("", false)
+  self.sync_lan()
+}
+
+fn NearbyHost::receiver_ended(self : NearbyHost, code : Int, err : String) -> Unit {
+  let _ = code
+  (self.rx_startup)()
+  self.rx_link = None
+  self.rx_tag = 0
+  self.cancel_all("AirDrop receiver stopped before the transfer completed.")
+  if self.phase != "stopping" && self.phase != "idle" {
+    self.rx_error = if self.rx_error != "" { self.rx_error } else if err.trim(" \n").to_string() != "" { err.trim(" \n").to_string() } else { "AirDrop receiver exited unexpectedly." }
+    hostapi::log("nearby: AirDrop receiver exited unexpectedly.")
+    self.phase = "failed"
+    (self.on_receiver)("", false)
+  } else {
+    self.phase = "idle"
+  }
+  self.rx_service = ""
+  self.sync_lan()
+}
+
+fn NearbyHost::respond(self : NearbyHost, id : String, accept : Bool) -> Unit {
+  match self.rx_link {
+    Some(l) => l.write(comma_protocol::encode(comma_protocol::jobj([("type", comma_protocol::jstr("approval_response")), ("requestId", comma_protocol::jstr(id)), ("accept", json::Json::Bool(accept))])))
+    None => ()
+  }
+}
+
+fn NearbyHost::receiver_line(self : NearbyHost, line : String) -> Unit {
+  let ev = match json::parse(line) {
+    Ok(v) => v
+    Err(_) => {
+      self.receiver_fail("Invalid AirDrop helper event. Rebuild the native helper.")
+      return
+    }
+  }
+  if ev.get_i64("version") != Some(1L) {
+    self.receiver_fail("Invalid AirDrop helper event. Rebuild the native helper.")
+    return
+  }
+  let id = ev.get_str("requestId").unwrap_or("")
+  match ev.get_str("type").unwrap_or("") {
+    "listening" =>
+      if self.phase == "starting" {
+        (self.rx_startup)()
+        self.rx_startup = fn() { () }
+        self.phase = "receiving"
+        self.rx_service = ev.get_str("service").unwrap_or("")
+        (self.on_receiver)(self.odk + "\n" + self.rx_name, true)
+        self.sync_lan()
+      }
+    "approval_requested" => self.approve(id, ev)
+    "transfer_saved" => {
+      let paths : Array[String] = []
+      for p in ev.get_array("paths").unwrap_or([]) {
+        paths.push(p.as_str().unwrap_or(""))
+      }
+      let complete = ev.get_bool("complete").unwrap_or(false)
+      match self.offers.get(id) {
+        Some(p) =>
+          if p.intake is Some(_) && !p.aborted {
+            (self.ports.run)(NearbyLane::Browse, NearbyCmd::Stat(id + (if complete { "\n1" } else { "\n0" }), self.rx_dir, paths.to_imm()))
+          }
+        None => ()
+      }
+    }
+    "transfer_failed" => self.cancel_offer(id, ev.get_str("message").unwrap_or("AirDrop transfer failed."))
+    "transfer_progress" =>
+      match self.offers.get(id) {
+        Some(p) =>
+          match (p.intake, ev.get_f64("fraction")) {
+            (Some(i), Some(f)) => (i.progress)(f)
+            _ => ()
+          }
+        None => ()
+      }
+    "transfer_warning" => hostapi::log("nearby: AirDrop saved sizes differ from the offer.")
+    "error" => {
+      let m = ev.get_str("message").unwrap_or("")
+      self.rx_error = if m.length() > 4096 { m.slice(0, 4096) } else { m }
+      hostapi::log("nearby: AirDrop receive failed.")
+    }
+    "saved_file" | "saved_link" | "offered" | "retained_upload" | "connection_closed" => ()
+    _ => self.receiver_fail("Invalid AirDrop helper event. Rebuild the native helper.")
+  }
+}
+
+// (an offer asked of the person: one at a time, at most four held; unanswered in 25 seconds it is declined, and once
+// accepted it is given up after five minutes (index.ts `#approve`))
+fn NearbyHost::approve(self : NearbyHost, id : String, ev : json::Json) -> Unit {
+  if self.prompting || self.offers.length() >= 4 || self.phase != "receiving" || id == "" {
+    self.respond(id, false)
+    return
+  }
+  let pending = PendingOffer::{ cancel_timer: fn() { () }, intake: None, aborts: [], aborted: false, items: [] }
+  pending.cancel_timer = (self.ports.after)(25000.0, fn() { self.cancel_offer(id, "") })
+  self.offers.set(id, pending)
+  self.prompting = true
+  let decided = fn(intake : Option[Intake]) {
+    self.prompting = false
+    let current = match self.offers.get(id) {
+      Some(p) => physical_equal(p, pending) && !p.aborted
+      None => false
+    }
+    match intake {
+      Some(i) =>
+        if current {
+          pending.intake = Some(i)
+          (pending.cancel_timer)()
+          pending.cancel_timer = (self.ports.after)(300000.0, fn() { self.cancel_offer(id, "AirDrop transfer timed out. Received files remain on this Mac.") })
+          self.respond(id, true)
+        } else {
+          (i.cancel)("")
+          self.cancel_offer(id, "")
+          self.respond(id, false)
+        }
+      None => {
+        self.cancel_offer(id, "")
+        self.respond(id, false)
+      }
+    }
+  }
+  self.on_offer(id, ev, pending, decided)
+}
+
+fn NearbyHost::cancel_offer(self : NearbyHost, id : String, reason : String) -> Unit {
+  match self.offers.get(id) {
+    Some(p) => {
+      let _ = self.offers.remove(id)
+      (p.cancel_timer)()
+      p.aborted = true
+      match p.intake {
+        Some(i) => (i.cancel)(reason)
+        None => ()
+      }
+      for a in p.aborts {
+        a()
+      }
+    }
+    None => ()
+  }
+}
+
+fn NearbyHost::cancel_all(self : NearbyHost, reason : String) -> Unit {
+  for id in self.offers.keys() {
+    self.cancel_offer(id, reason)
+  }
+}
+
+// (the saved paths checked: each step of an accepted offer's files (index.ts `#receive`))
+fn NearbyHost::stated(self : NearbyHost, key : String, said : String) -> Unit {
+  let nl = key.index_of("\n")
+  let id = if nl < 0 { key } else { key.slice(0, nl) }
+  let complete = nl >= 0 && key.slice(nl + 1, key.length()) == "1"
+  let pending = match self.offers.get(id) {
+    Some(p) => p
+    None => return
+  }
+  let intake = match pending.intake {
+    Some(i) => i
+    None => return
+  }
+  if said == "" {
+    self.rx_error = "Received file is outside the AirDrop directory."
+    self.cancel_offer(id, self.rx_error)
+    return
+  }
+  let items : Array[(String, String, Int64, Bool)] = []
+  match json::parse(said) {
+    Ok(json::Json::Array(xs)) => {
+      for x in xs {
+        items.push((x.get_str("path").unwrap_or(""), x.get_str("kind").unwrap_or(""), x.get_i64("size").unwrap_or(0L), x.get_bool("empty").unwrap_or(false)))
+      }
+    }
+    _ => ()
+  }
+  pending.items.extend(items)
+  if pending.items.length() > 50 {
+    self.cancel_offer(id, "Too many received attachments.")
+    return
+  }
+  if complete {
+    let all = pending.items.copy()
+    pending.items.clear()
+    (pending.cancel_timer)()
+    let _ = self.offers.remove(id)
+    (intake.complete)(all)
+  }
+}
+
+// --- Whose an offer is (index.ts `onOffer`, chat-intake.ts) --------------------------------------------------------
+
+fn NearbyHost::on_offer(self : NearbyHost, id : String, ev : json::Json, pending : PendingOffer, decided : (Option[Intake]) -> Unit) -> Unit {
+  let sender = ev.get_str("senderName").unwrap_or("")
+  let files = ev.get_array("files").unwrap_or([])
+  let links = ev.get_array("links").unwrap_or([])
+  // (an invite from someone nearby is the connect card's, not a chat's)
+  if files.length() == 0 && links.length() == 1 {
+    match comma_protocol::task_request_invite_token(links[0].as_str().unwrap_or("")) {
+      Some(invite) => {
+        self.hold(invite, id, sender, "airdrop", pending, fn(accept : Bool) {
+          // (the receiver saves the link as a file; the core already accepted it: nothing of it is kept)
+          decided(if accept { Some(Intake::{ complete: fn(paths) { self.remove_received(paths) }, cancel: fn(_r) { () }, progress: fn(_f) { () } }) } else { None })
+        })
+        return
+      }
+      None => ()
+    }
+  }
+  let (thread, title, ws) = (self.ports.chat)()
+  // (refused before the sender uploads anything (core chat `#receive`): no conversation shown, or a folder offered,
+  // which nothing can attach)
+  let mut folder = false
+  for f in files {
+    if f.get_bool("isDirectory").unwrap_or(false) {
+      folder = true
+    }
+  }
+  if thread == "" || folder {
+    let e = self.reception_add(transfer_of(ev, id, sender, title, "failed", if thread == "" { "no_chat" } else { "directory" }))
+    self.settle(e, e.transfer)
+    decided(None)
+    return
+  }
+  // (the account and the workspace the person is asked for: the files go nowhere else)
+  let account = signals::untracked(fn() { self.model.user_id.get() })
+  let holds = fn() {
+    let (_, _, ws_now) = (self.ports.chat)()
+    ws_now == ws && signals::untracked(fn() { self.model.user_id.get() }) == account
+  }
+  // (and the conversation the window shows still the one asked for (receive.test.ts: not attached once the window
+  // shows another conversation))
+  let on_chat = fn() { (self.ports.chat)().0 == thread }
+  // (the draft is the offer's from the moment it is shown (chat-intake.ts: the intake opens before the person is
+  // asked): not sent before it is answered and, accepted, before its files are there)
+  self.model.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::IntakeHeld(id, thread)))
+  self.confirm(transfer_of(ev, id, sender, title, "offer", "", label=(self.ports.label)(ws)), pending, fn(accept : Bool) {
+    if !accept {
+      decided(None)
+      return
+    }
+    // (before the sender is told yes: the account, workspace and conversation still the ones the person was asked
+    // for; otherwise declined, nothing uploaded)
+    if !holds() || !on_chat() {
+      self.fail(id, if holds() { "no_chat" } else { "workspace" })
+      decided(None)
+      return
+    }
+    let mut settled = false
+    decided(Some(Intake::{
+      complete: fn(items) {
+        // (a package (a Live Photo's .pvt) arrives as a folder the draft cannot take: an empty one is spent, one with
+        // contents stays on this Mac for Show in Finder)
+        let files : Array[ui::DroppedPath] = []
+        let shown : Array[String] = []
+        let mut folders = 0
+        for it in items {
+          if it.1 == "directory" {
+            if !it.3 {
+              folders += 1
+              shown.push(it.0)
+            }
+          } else {
+            files.push(ui::DroppedPath::{ path: it.0, dir: false, size: it.2.to_double() })
+          }
+        }
+        let paths : Array[String] = []
+        for f in files {
+          paths.push(f.path)
+        }
+        paths.extend(shown)
+        // (checked again before a file is registered: another workspace, account or conversation gets nothing of it)
+        if !holds() || !on_chat() {
+          settled = true
+          self.fail(id, if holds() { "attach" } else { "workspace" })
+          return
+        }
+        self.received(id, paths)
+        if files.length() == 0 {
+          settled = true
+          self.complete(id, folders)
+          return
+        }
+        (self.ports.attach)(thread, files, fn(_any : Bool, refused : Int) {
+          if !settled {
+            settled = true
+            self.complete(id, refused + folders)
+          }
+        })
+      },
+      cancel: fn(_reason) {
+        if !settled {
+          settled = true
+          self.fail(id, "transfer")
+        }
+      },
+      progress: fn(f) { self.progress(id, f) },
+    }))
+  })
+}
+
+fn NearbyHost::remove_received(self : NearbyHost, items : Array[(String, String, Int64, Bool)]) -> Unit {
+  let paths : Array[String] = []
+  for it in items {
+    if it.1 == "file" {
+      paths.push(it.0)
+    }
+  }
+  if paths.length() > 0 {
+    (self.ports.run)(NearbyLane::Browse, NearbyCmd::Remove(paths.to_imm()))
+  }
+}
+
+// --- Nearby (nearby.ts) ---------------------------------------------------------------------------------------------
+
+fn NearbyHost::change(self : NearbyHost, scan? : String, peers? : Array[comma_app_state::NearbyPeer], asks? : Array[comma_app_state::NearbyAsk]) -> Unit {
+  let s = self.state
+  self.state = { ..s, scan: scan.unwrap_or(s.scan), peers: peers.unwrap_or(s.peers), asks: asks.unwrap_or(s.asks) }
+  self.publish()
+}
+
+fn NearbyHost::publish(self : NearbyHost) -> Unit {
+  let offers : Array[comma_app_state::NearbyOffer] = []
+  for h in self.held {
+    offers.push(h.value)
+  }
+  self.state = { ..self.state, revision: self.state.revision + 1, available: self.odk != "" || self.mdns != "", offers }
+  self.model.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Said(self.state)))
+}
+
+///|
+/// A scan unless one runs (nearby.ts `find`): AirDrop's and the local network's; found receivers appear as they come.
+pub fn NearbyHost::find(self : NearbyHost) -> Unit {
+  if self.scanning_airdrop || self.scanning_lan {
+    return
+  }
+  self.airdrop_peers = []
+  self.lan_peers.clear()
+  if self.odk != "" {
+    self.scanning_airdrop = true
+    self.serialize(fn() { self.scan(false) })
+  }
+  if self.mdns != "" {
+    self.scanning_lan = true
+    self.browses += 1
+    (self.ports.run)(NearbyLane::Browse, NearbyCmd::Browse(self.mdns, self.lan_id))
+  }
+  self.peers_changed()
+}
+
+fn NearbyHost::browsed(self : NearbyHost, ok : Bool, said : String) -> Unit {
+  // (a browse of a session since gone: dropped, its lane answering in order)
+  if self.browses > 0 {
+    self.browses -= 1
+  }
+  if self.browses_stale > 0 {
+    self.browses_stale -= 1
+    return
+  }
+  if !self.scanning_lan {
+    return
+  }
+  if ok {
+    match json::parse(said) {
+      Ok(json::Json::Array(xs)) => {
+        for x in xs {
+          let id = x.get_str("id").unwrap_or("")
+          let addrs : Array[String] = []
+          for a in x.get_array("addresses").unwrap_or([]) {
+            addrs.push(a.as_str().unwrap_or(""))
+          }
+          if id != "" && id != self.lan_id && addrs.length() > 0 && !lan_known(self.lan_peers, id) {
+            self.lan_peers.push(LanService::{ id, name: x.get_str("name").unwrap_or(""), air_drop: x.get_str("airDrop").unwrap_or(""), addresses: addrs, port: x.get_i64("port").unwrap_or(0L).to_int() })
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  self.scanning_lan = false
+  self.peers_changed()
+}
+
+// (one row a receiver: a local network one whose AirDrop id this round's AirDrop scan found is that same row; AirDrop
+// first; names are not identity)
+fn NearbyHost::peers_changed(self : NearbyHost) -> Unit {
+  let peers = self.airdrop_peers.copy()
+  for s in self.lan_peers {
+    let mut same = false
+    for p in self.airdrop_peers {
+      if s.air_drop != "" && p.id == s.air_drop {
+        same = true
+      }
+    }
+    if !same {
+      peers.push(comma_app_state::NearbyPeer::{ id: "lan:" + s.id, name: if s.name.length() > 160 { s.name.slice(0, 160) } else { s.name }, via: "wifi" })
+    }
+  }
+  while peers.length() > 64 {
+    let _ = peers.pop()
+  }
+  let scan = if self.scanning_airdrop || self.scanning_lan { "scanning" } else if self.scan_failed && self.mdns == "" { "failed" } else { "done" }
+  self.change(scan~, peers~)
+}
+
+fn NearbyHost::set_ask(self : NearbyHost, peer : String, status : String) -> Unit {
+  let asks : Array[comma_app_state::NearbyAsk] = []
+  for a in self.state.asks {
+    if a.peer_id != peer {
+      asks.push(a)
+    }
+  }
+  asks.push(comma_app_state::NearbyAsk::{ peer_id: peer, status })
+  while asks.length() > 64 {
+    asks.remove(0) |> ignore
+  }
+  self.change(asks~)
+}
+
+fn NearbyHost::lan_peer(self : NearbyHost, row : String) -> Option[LanService] {
+  for s in self.lan_peers {
+    if "lan:" + s.id == row {
+      return Some(s)
+    }
+  }
+  None
+}
+
+///|
+/// An invite link sent to a peer the last scan found (nearby.ts `ask`): the way it was found; a local network receiver
+/// that takes no connection gets it over AirDrop when its advertisement names an AirDrop receiver in reach, else the ask
+/// ends `unreachable`.
+pub fn NearbyHost::ask(self : NearbyHost, url : String, peer : String) -> Unit {
+  let mut found = false
+  for p in self.state.peers {
+    if p.id == peer {
+      found = true
+    }
+  }
+  if comma_protocol::task_request_invite_token(url) is None || !found {
+    return
+  }
+  self.set_ask(peer, "asking")
+  let sender_name = self.sender_name()
+  match self.lan_peer(peer) {
+    Some(s) => {
+      let tag = self.next_tag
+      self.next_tag += 1
+      let post = ChildLink::new()
+      self.posts.set(tag, (peer, s, url, sender_name, post))
+      let body = comma_protocol::encode(comma_protocol::jobj([("version", json::Json::Int(1L)), ("url", comma_protocol::jstr(url)), ("senderName", comma_protocol::jstr(sender_name))]))
+      (self.ports.run)(NearbyLane::Post, NearbyCmd::Post(tag, if self.curl != "" { self.curl } else { "curl" }, s.addresses.to_imm(), s.port, body, post))
+    }
+    None => {
+      let gen = self.generation
+      self.serialize(fn() {
+        if gen != self.generation {
+          return
+        }
+        if !self.is_scanned(peer) {
+          // (a scan older than two minutes, or one still running: scanned again first, then sent)
+          self.scan(false, then=fn() {
+            if gen == self.generation {
+              self.send_link(peer, url, sender_name, peer)
+            }
+          })
+        } else {
+          self.send_link(peer, url, sender_name, peer)
+        }
+      })
+    }
+  }
+}
+
+fn NearbyHost::posted(self : NearbyHost, tag : Int, result : String) -> Unit {
+  let (row, s, url, sender_name, _) = match self.posts.get(tag) {
+    Some(x) => x
+    None => return
+  }
+  let _ = self.posts.remove(tag)
+  if result == "accepted" || result == "declined" {
+    self.set_ask(row, if result == "accepted" { "accepted" } else { "unanswered" })
+    return
+  }
+  if result == "failed" {
+    hostapi::log("nearby: invite failed after the receiver took the connection.")
+    self.set_ask(row, "unanswered")
+    return
+  }
+  // (their computer did not take the connection: AirDrop may still reach it)
+  if s.air_drop == "" || self.odk == "" {
+    self.set_ask(row, "unreachable")
+    return
+  }
+  hostapi::log("nearby: the local network did not reach them; trying AirDrop.")
+  let gen = self.generation
+  self.serialize(fn() {
+    if gen != self.generation {
+      return
+    }
+    self.scan(true, then=fn() {
+      if gen != self.generation {
+        return
+      }
+      if !self.is_scanned(s.air_drop) {
+        self.set_ask(row, "unreachable")
+      } else {
+        self.send_link(s.air_drop, url, sender_name, row)
+      }
+    })
+  })
+}
+
+///|
+/// A held offer answered from the connect card.
+pub fn NearbyHost::answer(self : NearbyHost, accept : Bool, id : String) -> Unit {
+  for h in self.held {
+    if h.value.request_id == id {
+      (h.decide)(accept, true)
+      return
+    }
+  }
+}
+
+// (an invite held for the connect card until the person answers or the sender gives up: at most four; the main window
+// brought forward (nearby.ts `#hold`))
+fn NearbyHost::hold(self : NearbyHost, invite : String, id : String, sender : String, way : String, pending : PendingOffer, done : (Bool) -> Unit) -> Unit {
+  if self.held.length() >= 4 {
+    hostapi::log("nearby: invite refused (" + way + "): 4 invites are already held.")
+    done(false)
+    return
+  }
+  (self.ports.present)()
+  let mut ended = false
+  let held = HeldOffer::{
+    value: comma_app_state::NearbyOffer::{ invite, request_id: id, sender_name: if sender.length() > 160 { sender.slice(0, 160) } else { sender } },
+    decide: fn(accept : Bool, answered : Bool) {
+      if ended {
+        return
+      }
+      ended = true
+      let keep : Array[HeldOffer] = []
+      for h in self.held {
+        if h.value.request_id != id {
+          keep.push(h)
+        }
+      }
+      self.held.clear()
+      self.held.extend(keep)
+      if !answered {
+        hostapi::log("nearby: invite (" + way + ") ended without an answer.")
+      }
+      self.publish()
+      done(accept)
+    },
+  }
+  self.held.push(held)
+  pending.aborts.push(fn() { (held.decide)(false, false) })
+  self.publish()
+}
+
+fn NearbyHost::hold_end(self : NearbyHost, id : String) -> Unit {
+  for h in self.held {
+    if h.value.request_id == id {
+      (h.decide)(false, false)
+      return
+    }
+  }
+}
+
+// (the name the other computer's offer shows: this Mac's AirDrop name)
+fn NearbyHost::sender_name(self : NearbyHost) -> String {
+  if self.rx_name != "" {
+    self.rx_name
+  } else {
+    let acc = signals::untracked(fn() { self.model.account.get() })
+    let saved = signals::untracked(fn() { self.model.pref("airDropName", "") }).trim(" \t\r\n").to_string()
+    if saved != "" { saved } else { comma_app_state::airdrop_default_name(acc.name, acc.email) }
+  }
+}
+
+// --- AirDrop scans and sends ----------------------------------------------------------------------------------------
+
+// (after the scans and sends before it: one at a time, as the sender allows)
+fn NearbyHost::serialize(self : NearbyHost, f : () -> Unit) -> Unit {
+  if self.op is None && self.queued.length() == 0 {
+    f()
+  } else {
+    self.queued.push(f)
+  }
+}
+
+fn NearbyHost::idle(self : NearbyHost) -> Unit {
+  while self.op is None && self.queued.length() > 0 {
+    let f = self.queued.remove(0)
+    f()
+  }
+}
+
+fn NearbyHost::is_scanned(self : NearbyHost, peer : String) -> Bool {
+  self.scanned_until > (self.ports.now)() && self.scanned.contains(peer)
+}
+
+let scan_then : Map[String, () -> Unit] = Map::new()
+
+// (a scan: `quiet` keeps its finds out of the list (only `scanned` hears them), for an ask AirDrop now carries)
+fn NearbyHost::scan(self : NearbyHost, quiet : Bool, then~ : () -> Unit = fn() { () }) -> Unit {
+  if self.odk == "" {
+    if !quiet {
+      self.scanning_airdrop = false
+      self.scan_failed = true
+      self.peers_changed()
+    }
+    then()
+    return
+  }
+  let id = (self.ports.random)()
+  self.operation = if quiet { "" } else { id }
+  self.scanned = []
+  self.scanned_until = 0.0
+  scan_then.set(id, then)
+  self.begin("find", id, [self.odk, "find", "--seconds", "5", "--query-timeout", "3", "--max-peers", "64", "--json", "--exit-on-stdin-close"], "", "", 25000.0)
+}
+
+fn NearbyHost::send_link(self : NearbyHost, peer : String, url : String, sender_name : String, row : String) -> Unit {
+  if self.odk == "" || !self.is_scanned(peer) {
+    self.set_ask(row, "unanswered")
+    self.idle()
+    return
+  }
+  let id = (self.ports.random)()
+  self.operation = id
+  self.ask_rows.set(id, row)
+  self.begin("send", id, [self.odk, "send", "--name", sender_name, "--to", peer, "--url", url, "--json", "--exit-on-stdin-close"], peer, url, 300000.0)
+}
+
+fn NearbyHost::begin(self : NearbyHost, kind : String, id : String, argv : Array[String], peer : String, url : String, limit : Double) -> Unit {
+  let tag = self.next_tag
+  self.next_tag += 1
+  let link = ChildLink::new()
+  let o = SendOp::{ id, kind, tag, link, peers: [], peer, url, status: "running", completed: false, bad: false, cancel_timer: fn() { () } }
+  o.cancel_timer = (self.ports.after)(limit, fn() { self.send_cancel(o, "timed_out") })
+  self.op = Some(o)
+  (self.ports.run)(NearbyLane::Send, NearbyCmd::Child(tag, argv.to_imm(), link, [], 65536))
+}
+
+fn NearbyHost::send_cancel(self : NearbyHost, o : SendOp, status : String) -> Unit {
+  if o.status == "running" {
+    o.status = status
+    o.link.end()
+  }
+}
+
+fn NearbyHost::sender_line(self : NearbyHost, tag : Int, line : String) -> Unit {
+  let o = match self.op {
+    Some(o) if o.tag == tag && o.status == "running" => o
+    _ => return
+  }
+  let ev = match json::parse(line) {
+    Ok(v) if v.get_i64("version") == Some(1L) => v
+    _ => {
+      o.bad = true
+      self.send_cancel(o, "failed")
+      return
+    }
+  }
+  match ev.get_str("type").unwrap_or("") {
+    "peer" =>
+      if o.kind == "find" {
+        let id = ev.get_str("id").unwrap_or("")
+        let mut twice = false
+        for p in o.peers {
+          if p.0 == id {
+            twice = true
+          }
+        }
+        if id == "" || o.peers.length() >= 64 || twice {
+          o.bad = true
+          self.send_cancel(o, "failed")
+          return
+        }
+        o.peers.push((id, ev.get_str("name").unwrap_or(""), ev.get_str("model").unwrap_or(""), ev.get_str("error").unwrap_or("")))
+        if o.id == self.operation {
+          self.airdrop_found(o, false)
+        }
+      }
+    "scan_completed" =>
+      if o.kind == "find" {
+        if ev.get_i64("count").unwrap_or(-1L).to_int() != o.peers.length() {
+          o.bad = true
+          self.send_cancel(o, "failed")
+          return
+        }
+        o.completed = true
+      }
+    "send_completed" => if o.kind == "send" && ev.get_str("peerId") == Some(o.peer) { o.completed = true }
+    "transfer_progress" | "progress" | "diagnostic" => ()
+    "operation_failed" => {
+      o.bad = true
+      self.send_cancel(o, "failed")
+    }
+    _ => {
+      o.bad = true
+      self.send_cancel(o, "failed")
+    }
+  }
+}
+
+fn NearbyHost::sender_ended(self : NearbyHost, tag : Int, code : Int, err : String) -> Unit {
+  let o = match self.op {
+    Some(o) if o.tag == tag => o
+    _ => return
+  }
+  (o.cancel_timer)()
+  if o.status == "running" {
+    o.status = if code == 0 && o.completed && !o.bad { "succeeded" } else { "failed" }
+  }
+  if o.status != "succeeded" && err != "" {
+    hostapi::log("nearby: AirDrop " + o.kind + " " + o.status + ".")
+  }
+  self.op = None
+  if o.kind == "find" {
+    if o.status == "succeeded" {
+      let ids : Array[String] = []
+      for p in o.peers {
+        ids.push(p.0)
+      }
+      self.scanned = ids
+      self.scanned_until = (self.ports.now)() + 120000.0
+    }
+    if o.id == self.operation {
+      self.airdrop_found(o, true)
+    }
+    match scan_then.get(o.id) {
+      Some(f) => {
+        let _ = scan_then.remove(o.id)
+        f()
+      }
+      None => ()
+    }
+  } else {
+    let row = self.ask_rows.get(o.id).unwrap_or(o.peer)
+    let _ = self.ask_rows.remove(o.id)
+    if o.status != "succeeded" {
+      hostapi::log("nearby: AirDrop invite " + o.status + ".")
+    }
+    if o.id == self.operation || row != "" {
+      self.set_ask(row, if o.status == "succeeded" { "accepted" } else { "unanswered" })
+    }
+  }
+  self.idle()
+}
+
+// (the scan's Comma receivers: those AirDrop found answering as Comma's model, without an error)
+fn NearbyHost::airdrop_found(self : NearbyHost, o : SendOp, ended : Bool) -> Unit {
+  let found : Array[comma_app_state::NearbyPeer] = []
+  for p in o.peers {
+    if p.2 == "Comma" && p.3 == "" {
+      found.push(comma_app_state::NearbyPeer::{ id: p.0, name: if p.1.length() > 160 { p.1.slice(0, 160) } else { p.1 }, via: "airdrop" })
+    }
+  }
+  self.airdrop_peers = found
+  if ended {
+    self.scanning_airdrop = false
+    self.scan_failed = o.status != "succeeded"
+  }
+  self.peers_changed()
+}
+
+// --- This computer's local network receiver (lan-nearby.ts) ----------------------------------------------------------
+
+// (electron-main.module.ts `syncLanNearby`: on while signed in and shown nearby (Show in AirDrop, on unless turned
+// off), whether or not this Mac has an AirDrop receiver, under the AirDrop name and naming that receiver's id once it
+// has one; restarted when either changes, off otherwise; nothing where the system has no mDNS tool to advertise with)
+fn NearbyHost::sync_lan(self : NearbyHost) -> Unit {
+  let wanted = self.advertiser != "" && signals::untracked(fn() { self.model.user_id.get() != "" && self.model.pref_on("showInAirDrop", true) })
+  if !wanted {
+    self.lan_stop()
+    return
+  }
+  let name = self.sender_name()
+  if self.lan_link is Some(_) && self.lan_name == name && self.lan_air == self.rx_service {
+    return
+  }
+  self.lan_stop()
+  self.lan_name = name
+  self.lan_air = self.rx_service
+  let link = LanLink::new()
+  self.lan_link = Some(link)
+  self.serves += 1
+  (self.ports.run)(NearbyLane::Serve, NearbyCmd::Serve(link))
+}
+
+fn NearbyHost::lan_stop(self : NearbyHost) -> Unit {
+  match self.lan_link {
+    Some(l) => l.end()
+    None => ()
+  }
+  match self.adv_link {
+    Some(l) => l.end()
+    None => ()
+  }
+  self.lan_link = None
+  self.adv_link = None
+  self.lan_port = 0
+  for conn in self.lan_invites.keys() {
+    match self.lan_invites.get(conn) {
+      Some(id) => self.hold_end(id)
+      None => ()
+    }
+  }
+  self.lan_invites.clear()
+}
+
+fn NearbyHost::serving(self : NearbyHost, port : Int) -> Unit {
+  // (each receiver says it once, in the order they were asked for on their lane: only the latest one's counts, a
+  // retired one's late word never owns an advertisement)
+  self.servings += 1
+  if self.lan_link is None || self.servings != self.serves {
+    return
+  }
+  match self.adv_link {
+    Some(l) => l.end()
+    None => ()
+  }
+  if port <= 0 {
+    hostapi::log("nearby: the local network receiver could not listen.")
+    return
+  }
+  self.lan_port = port
+  let link = ChildLink::new()
+  self.adv_link = Some(link)
+  let txt = ["v=1", "id=" + self.lan_id]
+  if self.lan_air != "" {
+    txt.push("airdrop=" + self.lan_air)
+  }
+  // (macOS: Bonjour's `dns-sd -R`; Linux: Avahi's `avahi-publish-service`)
+  let argv = if self.advertiser.ends_with("dns-sd") { [self.advertiser, "-R", self.lan_name, NEARBY_SERVICE, "local", port.to_string()] } else { [self.advertiser, self.lan_name, NEARBY_SERVICE, port.to_string()] }
+  argv.extend(txt)
+  let tag = self.next_tag
+  self.next_tag += 1
+  (self.ports.run)(NearbyLane::Advertise, NearbyCmd::Child(tag, argv.to_imm(), link, [], 65536))
+}
+
+///|
+/// What an invite posted to this computer's receiver says (lan-nearby.ts `inviteBodySchema`, strict): its token and the
+/// sender's name, or None (400).
+pub fn lan_invite_of(body : String) -> Option[(String, String)] {
+  let v = match json::parse(body) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  match v {
+    json::Json::Object(o) => {
+      for k in o.keys() {
+        if k != "version" && k != "url" && k != "senderName" {
+          return None
+        }
+      }
+    }
+    _ => return None
+  }
+  if v.get_i64("version") != Some(1L) {
+    return None
+  }
+  let url = match v.get_str("url") {
+    Some(u) if u.length() <= 2048 => u
+    _ => return None
+  }
+  let name = match v.get("senderName") {
+    None => ""
+    Some(n) =>
+      match n.as_str() {
+        Some(s) if s.length() <= 160 => s
+        _ => return None
+      }
+  }
+  match comma_protocol::task_request_invite_token(url) {
+    Some(t) if url.index_of("invite=") >= 0 => Some((t, name))
+    _ => None
+  }
+}
+
+fn NearbyHost::lan_invite(self : NearbyHost, conn : Int, body : String) -> Unit {
+  let link = match self.lan_link {
+    Some(l) => l
+    None => return
+  }
+  match lan_invite_of(body) {
+    None => link.answer(conn, 400)
+    Some((invite, name)) => {
+      let id = (self.ports.random)()
+      self.lan_invites.set(conn, id)
+      let pending = PendingOffer::{ cancel_timer: fn() { () }, intake: None, aborts: [], aborted: false, items: [] }
+      // (an answer within 25 seconds, as an AirDrop offer's)
+      let cancel = (self.ports.after)(25000.0, fn() { self.hold_end(id) })
+      self.hold(invite, id, name, "lan", pending, fn(accept : Bool) {
+        cancel()
+        let _ = self.lan_invites.remove(conn)
+        link.answer(conn, if accept { 200 } else { 403 })
+      })
+    }
+  }
+}
+
+// --- On this desktop ------------------------------------------------------------------------------------------------
+
+///|
+/// The lanes in the order their workers are made (`nearby_workers`).
+pub let NEARBY_LANES : ImmArray[NearbyLane] = [NearbyLane::Receive, NearbyLane::Send, NearbyLane::Advertise, NearbyLane::Serve, NearbyLane::Browse, NearbyLane::Post]
+
+///|
+/// A worker for each lane, and their threads' ends (`nearby_run` runs them).
+pub fn nearby_workers() -> (Array[ui::Worker[NearbyCmd, NearbyEv]], ImmArray[ui::WorkerCtx[NearbyCmd, NearbyEv]]) {
+  let ws : Array[ui::Worker[NearbyCmd, NearbyEv]] = []
+  let cs : Array[ui::WorkerCtx[NearbyCmd, NearbyEv]] = []
+  for _l in NEARBY_LANES {
+    let (w, c) : (ui::Worker[NearbyCmd, NearbyEv], ui::WorkerCtx[NearbyCmd, NearbyEv]) = ui::Worker::pair()
+    ws.push(w)
+    cs.push(c)
+  }
+  (ws, cs.to_imm())
+}
+
+///|
+/// Each lane's thread in `s`.
+pub fn nearby_run(w : World, s : Scope, ctxs : ImmArray[ui::WorkerCtx[NearbyCmd, NearbyEv]]) -> Unit {
+  for c in ctxs {
+    spawn(s, fn() -> Unit { c.run_loop(fn(cmd : NearbyCmd, emit : (NearbyEv) -> Unit) { nearby_step(w, cmd, emit) }) })
+  }
+}
+
+///|
+/// Nearby and AirDrop on this desktop: the host over `workers`, its files in `dir`, the AirDrop receiver the desk's
+/// (General › Show in AirDrop), the helpers as the desk finds them, a session change forgetting it all, the files an
+/// offer brings put on the conversation the window shows. `mount` gives it the window's root for its timers.
+pub fn install_nearby(bridge : comma_bridge::Bridge, desk : DeskHost, workers : Array[ui::Worker[NearbyCmd, NearbyEv]], dir : String) -> NearbyHost {
+  let m = bridge.model
+  let root : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let waiting : Array[(Double, () -> Unit, signals::Ref[Bool])] = []
+  let ports = NearbyPorts::{
+    run: fn(lane : NearbyLane, cmd : NearbyCmd) {
+      for i, l in NEARBY_LANES {
+        if l == lane {
+          let _ = workers[i].send(cmd)
+        }
+      }
+    },
+    after: fn(ms : Double, f : () -> Unit) -> (() -> Unit) {
+      let live = signals::ref_new(true)
+      match root.v {
+        Some(r) => {
+          let cancel = ui::after(r, ms, fn() { if live.v { f() } })
+          fn() {
+            live.v = false
+            cancel()
+          }
+        }
+        None => {
+          waiting.push((ms, f, live))
+          fn() { live.v = false }
+        }
+      }
+    },
+    now: fn() { hostapi::now() },
+    chat: fn() {
+      let thread = m.nearby_chat_thread()
+      let title = if thread == "home" { signals::untracked(fn() { m.assistant_name.get() }) } else { signals::untracked(fn() { m.thread_title(thread) }) }
+      (thread, title, signals::untracked(fn() { m.ui.workspace_id.get() }))
+    },
+    label: fn(ws : String) -> String {
+      // (workspace-label.ts `mainWorkspaceLabel`: named only while the account has several)
+      let all = signals::untracked(fn() { m.ui.workspaces.get() })
+      if all.length() < 2 {
+        return ""
+      }
+      for w in all {
+        if w.id == ws {
+          return if w.kind == "team" { if w.org_name != "" { w.org_name } else if w.name != "" { w.name } else { comma_app::msg("workspace_personal_label") } } else if w.kind == "guest" { if w.name != "" { w.name } else { comma_app::msg("workspace_personal_label") } } else { comma_app::msg("workspace_personal_label") }
+        }
+      }
+      ""
+    },
+    attach: fn(thread : String, paths : Array[ui::DroppedPath], ended : (Bool, Int) -> Unit) {
+      comma_host::take_dropped_paths(bridge, thread, paths, fn(any : Bool, refused : Array[comma_host::Refusal]) { ended(any, refused.length()) })
+    },
+    reveal: fn(path : String) { let _ = hostapi::reveal_file(path) },
+    present: fn() { hostapi::window_show() },
+    random: fn() { os_random_hex(16) },
+  }
+  let host = NearbyHost::new(m, ports, dir~)
+  host.mounted = fn(r : view::View) {
+    root.v = Some(r)
+    for x in waiting {
+      let (ms, f, live) = x
+      let _ = ui::after(r, ms, fn() { if live.v { f() } })
+    }
+    waiting.clear()
+  }
+  for i, l in NEARBY_LANES {
+    let lane = l
+    workers[i].bind(fn(ev : NearbyEv) { host.heard(lane, ev) })
+  }
+  host.on_receiver = fn(key : String, ok : Bool) { desk.airdrop_said(key, ok) }
+  desk.airdrop_to(fn(cmd : DeskCmd) {
+    match cmd {
+      // (only for a signed-in account: `airdrop_session` starts it once one is)
+      DeskCmd::AirDropStart(prog, name, recv, id) =>
+        if signals::untracked(fn() { m.user_id.get() }) != "" {
+          host.odk = prog
+          host.receive_start(prog, name, recv, id)
+        }
+      DeskCmd::AirDropStop => host.receive_stop()
+      _ => ()
+    }
+  })
+  desk.on_probed(fn(_said : String) {
+    host.helpers(odk=desk.helper_program("opendropkit"), mdns=desk.helper_program("nearby"), curl=if desktop_os() == DesktopOs::MacOS { "/usr/bin/curl" } else { "curl" })
+  })
+  // (a session change: another account, or none)
+  let seen = signals::ref_new("")
+  let shown = signals::ref_new(true)
+  let _ = ui::on_before_frame(fn() {
+    let who = signals::untracked(fn() { m.user_id.get() })
+    if who != seen.v {
+      if seen.v != "" {
+        host.reset()
+      }
+      seen.v = who
+      desk.airdrop_session(who != "")
+      host.sync_lan()
+    }
+    // (Show in AirDrop turned on or off, or the name changed: the local network receiver follows)
+    let on = signals::untracked(fn() { m.pref_on("showInAirDrop", true) })
+    if on != shown.v {
+      shown.v = on
+      host.sync_lan()
+    }
+  })
+  host
+}
+
+///|
+/// The window's root, for the host's timers.
+pub fn NearbyHost::mount(self : NearbyHost, root : view::View) -> Unit {
+  (self.mounted)(root)
+}
+
+fn lan_known(xs : Array[LanService], id : String) -> Bool {
+  for s in xs {
+    if s.id == id {
+      return true
+    }
+  }
+  false
+}

@@ -19,7 +19,7 @@ test "P2-315b: a located file's row comes to the middle of Drive's list and is c
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   let space = m.drive.get().space
   let base = m.files.get()[0]
@@ -29,12 +29,12 @@ test "P2-315b: a located file's row comes to the middle of Drive's list and is c
   }
   m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_shown(400.0)
+  t.run_for(400.0)
   // (as the web app's router answers the link)
   m.act(comma_app_state::AppAction::OpenDriveSpace(space))
   m.act(comma_app_state::AppAction::OpenDrivePath(["logs"]))
   m.act(comma_app_state::AppAction::PreviewFile(Some("f-80")))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let area = t.get(view::Role::ScrollArea, label=msg("drive_files")).rect
   let middle = area.1 + area.3 / 2.0
   match dlr_row(t, "file-1080.bin") {
@@ -50,7 +50,7 @@ test "P2-315b: a located file's row comes to the middle of Drive's list and is c
   // (another in sight pressed: the list stays)
   let before = dlr_row(t, "file-1082.bin")
   t.click(view::Role::Button, label="file-1082.bin")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(dlr_row(t, "file-1082.bin") == before, "a press moves nothing")
   t.dispose()
 }

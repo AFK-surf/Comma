@@ -640,6 +640,21 @@ defmodule CommaWeb.OrganizationDriveTest do
     )
   end
 
+  test "drive.status reports the Organization Drive only where the round reaches it", ctx do
+    status = Jason.decode!(Tools.Drive.status(%{}, ctx.a.tool))
+
+    assert status["organization_drive"] == %{
+             "mount" => "/org",
+             "available" => true,
+             "writable" => true
+           }
+
+    outsider = comma_user!()
+    elsewhere = tool_context(outsider, Ids.new_group_id(Ids.new_tenant_id()))
+
+    refute Map.has_key?(Jason.decode!(Tools.Drive.status(%{}, elsewhere)), "organization_drive")
+  end
+
   defp team_member!(org, tenant \\ Ids.new_tenant_id()) do
     user = comma_user!()
     {:ok, member} = Accounts.create_user(%{email: user["email"], name: "Member"})

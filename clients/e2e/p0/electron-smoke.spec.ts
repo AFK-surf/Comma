@@ -83,18 +83,10 @@ test("electron app boots with an isolated native bridge", async ({
     const appWindow = await findElectronWindowByNativeRole(app, "main-window");
     video = appWindow.video();
 
-    await expect
-      .poll(() => appWindow.evaluate(() => document.readyState))
-      .toBe("complete");
+    await appWindow.waitForLoadState("load");
     // The renderer reads app preferences from Main before its first render,
     // so the root fills an IPC round trip after the document loads.
-    await expect
-      .poll(() =>
-        appWindow.evaluate(
-          () => (document.getElementById("root")?.childElementCount ?? 0) > 0
-        )
-      )
-      .toBe(true);
+    await expect(appWindow.locator("#root > *").first()).toBeAttached();
     await expect(
       appWindow.evaluate(() => {
         const rendererWindow = window as Window & {

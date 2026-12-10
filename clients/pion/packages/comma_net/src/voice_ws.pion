@@ -408,32 +408,34 @@ pub fn VoiceMediaBridge::send_played(self : VoiceMediaBridge, name : String) -> 
   }
 }
 
-pub struct VoiceAudioCallbacks {
-  pub start : (World, Scope, VoiceMediaBridge) -> Unit
-  pub stop : (Int) -> Unit
-  pub on_pcm : (Int, Bytes) -> Unit
-  pub on_mark : (Int, String) -> Unit
-  pub on_clear : (Int) -> Unit
+///|
+/// `Send` audio lifecycle & media commands dispatched from `comma_net` voice WebSocket threads to the desktop audio host.
+pub enum VoiceAudioCmd {
+  Start(VoiceMediaBridge)
+  Stop(Int)
+  Pcm(Int, ImmBytes)
+  Mark(Int, String)
+  Clear(Int)
 }
 
-let voice_callbacks_box : Mutex[Array[VoiceAudioCallbacks]] = Mutex::new([])
-let voice_override_box : Mutex[Array[(Int, VoiceAudioCallbacks)]] = Mutex::new([])
+let voice_audio_box : Mutex[Array[Channel[VoiceAudioCmd]]] = Mutex::new([])
+let voice_override_box : Mutex[Array[(Int, Channel[VoiceAudioCmd])]] = Mutex::new([])
 
 ///|
-/// Registers the desktop voice audio callbacks used by `NetHost` for active voice calls.
-pub fn register_voice_audio(cb : Option[VoiceAudioCallbacks]) -> Unit {
-  voice_callbacks_box.with_lock(fn(arr : Array[VoiceAudioCallbacks]) -> Unit {
+/// Registers the desktop voice audio command channel used by `NetHost` for active voice calls.
+pub fn register_voice_audio(ch : Option[Channel[VoiceAudioCmd]]) -> Unit {
+  voice_audio_box.with_lock(fn(arr : Array[Channel[VoiceAudioCmd]]) -> Unit {
     arr.clear()
-    match cb {
+    match ch {
       Some(c) => arr.push(c)
       None => ()
     }
   })
 }
 
-fn current_voice_audio() -> Option[VoiceAudioCallbacks] {
-  let mut out : Option[VoiceAudioCallbacks] = None
-  voice_callbacks_box.with_lock(fn(arr : Array[VoiceAudioCallbacks]) -> Unit {
+fn current_voice_audio() -> Option[Channel[VoiceAudioCmd]] {
+  let mut out : Option[Channel[VoiceAudioCmd]] = None
+  voice_audio_box.with_lock(fn(arr : Array[Channel[VoiceAudioCmd]]) -> Unit {
     if arr.length() > 0 {
       out = Some(arr[0])
     }
@@ -441,15 +443,15 @@ fn current_voice_audio() -> Option[VoiceAudioCallbacks] {
   out
 }
 
-fn register_call_override(call_gen : Int, cb : VoiceAudioCallbacks) -> Unit {
-  voice_override_box.with_lock(fn(arr : Array[(Int, VoiceAudioCallbacks)]) -> Unit {
-    let keep : Array[(Int, VoiceAudioCallbacks)] = []
+fn register_call_override(call_gen : Int, ch : Channel[VoiceAudioCmd]) -> Unit {
+  voice_override_box.with_lock(fn(arr : Array[(Int, Channel[VoiceAudioCmd])]) -> Unit {
+    let keep : Array[(Int, Channel[VoiceAudioCmd])] = []
     for item in arr {
       if item.0 != call_gen {
         keep.push(item)
       }
     }
-    keep.push((call_gen, cb))
+    keep.push((call_gen, ch))
     arr.clear()
     for item in keep {
       arr.push(item)
@@ -458,8 +460,8 @@ fn register_call_override(call_gen : Int, cb : VoiceAudioCallbacks) -> Unit {
 }
 
 fn unregister_call_override(call_gen : Int) -> Unit {
-  voice_override_box.with_lock(fn(arr : Array[(Int, VoiceAudioCallbacks)]) -> Unit {
-    let keep : Array[(Int, VoiceAudioCallbacks)] = []
+  voice_override_box.with_lock(fn(arr : Array[(Int, Channel[VoiceAudioCmd])]) -> Unit {
+    let keep : Array[(Int, Channel[VoiceAudioCmd])] = []
     for item in arr {
       if item.0 != call_gen {
         keep.push(item)
@@ -472,18 +474,22 @@ fn unregister_call_override(call_gen : Int) -> Unit {
   })
 }
 
-fn callbacks_for_call(call_gen : Int) -> Option[VoiceAudioCallbacks] {
-  let mut out : Option[VoiceAudioCallbacks] = None
-  voice_override_box.with_lock(fn(arr : Array[(Int, VoiceAudioCallbacks)]) -> Unit {
+fn send_voice_audio(call_gen : Int, cmd : VoiceAudioCmd) -> Unit {
+  let mut out : Option[Channel[VoiceAudioCmd]] = None
+  voice_override_box.with_lock(fn(arr : Array[(Int, Channel[VoiceAudioCmd])]) -> Unit {
     for item in arr {
       if item.0 == call_gen {
         out = Some(item.1)
       }
     }
   })
-  match out {
+  let target = match out {
     Some(_) => out
     None => current_voice_audio()
+  }
+  match target {
+    Some(ch) => ch.send(cmd)
+    None => ()
   }
 }
 
@@ -493,25 +499,25 @@ struct VoiceSocketManager {
   mut active_id : Int
   mut active_q : Option[VoiceOutboundQueue]
   mut active_slot : Option[VoiceCallSlot]
-  mut override_cb : Option[VoiceAudioCallbacks]
+  mut override_ch : Option[Channel[VoiceAudioCmd]]
   mut insecure_tls_for_test : Bool
 }
 
 fn VoiceSocketManager::new(
-  override_cb~ : Option[VoiceAudioCallbacks] = None,
+  override_ch~ : Option[Channel[VoiceAudioCmd]] = None,
   insecure_tls_for_test~ : Bool = false,
 ) -> VoiceSocketManager {
   VoiceSocketManager::{
     active_id: 0,
     active_q: None,
     active_slot: None,
-    override_cb,
+    override_ch,
     insecure_tls_for_test,
   }
 }
 
-fn VoiceSocketManager::callbacks(self : VoiceSocketManager) -> Option[VoiceAudioCallbacks] {
-  match self.override_cb {
+fn VoiceSocketManager::audio_channel(self : VoiceSocketManager) -> Option[Channel[VoiceAudioCmd]] {
+  match self.override_ch {
     Some(c) => Some(c)
     None => current_voice_audio()
   }
@@ -549,8 +555,8 @@ fn VoiceSocketManager::close_call(self : VoiceSocketManager, graceful : Bool) ->
   // 3. Always notify host with `closed_gen` (even if cancelled during Calling before audio started) so pre-connect
   //    mute state for `closed_gen` is released and only a matching active call generation is stopped.
   if closed_gen != 0 {
-    match self.callbacks() {
-      Some(cb) => (cb.stop)(closed_gen)
+    match self.audio_channel() {
+      Some(ch) => { let _ = ch.send(VoiceAudioCmd::Stop(closed_gen)) }
       None => ()
     }
     unregister_call_override(closed_gen)
@@ -606,7 +612,7 @@ fn VoiceSocketManager::open(
   self.active_id = conn_id
   self.active_q = Some(out_q)
 
-  match self.override_cb {
+  match self.override_ch {
     Some(c) => register_call_override(call_gen, c)
     None => ()
   }
@@ -635,7 +641,7 @@ fn open_voice_transport(
   waker : comma_tls::DuplexWaker,
   insecure_test : Bool,
 ) -> Result[VoiceTransport, String] {
-  let proxy = if insecure_test && is_loopback_host(origin.host) {
+  let proxy = if is_loopback_name(origin.host) {
     None
   } else {
     current_proxy_settings(w).for_origin(origin)
@@ -779,10 +785,7 @@ fn dispatch_ws_step(
     }
     WsParseStep::Frame(WsFrame::Binary(pcm)) => {
       if slot.revoked.load() == 0 && pcm.length() > 0 && pcm.length() <= comma_protocol::MAX_VOICE_FRAME_BYTES && pcm.length() % 2 == 0 {
-        match callbacks_for_call(slot.call_gen) {
-          Some(hooks) => (hooks.on_pcm)(slot.call_gen, pcm)
-          None => ()
-        }
+        send_voice_audio(slot.call_gen, VoiceAudioCmd::Pcm(slot.call_gen, pcm.to_imm()))
       }
       None
     }
@@ -790,15 +793,9 @@ fn dispatch_ws_step(
       if slot.revoked.load() == 0 {
         match comma_protocol::decode_voice_server_frame(text) {
           Some(comma_protocol::VoiceServerFrame::OutputClear) =>
-            match callbacks_for_call(slot.call_gen) {
-              Some(hooks) => (hooks.on_clear)(slot.call_gen)
-              None => ()
-            }
+            send_voice_audio(slot.call_gen, VoiceAudioCmd::Clear(slot.call_gen))
           Some(comma_protocol::VoiceServerFrame::OutputMark(name)) =>
-            match callbacks_for_call(slot.call_gen) {
-              Some(hooks) => (hooks.on_mark)(slot.call_gen, name)
-              None => ()
-            }
+            send_voice_audio(slot.call_gen, VoiceAudioCmd::Mark(slot.call_gen, name))
           _ => ()
         }
       }
@@ -816,6 +813,7 @@ fn publish_and_start_audio(
   out_q : VoiceOutboundQueue,
   events : Channel[NetEvent],
 ) -> Bool {
+  let _ = (w, s)
   out_q.mark_established()
   if !slot.attach(conn_id, out_q) {
     // Call was already hung up while handshake was finishing: do NOT start audio.
@@ -823,10 +821,7 @@ fn publish_and_start_audio(
   }
   events.send(NetEvent::VoiceCallOpened(conn_id))
   if slot.try_start_audio() {
-    match callbacks_for_call(slot.call_gen) {
-      Some(hooks) => (hooks.start)(w, s, VoiceMediaBridge::{ slot })
-      None => ()
-    }
+    send_voice_audio(slot.call_gen, VoiceAudioCmd::Start(VoiceMediaBridge::{ slot }))
   }
   true
 }
@@ -1656,20 +1651,25 @@ pub fn run_voice_wss_tls_e2e(w : World) -> Result[Unit, String] {
     })
 
     let events : Channel[NetEvent] = Channel::new(64)
+    let audio_ch : Channel[VoiceAudioCmd] = Channel::new(64)
+    spawn(s, fn() -> Unit {
+      while true {
+        match audio_ch.recv() {
+          Some(VoiceAudioCmd::Start(m)) => {
+            media_box.with_lock(fn(a : Array[VoiceMediaBridge]) -> Unit {
+              a.clear()
+              a.push(m)
+            })
+            let _ = audio_starts.fetch_add(1)
+          }
+          Some(VoiceAudioCmd::Stop(_)) => { let _ = audio_stops.fetch_add(1) }
+          Some(_) => ()
+          None => break
+        }
+      }
+    })
     let mgr = VoiceSocketManager::new(
-      override_cb=Some(VoiceAudioCallbacks::{
-        start: fn(_w : World, _s : Scope, m : VoiceMediaBridge) {
-          let _ = audio_starts.fetch_add(1)
-          media_box.with_lock(fn(a : Array[VoiceMediaBridge]) -> Unit {
-            a.clear()
-            a.push(m)
-          })
-        },
-        stop: fn(_gen : Int) { let _ = audio_stops.fetch_add(1) },
-        on_pcm: fn(_gen : Int, _b : Bytes) { () },
-        on_mark: fn(_gen : Int, _n : String) { () },
-        on_clear: fn(_gen : Int) { () },
-      }),
+      override_ch=Some(audio_ch),
       insecure_tls_for_test=true,
     )
     let first = comma_protocol::encode_voice_start(comma_protocol::VOICE_AUDIO_FORMAT, comma_protocol::VOICE_CLIENT)
@@ -1695,6 +1695,10 @@ pub fn run_voice_wss_tls_e2e(w : World) -> Result[Unit, String] {
       res.with_lock(fn(a : Array[String]) -> Unit { a.push("did not receive both consecutive TLS records") })
     }
     // Send 5 mic PCM frames while server is completely silent.
+    let wait_audio = clock_monotonic_us() + 2000000L
+    while audio_starts.load() == 0 && clock_monotonic_us() < wait_audio {
+      sleep_ms(w, 10)
+    }
     let mut mb : Option[VoiceMediaBridge] = None
     media_box.with_lock(fn(a : Array[VoiceMediaBridge]) -> Unit { if a.length() > 0 { mb = Some(a[0]) } })
     match mb {
@@ -1704,10 +1708,15 @@ pub fn run_voice_wss_tls_e2e(w : World) -> Result[Unit, String] {
           if !ok {
             res.with_lock(fn(a : Array[String]) -> Unit { a.push("send_pcm returned false") })
           }
-          sleep_ms(w, 5)
         }
       }
       None => res.with_lock(fn(a : Array[String]) -> Unit { a.push("audio never started after WSS open") })
+    }
+    // Wait deterministically until the server observes all 5 PCM frames before graceful hangup,
+    // because `close_call(true)` intentionally drops any unsent mic PCM in the outbound queue.
+    let wait_pcm = clock_monotonic_us() + 4000000L
+    while srv_pcm_count.load() < 5 && clock_monotonic_us() < wait_pcm {
+      sleep_ms(w, 5)
     }
     // Graceful hangup: enqueue `session.end` then `close_call(true)` (must NOT drop `session.end`!).
     mgr.send_text(1, comma_protocol::encode_voice_end())
@@ -1717,6 +1726,7 @@ pub fn run_voice_wss_tls_e2e(w : World) -> Result[Unit, String] {
     while srv_ok.load() == 0 && clock_monotonic_us() < wait_end {
       sleep_ms(w, 10)
     }
+    audio_ch.close()
   })
 
   comma_tls::test_tls_listener_close(w, listener)
@@ -1882,19 +1892,22 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
       }
     })
     let evs : Channel[NetEvent] = Channel::new(16)
-    let mgr = VoiceSocketManager::new(
-      override_cb=Some(VoiceAudioCallbacks::{
-        start: fn(_w : World, _s : Scope, _m : VoiceMediaBridge) { let _ = slow_starts.fetch_add(1) },
-        stop: fn(_gen : Int) { () },
-        on_pcm: fn(_gen : Int, _b : Bytes) { () },
-        on_mark: fn(_gen : Int, _n : String) { () },
-        on_clear: fn(_gen : Int) { () },
-      }),
-    )
+    let slow_audio_ch : Channel[VoiceAudioCmd] = Channel::new(16)
+    spawn(s, fn() -> Unit {
+      while true {
+        match slow_audio_ch.recv() {
+          Some(VoiceAudioCmd::Start(_)) => { let _ = slow_starts.fetch_add(1) }
+          Some(_) => ()
+          None => break
+        }
+      }
+    })
+    let mgr = VoiceSocketManager::new(override_ch=Some(slow_audio_ch))
     let t0 = clock_monotonic_us()
     mgr.open(w, s, evs, 1, 1, "ws://127.0.0.1:" + slow_port.to_string() + "/slow", "salix_vk_slow", "{\"type\":\"session.start\"}")
     sleep_ms(w, 40)
     mgr.close_call(false)
+    slow_audio_ch.close()
     let dt_ms = (clock_monotonic_us() - t0) / 1000L
     slow_done.store(1)
     if dt_ms > 2000L {
@@ -2133,30 +2146,37 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
       }
     })
 
-    // Register real-cursor playout callbacks on `NetHost` via `register_voice_audio`.
-    register_voice_audio(Some(VoiceAudioCallbacks::{
-      start: fn(_w : World, _s : Scope, m : VoiceMediaBridge) {
-        let _ = audio_starts.fetch_add(1)
-        media_slot.with_lock(fn(a : Array[VoiceMediaBridge]) -> Unit {
-          a.clear()
-          a.push(m)
-        })
-      },
-      stop: fn(_gen : Int) { let _ = audio_stops.fetch_add(1) },
-      on_pcm: fn(_gen : Int, pcm : Bytes) {
-        let n = pcm.length() / 2
-        play_mu.with_lock(fn(a : Array[Int]) -> Unit { a[0] = a[0] + n })
-      },
-      on_mark: fn(_gen : Int, name : String) {
-        let mut wc = 0
-        play_mu.with_lock(fn(a : Array[Int]) -> Unit { wc = a[0] })
-        play_marks.with_lock(fn(ms : Array[(String, Int)]) -> Unit { ms.push((name, wc)) })
-      },
-      on_clear: fn(_gen : Int) {
-        play_mu.with_lock(fn(a : Array[Int]) -> Unit { a[1] = a[0] })
-        play_marks.with_lock(fn(ms : Array[(String, Int)]) -> Unit { ms.clear() })
-      },
-    }))
+    // Register real-cursor playout channel on `NetHost` via `register_voice_audio`.
+    let e2e_audio_ch : Channel[VoiceAudioCmd] = Channel::new(128)
+    spawn(s, fn() -> Unit {
+      while true {
+        match e2e_audio_ch.recv() {
+          Some(VoiceAudioCmd::Start(m)) => {
+            let _ = audio_starts.fetch_add(1)
+            media_slot.with_lock(fn(a : Array[VoiceMediaBridge]) -> Unit {
+              a.clear()
+              a.push(m)
+            })
+          }
+          Some(VoiceAudioCmd::Stop(_)) => { let _ = audio_stops.fetch_add(1) }
+          Some(VoiceAudioCmd::Pcm(_, pcm)) => {
+            let n = pcm.length() / 2
+            play_mu.with_lock(fn(a : Array[Int]) -> Unit { a[0] = a[0] + n })
+          }
+          Some(VoiceAudioCmd::Mark(_, name)) => {
+            let mut wc = 0
+            play_mu.with_lock(fn(a : Array[Int]) -> Unit { wc = a[0] })
+            play_marks.with_lock(fn(ms : Array[(String, Int)]) -> Unit { ms.push((name, wc)) })
+          }
+          Some(VoiceAudioCmd::Clear(_)) => {
+            play_mu.with_lock(fn(a : Array[Int]) -> Unit { a[1] = a[0] })
+            play_marks.with_lock(fn(ms : Array[(String, Int)]) -> Unit { ms.clear() })
+          }
+          None => break
+        }
+      }
+    })
+    register_voice_audio(Some(e2e_audio_ch))
 
     let info = comma_core::HostInfo::{
       channel: comma_protocol::CommaChannel::Dev,
@@ -2238,6 +2258,10 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
       } else if st == 3 && vc.phase == comma_core::VoiceCallPhase::Connected && srv_saw_resume.load() == 1 {
         // Core automatically reconnected via `session.resume` and returned to Connected!
         // Verify audio stayed alive across resume, then hang up cleanly.
+        let wait_audio_e2e = clock_monotonic_us() + 2000000L
+        while audio_starts.load() == 0 && clock_monotonic_us() < wait_audio_e2e {
+          sleep_ms(w, 10)
+        }
         if audio_starts.load() != 1 || audio_stops.load() != 0 {
           fail_msg.with_lock(fn(a : Array[String]) -> Unit { a.push("audio restarted across session.resume") })
         }
@@ -2251,6 +2275,7 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
     })
     stop_play.store(1)
     register_voice_audio(None)
+    e2e_audio_ch.close()
     stop_srv.store(1)
     let wake = tcp_connect(w, "127.0.0.1", port)
     if wake >= 0 { tcp_close(w, wake) }

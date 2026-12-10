@@ -185,6 +185,34 @@ function webCrate(part: string, dir: string, name: string, extra: string[] = [])
     },
   };
 }
+/// The desktops the Pion desktop app runs on, and a shared library's file on each, as Rust names a cdylib (the app
+/// loads the clients' iroh by that name: clients/pion/packages/comma_mesh).
+const DESKTOPS: Target[] = ["darwin-arm64", "linux-x64", "win32-x64"];
+const sharedLib = (t: Target, name: string) => (t === "darwin-arm64" ? `lib${name}.dylib` : t === "win32-x64" ? `${name}.dll` : `lib${name}.so`);
+/// A crate of the clients' that the phones link as a static library (phoneCrate) and the desktops load as a shared one,
+/// built with `cargo rustc --crate-type cdylib` (Linux and Windows with cargo-zigbuild, as the station's parts): the
+/// phones' recipe, so their keys, are phoneCrate's. Windows' is MinGW's, loaded through its C ABI alone
+/// (LoadLibraryW), so the MSVC-linked app shares no C runtime with it. On a Mac, Apple's strip, as stationCrate's.
+function clientCrate(part: string, dir: string, name: string, lib: string, extra: string[] = []): Part {
+  const phone = phoneCrate(part, dir, name, extra);
+  const desktop = (t: Target) => DESKTOPS.includes(t);
+  const rustc = (t: Target) => { const c = cargoCommand(t, ["--lib", "--crate-type", "cdylib"]); return [c[0] === "build" ? "rustc" : "zigbuild-rustc", ...c.slice(1)]; };
+  return {
+    ...phone,
+    files: (t) => (desktop(t) ? [sharedLib(t, lib)] : phone.files(t)),
+    targets: [...PHONES, ...DESKTOPS],
+    machO: true,
+    recipe: (t) => (desktop(t) ? { cargo: rustc(t), artifact: sharedLib(t, lib), ...(t === "darwin-arm64" ? { strip: APPLE_STRIP } : {}) } : phone.recipe(t)),
+    build(t, out) {
+      if (!desktop(t)) return phone.build(t, out);
+      const target = targetDir(join(ROOT, dir, "target"), part);
+      cargo(rustc(t), join(ROOT, dir), { CARGO_TARGET_DIR: target, ...(t === "darwin-arm64" ? { CARGO_PROFILE_RELEASE_STRIP: "false" } : {}) });
+      const file = join(out, sharedLib(t, lib));
+      copyFileSync(join(target, TRIPLE(t), "release", sharedLib(t, lib)), file);
+      if (t === "darwin-arm64") run(APPLE_STRIP[0]!, [...APPLE_STRIP.slice(1), file]);
+    },
+  };
+}
 /// A crate of the clients' (clients/…), a static library each phone's app links into its core's engine.
 function phoneCrate(part: string, dir: string, name: string, extra: string[] = []): Part {
   return {
@@ -274,9 +302,10 @@ const PARTS: Record<string, Part> = {
     publish: ["darwin-arm64"],
   },
   "station-load": { ...stationCrate("tools/load", () => "station-load", "station-load", VENDORED), env: "E2E_LOAD", publish: ["darwin-arm64"] },
-  // The phones' iroh (clients/packages/mesh/native), which the Android and iOS apps link into their core's engine. It
-  // takes the station's Salix transport as its own source.
-  "client-mesh": phoneCrate("client-mesh", "../../clients/packages/mesh/native", "libcomma_mesh.a", [...VENDORED, "native/mesh/src/salix.rs"]),
+  // The clients' iroh (clients/packages/mesh/native), which the Android and iOS apps link into their core's engine
+  // and the Pion desktop app loads (clients/pion/packages/comma_mesh). It takes the station's Salix transport as its
+  // own source.
+  "client-mesh": clientCrate("client-mesh", "../../clients/packages/mesh/native", "libcomma_mesh.a", "comma_mesh", [...VENDORED, "native/mesh/src/salix.rs"]),
   // The browser's iroh (clients/packages/mesh/wasm), which the web app's core worker loads.
   "web-mesh": webCrate("web-mesh", "../../clients/packages/mesh/wasm", "comma_mesh_wasm", [...VENDORED, "native/mesh/src/salix.rs"]),
 };
@@ -564,16 +593,18 @@ function cargo(args: string[], cwd: string, extra: Record<string, string>) {
   const env = rustEnv(extra);
   const triple = args[args.indexOf("--target") + 1]!.replace(/\.2\.28$/, "");
   rustTarget(triple);
-  if (args[0] === "zigbuild") {
+  if (args[0] === "zigbuild" || args[0] === "zigbuild-rustc") {
     const zig = spawnSync("zig", ["version"], { env, encoding: "utf8" }).stdout?.trim();
     // A Linux machine without zig builds its own platform's for itself (Salix's CI): kept in its cache, never
     // published (only the Macs publish, with zig).
     if (!zig && triple === TRIPLE(host())) {
       log(`no zig here: built for this machine only`);
-      args = ["build", ...args.slice(1).map((a) => a.replace(/\.2\.28$/, ""))];
+      args = [args[0] === "zigbuild" ? "build" : "rustc", ...args.slice(1).map((a) => a.replace(/\.2\.28$/, ""))];
     } else if (zig !== ZIG) log(`zig ${zig ?? "(none)"} here, the key assumes ${ZIG}`);
   }
-  run("cargo", args, { cwd, env });
+  // `cargo rustc` with zig as the linker is cargo-zigbuild's own command (`cargo zigbuild` is its build).
+  if (args[0] === "zigbuild-rustc") run("cargo-zigbuild", ["rustc", ...args.slice(1)], { cwd, env });
+  else run("cargo", args, { cwd, env });
 }
 /// Where a part's cargo build goes: the job's own target (CI sets CARGO_TARGET_DIR), a directory of its own in it.
 const targetDir = (own: string, part: string) => (process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, "native", part) : own);

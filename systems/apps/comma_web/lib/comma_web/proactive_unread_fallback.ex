@@ -13,7 +13,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
 
   use Oban.Worker,
     queue: :comma_external,
-    max_attempts: 1
+    max_attempts: 2
 
   require Logger
 
@@ -40,6 +40,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
       get_in(entry, ["assessment", "code"]) != true and
       get_in(entry, ["assessment", "prep"]) != true and
       get_in(entry, ["assessment", "signal"]) != true and
+      get_in(entry, ["assessment", "junk"]) != true and
       get_in(entry, ["decision", "decision"]) == "notify" and
       entry["state"] not in ~w(handled quiet snoozed failed)
   end
@@ -121,9 +122,19 @@ defmodule CommaWeb.ProactiveUnreadFallback do
       _ -> :skipped
     end
   rescue
-    _ -> :skipped
+    e ->
+      Logger.warning(
+        "proactive_unread_fallback maybe_enqueue failed key=#{inspect(key)} reason=#{Exception.message(e)}"
+      )
+
+      :skipped
   catch
-    _, _ -> :skipped
+    kind, reason ->
+      Logger.warning(
+        "proactive_unread_fallback maybe_enqueue caught key=#{inspect(key)} kind=#{inspect(kind)} reason=#{inspect(reason, limit: 3)}"
+      )
+
+      :skipped
   end
 
   def maybe_enqueue(_workspace, _owner_id, _home_id, _key, _entry, _request_id, _opts),
@@ -131,6 +142,9 @@ defmodule CommaWeb.ProactiveUnreadFallback do
 
   @impl Oban.Worker
   def timeout(_job), do: 30_000
+
+  @impl Oban.Worker
+  def backoff(_job), do: 30
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: args}) do
@@ -165,9 +179,9 @@ defmodule CommaWeb.ProactiveUnreadFallback do
          true <- entry["owner_id"] == owner_id and entry["generation"] == generation,
          true <- eligible?(entry),
          {:ok, messages} <- list_messages_after(group_id, home_id, after_seq),
-         false <- owner_engaged?(messages),
          {:ok, reminder_seq, text} <-
            find_reminder_message(messages, workspace["router_agent_id"], key),
+         false <- owner_engaged_after?(messages, reminder_seq),
          false <- read_past?(workspace_id, reminder_seq),
          targets when targets != [] <-
            ready_targets(workspace, owner_id)
@@ -283,7 +297,12 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     end
   end
 
-  defp owner_engaged?(messages), do: Enum.any?(messages, &owner_message?/1)
+  defp owner_engaged_after?(messages, reminder_seq) when is_integer(reminder_seq) do
+    Enum.any?(
+      messages,
+      &(is_integer(&1["seq"]) and &1["seq"] > reminder_seq and owner_message?(&1))
+    )
+  end
 
   defp owner_message?(msg) do
     cond do

@@ -31,15 +31,38 @@ export const CftTriageObservationSchema = z
     replyText: z.string().optional(),
     reactionEmoji: z.string().optional(),
     explanation: z.string().optional(),
-    delegationCount: z.number().int().nonnegative().default(0),
+    delegationCount: z.number().int().nonnegative(),
     delegationTasks: z.array(z.string()).default([]),
     contextCandidates: z.array(CftObservedContextCandidateSchema).default([]),
-    validationPassed: z.boolean().default(true),
+    validationPassed: z.boolean(),
     promptBytes: z.number().int().nonnegative(),
     llmCalls: z.number().int().nonnegative(),
     latencyMs: z.number().int().nonnegative(),
   })
-  .strict();
+  .strict()
+  .superRefine((obs, ctx) => {
+    if (obs.communicationKind === "reply" && !obs.replyText?.trim()) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["replyText"],
+        message: "a reply observation needs a non-empty replyText",
+      });
+    }
+    if (obs.delegationCount !== obs.delegationTasks.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["delegationCount"],
+        message: "delegationCount must equal the number of delegationTasks",
+      });
+    }
+    if (obs.communicationKind === "reaction" && !obs.reactionEmoji?.trim()) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["reactionEmoji"],
+        message: "a reaction observation needs a non-empty reactionEmoji",
+      });
+    }
+  });
 export type CftTriageObservation = z.infer<typeof CftTriageObservationSchema>;
 
 export const CftTriageRunResultSchema = z
@@ -59,9 +82,15 @@ export const CftShadowRunResultSchema = z
     model: z.string().min(1),
     baseline: CftTriageObservationSchema,
     candidate: CftTriageObservationSchema,
+    variantBaseline: CftTriageObservationSchema.optional(),
+    variantCandidate: CftTriageObservationSchema.optional(),
   })
   .strict();
 export type CftShadowRunResult = z.infer<typeof CftShadowRunResultSchema>;
+
+/** Replays a payload on another production layer (for example Worker snapshots on Group Triage). */
+export const CftLayerOverrideSchema = z.enum(["group_triage"]);
+export type CftLayerOverride = z.infer<typeof CftLayerOverrideSchema>;
 
 export const CftTriageRunParamsSchema = z
   .object({
@@ -70,6 +99,7 @@ export const CftTriageRunParamsSchema = z
     revision: z.string().min(1).default("HEAD"),
     systemsDir: z.string().min(1).optional(),
     resultsPath: z.string().min(1).optional(),
+    layerOverride: CftLayerOverrideSchema.optional(),
     model: z.string().min(1).default("codex"),
     baseUrl: z.string().url().optional(),
     timeoutMs: z.number().int().positive().default(180_000),
@@ -87,6 +117,8 @@ export const CftShadowRunParamsSchema = z
     candidateSystemsDir: z.string().min(1).optional(),
     baselineResultsPath: z.string().min(1).optional(),
     candidateResultsPath: z.string().min(1).optional(),
+    baselineLayerOverride: CftLayerOverrideSchema.optional(),
+    candidateLayerOverride: CftLayerOverrideSchema.optional(),
     model: z.string().min(1).default("codex"),
     baseUrl: z.string().url().optional(),
     timeoutMs: z.number().int().positive().default(180_000),
@@ -126,6 +158,10 @@ export type CftBlindPairwiseJudgeAnswer = z.infer<
 >;
 
 export type CftShadowFlipCategory =
+  | "baseline_invalid_contract"
+  | "candidate_invalid_contract"
+  | "both_invalid_contract"
+  | "identical"
   | "both_silent_no_delegation"
   | "newly_intervened"
   | "newly_silenced"
@@ -146,6 +182,14 @@ export function classifyCftShadowFlip(
   baseline: CftTriageObservation,
   candidate: CftTriageObservation
 ): CftShadowFlipCategory {
+  if (!baseline.validationPassed || !candidate.validationPassed) {
+    if (!baseline.validationPassed && !candidate.validationPassed) {
+      return "both_invalid_contract";
+    }
+    return baseline.validationPassed
+      ? "candidate_invalid_contract"
+      : "baseline_invalid_contract";
+  }
   const baseActive = isActiveIntervention(baseline);
   const candActive = isActiveIntervention(candidate);
   if (!baseActive && !candActive) {
@@ -168,5 +212,18 @@ export function classifyCftShadowFlip(
   if (hasFollowUpCandidate(baseline) !== hasFollowUpCandidate(candidate)) {
     return "follow_up_changed";
   }
-  return "same_action_copy_diff";
+  const sameOutput =
+    baseline.replyText === candidate.replyText &&
+    baseline.reactionEmoji === candidate.reactionEmoji &&
+    baseline.delegationTasks.join("\n") === candidate.delegationTasks.join("\n");
+  return sameOutput ? "identical" : "same_action_copy_diff";
+}
+
+/** Flips that change what the group sees or whether the decision is valid. */
+export function isCftDecisionChange(flip: CftShadowFlipCategory): boolean {
+  return (
+    flip !== "both_silent_no_delegation" &&
+    flip !== "identical" &&
+    flip !== "same_action_copy_diff"
+  );
 }

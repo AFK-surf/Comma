@@ -1,0 +1,44 @@
+// A Team Workspace's Task on one of the member's computers (#7034) through the bridge and the core: a cloud Task on the
+// workspace's model, `work_device` the computer's Connector, whether the computer is enrolled as a station or not.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+import "comma_core"
+
+fn check_team_work_device(also_enrolled : Bool) -> Unit {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  r.b.team(comma_core::TeamCmd::CreateTeam("Test", "test-team"))
+  debug_assert(r.app.host.core.current_workspace() == Some("ws_team"), "team workspace ready")
+  let team_path = "/v1/comma/workspaces/ws_team"
+  let (t, _) = nt_window(r)
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(300.0)
+  let stations = if also_enrolled { "[{\"id\":\"s\",\"name\":\"Mac\",\"online\":true}]" } else { "[]" }
+  debug_assert(r.app.host.respond("GET", team_path + "/stations", 200, "{\"stations\":" + stations + "}"), "roster")
+  debug_assert(r.app.host.respond("GET", team_path + "/devices?limit=50", 200, "{\"devices\":[{\"device_id\":\"d\",\"name\":\"Mac\",\"station_id\":\"s\",\"status\":\"connected\"}],\"next_cursor\":null}"), "devices")
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::NewTaskModelsLoaded([comma_app_state::NewTaskModel::{ id: "catalog-model", name: "Model", vendor: "", family: "", efforts: [], explicit: true, default: true }]))
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("s")))
+  nt_type(t, "Review")
+  t.run_shown(300.0)
+  debug_assert(r.b.model.workspace_team.get(), "team flag lost")
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("s")), "target changed")
+  debug_assert(r.b.model.new_task_model_now().is_some(), "no catalog model")
+  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.run_shown(300.0)
+  let bodies = nt_bodies(r, "POST", team_path + "/tasks")
+  t.dispose()
+  debug_assert(bodies.length() == 1, "expected one cloud Task, got " + bodies.length().to_string())
+  debug_assert(bodies[0].contains("\"work_device\":{\"device_id\":\"d\"}") && bodies[0].contains("\"id\":\"catalog-model\""), bodies[0])
+}
+
+test "new task: a Team Workspace's Task on a computer known only by its Connector goes to the cloud bound to it" {
+  check_team_work_device(false)
+}
+
+test "new task: a Team Workspace's Task on a computer also enrolled as a station goes to the cloud bound to its Connector" {
+  check_team_work_device(true)
+}

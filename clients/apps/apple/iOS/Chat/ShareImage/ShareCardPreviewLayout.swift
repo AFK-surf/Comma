@@ -17,6 +17,84 @@ enum ShareCardPopoverPlacement: Equatable, Sendable {
     case fallbackPopover(anchor: CGPoint)
 }
 
+/// The screen edge a share card comes out of.
+enum ShareCardGenieEdge: Equatable, Sendable {
+    case top
+    case left
+    case right
+    case bottom
+}
+
+/// A share card's emergence geometry for the genie shader: the slit point on screen, how far the card is turned while
+/// its top edge is in the slit, and which corner/point of the card acts as its rotation pivot (`(0, 0)` top-left on a
+/// right-edge housing, `(1, 0)` top-right on a left-edge housing so the card swings downward without clipping the top).
+struct ShareCardGeniePose: Equatable, Sendable {
+    /// How far the card is turned in the slit, in radians clockwise on the screen (0 under a slit on the top edge).
+    var angle: CGFloat
+    /// The slit's middle in overlay coordinates.
+    var slitPoint: CGPoint
+    /// Normalized rotation pivot inside the card's bounds (`(0, 0)` = top-left, `(1, 0)` = top-right, `(0.5, 0.5)` = center).
+    var pivotAnchor: CGPoint
+}
+
+/// Where the share card comes out of the screen and goes back into it: the Dynamic Island, the sensor housing an
+/// iPhone Duo reports on one of its edges, or the top edge where the screen has neither.
+struct ShareCardGenieSlit: Equatable, Sendable {
+    /// The edge the card travels away from.
+    var edge: ShareCardGenieEdge
+    /// How far in from that edge the card starts to show, in points (the middle of the island or housing).
+    var depth: CGFloat
+    /// The middle of the slit along that edge, in overlay points (x for top and bottom, y for left and right).
+    var center: CGFloat
+
+    /// The card's emergence geometry for the genie shader: top-edge slits run straight down; side/bottom housings
+    /// use curved diagonal suction directly between the housing and the card's resting frame.
+    func pose(card: CGRect, in container: CGSize) -> ShareCardGeniePose {
+        switch edge {
+        case .top:
+            return ShareCardGeniePose(
+                angle: 0,
+                slitPoint: CGPoint(x: center, y: depth),
+                pivotAnchor: CGPoint(x: 0.5, y: 0)
+            )
+        case .right:
+            return ShareCardGeniePose(
+                angle: .pi / 2,
+                slitPoint: CGPoint(x: container.width - depth, y: center),
+                pivotAnchor: CGPoint(x: 0.5, y: 0)
+            )
+        case .left:
+            return ShareCardGeniePose(
+                angle: -.pi / 2,
+                slitPoint: CGPoint(x: depth, y: center),
+                pivotAnchor: CGPoint(x: 0.5, y: 0)
+            )
+        case .bottom:
+            return ShareCardGeniePose(
+                angle: .pi,
+                slitPoint: CGPoint(x: center, y: container.height - depth),
+                pivotAnchor: CGPoint(x: 0.5, y: 1)
+            )
+        }
+    }
+
+    /// The slit for a sensor housing at `occlusion` and a card that rests at `card`: the card travels straight away
+    /// from the housing, across the screen where the housing is more to its side than above or below it, so the slit
+    /// is on the edge behind the housing, at the housing's middle.
+    static func housing(_ occlusion: CGRect, card: CGRect, in container: CGSize) -> ShareCardGenieSlit {
+        let dx = card.midX - occlusion.midX
+        let dy = card.midY - occlusion.midY
+        if abs(dx) > abs(dy) {
+            return dx > 0
+                ? ShareCardGenieSlit(edge: .left, depth: max(0, occlusion.midX), center: occlusion.midY)
+                : ShareCardGenieSlit(edge: .right, depth: max(0, container.width - occlusion.midX), center: occlusion.midY)
+        }
+        return dy >= 0
+            ? ShareCardGenieSlit(edge: .top, depth: max(0, occlusion.midY), center: occlusion.midX)
+            : ShareCardGenieSlit(edge: .bottom, depth: max(0, container.height - occlusion.midY), center: occlusion.midX)
+    }
+}
+
 /// Pure layout calculation for the floating share-card preview above or beside the system share sheet across iPhone,
 /// iPhone Duo (cover & unfolded postures, leading/trailing vertical bars, center hinge), and iPad.
 /// Normal cards fit whole at a crisp width; tall cards keep a readable width and scroll vertically in place
@@ -28,14 +106,16 @@ struct ShareCardPreviewLayout: Equatable, Sendable {
     let contentHeight: CGFloat
     /// True when the card is taller than the preview stage at the minimum readable width and scrolls in place.
     let isScrollable: Bool
-    /// Y coordinate of the top emergence slit (vertical center of the Dynamic Island on island phones, 0 otherwise).
-    let clipTop: CGFloat
-    /// Width of the genie funnel neck at `clipTop`.
+    /// Where the card comes out of the screen.
+    let slit: ShareCardGenieSlit
+    /// Width of the genie funnel neck at the slit.
     let neckWidth: CGFloat
     /// Corner radius of the floating card viewport.
     let cornerRadius: CGFloat
     /// Resting hardware Dynamic Island capsule rect in overlay points, or `nil` on iPhone Duo, iPad, and non-island layouts.
     let islandBaseRect: CGRect?
+    /// Resting hardware camera housing rect on iPhone Duo in overlay points for circular pulse feedback, or `nil`.
+    let housingBaseRect: CGRect?
     /// Where `UIActivityViewController` anchors relative to `cardFrame`.
     let popoverPlacement: ShareCardPopoverPlacement
     /// False in ultra-compact heights (such as small candybar landscape) where no clean preview fits above the sheet.
@@ -88,6 +168,9 @@ struct ShareCardPreviewLayout: Equatable, Sendable {
     ///   - hasVerticalBar: True when iPhone Duo is showing its vertical system status/tab column on a side edge.
     ///   - divisionRect: Optional reserved hinge division frame in overlay coordinates (vertical in Book/Half-fold,
     ///     horizontal in Laptop/Inner Portrait) reported by iPhone Duo on iOS 27.1+.
+    ///   - occlusionRect: The sensor housing's frame in overlay coordinates, as an iPhone Duo reports it on iOS 27.1+
+    ///     (the smallest `ReservedRegion.Kind.occlusion`; the status column around it is one too), or `nil`. The card
+    ///     comes out of it instead of the top edge.
     ///   - sheetTopY: Measured top edge of the `.medium` share sheet, or `nil` to use the default estimate.
     ///   - cardSize: Logical size of the rendered `ShareCardImage` (typically `440 × H`).
     ///   - modelIdentifier: Optional hardware identifier override for deterministic layout testing.
@@ -101,6 +184,7 @@ struct ShareCardPreviewLayout: Equatable, Sendable {
         isRegularHeight: Bool = true,
         hasVerticalBar: Bool = false,
         divisionRect: CGRect? = nil,
+        occlusionRect: CGRect? = nil,
         sheetTopY: CGFloat?,
         cardSize: CGSize,
         modelIdentifier: String = ShareCardPreviewLayout.currentModelIdentifier()
@@ -129,10 +213,11 @@ struct ShareCardPreviewLayout: Equatable, Sendable {
                 cardFrame: .zero,
                 contentHeight: 0,
                 isScrollable: false,
-                clipTop: 0,
+                slit: ShareCardGenieSlit(edge: .top, depth: 0, center: containerSize.width * 0.5),
                 neckWidth: 84,
                 cornerRadius: 18,
                 islandBaseRect: nil,
+                housingBaseRect: nil,
                 popoverPlacement: .compactSheet,
                 showsPreview: false
             )
@@ -143,7 +228,14 @@ struct ShareCardPreviewLayout: Equatable, Sendable {
         // no top Dynamic Island pill and never render a capsule pulse.
         let portraitAspect = containerSize.height / max(1, containerSize.width)
         let hasDynamicIsland = !isRegularPopover && !effectiveVerticalBar && safeAreaTop >= 54 && portraitAspect >= 1.8
-        let clipTop: CGFloat = hasDynamicIsland ? max(22, safeAreaTop - 28) : 0
+        // A status bar's strip is an occlusion too: a housing is a spot on the screen, not a band across it.
+        let housing = occlusionRect.flatMap { rect in
+            rect.width > 1 && rect.height > 1 && CGRect(origin: .zero, size: containerSize).intersects(rect)
+                && rect.width < containerSize.width * 0.5 && rect.height < containerSize.height * 0.5 ? rect : nil
+        }
+        let islandSlit = hasDynamicIsland
+            ? ShareCardGenieSlit(edge: .top, depth: max(22, safeAreaTop - 28), center: containerSize.width * 0.5)
+            : nil
         let islandBaseRect: CGRect?
         if hasDynamicIsland {
             let pillWidth = restingDynamicIslandWidth(modelIdentifier: modelIdentifier)
@@ -216,10 +308,11 @@ struct ShareCardPreviewLayout: Equatable, Sendable {
                 cardFrame: .zero,
                 contentHeight: 0,
                 isScrollable: false,
-                clipTop: clipTop,
+                slit: islandSlit ?? ShareCardGenieSlit(edge: .top, depth: 0, center: containerSize.width * 0.5),
                 neckWidth: 84,
                 cornerRadius: 18,
                 islandBaseRect: nil,
+                housingBaseRect: nil,
                 popoverPlacement: fallbackPlacement,
                 showsPreview: false
             )
@@ -250,8 +343,16 @@ struct ShareCardPreviewLayout: Equatable, Sendable {
         let originX = floor(stageMinX + max(0, (availableWidth - displayWidth) * 0.5))
         let originY = floor(topMargin + max(0, (availableHeight - displayHeight) * 0.5))
         let frame = CGRect(x: originX, y: originY, width: floor(displayWidth), height: floor(displayHeight))
-        // Keep the genie ribbon strictly inside the Dynamic Island pill (~90 pt inside the 95 pt pill on iPhone 18 Pro).
-        let neckWidth = min(hasDynamicIsland ? 90 : 98, frame.width * 0.38)
+        // The island's own measure where there is one; else the housing the system reports; else the top edge over
+        // the card.
+        let slit = islandSlit
+            ?? housing.map { ShareCardGenieSlit.housing($0, card: frame, in: containerSize) }
+            ?? ShareCardGenieSlit(edge: .top, depth: 0, center: frame.midX)
+        let sideways = slit.edge == .left || slit.edge == .right
+        // The neck is the card's top edge in the slit, strictly inside the island's pill (~90 pt in the 95 pt one of
+        // iPhone 18 Pro) or a housing's length along its edge.
+        let housingLength = housing.map { sideways ? $0.height : $0.width } ?? .greatestFiniteMagnitude
+        let neckWidth = min(hasDynamicIsland ? 90 : 98, frame.width * 0.38, max(28, housingLength))
         let cornerRadius: CGFloat = isRegularPopover ? 20 : 18
 
         let placement: ShareCardPopoverPlacement
@@ -274,10 +375,11 @@ struct ShareCardPreviewLayout: Equatable, Sendable {
             // differ by 1 pt on handoff.
             contentHeight: isScrollable ? ceil(contentHeight) : frame.height,
             isScrollable: isScrollable,
-            clipTop: clipTop,
+            slit: slit,
             neckWidth: neckWidth,
             cornerRadius: cornerRadius,
             islandBaseRect: islandBaseRect,
+            housingBaseRect: hasDynamicIsland ? nil : housing,
             popoverPlacement: placement,
             showsPreview: true
         )
@@ -293,16 +395,21 @@ struct ShareCardGenieState: Equatable, Sendable {
     var opacity: CGFloat
     /// Elastic Dynamic Island capsule width-pulse in `[0, 1]` (`0` = flush with hardware pill, `1` = peak expansion).
     var islandPulse: CGFloat = 0
+    /// Slower, smooth circular camera-housing pulse on iPhone Duo in `[0, 1]`.
+    var housingPulse: CGFloat = 0
+    /// Progress of curved housing emergence/retraction on iPhone Duo (`0` = inside housing, `1` = settled at rest),
+    /// eased over the full transition window so the curved suction and tilt stay legible.
+    var turn: CGFloat = 0
 
-    static let hidden = ShareCardGenieState(slide: 0, pinch: 1, stretch: 1, backdrop: 0, opacity: 0, islandPulse: 0)
-    static let settled = ShareCardGenieState(slide: 1, pinch: 0, stretch: 0, backdrop: 1, opacity: 1, islandPulse: 0)
+    static let hidden = ShareCardGenieState(slide: 0, pinch: 1, stretch: 1, backdrop: 0, opacity: 0, islandPulse: 0, housingPulse: 0, turn: 0)
+    static let settled = ShareCardGenieState(slide: 1, pinch: 0, stretch: 0, backdrop: 1, opacity: 1, islandPulse: 0, housingPulse: 0, turn: 1)
 }
 
 /// Analytic `f(elapsed)` motion curves calibrated to the Dynamic Island genie emergence & retraction.
 /// Uses closed-form time functions (no frame-to-frame `dt` accumulation) so motion is deterministic across frame rates.
 enum ShareCardGenieMotion {
-    static let openDuration: TimeInterval = 0.42
-    static let closeDuration: TimeInterval = 0.50
+    static let openDuration: TimeInterval = 0.56
+    static let closeDuration: TimeInterval = 0.56
     static let reducedDuration: TimeInterval = 0.20
 
     /// Evaluates the open transition from `from` (default `.hidden`) to `.settled` at `elapsed` seconds.
@@ -312,7 +419,7 @@ enum ShareCardGenieMotion {
             let eased = easeOutCubic(p)
             let b = lerp(from.backdrop, 1, eased)
             let o = lerp(from.opacity, 1, eased)
-            return ShareCardGenieState(slide: 1, pinch: 0, stretch: 0, backdrop: b, opacity: o)
+            return ShareCardGenieState(slide: 1, pinch: 0, stretch: 0, backdrop: b, opacity: o, turn: 1)
         }
         guard elapsed > 0 else { return from }
         if elapsed >= openDuration { return .settled }
@@ -345,13 +452,27 @@ enum ShareCardGenieMotion {
             ? 0
             : islandPulseWave(elapsed: elapsed, onset: 0.015, rise: 0.095, fall: 0.250)
 
+        // Slower, gentler circular camera-housing pulse on iPhone Duo: swells smoothly as the card emerges and breathes
+        // back over the full open window rather than snapping shut mid-flight.
+        let housingPulse = from.turn > 0.001
+            ? 0
+            : housingPulseWave(elapsed: elapsed, onset: 0.010, rise: 0.170, fall: 0.370)
+
+        // Curved housing emergence on iPhone Duo uses a softly underdamped spring (zeta 0.84, response 0.44s) so the
+        // launch starts from zero velocity, glides smoothly out of the camera hole, and settles with an organic tail.
+        let turnLead: TimeInterval = from.turn > 0.001 ? 0 : 0.015
+        let turnSpring = dampedSpring(max(0, elapsed - turnLead), response: 0.44, dampingRatio: 0.84)
+        let turn = lerp(from.turn, 1, turnSpring)
+
         return ShareCardGenieState(
             slide: slide,
             pinch: pinch,
             stretch: stretch,
             backdrop: backdrop,
-            opacity: slide > 0.001 ? 1 : 0,
-            islandPulse: islandPulse
+            opacity: (slide > 0.001 || turn > 0.001) ? 1 : 0,
+            islandPulse: islandPulse,
+            housingPulse: housingPulse,
+            turn: turn
         )
     }
 
@@ -365,7 +486,8 @@ enum ShareCardGenieMotion {
                 pinch: 0,
                 stretch: 0,
                 backdrop: lerp(from.backdrop, 0, eased),
-                opacity: lerp(from.opacity, 0, eased)
+                opacity: lerp(from.opacity, 0, eased),
+                turn: 1
             )
         }
         guard elapsed > 0 else { return from }
@@ -376,6 +498,8 @@ enum ShareCardGenieMotion {
         let stretch: CGFloat
         let backdrop: CGFloat
         let islandPulse: CGFloat
+        let housingPulse: CGFloat
+        let turn: CGFloat
 
         if from.slide >= 0.85 {
             // Phase 1 (0–100 ms): as the share sheet begins dropping away, card keeps full width and stretches gently
@@ -412,6 +536,15 @@ enum ShareCardGenieMotion {
             let carry = from.islandPulse * pow(1 - clamp01(elapsed / 0.16), 2.0)
             let swallow = islandPulseWave(elapsed: elapsed, onset: 0.175, rise: 0.120, fall: 0.195)
             islandPulse = max(carry, swallow)
+
+            let housingCarry = from.housingPulse * pow(1 - clamp01(elapsed / 0.22), 2.0)
+            let housingSwallow = housingPulseWave(elapsed: elapsed, onset: 0.060, rise: 0.160, fall: 0.330)
+            housingPulse = max(housingCarry, housingSwallow)
+
+            // Spring-driven retraction into the iPhone Duo camera housing: starts from zero velocity and pulls cleanly
+            // into the pulsing camera circle while the trailing backdrop melts away.
+            let turnSpring = dampedSpring(max(0, elapsed - 0.03), response: 0.34, dampingRatio: 0.94)
+            turn = lerp(from.turn, 0, turnSpring)
         } else {
             // Interrupted mid-open: retract smoothly without the initial hold and blend the Dynamic Island pulse
             // continuously from `from.islandPulse` up to full catch-swell before contracting cleanly back to 0.
@@ -431,6 +564,17 @@ enum ShareCardGenieMotion {
                 let contracted = cubicBezier(q, x1: 0.22, y1: 0.90, x2: 0.36, y2: 1.00)
                 islandPulse = max(0, 1 - contracted)
             }
+            let housingPeakTime: TimeInterval = 0.16
+            let housingFallTime: TimeInterval = 0.32
+            if elapsed < housingPeakTime {
+                let p = clamp01(elapsed / housingPeakTime)
+                housingPulse = lerp(from.housingPulse, 1, CGFloat(sin(Double(p) * .pi * 0.5)))
+            } else {
+                let q = clamp01((elapsed - housingPeakTime) / housingFallTime)
+                housingPulse = CGFloat(0.5 * (1 + cos(Double(q) * .pi)))
+            }
+            let turnSpring = dampedSpring(elapsed, response: 0.28, dampingRatio: 0.94)
+            turn = lerp(from.turn, 0, turnSpring)
         }
 
         return ShareCardGenieState(
@@ -438,8 +582,10 @@ enum ShareCardGenieMotion {
             pinch: pinch,
             stretch: stretch,
             backdrop: backdrop,
-            opacity: slide > 0.001 ? 1 : 0,
-            islandPulse: islandPulse
+            opacity: (slide > 0.001 || turn > 0.001) ? 1 : 0,
+            islandPulse: islandPulse,
+            housingPulse: housingPulse,
+            turn: max(0, turn)
         )
     }
 
@@ -460,6 +606,24 @@ enum ShareCardGenieMotion {
         let q = clamp01((local - rise) / fall)
         let contracted = cubicBezier(q, x1: 0.22, y1: 0.90, x2: 0.36, y2: 1.00)
         return max(0, 1 - contracted)
+    }
+
+    /// Slower, smooth swell-and-breathe envelope in `[0, 1]` for the circular iPhone Duo camera housing: sine ease-out
+    /// expansion (`rise`) followed by a gentle cosine ease-in-out contraction (`fall`) back to resting size.
+    private static func housingPulseWave(
+        elapsed: TimeInterval,
+        onset: TimeInterval,
+        rise: TimeInterval,
+        fall: TimeInterval
+    ) -> CGFloat {
+        let local = elapsed - onset
+        guard local > 0, local < rise + fall else { return 0 }
+        if local < rise {
+            let p = Double(clamp01(local / rise))
+            return CGFloat(sin(p * .pi * 0.5))
+        }
+        let q = Double(clamp01((local - rise) / fall))
+        return CGFloat(0.5 * (1 + cos(q * .pi)))
     }
 
     /// Evaluates a standard CSS `cubic-bezier(x1, y1, x2, y2)` easing curve at input progress `x` in `[0, 1]`.

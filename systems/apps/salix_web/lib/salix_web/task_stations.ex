@@ -16,13 +16,8 @@ defmodule SalixWeb.TaskStations do
   @cloud_start_budget_ms 15_000
 
   def resolve(scope, %{"kind" => "runtime", "provider" => provider} = model)
-      when is_supported(provider) do
-    # A Team Workspace runs only in the cloud: its Task takes a sandbox of its
-    # own, never a Host, a member's computer or the Cloud VM.
-    if SalixAgent.TeamWorkspace.cloud_only?(scope.group_id),
-      do: sandbox(scope),
-      else: resolve_machine(scope, model)
-  end
+      when is_supported(provider),
+      do: resolve_machine(scope, model)
 
   def resolve(_, _), do: {:error, :invalid_runtime_model}
 
@@ -44,9 +39,11 @@ defmodule SalixWeb.TaskStations do
             limited
 
           _ ->
-            if SalixAgent.Sandboxes.cloud_vm_retired?(scope.group_id),
-              do: sandbox(scope),
-              else: cloudflare(scope, model)
+            case SalixAgent.Sandboxes.cloud_vm_retired_status(scope.group_id) do
+              {:ok, true} -> sandbox(scope)
+              {:ok, false} -> cloudflare(scope, model)
+              {:error, :unavailable} -> {:error, :station_lookup_unavailable}
+            end
         end
     end
   end
@@ -69,7 +66,7 @@ defmodule SalixWeb.TaskStations do
   # it is.
   defp vmm_kind(scope, device_id) do
     if device_id == SalixStore.RuntimeIds.cloud_vm_device_id(scope.group_id) and
-         not SalixAgent.Sandboxes.cloud_vm_retired?(scope.group_id),
+         SalixAgent.Sandboxes.cloud_vm_retired_status(scope.group_id) == {:ok, false},
        do: "cloud_vm",
        else: "station"
   end
@@ -105,11 +102,7 @@ defmodule SalixWeb.TaskStations do
   and the Group's Cloud VM are not a person's computers.
   """
   @spec personal_computers(map()) :: {:ok, [map()]} | {:error, term()}
-  def personal_computers(scope) do
-    if SalixAgent.TeamWorkspace.cloud_only?(scope.group_id),
-      do: {:ok, []},
-      else: member_computers(scope)
-  end
+  def personal_computers(scope), do: member_computers(scope)
 
   defp member_computers(scope) do
     with {:ok, member} <- requester(scope),

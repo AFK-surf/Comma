@@ -78,21 +78,21 @@ test "P2-067: Always-On banner formats expiry in local timezone for both en and 
       renew_seq: 0,
     })),
   )))
-  t.run_shown(120.0)
+  t.run_for(120.0)
   debug_assert(e19d_has(t, "Jan 9"), "UTC+8 rolls 2030-01-08T20:00:00Z to Jan 9 in en")
   debug_assert(!e19d_has(t, "Jan 8"), "must not show UTC literal Jan 8 under UTC+8")
 
   // Switch to zh-CN: must show localized Chinese month/day (1月9日), no English month.
   set_locale(comma_i18n::Locale::ZhCn)
-  t.run_shown(120.0)
+  t.run_for(120.0)
   debug_assert(e19d_has(t, "1月9日"), "zh-CN shows 1月9日")
   debug_assert(!e19d_has(t, "Jan"), "zh-CN must not show English month")
 
   // Stop keepalive on the workspace banner emits ReleaseWorkspaceKeepalive (not single-task EndKeepalive).
   set_locale(comma_i18n::Locale::En)
-  t.run_shown(60.0)
+  t.run_for(60.0)
   t.click(view::Role::Button, label=msg("sandbox_keepalive_stop"))
-  t.run_shown(60.0)
+  t.run_for(60.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReleaseWorkspaceKeepalive), "Stop button emits ReleaseWorkspaceKeepalive")
 
   comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
@@ -126,9 +126,9 @@ test "P2-251: Always-On renew dialog shows 0/0 seats, credit warnings, pins targ
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
     comma_app_state::MoreFeed::KeepaliveRead(Some(initial_ka)),
   )))
-  t.run_shown(120.0)
+  t.run_for(120.0)
   t.click(view::Role::Button, label=msg("sandbox_keepalive_renew"))
-  t.run_shown(120.0)
+  t.run_for(120.0)
   // Default 7 days: $20.03, 0/0 seats MUST be shown (not hidden), credit remaining ($10.00), cap warning ($50 < $85.82),
   // remaining-low warning ($20.03 > $10.00), current expiry Jan 11, projected expiry Jan 8 -> shortens!
   debug_assert(e19d_has(t, "20.03"), "7-day cost estimate shown")
@@ -144,16 +144,16 @@ test "P2-251: Always-On renew dialog shows 0/0 seats, credit warnings, pins targ
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
     comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ ..initial_ka, task: "t-2", task_ids: ["t-2", "t-1"], until: "2030-01-03T00:00:00Z" })),
   )))
-  t.run_shown(80.0)
+  t.run_for(80.0)
   debug_assert(e19d_has(t, "Jan 11"), "pinned current expiry Jan 11 stays consistent when live feed changes")
   debug_assert(e19d_has(t, "t-1"), "pinned target t-1 stays consistent when live feed changes")
 
   // Switch to 30 days ($85.82): confirm submits SetKeepalive("t-1", 30) and does NOT immediately close dialog.
   t.click(view::Role::Button, label=msg("sandbox_keepalive_days_other", args=[("days", "30")]))
-  t.run_shown(80.0)
+  t.run_for(80.0)
   debug_assert(e19d_has(t, "85.82"), "30-day cost estimate shown")
   t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew"))
-  t.run_shown(80.0)
+  t.run_for(80.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::SetKeepalive("t-1", 30)), "confirm submits pinned target t-1 with 30 days")
   debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew")) is Some(_), "dialog stays open while awaiting SetKeepalive settlement")
 
@@ -161,7 +161,7 @@ test "P2-251: Always-On renew dialog shows 0/0 seats, credit warnings, pins targ
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
     comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ ..initial_ka, busy: false, renew_seq: 0 })),
   )))
-  t.run_shown(80.0)
+  t.run_for(80.0)
   debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew")) is Some(_), "dialog stays open on renew failure")
   debug_assert(e19d_has(t, "85.82"), "selected 30-day duration preserved on renew failure")
 
@@ -169,7 +169,7 @@ test "P2-251: Always-On renew dialog shows 0/0 seats, credit warnings, pins targ
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
     comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ ..initial_ka, until: "2030-01-31T00:00:00Z", busy: false, renew_seq: 1 })),
   )))
-  t.run_shown(120.0)
+  t.run_for(120.0)
   debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew")) is None, "dialog closes after SetKeepalive succeeds")
   t.dispose()
 }
@@ -193,6 +193,7 @@ test "P2-073: collaborative task card renders 16px overlapping avatars and Hover
   )))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
     comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{
+      requested_by_avatar: "", host: None,
       id: "t-collab",
       activity: "",
       labels: [],
@@ -282,7 +283,7 @@ test "Dim 3 R4: Tasks List background aligns to main_panel_bg" {
     tasks=[e19d_task("t-1", "Check panel bg", comma_app_state::TaskState::InProgress, 1783121400000L)],
   )
   let t = page(m)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   let mut saw_panel = false
   for d in t.drawn() {
     if d.ground == comma_ui::colors().main_panel_bg && d.w > 400.0 && d.h > 300.0 {
@@ -305,7 +306,7 @@ test "P1-7 & P2-395: 120-card board virtualizes, preserves node identity, and dr
   )
   let fx = effects_of(mb)
   let tb = page(mb)
-  tb.run_shown(120.0)
+  tb.run_for(120.0)
   let mut mounted_cards = 0
   for i in 0..<120 {
     if tb.query(view::Role::Button, label="Task #\{i}") is Some(_) {
@@ -320,7 +321,7 @@ test "P1-7 & P2-395: 120-card board virtualizes, preserves node identity, and dr
   let updated = many.copy()
   updated[0] = e19d_task("t-0", "Task #0 Renamed", comma_app_state::TaskState::InProgress, 1783121400000L)
   mb.act(comma_app_state::AppAction::TasksLoaded(updated))
-  tb.run_shown(120.0)
+  tb.run_for(120.0)
   let after_1 = tb.get(view::Role::Button, label="Task #1").id
   let after_0 = tb.get(view::Role::Button, label="Task #0 Renamed").id
   debug_assert(before_1 == after_1, "board sibling card node identity preserved on single-task update")
@@ -330,7 +331,7 @@ test "P1-7 & P2-395: 120-card board virtualizes, preserves node identity, and dr
   let r0 = tb.get(view::Role::Button, label="Task #0 Renamed").rect
   let r1 = tb.get(view::Role::Button, label="Task #1").rect
   tb.drag(r0.0 + r0.2 * 0.5, r0.1 + r0.3 * 0.5, r1.0 + r1.2 * 0.5, r1.1 + r1.3 * 0.75)
-  tb.run_shown(120.0)
+  tb.run_for(120.0)
   let mut saved_ids : Array[String] = []
   for e in fx {
     match e {
@@ -347,7 +348,7 @@ test "P1-7 & P2-395: 120-card board virtualizes, preserves node identity, and dr
     tasks=many.copy(),
   )
   let tl = page(ml)
-  tl.run_shown(120.0)
+  tl.run_for(120.0)
   let mut mounted_rows = 0
   for i in 0..<120 {
     if tl.query(view::Role::Button, label="Task #\{i}") is Some(_) {
@@ -360,7 +361,7 @@ test "P1-7 & P2-395: 120-card board virtualizes, preserves node identity, and dr
   let lupdated = many.copy()
   lupdated[0] = e19d_task("t-0", "List Task #0 Renamed", comma_app_state::TaskState::InProgress, 1783121400000L)
   ml.act(comma_app_state::AppAction::TasksLoaded(lupdated))
-  tl.run_shown(120.0)
+  tl.run_for(120.0)
   let lafter_1 = tl.get(view::Role::Button, label="Task #1").id
   let lafter_0 = tl.get(view::Role::Button, label="List Task #0 Renamed").id
   debug_assert(lbefore_1 == lafter_1, "list sibling row node identity preserved on single-task update")

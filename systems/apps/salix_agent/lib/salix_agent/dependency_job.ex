@@ -22,6 +22,12 @@ defmodule SalixAgent.DependencyJob do
   its function runs when admission later grants the job a slot, oldest
   waiter first, and its deadline covers the wait. Waiters are bounded per
   Tenant and per node; past either bound the start fails as saturated.
+
+  A caller that passes `yield_when_tight: true` (an optional background
+  call that must never take capacity from a foreground model round) gets a
+  slot only while capacity is slack: fewer than 2 free Tenant slots, fewer
+  than 4 free node slots, or any waiter fails the start at once with
+  `{:error, :dependency_yielded}`. It never waits.
   """
 
   defstruct [
@@ -48,7 +54,7 @@ defmodule SalixAgent.DependencyJob do
   @default_timeout_ms 120_000
 
   @spec start(kind(), String.t(), (-> term()), keyword()) ::
-          {:ok, t()} | {:error, :dependency_saturated | term()}
+          {:ok, t()} | {:error, :dependency_saturated | :dependency_yielded | term()}
   def start(kind, tenant_id, fun, opts \\ [])
       when kind in [:llm, :tool, :loop_control] and
              is_binary(tenant_id) and
@@ -63,7 +69,7 @@ defmodule SalixAgent.DependencyJob do
              tenant_id,
              kind,
              fun,
-             Keyword.get(opts, :wait, false)
+             admission_mode(opts)
            ) do
       timer_ref = SystemsClock.send_after(owner, {:dependency_job_timeout, token}, timeout_ms)
 
@@ -82,6 +88,12 @@ defmodule SalixAgent.DependencyJob do
       false -> {:error, :invalid_dependency_timeout}
       {:error, _} = error -> error
     end
+  end
+
+  defp admission_mode(opts) do
+    if Keyword.get(opts, :yield_when_tight, false),
+      do: :yield_when_tight,
+      else: Keyword.get(opts, :wait, false)
   end
 
   @spec complete(t()) :: :ok
@@ -296,12 +308,13 @@ defmodule SalixAgent.DependencyAdmission do
   # the function to the job directly. Passing it through this server and the
   # task supervisor would copy it twice more, and a round's closure can hold
   # hundreds of kilobytes.
-  def start(owner, tenant_id, kind, fun, wait? \\ false) when is_boolean(wait?) do
+  def start(owner, tenant_id, kind, fun, mode \\ false)
+      when mode in [true, false, :yield_when_tight] do
     unless owner == SystemsRuntime.Proc.self(),
       do: raise(FunctionClauseError, module: __MODULE__, function: :start, arity: 5)
 
     with {:ok, token, pid} <-
-           SystemsRuntime.Server.call(__MODULE__, {:start, owner, tenant_id, kind, wait?}) do
+           SystemsRuntime.Server.call(__MODULE__, {:start, owner, tenant_id, kind, mode}) do
       SystemsRuntime.Proc.send(pid, {:dependency_job_fun, token, fun})
       {:ok, token, pid}
     end
@@ -333,6 +346,15 @@ defmodule SalixAgent.DependencyAdmission do
   end
 
   @impl true
+  def handle_call({:start, owner, tenant_id, kind, :yield_when_tight}, _from, state) do
+    if admitted?(state, tenant_id, kind) and not tight?(state, tenant_id) do
+      start_job(state, owner, tenant_id, kind, :admitted)
+    else
+      Salix.Telemetry.emit_dependency_job(kind, :yielded)
+      {:reply, {:error, :dependency_yielded}, state}
+    end
+  end
+
   def handle_call({:start, owner, tenant_id, kind, wait?}, _from, state) do
     cond do
       admitted?(state, tenant_id, kind) ->
@@ -516,13 +538,30 @@ defmodule SalixAgent.DependencyAdmission do
   defp admitted?(_state, _tenant_id, kind) when kind in @unmetered_kinds, do: true
 
   defp admitted?(state, tenant_id, _kind) do
-    tenant_limit =
-      Map.get_lazy(state.tenant_limits, tenant_id, fn ->
-        limit(:dependency_max_children_per_tenant, @default_per_tenant_limit)
-      end)
+    tenant_limit = tenant_limit(state, tenant_id)
 
     metered_count(state) < limit(:dependency_max_children, @default_global_limit) and
       Map.get(state.tenant_counts, tenant_id, 0) < tenant_limit
+  end
+
+  # Capacity a yielding caller leaves for foreground rounds. Any waiter
+  # already means a foreground call wants a slot.
+  @yield_tenant_free 2
+  @yield_global_free 4
+
+  defp tight?(state, tenant_id) do
+    tenant_limit = tenant_limit(state, tenant_id)
+
+    map_size(state.waiting) > 0 or
+      tenant_limit - Map.get(state.tenant_counts, tenant_id, 0) < @yield_tenant_free or
+      limit(:dependency_max_children, @default_global_limit) - metered_count(state) <
+        @yield_global_free
+  end
+
+  defp tenant_limit(state, tenant_id) do
+    Map.get_lazy(state.tenant_limits, tenant_id, fn ->
+      limit(:dependency_max_children_per_tenant, @default_per_tenant_limit)
+    end)
   end
 
   # Waiters are in `jobs` for their monitors and deadlines but hold no slot.

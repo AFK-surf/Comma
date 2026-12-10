@@ -961,14 +961,15 @@ pub fn sidebar_width_for(want : Double, frame : Double, rail : Bool, content_min
 
 ///|
 /// How wide the Chat Sidebar the person left `width` wide is drawn in a window `frame` wide: no wider than leaves the
-/// route its minimum in the content panel, which the rail's column and the window's inset are not of
-/// (shell-layout.css: `min(width, max(0px, 100cqw - route minimum))`). The width they chose stays theirs.
+/// route its minimum in the content panel, which the rail's column and the window's inset are not of, and the gap
+/// between their cards (shell-layout.css: `min(width, max(0px, 100cqw - route minimum - --comma-split-panel-gap))`).
+/// The width they chose stays theirs.
 pub fn sidebar_drawn_width(width : Double, frame : Double, rail : Bool, content_min_width : Double) -> Double {
   let want = if width < chat_sidebar_min_width { chat_sidebar_min_width } else { width }
   if frame <= 0.0 {
     return want
   }
-  let room = route_width_for(frame, rail, comma_tokens::space_xs) - content_min_width
+  let room = route_width_for(frame, rail, comma_tokens::space_xs) - content_min_width - split_panel_gap
   if room < 0.0 { 0.0 } else if room < want { room } else { want }
 }
 
@@ -2006,6 +2007,8 @@ pub struct Plugin {
   kind : PluginKind
   category : String
   status : PluginStatus
+  // Added to the workspace (the catalog's `installed`), whatever it is doing now: one signing in again stays added.
+  installed : Bool
   tools : Array[String]
   // Its MCPs' ids, as `tools` names them.
   mcp_ids : Array[String]
@@ -2021,12 +2024,12 @@ pub struct Plugin {
 /// The fixture's plugins.
 pub fn fixture_plugins() -> Array[Plugin] {
   [
-    Plugin::{ id: "slack", name: "Slack", summary: "Talk to Comma in Slack channels and DMs", description: "Add the Comma bot to your Slack workspace. Mention it in a channel or send it a direct message to start a task.", icon: "SlackBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read channel"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
-    Plugin::{ id: "feishu", name: "Feishu / Lark", summary: "Hand tasks to Comma from Feishu chats", description: "Create a Comma bot in your Feishu or Lark tenant and chat with it in groups and DMs.", icon: "ChatBubbleIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read chat"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
-    Plugin::{ id: "telegram", name: "Telegram", summary: "Message Comma from Telegram", description: "Connect a Telegram bot so you can send Comma tasks from your phone.", icon: "TelegramBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::NeedsSetup, tools: ["Send message"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
-    Plugin::{ id: "linear", name: "Linear", summary: "Issues, projects and cycles", description: "Let Comma read and update Linear issues, projects and cycles through Linear's MCP server.", icon: "LinearBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Connected, tools: ["Search issues", "Create issue", "Update issue"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
-    Plugin::{ id: "github", name: "GitHub", summary: "Repositories, pull requests and issues", description: "Connect GitHub so Comma can open pull requests, review code and triage issues.", icon: "GithubBrandIcon", kind: PluginKind::Account, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Open pull request", "Comment"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
-    Plugin::{ id: "notion", name: "Notion", summary: "Pages and databases", description: "Let Comma search and write Notion pages and databases.", icon: "NotionBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Search pages", "Create page"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "slack", name: "Slack", summary: "Talk to Comma in Slack channels and DMs", description: "Add the Comma bot to your Slack workspace. Mention it in a channel or send it a direct message to start a task.", icon: "SlackBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, installed: true, tools: ["Send message", "Read channel"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "feishu", name: "Feishu / Lark", summary: "Hand tasks to Comma from Feishu chats", description: "Create a Comma bot in your Feishu or Lark tenant and chat with it in groups and DMs.", icon: "ChatBubbleIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, installed: true, tools: ["Send message", "Read chat"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "telegram", name: "Telegram", summary: "Message Comma from Telegram", description: "Connect a Telegram bot so you can send Comma tasks from your phone.", icon: "TelegramBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::NeedsSetup, installed: false, tools: ["Send message"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "linear", name: "Linear", summary: "Issues, projects and cycles", description: "Let Comma read and update Linear issues, projects and cycles through Linear's MCP server.", icon: "LinearBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Connected, installed: true, tools: ["Search issues", "Create issue", "Update issue"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "github", name: "GitHub", summary: "Repositories, pull requests and issues", description: "Connect GitHub so Comma can open pull requests, review code and triage issues.", icon: "GithubBrandIcon", kind: PluginKind::Account, category: "plugins_category_integrations", status: PluginStatus::Available, installed: false, tools: ["Open pull request", "Comment"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "notion", name: "Notion", summary: "Pages and databases", description: "Let Comma search and write Notion pages and databases.", icon: "NotionBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Available, installed: false, tools: ["Search pages", "Create page"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
   ]
 }
 

@@ -86,9 +86,30 @@ pub fn inbox_joined_of(id : String) -> Option[String] {
 }
 
 ///|
-/// Total Inbox unread + waiting items count for the left rail pip and desktop Dock badge
-/// (`SidebarChrome.tsx:895`: task unreads + actionable incoming task requests including CFT
-/// held replies awaiting review + pending collaboration invitations).
+/// Whether the rail's Inbox carries its dot (SidebarChrome.tsx `useInboxTabUnread`): a request waits for the owner
+/// (`useInboxRequestRows`: one pending, or an accepted company request whose reply waits for review), or a Task the
+/// Inbox lists is unread (`inboxHasUnread`: never one it no longer lists). Nothing else: an invitation to a Task
+/// together, a sent request or a join puts no dot there.
+pub fn AppModel::inbox_tab_unread(self : AppModel) -> Bool {
+  match self.settings_feed.get().incoming_requests {
+    Some(rs) => if inbox_request_rows(rs).length() > 0 { return true }
+    None => ()
+  }
+  let unread = self.inbox_unread.get()
+  if unread.length() == 0 {
+    return false
+  }
+  for t in self.inbox_tasks() {
+    if unread.contains(t.id) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Total Inbox unread + waiting items count for the desktop Dock badge: task unreads + actionable incoming task
+/// requests including CFT held replies awaiting review + pending collaboration invitations.
 pub fn AppModel::inbox_badge_count(self : AppModel) -> Int {
   let mut n = self.inbox_unread.get().length()
   let feed = self.settings_feed.get()

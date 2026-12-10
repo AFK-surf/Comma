@@ -213,7 +213,8 @@ test("Google retry replaces a rejected credential attempt and shows progress", a
       page.getByRole("status", { name: "Loading Google sign-in…" })
     ).toBeVisible();
     await expect(page.getByRole("alert")).toHaveCount(0);
-    await expect.poll(() => stub.googleAttempts).toHaveLength(2);
+    await stub.waitForSecondGoogleAttempt();
+    expect(stub.googleAttempts).toHaveLength(2);
     const loadingSlotBox = await page.locator(".app-login-google-slot").boundingBox();
     const loadingDividerBox = await page.locator(".app-login-divider").boundingBox();
     expect(loadingSlotBox?.height).toBe(44);
@@ -379,7 +380,7 @@ async function expectSignedInAs(page: Page, email: string) {
   // no-op press that leaves the hash history untouched at the bare origin.
   await expect(page).toHaveURL(/\/(#\/)?$/);
   await expect(page.getByTestId("home-first-principles")).toBeVisible();
-  await expect(page.getByTestId("floating-router-button")).toBeVisible();
+  await expect(page.getByTestId("fp-router-hemisphere")).toBeVisible();
 }
 
 async function installGoogleCredentialStub(
@@ -476,6 +477,7 @@ async function startSessionIsolationStub({
   googleFlow?: "credential_rejected" | "otp_required" | "signed_in";
 } = {}) {
   const secondGoogleAttemptGate = deferred<void>();
+  const secondGoogleAttemptReached = deferred<void>();
   const challenges = new Map<string, typeof accountA | typeof accountB>();
   const emailVerifications: unknown[] = [];
   const googleAttempts: unknown[] = [];
@@ -528,6 +530,7 @@ async function startSessionIsolationStub({
     ) {
       googleAttempts.push(await readJson(request));
       if (deferSecondGoogleAttempt && googleAttempts.length === 2) {
+        secondGoogleAttemptReached.resolve();
         await secondGoogleAttemptGate.promise;
       }
       const google = googleFlow === "otp_required" ? googleLink : googleLogin;
@@ -725,6 +728,9 @@ async function startSessionIsolationStub({
     googleLinkVerifications,
     releaseSecondGoogleAttempt() {
       secondGoogleAttemptGate.resolve();
+    },
+    waitForSecondGoogleAttempt() {
+      return secondGoogleAttemptReached.promise;
     },
   };
 }

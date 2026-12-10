@@ -120,12 +120,17 @@ describe("file open actions", () => {
 
   it("does not open a file saved after cancellation, and reuses it on the next action", async () => {
     const save = deferred<typeof saved>();
-    const call = vi.fn<Save>(() => save.promise);
+    const saveStarted = deferred<void>();
+    const call = vi.fn<Save>(() => {
+      saveStarted.resolve();
+      return save.promise;
+    });
     const { action, openDownload } = setup(callWith(call));
     const cancelled = new AbortController();
     const result = action.openApplication(applicationId, cancelled.signal);
     const failure = expect(result).rejects.toMatchObject({ name: "AbortError" });
-    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(1));
+    await saveStarted.promise;
+    expect(call).toHaveBeenCalledTimes(1);
     cancelled.abort();
     save.resolve(saved);
     await failure;

@@ -112,7 +112,7 @@ pub fn render_app(root : view::View, b : Bridge) -> Unit {
 pub fn escape_left_to_settings(m : comma_app_state::AppModel, code : Int, mods : Int) -> Bool {
   code == ui::key_escape && mods == 0 && signals::untracked(fn() {
     m.palette.get() == None &&
-      (m.settings.get() != None || m.new_task.get() != None || m.notifications_popover.get() != comma_app_state::NotificationsPopoverMode::Closed)
+      (m.settings.get() != None || m.new_task.get() != None)
   })
 }
 
@@ -127,17 +127,17 @@ pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) 
     None => false
     Some(k) => {
       let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
-      let (l0, rs0, k0, np0) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get(), b.model.notifications_popover.get()) })
+      let (l0, rs0, k0) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
       let (ro0, rt0) = signals::untracked(fn() { (b.model.ui.router_open.get(), b.model.reply_target.get()) })
       let v0 = signals::untracked(fn() { b.model.sidebar_view() })
       // (a field being typed in keeps its letters: the model reads no sequence then)
       let typing = ui::focused_editor_in_node(root)
       b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
       let (r1, p1, n1, s1) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
-      let (l1, rs1, k1, np1) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get(), b.model.notifications_popover.get()) })
+      let (l1, rs1, k1) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
       let (ro1, rt1) = signals::untracked(fn() { (b.model.ui.router_open.get(), b.model.reply_target.get()) })
       let v1 = signals::untracked(fn() { b.model.sidebar_view() })
-      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || l0 != l1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || np0 != np1
+      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || l0 != l1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1
     }
   }
 }

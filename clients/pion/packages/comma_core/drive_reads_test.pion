@@ -72,3 +72,154 @@ test "P1-222 core: a file listed with a new modified time lets go of its read; l
   let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
   debug_assert(dr_core_text(h, png) == "none", "the old read let go")
 }
+
+fn dr_core_many(n : Int, size : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"entries\":[")
+  for i in 0..<n {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string("{\"path\":\"f\{i}.png\",\"name\":\"f\{i}.png\",\"kind\":\"file\",\"size\":\{size},\"modified_at\":100}")
+  }
+  sb.write_string("],\"truncated\":false}")
+  sb.to_string()
+}
+
+fn dr_core_kept(h : FakeHost, n : Int) -> (Int, Int) {
+  let mut files = 0
+  let mut bytes = 0
+  for i in 0..<n {
+    match h.core.drive_read("synch:comma-drive:f\{i}.png") {
+      Some(DriveRead::Read(b, _)) => {
+        files = files + 1
+        bytes = bytes + b.length()
+      }
+      Some(_) => files = files + 1
+      None => ()
+    }
+  }
+  (files, bytes)
+}
+
+test "P2-390 core: 100 files previewed one after another keep the latest 64 reads; past 128 MB the oldest go first" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, dr_core_many(100, 4)), "the tree")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+  for i in 0..<100 {
+    h.cmd(CoreCmd::ReadDriveFile("synch:comma-drive:f\{i}.png"))
+    debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=f\{i}.png", 200, "PNG\{i % 10}"), "read \{i}")
+  }
+  // (old: every one of the 100 kept until another workspace)
+  let (files, _) = dr_core_kept(h, 100)
+  debug_assert(files == DRIVE_READS_KEPT, "64 kept: \{files}")
+  debug_assert(dr_core_text(h, "synch:comma-drive:f0.png") == "none", "the first let go")
+  debug_assert(dr_core_text(h, "synch:comma-drive:f99.png") == "PNG9", "the latest kept")
+  // (one read again is the latest kept: those read before it go first)
+  h.cmd(CoreCmd::ReadDriveFile("synch:comma-drive:f36.png"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=f36.png", 200, "PNG6"), "read again")
+  h.cmd(CoreCmd::ReadDriveFile("synch:comma-drive:f0.png"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=f0.png", 200, "PNG0"), "the first read again")
+  debug_assert(dr_core_text(h, "synch:comma-drive:f36.png") == "PNG6" && dr_core_text(h, "synch:comma-drive:f37.png") == "none", "the oldest went, not the one read again")
+  // (large files: 8 MB each, at most 128 MB kept all together)
+  let h2 = signed_in_host()
+  h2.cmd(CoreCmd::OpenDrive)
+  let big = 8 * 1024 * 1024
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, dr_core_many(40, big)), "the tree")
+  let _ = h2.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+  let mut body = "xxxxxxxx"
+  while body.length() < big {
+    body = body + body
+  }
+  let mut most = 0
+  for i in 0..<40 {
+    h2.cmd(CoreCmd::ReadDriveFile("synch:comma-drive:f\{i}.png"))
+    debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/drive/file?path=f\{i}.png", 200, body), "read \{i}")
+    let (_, bytes) = dr_core_kept(h2, 40)
+    if bytes > most {
+      most = bytes
+    }
+  }
+  debug_assert(most <= DRIVE_READS_KEPT_BYTES, "never past 128 MB: \{most}")
+  let (files2, bytes2) = dr_core_kept(h2, 40)
+  debug_assert(files2 == DRIVE_READS_KEPT_BYTES / big && bytes2 == files2 * big, "16 of 8 MB kept: \{files2}, \{bytes2}")
+  debug_assert(dr_core_text(h2, "synch:comma-drive:f39.png") != "none", "the latest kept")
+}
+
+test "P2-390 core: a preview closed lets go of its file's read; one in flight drops its late answer" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  dr_core_list(h, 100)
+  let md = "synch:comma-drive:a.md"
+  let png = "synch:comma-drive:a.png"
+  h.cmd(CoreCmd::ReadDriveFile(md))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=a.md", 200, "v1"), "read")
+  let ver = h.core.version_drive()
+  h.cmd(CoreCmd::ForgetDriveFile(md))
+  debug_assert(dr_core_text(h, md) == "none" && h.core.version_drive() > ver, "let go, said")
+  h.cmd(CoreCmd::ReadDriveFile(png))
+  h.cmd(CoreCmd::ForgetDriveFile(png))
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=a.png", 200, "PNG")
+  debug_assert(dr_core_text(h, png) == "none", "the late answer dropped: " + dr_core_text(h, png))
+  h.cmd(CoreCmd::ReadDriveFile(md))
+  debug_assert(dr_core_gets(h, "a.md") == 2, "read again when previewed again")
+}
+
+test "P2-390 core: a file read again after its preview closed takes the new read's answer, never the one let go" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  dr_core_list(h, 100)
+  let id = "synch:comma-drive:a.md"
+  let path = "/v1/comma/groups/g_1/drive/file?path=a.md"
+  h.cmd(CoreCmd::ReadDriveFile(id))
+  h.cmd(CoreCmd::ForgetDriveFile(id))
+  h.cmd(CoreCmd::ReadDriveFile(id))
+  // (old: the first answer was taken for the second read, whose own answer was then dropped)
+  debug_assert(h.respond("GET", path, 200, "old"), "the first read's answer")
+  debug_assert(dr_core_text(h, id) == "reading", "still waiting on the second: " + dr_core_text(h, id))
+  debug_assert(h.respond("GET", path, 200, "new"), "the second read's answer")
+  debug_assert(dr_core_text(h, id) == "new", "the new text: " + dr_core_text(h, id))
+}
+
+test "P2-390 core: 65 files asked at once keep at most 64 reads, in flight ones counted" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, dr_core_many(65, 4)), "the tree")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+  for i in 0..<65 {
+    h.cmd(CoreCmd::ReadDriveFile("synch:comma-drive:f\{i}.png"))
+  }
+  let (n, _) = dr_core_kept(h, 65)
+  // (old: all 65 kept while none had answered)
+  debug_assert(n == DRIVE_READS_KEPT && dr_core_text(h, "synch:comma-drive:f0.png") == "none", "64 kept, the first let go: \{n}")
+  // (the one let go answers late: dropped, nothing kept for it)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=f0.png", 200, "PNG")
+  debug_assert(dr_core_text(h, "synch:comma-drive:f0.png") == "none", "its late answer dropped")
+}
+
+test "P2-390 core: files read, closed and answered leave no read and no read number behind" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, dr_core_many(65, 2)), "listed")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+  for i in 0..<65 {
+    let id = "synch:comma-drive:f\{i}.png"
+    h.cmd(CoreCmd::ReadDriveFile(id))
+    h.cmd(CoreCmd::ForgetDriveFile(id))
+    debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=f\{i}.png", 200, "ok"), "answered")
+  }
+  let d = h.core.live.drive
+  // (old: every file's read number kept after its read was let go)
+  debug_assert(d.reads.length() == 0 && d.read_seq.length() == 0, "nothing kept: reads \{d.reads.length()}, numbers \{d.read_seq.length()}")
+}
+
+test "P2-390 core: a file the listing no longer has fails its read as not_found, said" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  dr_core_list(h, 100)
+  let ver = h.core.version_drive()
+  h.cmd(CoreCmd::ReadDriveFile("synch:comma-drive:gone.md"))
+  // (old: nothing kept nor said: whoever asked waited on it forever)
+  debug_assert(dr_core_text(h, "synch:comma-drive:gone.md") == "failed:not_found" && h.core.version_drive() > ver, "failed, said: " + dr_core_text(h, "synch:comma-drive:gone.md"))
+}

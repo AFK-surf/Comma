@@ -1,4 +1,8 @@
-import { Button } from "@comma/ui/components/Button";
+import {
+  Button,
+  SegmentedIndicator,
+  useSegmentedIndicator,
+} from "@comma/ui/components/Button";
 import { InputField } from "@comma/ui/components/input";
 import type {
   BillingPlan as CommaBillingPlan,
@@ -86,15 +90,24 @@ export function BillingPeriodTabs({
   period: BillingPeriod;
   zh: boolean;
 }) {
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(period);
+
   return (
     <fieldset
       aria-label={zh ? "计费周期" : "Billing period"}
-      className="m-0 -ml-xs flex min-w-0 items-center gap-xs border-0 p-0"
+      className="comma-segmented-track m-0 -ml-xs flex min-w-0 items-center gap-xs border-0 p-0"
+      data-segmented-ready={ready ? "true" : undefined}
+      ref={containerRef}
     >
+      <SegmentedIndicator
+        className="rounded-md bg-quaternary"
+        indicatorRef={indicatorRef}
+      />
       {billingPeriods.map((item) => (
         <button
           aria-pressed={period === item}
-          className={panelTabButton(period === item)}
+          className={panelTabButton(period === item, ready)}
           disabled={!available.includes(item)}
           key={item}
           onClick={() => onChange(item)}

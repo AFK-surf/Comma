@@ -2,6 +2,7 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
   require SystemsRuntime.Proc
 
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
 
   alias SalixAgent.{InternalSessionStore, LLM}
   alias SalixStore.S3
@@ -474,9 +475,9 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
                 end
               end)
 
-            assert_receive {:explicit_turn_llm_request, ^cancelled, [], []}
+            settle_receive({:explicit_turn_llm_request, ^cancelled, [], []})
             SystemsRuntime.Proc.exit(cancelled, :kill)
-            assert_receive {:DOWN, ^ref, :process, ^cancelled, :killed}
+            settle_receive({:DOWN, ^ref, :process, ^cancelled, :killed})
 
             SystemsRuntime.Proc.send(
               SystemsRuntime.Proc.self(),
@@ -527,7 +528,7 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
       assert text =~ "FIRST_QUEUED_REQUEST"
       assert text =~ "SECOND_QUEUED_REQUEST"
       refute text =~ "force-recovered by an operator"
-      refute_receive {:explicit_turn_llm_request, _, _, _}, 100
+      settle_refute_receive({:explicit_turn_llm_request, _, _, _}, 100)
 
       # Both people wait in it: a deliberate silence names each of them.
       SystemsRuntime.Proc.send(
@@ -635,7 +636,7 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
 
     SystemsRuntime.Proc.send(next_pid, {:explicit_turn_llm_response, end_turn("finish-queued")})
     await_settled!(agent_id)
-    refute_receive {:explicit_turn_llm_request, _pid, _messages, _tools}, 200
+    settle_refute_receive({:explicit_turn_llm_request, _pid, _messages, _tools}, 200)
   end
 
   test "the round budget releases input whose every round calls a tool", %{agent_id: agent_id} do
@@ -655,7 +656,7 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
     assert SalixAgent.InternalSession.rounds_since_fresh_input(parked) == 0
     assert SalixAgent.InternalSession.consecutive_unsettled_rounds(parked) == 0
     refute SalixAgent.InternalSession.has_unprocessed_stable_work?(parked)
-    refute_receive {:explicit_turn_llm_request, _pid, _messages, _tools}, 200
+    settle_refute_receive({:explicit_turn_llm_request, _pid, _messages, _tools}, 200)
 
     deliver!(agent_id, "turn-outcome:budget-fresh", "new input resumes the parked session")
     respond!(end_turn("budget-finish"))
@@ -821,7 +822,7 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
   end
 
   defp await_request! do
-    assert_receive {:explicit_turn_llm_request, pid, messages, tools}
+    settle_receive({:explicit_turn_llm_request, pid, messages, tools})
     {pid, messages, tools}
   end
 
@@ -1009,20 +1010,15 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
     session
   end
 
-  defp await_settled!(agent_id, attempts \\ 3000)
+  defp await_settled!(agent_id) do
+    settle_until(fn ->
+      session = read_session!(agent_id)
 
-  defp await_settled!(_agent_id, 0), do: flunk("session did not settle")
-
-  defp await_settled!(agent_id, attempts) do
-    session = read_session!(agent_id)
-
-    if SalixAgent.InternalSession.last_ack_message_id(session) ==
-         List.last(SalixAgent.InternalSession.get(session, :messages)).id do
-      session
-    else
-      SystemsRuntime.Proc.sleep(10)
-      await_settled!(agent_id, attempts - 1)
-    end
+      if SalixAgent.InternalSession.last_ack_message_id(session) ==
+           List.last(SalixAgent.InternalSession.get(session, :messages)).id do
+        session
+      end
+    end) || flunk("session did not settle")
   end
 
   defp put_or_delete_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)

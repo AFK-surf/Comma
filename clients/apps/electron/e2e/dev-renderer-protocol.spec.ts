@@ -45,7 +45,8 @@ test("renderer reload cancels stalled dev assets and admits the fresh document",
     // One of the 32 total loader permits stays reserved for a replacement
     // document, so only 31 of the 32 requested old assets may reach upstream
     // before reload.
-    await expect.poll(() => stub.slowRequestCount).toBe(stalledAssetCount - 1);
+    await stub.waitForSlowRequestCount(stalledAssetCount - 1);
+    expect(stub.slowRequestCount).toBe(stalledAssetCount - 1);
     expect(stub.activeSlowResponses).toBe(stalledAssetCount - 1);
     expect(stub.http2RequestCount).toBe(stalledAssetCount);
 
@@ -56,8 +57,10 @@ test("renderer reload cancels stalled dev assets and admits the fresh document",
     // The 32nd old request was already waiting inside the protocol handler.
     // Once an old body releases an asset permit it may reach upstream, but its
     // disconnected native consumer must immediately cancel the returned body.
-    await expect.poll(() => stub.slowRequestCount).toBe(stalledAssetCount);
-    await expect.poll(() => stub.activeSlowResponses).toBe(0);
+    await stub.waitForSlowRequestCount(stalledAssetCount);
+    expect(stub.slowRequestCount).toBe(stalledAssetCount);
+    await stub.waitForActiveSlowResponses(0);
+    expect(stub.activeSlowResponses).toBe(0);
   } finally {
     try {
       if (app) await closeElectronTestApp(app);
@@ -83,6 +86,22 @@ async function startDevRendererStub() {
   const pendingResponses = new Set<Http2ServerResponse>();
   const sessions = new Set<ServerHttp2Session>();
   const sockets = new Set<Socket>();
+  const observers = new Set<() => void>();
+  const notifyObservers = () => {
+    for (const observe of observers) observe();
+  };
+  const waitForCondition = (predicate: () => boolean) => {
+    if (predicate()) return Promise.resolve();
+    return new Promise<void>((done) => {
+      const observe = () => {
+        if (!predicate()) return;
+        observers.delete(observe);
+        done();
+      };
+      observers.add(observe);
+      observe();
+    });
+  };
   const server = createSecureServer(
     {
       allowHTTP1: true,
@@ -107,12 +126,14 @@ async function startDevRendererStub() {
         slowRequestCount += 1;
         activeSlowResponses += 1;
         pendingResponses.add(response);
+        notifyObservers();
         let settled = false;
         const settle = () => {
           if (settled) return;
           settled = true;
           activeSlowResponses -= 1;
           pendingResponses.delete(response);
+          notifyObservers();
         };
         response.once("close", settle);
         response.once("finish", settle);
@@ -189,6 +210,12 @@ async function startDevRendererStub() {
     },
     get slowRequestCount() {
       return slowRequestCount;
+    },
+    waitForActiveSlowResponses(count: number) {
+      return waitForCondition(() => activeSlowResponses === count);
+    },
+    waitForSlowRequestCount(count: number) {
+      return waitForCondition(() => slowRequestCount >= count);
     },
   };
 }

@@ -218,7 +218,9 @@ defmodule SalixIM.ChildTaskReport do
   `SalixIM.ConversationActor.get_conversation/1` gives it) is still active
   but its Worker stopped without a result (`SalixIM.TaskWorkerWatch` would
   tell the Router, which is silent here). One Message per stopped
-  delegation `epoch`. `:ok`, or an error to retry.
+  delegation `epoch`. `:ok` when this call appended it, `:unchanged` when
+  nothing new was appended (the same `epoch` was already reported, or the
+  origin Task takes no report), or an error to retry.
   """
   def notify_parent_stopped(conversation, reason, epoch) when is_integer(epoch) do
     case {conversation, report_origin(conversation)} do
@@ -238,7 +240,7 @@ defmodule SalixIM.ChildTaskReport do
         })
 
       _other ->
-        :ok
+        :unchanged
     end
   end
 
@@ -246,29 +248,33 @@ defmodule SalixIM.ChildTaskReport do
     child_id = conversation["conversation_id"]
     version = conversation["provider_status_version"] || 0
 
-    with {:ok, summary} <- result_summary(conversation, recent_messages) do
-      deliver(
-        group_id,
-        origin_id,
-        "child-task-report:#{child_id}:#{status}:#{Integer.to_string(version)}",
-        %{
-          "content" =>
-            content(
-              conversation,
-              status,
-              summary <>
-                "\n\nContinue your own Task with this result. The child Task's full conversation stays in that Task."
-            ),
-          "metadata" => %{
-            "message_type" => @message_type,
-            "child_task_conversation_id" => child_id,
-            "child_task_status" => status
-          }
-        }
-      )
+    with {:ok, summary} <- result_summary(conversation, recent_messages),
+         result when result in [:ok, :unchanged] <-
+           deliver(
+             group_id,
+             origin_id,
+             "child-task-report:#{child_id}:#{status}:#{Integer.to_string(version)}",
+             %{
+               "content" =>
+                 content(
+                   conversation,
+                   status,
+                   summary <>
+                     "\n\nContinue your own Task with this result. The child Task's full conversation stays in that Task."
+                 ),
+               "metadata" => %{
+                 "message_type" => @message_type,
+                 "child_task_conversation_id" => child_id,
+                 "child_task_status" => status
+               }
+             }
+           ) do
+      :ok
     end
   end
 
+  # `:ok` when this call appended the report, `:unchanged` when nothing new
+  # was appended, or an error to retry.
   defp deliver(group_id, origin_id, key, attrs) do
     attrs =
       attrs
@@ -276,17 +282,21 @@ defmodule SalixIM.ChildTaskReport do
       |> Map.put("role_label", "runtime")
 
     case ConversationServer.append_child_task_report(group_id, origin_id, attrs) do
-      {:ok, _message_or_not_reported} ->
+      {:ok, %{"inserted" => true}} ->
         :ok
+
+      # Reported already under this key, or not reported.
+      {:ok, _message_or_not_reported} ->
+        :unchanged
 
       # The origin Task is gone.
       {:error, :not_found} ->
-        :ok
+        :unchanged
 
       # Reported already under this key, read from Messages that have moved
       # on since: the first report stands.
       {:error, {:conflict, _reason}} ->
-        :ok
+        :unchanged
 
       {:error, reason} = error ->
         Logger.warning(

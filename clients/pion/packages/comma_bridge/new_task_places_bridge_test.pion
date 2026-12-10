@@ -1,6 +1,6 @@
 // The New task window's places over the demo core, as the desktop draws it (NewStationTaskDialog.tsx #6674, #6696):
-// the account's machines read once per opening (`GET /stations`, `GET /devices`), no station chosen by default (none is
-// reached without the device mesh), one chosen holding Create back; Code's repositories read as it is chosen, the chosen repository's
+// the account's machines read once per opening (`GET /stations`, `GET /devices`), no station chosen by default, one
+// chosen asking its station's runs over the device mesh and holding Create back where it cannot be reached; Code's repositories read as it is chosen, the chosen repository's
 // branches, and `coding.start` carrying what runs the sandbox and the default branch (`chosenBase`). Made-up data.
 
 import "comma_app"
@@ -13,7 +13,7 @@ fn np_count(r : Run, method : String, prefix : String) -> Int {
   nt_bodies(r, method, prefix).length()
 }
 
-test "New task places: the machines are read once per opening; no station is chosen by default; one chosen holds Create back" {
+test "New task places: the machines are read once per opening; no station is chosen by default; one chosen asks its station over the mesh and, unreachable, holds Create back" {
   let hold = NtHold::{ on: false }
   let r = nt_run(hold, [])
   let m = r.b.model
@@ -30,7 +30,16 @@ test "New task places: the machines are read once per opening; no station is cho
   debug_assert(nt_target(m) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the cloud stays chosen: no station is reached without the device mesh")
   r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_lab")))
   t.run_shown(300.0)
-  debug_assert(nt_drawn(t, "Lab Mac") && nt_drawn(t, comma_app::msg("compute_workload_problem_host_unreachable")), "it says it cannot be reached from here: \{nt_drawn_list(t)}")
+  // Its station's runs are asked for over the device mesh: who the account is to its stations first, then the endpoint.
+  debug_assert(nt_drawn(t, "Lab Mac") && np_count(r, "GET", "/v1/comma/stations/me") == 1, "its station's runs asked for: \{nt_drawn_list(t)}")
+  debug_assert(!nt_drawn(t, comma_app::msg("compute_workload_problem_host_unreachable")), "nothing wrong said while they are read")
+  debug_assert(r.app.host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"]}"), "stations/me")
+  debug_assert(r.app.host.mesh_opens.length() == 1, "the endpoint asked for")
+  // (this build has no mesh: the station cannot be reached, and the window says so)
+  r.app.host.mesh_opened(r.app.host.mesh_opens[0].0, Err("unavailable: the mesh's library is not in this build"))
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(nt_drawn(t, comma_app::msg("compute_workload_problem_host_unreachable")), "it says it cannot be reached from here: \{nt_drawn_list(t)}")
   nt_type(t, "Run the tests")
   t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
   t.run_shown(300.0)
@@ -40,7 +49,9 @@ test "New task places: the machines are read once per opening; no station is cho
   r.b.act(comma_app_state::AppAction::OpenNewTask)
   r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetCloud))
   t.run_shown(300.0)
-  debug_assert(np_count(r, "GET", ws_demo_path + "/stations") == 2 && np_count(r, "GET", ws_demo_path + "/devices?limit=50") == 2, "once more for the second opening")
+  // (the roster read once more; its station events, opened after the first read, are not a read of it)
+  let roster_reads = np_count(r, "GET", ws_demo_path + "/stations") - np_count(r, "GET", ws_demo_path + "/stations/events")
+  debug_assert(roster_reads == 2 && np_count(r, "GET", ws_demo_path + "/devices?limit=50") == 2, "once more for the second opening: " + roster_reads.to_string())
   t.dispose()
 }
 
@@ -67,4 +78,21 @@ test "New task places: Code reads the repositories, the chosen one's branches; c
   let bodies = nt_bodies(r, "POST", ws_demo_path + "/coding/sessions")
   debug_assert(bodies.length() == 1 && bodies[0].contains("\"text\":\"Fix the footer\",\"repo\":{\"owner\":\"example\",\"name\":\"repo\",\"base_ref\":\"main\"},\"model\":{\"provider\":\"codex\"}}"), "coding.start: \{bodies.length()} \{if bodies.length() > 0 { bodies[0] } else { "" }}")
   t.dispose()
+}
+
+test "New task places: switching workspace with the window open lets the workspace it held go; closed, nothing is held (review probe 5)" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  let a = ws_demo_path + "/stations"
+  debug_assert(r.app.host.respond("GET", a, 200, "{\"stations\":[]}"), "its workspace's list")
+  r.b.sync()
+  debug_assert(r.app.host.stream_open(a + "/events"), "its events followed")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_team")))
+  r.b.sync()
+  debug_assert(r.app.host.core.current_workspace() == Some("ws_team"), "switched")
+  r.b.act(comma_app_state::AppAction::CloseNewTask)
+  r.b.sync()
+  debug_assert(!r.app.host.stream_open(a + "/events") && !r.app.host.stream_open("/v1/comma/workspaces/ws_team/stations/events"), "nothing held once closed")
 }

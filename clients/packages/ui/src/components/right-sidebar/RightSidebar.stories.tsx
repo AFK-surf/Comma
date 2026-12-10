@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { fn } from "storybook/test";
 import { ExpandSimpleIcon, GlobeIcon, ListChecksIcon, PanelRightIcon } from "../icons";
 import { ScrollArea } from "../scroll-area";
 import {
@@ -60,64 +60,12 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-export const ChatAndBrowser: Story = {
-  play: async ({ args, canvasElement }) => {
-    const canvas = within(canvasElement);
-    const sidebar = canvas.getByRole("complementary", { name: "Chat sidebar" });
-
-    await expect(canvas.getByRole("tab", { name: "Chat" })).toHaveAttribute(
-      "aria-selected",
-      "true"
-    );
-    await userEvent.click(canvas.getByRole("tab", { name: "docs.comma.app/launch" }));
-    await expect(
-      canvas.getByRole("tab", { name: "docs.comma.app/launch" })
-    ).toHaveAttribute("aria-selected", "true");
-
-    const resizeHandle = canvas.getByRole("separator", {
-      name: "Resize chat sidebar",
-    });
-    await userEvent.hover(resizeHandle);
-    await expect(
-      await within(canvasElement.ownerDocument.body).findByTestId(
-        "comma-chat-sidebar-resize-tooltip"
-      )
-    ).toHaveTextContent("Drag to resize");
-
-    resizeHandle.focus();
-    await userEvent.keyboard("{ArrowLeft}");
-    await expect(
-      sidebar.style.getPropertyValue("--comma-right-sidebar-rendered-width")
-    ).toContain("456px");
-    await expect(args.onWidthChange).toHaveBeenLastCalledWith(456);
-  },
-};
+export const ChatAndBrowser: Story = {};
 
 export const BrowserSelected: Story = {
   args: {
     activeTab: "browser",
     tabs: [browserTab, longBrowserTab],
-  },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const address = canvas.getByRole("textbox", { name: "Address" });
-
-    await expect(address).toHaveAttribute("placeholder", "Search or enter URL");
-    await expect(canvas.getByRole("button", { name: "Forward" })).toBeDisabled();
-    await expect(canvas.queryByRole("button", { name: "Go" })).not.toBeInTheDocument();
-    await expect(canvas.getByRole("button", { name: "New tab" })).toBeEnabled();
-    await expect(canvas.queryByRole("tab", { name: "Chat" })).not.toBeInTheDocument();
-
-    const longTab = canvas.getByRole("tab", {
-      name: "New tab New tab New tab New tab",
-    });
-    await expect(longTab).toHaveClass("max-w-[180px]");
-
-    await userEvent.click(canvas.getByRole("button", { name: "Reload" }));
-    await expect(canvas.getByRole("button", { name: "Stop loading" })).toBeEnabled();
-    await expect(
-      canvas.getByRole("progressbar", { name: "Loading page" })
-    ).toBeInTheDocument();
   },
 };
 

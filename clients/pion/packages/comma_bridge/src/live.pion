@@ -13,7 +13,7 @@ import "json"
 import "signals"
 import "ui"
 
-// The largest file Drive's preview reads as text (bytes): a larger one keeps its placeholder.
+// The largest file Drive's listing carries as its text (bytes): a larger one's preview reads its start from its bytes.
 let PREVIEW_MAX_BYTES : Int64 = 524288L
 
 // --- Which area is shown -----------------------------------------------------------------------------------------------
@@ -38,7 +38,7 @@ fn Bridge::areas_from_model(self : Bridge, route : comma_app_state::Route) -> Un
     return
   }
   // (the floating Router opened on another page first: its chat opened then, as Home would)
-  if !self.home_opened && self.model.router_chat_shown() {
+  if place != "home" && !self.home_opened && self.model.router_chat_shown() {
     self.home_opened = true
     send(comma_core::CoreCmd::OpenHomeChat)
   }
@@ -688,11 +688,35 @@ fn Bridge::ask_effect(self : Bridge, fx : comma_app_state::AskFx) -> Unit {
       // (a host with no way to read its position says so at once: nothing is waited on)
       None => self.model_do(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskLocated(id, always, comma_app_state::AskPosition::PositionUnavailable)))
     }
-    // (`always` also turns on Settings' Share location where the client has it: this one keeps no such setting yet)
-    comma_app_state::AskFx::ShareLocation(id, latitude, longitude, accuracy, _always) =>
-    match request(id) {
-      Some((group, conv, req)) => send(comma_core::CoreCmd::ShareRequestLocation(group, conv, req, latitude, longitude, accuracy))
-      None => ()
+    // (`always` also turns on Settings' Share location for the card's own workspace and caches the coordinates with the
+    // native OS sample timestamp `read_at`, strictly verifying the card's workspace still matches the active workspace)
+    comma_app_state::AskFx::ShareLocation(id, latitude, longitude, accuracy, always) => {
+      let sample_ts = match self.card_location_ts.get(id) {
+        Some(t) if t > 0L => t
+        _ => self.ports.core.now_ms()
+      }
+      self.card_location_ts.remove(id)
+      match request(id) {
+        Some((group, conv, req)) => {
+          if always {
+            let acct = self.ports.core.account_key()
+            let card_ws = self.ports.core.workspace_for_group(group)
+            let cur_ws = self.ports.core.current_workspace()
+            match (card_ws, cur_ws) {
+              (Some(cws), Some(aws)) if acct != "" && cws == aws => {
+                let read_at = comma_protocol::iso8601_utc(sample_ts)
+                send(comma_core::CoreCmd::SetLocationSharing(acct, cws, true))
+                send(comma_core::CoreCmd::ReportClientLocation(acct, cws, Some(comma_protocol::ClientLocation::{ latitude, longitude, accuracy_m: accuracy, read_at })))
+                self.location_sharing_seen = true
+                self.model_do(comma_app_state::AppAction::LocationSharingLoaded(true, false))
+              }
+              _ => ()
+            }
+          }
+          send(comma_core::CoreCmd::ShareRequestLocation(group, conv, req, latitude, longitude, accuracy))
+        }
+        None => ()
+      }
     }
     // (the Plugins page's install, of the workspace worked in: a request of another workspace's plugin is added there)
     comma_app_state::AskFx::Install(plugin, workspace) =>
@@ -720,10 +744,84 @@ pub fn Bridge::on_locate(self : Bridge, ask : (String, Bool) -> Unit) -> Unit {
 }
 
 ///|
-/// The host's answer to `on_locate` for the card `id`.
-pub fn Bridge::located(self : Bridge, id : String, always : Bool, at : comma_app_state::AskPosition) -> Unit {
+/// Active `(account_key, workspace_id)` used to bind async host operations so switching accounts or workspaces never
+/// leaks a stale result into the newly selected workspace.
+pub fn Bridge::location_context(self : Bridge) -> (String, String) {
+  (self.ports.core.account_key(), self.ports.core.current_workspace().unwrap_or(""))
+}
+
+///|
+/// Current wall-clock epoch milliseconds from the core clock (deterministic in tests, real wall clock in production).
+pub fn Bridge::now_ms(self : Bridge) -> Int64 {
+  self.ports.core.now_ms()
+}
+
+///|
+/// The host's answer to `on_locate` for the card `id`. Carries the native OS sample timestamp `sample_ts_ms` so
+/// "Always share" preserves `CLLocation.timestamp` / `GetTimestamp`, and drops stale results whose initiating
+/// `(account_key, workspace_id)` no longer matches the active context.
+pub fn Bridge::located(
+  self : Bridge,
+  id : String,
+  always : Bool,
+  at : comma_app_state::AskPosition,
+  sample_ts_ms~ : Int64 = 0L,
+  account_key~ : String = "",
+  workspace_id~ : String = "",
+) -> Unit {
+  let (cur_acct, cur_ws) = self.location_context()
+  if (account_key != "" && account_key != cur_acct) || (workspace_id != "" && workspace_id != cur_ws) {
+    return
+  }
+  if sample_ts_ms > 0L {
+    self.card_location_ts.set(id, sample_ts_ms)
+  }
   self.model_do(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskLocated(id, always, at)))
   self.sync()
+}
+
+///|
+/// The host's way to authorize OS location & read coordinates when Settings › Privacy › Share location is turned on.
+pub fn Bridge::on_location_share(self : Bridge, ask : (Bool) -> Unit) -> Unit {
+  self.location_share_ask = Some(ask)
+}
+
+///|
+/// The host's answer to `on_location_share`: commits the workspace setting and latest coordinates (or denial) into Core + AppModel,
+/// dropping any stale result whose `(account_key, workspace_id)` no longer matches the active context.
+pub fn Bridge::location_share_resolved(
+  self : Bridge,
+  enabled : Bool,
+  denied : Bool,
+  loc : Option[comma_protocol::ClientLocation],
+  account_key~ : String = "",
+  workspace_id~ : String = "",
+) -> Unit {
+  let (cur_acct, cur_ws) = self.location_context()
+  if (account_key != "" && account_key != cur_acct) || (workspace_id != "" && workspace_id != cur_ws) {
+    return
+  }
+  (self.ports.dispatch)(comma_core::CoreCmd::SetLocationSharing(cur_acct, cur_ws, enabled))
+  (self.ports.dispatch)(comma_core::CoreCmd::ReportClientLocation(cur_acct, cur_ws, if enabled { loc } else { None }))
+  self.location_sharing_seen = enabled
+  self.model_do(comma_app_state::AppAction::LocationSharingLoaded(enabled, denied))
+  self.sync()
+}
+
+///|
+/// Updates the cached device coordinates in Core when Share location is already enabled (e.g. on focus return), or clears
+/// them immediately when `loc` is `None` (OS permission revoked/denied/unavailable).
+pub fn Bridge::report_client_location(
+  self : Bridge,
+  loc : Option[comma_protocol::ClientLocation],
+  account_key~ : String = "",
+  workspace_id~ : String = "",
+) -> Unit {
+  let (cur_acct, cur_ws) = self.location_context()
+  if (account_key != "" && account_key != cur_acct) || (workspace_id != "" && workspace_id != cur_ws) {
+    return
+  }
+  (self.ports.dispatch)(comma_core::CoreCmd::ReportClientLocation(cur_acct, cur_ws, loc))
 }
 
 // What became of the open chat's cards as the core knows it: an answered question, a request no longer pending.
@@ -943,14 +1041,22 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
     }
     self.surf.drive_stamps.set(f.id, stamp)
   }
-  // (a file read is shown as text: Markdown and code under the preview's bound)
+  // (a file read is shown as text: Markdown and code under the preview's bound; the text kept only while the core keeps
+  // the file's bytes (its reads bounded, a closed preview's let go), the one previewed read again where they went)
   for f in v.files {
     let kind = comma_app_state::kind_of_name(f.name)
     let text = kind == comma_app_state::FileKind::KindMarkdown || kind == comma_app_state::FileKind::KindCode
-    if text && !self.drive_text.contains(f.id) {
-      match core.drive_read(f.id) {
-        Some(comma_core::DriveRead::Read(b, _)) => if b.length().to_int64() <= PREVIEW_MAX_BYTES { self.drive_text.set(f.id, b.to_string()) }
-        _ => ()
+    match core.drive_read(f.id) {
+      Some(comma_core::DriveRead::Read(b, _)) =>
+        if text && !self.drive_text.contains(f.id) && b.length().to_int64() <= PREVIEW_MAX_BYTES {
+          self.drive_text.set(f.id, b.to_string())
+        }
+      Some(_) => ()
+      None => {
+        self.drive_text.remove(f.id)
+        if preview == Some(f.id) {
+          self.preview_seen = None
+        }
       }
     }
   }
@@ -998,8 +1104,10 @@ fn Bridge::drive_from_model(self : Bridge) -> Unit {
     Some(id) =>
     match comma_app_state::find_file(m.files.get(), id) {
       Some(f) => {
+        // (one past PREVIEW_MAX_BYTES too: its preview shows its start from the bytes, said cut short; one past what the
+        // core reads of a file comes back refused, `too_large`)
         let text = f.kind == comma_app_state::FileKind::KindMarkdown || f.kind == comma_app_state::FileKind::KindCode
-        if text && !f.folder && f.size <= PREVIEW_MAX_BYTES && !self.drive_text.contains(id) {
+        if text && !f.folder && !self.drive_text.contains(id) && !self.document_here(id) {
           (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
         }
         // (a PDF is read for the host's document view; a picture, an Office document, text, a table, a web page's
@@ -1084,6 +1192,7 @@ pub fn plugin_rows(v : comma_core::PluginsView) -> Array[comma_app_state::Plugin
       kind: if p.mcps.length() > 0 { comma_app_state::PluginKind::Mcp } else { comma_app_state::PluginKind::Account },
       category: p.category,
       status,
+      installed: p.installed,
       tools,
       mcp_ids,
       skills,
@@ -1228,12 +1337,7 @@ fn Bridge::set_plugin(self : Bridge, id : String, on : Bool) -> Unit {
 fn Bridge::new_task_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let draft = signals::untracked(fn() { self.model.new_task.get() })
-  let split_inline = match signals::untracked(fn() { self.model.route.get() }) {
-    comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, _, None) =>
-      signals::untracked(fn() { self.model.split.selected.get() }) is None
-    _ => false
-  }
-  let open = draft is Some(_) || split_inline
+  let open = draft is Some(_)
   if open && !self.new_task_open {
     self.new_task_open = true
     (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskModels)
@@ -1257,18 +1361,18 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
     }
     self.model_do(comma_app_state::AppAction::NewTaskModelsLoaded(rows))
   }
+  // (while none is read yet, the model chip spins: NewStationTaskDialog.tsx PropertyChip `loading`)
+  let loading = core.task_models_loading()
+  if loading != self.task_models_loading_seen {
+    self.task_models_loading_seen = loading
+    self.model_do(comma_app_state::AppAction::NewTaskModelsLoading(loading))
+  }
   match draft {
     Some(d) =>
       if d.stage == comma_app_state::NewTaskStage::NewTaskStarting {
         self.start_told(d.key, d.asking)
       }
     None => ()
-  }
-  if signals::untracked(fn() { self.model.split.inline_stage.get() }) == comma_app_state::NewTaskStage::NewTaskStarting {
-    let key = signals::untracked(fn() { self.model.split.inline_draft_key.get() })
-    if key != "" {
-      self.start_told(key, false)
-    }
   }
   for p in signals::untracked(fn() { self.model.new_task_pending.get() }) {
     if !p.failed {
@@ -1280,14 +1384,8 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
 // (what the core says of the Task under `key`, told the model once it is made or refused)
 fn Bridge::start_told(self : Bridge, key : String, asking : Bool) -> Unit {
   match self.ports.core.started_task(key) {
-    Some(comma_core::StartState::Started(group, conv)) => {
-      let split_key = signals::untracked(fn() { self.model.split.inline_draft_key.get() })
-      if split_key != "" && split_key == key {
-        self.model_do(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::InlineStarted(key, group, conv)))
-      } else {
-        self.model_do(comma_app_state::AppAction::NewTaskStarted(key, conv))
-      }
-    }
+    Some(comma_core::StartState::Started(_group, conv)) =>
+      self.model_do(comma_app_state::AppAction::NewTaskStarted(key, conv))
     Some(comma_core::StartState::StartFailed(code, detail)) =>
       self.model_do(comma_app_state::AppAction::NewTaskFailed(key, if asking { if detail != "" { detail } else { comma_app::msg("task_requests_failed") } } else { start_refusal_words(code, detail) }))
     _ => ()

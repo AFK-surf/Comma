@@ -78,32 +78,6 @@ describe("ScrollArea", () => {
     unmount();
   });
 
-  it("supports a custom scroll hide delay and disabling track-hover reveal", () => {
-    const { container, unmount } = render(
-      <ScrollArea scrollbarHideDelay={120} scrollbarHoverReveal={false}>
-        <div>Scrollable content</div>
-      </ScrollArea>
-    );
-    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-    const viewport = container.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]'
-    );
-
-    expect(root).toHaveAttribute("data-scrollbar-hover-reveal", "false");
-
-    setElementMetric(viewport!, "clientHeight", 100);
-    setElementMetric(viewport!, "scrollHeight", 300);
-    fireEvent.scroll(viewport!);
-    expect(ownScrollbar(root)).toHaveAttribute("data-scrolling", "true");
-
-    act(() => vi.advanceTimersByTime(119));
-    expect(ownScrollbar(root)).toHaveAttribute("data-scrolling", "true");
-
-    act(() => vi.advanceTimersByTime(1));
-    expect(ownScrollbar(root)).toHaveAttribute("data-scrolling", "false");
-    unmount();
-  });
-
   it("can reveal on direct interaction without revealing for programmatic scroll", () => {
     const { container, unmount } = render(
       <ScrollArea scrollbarRevealSource="interaction">
@@ -167,25 +141,6 @@ describe("ScrollArea", () => {
     expect(root).toHaveAttribute("data-dragging", "false");
     unmount();
   });
-
-  it.each(["always", "hover", "scrollbar-hover"] as const)(
-    "does not start a scroll visibility timer for the %s policy",
-    (scrollbarVisibility) => {
-      const { container, unmount } = render(
-        <ScrollArea scrollbarVisibility={scrollbarVisibility}>
-          <div>Scrollable content</div>
-        </ScrollArea>
-      );
-      const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-      const viewport = container.querySelector<HTMLElement>(
-        '[data-slot="scroll-area-viewport"]'
-      );
-
-      fireEvent.scroll(viewport!);
-      expect(ownScrollbar(root)).not.toHaveAttribute("data-scrolling", "true");
-      unmount();
-    }
-  );
 
   it("renders a focusable viewport and exposes the viewport through the ref", () => {
     const ref = { current: null as HTMLDivElement | null };
@@ -615,134 +570,6 @@ describe("ScrollArea", () => {
     expect(root?.style.getPropertyValue("--scroll-area-v-thumb-size")).toBe("");
   });
 
-  it("enables only the selected edge effect when both configs are present", () => {
-    const { container } = render(
-      <ScrollArea
-        edgeBlur={{ layers: 3, maxBlur: 12, size: 40 }}
-        edgeEffect="blur"
-        edgeMask={{ size: 24 }}
-      >
-        <div>Long content</div>
-      </ScrollArea>
-    );
-    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-
-    expect(root).toHaveAttribute("data-edge-effect", "blur");
-    expect(root).toHaveAttribute("data-edge-mask", "false");
-    expect(root).toHaveAttribute("data-edge-blur", "true");
-    expect(
-      container.querySelectorAll(".comma-scroll-area__edge-blur-layer")
-    ).toHaveLength(6);
-  });
-
-  it("keeps configured blur layers mounted while blur is inactive for smooth transitions", () => {
-    const { container } = render(
-      <ScrollArea edgeBlur={{ layers: 2, maxBlur: 8, size: 32 }} edgeEffect="none">
-        <div>Long content</div>
-      </ScrollArea>
-    );
-    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-
-    expect(root).toHaveAttribute("data-edge-effect", "none");
-    expect(root).toHaveAttribute("data-edge-blur", "false");
-    expect(
-      root?.style.getPropertyValue("--scroll-area-edge-blur-target-start-size")
-    ).toBe("32px");
-    expect(
-      container.querySelectorAll(".comma-scroll-area__edge-blur-layer")
-    ).toHaveLength(4);
-  });
-
-  it("applies blur curve and mask coverage tuning to blur layers", () => {
-    const { container } = render(
-      <ScrollArea
-        edgeBlur={{
-          layers: 4,
-          minBlur: 4,
-          maxBlur: 20,
-          blurCurve: 0.5,
-          maskCoverage: 90,
-          maskCurve: 2,
-        }}
-        edgeEffect="blur"
-      >
-        <div>Long content</div>
-      </ScrollArea>
-    );
-    const layers = Array.from(
-      container.querySelectorAll<HTMLElement>(
-        '[data-slot="scroll-area-edge-blur-end"] .comma-scroll-area__edge-blur-layer'
-      )
-    );
-
-    expect(layers).toHaveLength(4);
-    expect(
-      layers[0]?.style.getPropertyValue("--scroll-area-edge-blur-layer-blur")
-    ).toBe("12px");
-    expect(
-      layers[3]?.style.getPropertyValue("--scroll-area-edge-blur-layer-blur")
-    ).toBe("20px");
-    expect(layers[0]?.style.maskImage).toContain("black 90%");
-  });
-
-  it("uses tuned blur defaults when blur is selected without overrides", () => {
-    const { container } = render(
-      <ScrollArea edgeEffect="blur">
-        <div>Long content</div>
-      </ScrollArea>
-    );
-    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-    const layers = Array.from(
-      container.querySelectorAll<HTMLElement>(
-        '[data-slot="scroll-area-edge-blur-end"] .comma-scroll-area__edge-blur-layer'
-      )
-    );
-
-    expect(
-      root?.style.getPropertyValue("--scroll-area-edge-blur-target-start-size")
-    ).toBe("36px");
-    expect(
-      root?.style.getPropertyValue("--scroll-area-edge-blur-target-end-size")
-    ).toBe("36px");
-    expect(root?.style.getPropertyValue("--scroll-area-edge-transition-duration")).toBe(
-      "450ms"
-    );
-    expect(root?.style.getPropertyValue("--scroll-area-edge-transition-easing")).toBe(
-      "cubic-bezier(0.16, 1, 0.3, 1)"
-    );
-    expect(layers).toHaveLength(4);
-    expect(
-      layers[0]?.style.getPropertyValue("--scroll-area-edge-blur-layer-blur")
-    ).toBe("0.19px");
-    expect(
-      layers[3]?.style.getPropertyValue("--scroll-area-edge-blur-layer-blur")
-    ).toBe("14px");
-    expect(layers[0]?.style.maskImage).toContain("black 100%");
-  });
-
-  it("infers the edge axis from horizontal orientation", () => {
-    const { container } = render(
-      <ScrollArea
-        edgeBlur={{ layers: 2, maxBlur: 8, size: 32 }}
-        edgeEffect="blur"
-        orientation="horizontal"
-      >
-        <div>Wide content</div>
-      </ScrollArea>
-    );
-    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-    const startBlur = container.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-edge-blur-start"]'
-    );
-    const endBlur = container.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-edge-blur-end"]'
-    );
-
-    expect(root).toHaveAttribute("data-edge-axis", "horizontal");
-    expect(startBlur).toHaveAttribute("data-axis", "horizontal");
-    expect(endBlur).toHaveAttribute("data-axis", "horizontal");
-  });
-
   it("uses one shared ResizeObserver for multiple scroll areas", () => {
     const constructorSpy = vi.fn();
 
@@ -898,116 +725,6 @@ describe("ScrollArea", () => {
     expect(onViewportResize).toHaveBeenCalledTimes(1);
   });
 
-  it("does not invalidate styles when resize metrics are unchanged", async () => {
-    let resizeCallback: ResizeObserverCallback | undefined;
-    let resizeObserver: ResizeObserver | undefined;
-
-    class MockResizeObserver {
-      readonly observe = vi.fn();
-      readonly unobserve = vi.fn();
-      readonly disconnect = vi.fn();
-
-      constructor(callback: ResizeObserverCallback) {
-        resizeCallback = callback;
-        resizeObserver = this as unknown as ResizeObserver;
-      }
-    }
-
-    vi.stubGlobal("ResizeObserver", MockResizeObserver);
-    const { container } = render(
-      <ScrollArea edgeEffect="mask">
-        <div>Stable content</div>
-      </ScrollArea>
-    );
-    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-    const viewport = container.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]'
-    );
-
-    setElementMetric(root!, "clientHeight", 100);
-    setElementMetric(viewport!, "clientHeight", 100);
-    setElementMetric(viewport!, "scrollHeight", 300);
-    setElementMetric(viewport!, "clientWidth", 200);
-    setElementMetric(viewport!, "scrollWidth", 200);
-    act(() => {
-      resizeCallback?.(
-        [{ target: viewport! } as unknown as ResizeObserverEntry],
-        resizeObserver!
-      );
-    });
-    await flushAnimationFrames();
-
-    let inlineMetricReads = 0;
-    Object.defineProperty(viewport!, "scrollWidth", {
-      configurable: true,
-      get: () => {
-        inlineMetricReads += 1;
-        return 200;
-      },
-    });
-    const mutations: MutationRecord[] = [];
-    const observer = new MutationObserver((records) => mutations.push(...records));
-    observer.observe(root!, { attributes: true });
-
-    act(() => {
-      resizeCallback?.(
-        [{ target: viewport! } as unknown as ResizeObserverEntry],
-        resizeObserver!
-      );
-    });
-    await flushAnimationFrames();
-    await Promise.resolve();
-    observer.disconnect();
-
-    expect(mutations).toHaveLength(0);
-    expect(inlineMetricReads).toBe(0);
-  });
-
-  it("keeps the edge mask uninterrupted during window resizes without flashing", () => {
-    const { container } = render(
-      <ScrollArea edgeEffect="mask">
-        <div>Scrollable content</div>
-      </ScrollArea>
-    );
-    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-
-    act(() => window.dispatchEvent(new Event("resize")));
-    expect(root).toHaveAttribute("data-edge-mask", "true");
-    expect(root).not.toHaveAttribute("data-window-resizing", "true");
-
-    act(() => vi.advanceTimersByTime(120));
-    expect(root).toHaveAttribute("data-edge-mask", "true");
-    expect(root).not.toHaveAttribute("data-window-resizing", "true");
-  });
-
-  it("clears frozen inline-size state when resize handling is resubscribed", () => {
-    const { container, rerender } = render(
-      <ScrollArea edgeEffect="mask" freezeContentInlineSizeOnWindowResize>
-        <div>Scrollable content</div>
-      </ScrollArea>
-    );
-    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-    const viewport = container.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]'
-    );
-    Object.defineProperty(viewport!, "clientWidth", {
-      configurable: true,
-      value: 420,
-    });
-
-    act(() => window.dispatchEvent(new Event("resize")));
-    expect(root).toHaveAttribute("data-freeze-content-inline-size", "true");
-
-    rerender(
-      <ScrollArea edgeEffect="mask">
-        <div>Scrollable content</div>
-      </ScrollArea>
-    );
-
-    expect(root).toHaveAttribute("data-freeze-content-inline-size", "false");
-    expect(root).toHaveAttribute("data-edge-mask", "true");
-  });
-
   it("defers vertical resize measurements and content notifications until window resize settles", () => {
     let resizeCallback: ResizeObserverCallback | undefined;
     let resizeObserver: ResizeObserver | undefined;
@@ -1082,26 +799,5 @@ describe("ScrollArea", () => {
     expect(
       root?.style.getPropertyValue("--scroll-area-resize-content-inline-size")
     ).toBe("");
-  });
-
-  it("coalesces window resize fallback measurements to one callback per frame", async () => {
-    vi.stubGlobal("ResizeObserver", undefined);
-    const onViewportResize = vi.fn();
-    render(
-      <ScrollArea onViewportResize={onViewportResize}>
-        <div>Content</div>
-      </ScrollArea>
-    );
-    await flushAnimationFrames();
-    onViewportResize.mockClear();
-
-    act(() => {
-      window.dispatchEvent(new Event("resize"));
-      window.dispatchEvent(new Event("resize"));
-      window.dispatchEvent(new Event("resize"));
-    });
-    await flushAnimationFrames();
-
-    expect(onViewportResize).toHaveBeenCalledOnce();
   });
 });

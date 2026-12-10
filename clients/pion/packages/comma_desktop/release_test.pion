@@ -66,7 +66,7 @@ test "release: build.json says the version, the code, the channel and the feed b
 }
 
 test "release: each channel and platform has its own feed, apart from Electron's" {
-  let staging = BuildInfo::{ version: "0.1.57", version_code: 57, channel: comma_protocol::CommaChannel::Staging, feed_base: "https://dl.example.com/" }
+  let staging = BuildInfo::{ version: "0.1.57", version_code: 57, channel: comma_protocol::CommaChannel::Staging, feed_base: "https://dl.example.com/", identity: AppIdentity::Own }
   let prod = BuildInfo::{ ..staging, channel: comma_protocol::CommaChannel::Prod, feed_base: "https://dl.example.com" }
   debug_assert(default_feed(staging, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging/mac-arm64/release.json", default_feed(staging, DesktopOs::MacOS))
   debug_assert(default_feed(staging, DesktopOs::Linux) == "https://dl.example.com/comma/pion/staging/linux-x64/release.json", "linux")
@@ -131,4 +131,65 @@ test "release: a delta says it makes the raw artifact where the feed names one" 
     }
     _ => debug_assert(false, "the feed without raw is read")
   }
+}
+
+test "release: an inheriting build takes the Electron app's identity and keeps its own data, secrets and feed" {
+  // (what the packaging scripts write with --identity inherit)
+  let inherit = match parse_build_info("{\"version\":\"0.2.0\",\"versionCode\":200,\"channel\":\"staging\",\"feedBase\":\"https://dl.example.com\",\"identity\":\"inherit\"}") {
+    Ok(b) => b
+    Err(e) => {
+      debug_assert(false, e)
+      dev_build()
+    }
+  }
+  let own = BuildInfo::{ ..inherit, identity: AppIdentity::Own }
+  let prod = BuildInfo::{ ..inherit, channel: comma_protocol::CommaChannel::Prod }
+  debug_assert(inherit.identity == AppIdentity::Inherit, "read")
+  match parse_build_info("{\"version\":\"0.2.0\",\"versionCode\":200,\"channel\":\"staging\"}") {
+    Ok(b) => debug_assert(b.identity == AppIdentity::Own, "no identity: its own")
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(parse_build_info("{\"version\":\"0.2.0\",\"versionCode\":200,\"channel\":\"staging\",\"identity\":\"electron\"}").is_err(), "an unknown identity")
+  // the Electron app's ids (clients/apps/electron/src/release-config.ts)
+  debug_assert(app_id(inherit) == "surf.comma.desktop.staging" && app_id(prod) == "surf.comma.desktop", "inherited ids")
+  debug_assert(app_id(own) == "surf.comma.desktop.pion.staging", "its own id")
+  // a feed of its own, never the side-by-side build's
+  debug_assert(default_feed(inherit, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging-inherit/mac-arm64/release.json", default_feed(inherit, DesktopOs::MacOS))
+  debug_assert(default_feed(own, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging/mac-arm64/release.json", "own feed unchanged")
+  // data and secrets apart from the side-by-side build's
+  let env = fn(k : String) -> Option[String] {
+    match k {
+      "HOME" => Some("/Users/lin")
+      "LOCALAPPDATA" => Some("C:\\Users\\lin\\AppData\\Local")
+      _ => None
+    }
+  }
+  let st = comma_protocol::CommaChannel::Staging
+  debug_assert(data_dir_for(DesktopOs::MacOS, env, st, own) == "/Users/lin/Library/Application Support/Comma Pion/staging", "own mac dir unchanged")
+  debug_assert(data_dir_for(DesktopOs::MacOS, env, st, inherit) == "/Users/lin/Library/Application Support/surf.comma.desktop.staging/staging", "inherit mac dir")
+  debug_assert(data_dir_for(DesktopOs::Windows, env, st, own) == "C:\\Users\\lin\\AppData\\Local\\Comma Pion\\staging", "own windows dir unchanged")
+  debug_assert(data_dir_for(DesktopOs::Windows, env, st, inherit) == "C:\\Users\\lin\\AppData\\Local\\Comma\\surf.comma.desktop.staging\\staging", "inherit windows dir, outside Velopack's install folder")
+  debug_assert(data_dir_for(DesktopOs::Linux, env, st, inherit) == "/Users/lin/.local/share/surf.comma.desktop.staging/staging", "inherit linux dir")
+  debug_assert(secret_service(st, own) == "surf.comma.desktop.staging", "own secret service unchanged")
+  debug_assert(secret_service(st, inherit) == "surf.comma.desktop.staging.vault.staging", "inherit secret service")
+}
+
+test "release: Velopack's lifecycle hooks are answered before anything starts" {
+  for h in ["--veloapp-install", "--veloapp-updated", "--veloapp-obsolete", "--veloapp-uninstall"] {
+    debug_assert(velopack_hook([h, "1.0.24"]) == Some(h), h)
+    debug_assert(parse_opts([h, "1.0.24"]).mode == Mode::VelopackHook(h), h + " is a mode of its own, not a bad argument")
+  }
+  debug_assert(velopack_hook([]) == None, "no arguments")
+  debug_assert(velopack_hook(["--version"]) == None, "--version")
+  debug_assert(velopack_hook(["comma://chat"]) == None, "a link")
+  debug_assert(velopack_hook(["--env", "staging", "--veloapp-updated"]) == None, "only as the first argument, as Update.exe passes it")
+}
+
+test "release: what the program was packed as, from its own settings, for the packaging scripts" {
+  // (a Windows program's MBUI_ENV, CRLF as Windows may keep it; a Mac app's identifier alone; a program with none)
+  let win = "MBUI_APP_ID=surf.comma.desktop.staging\r\nMBUI_APP_NAME=Comma Staging\r\nMBUI_SINGLE_INSTANCE=gui\r\nMBUI_SHADERS=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\shaders\r\n"
+  debug_assert(packed_identity_report(win) == "app_id=surf.comma.desktop.staging\nshaders=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\shaders\n", "Windows")
+  debug_assert(packed_identity_report("MBUI_APP_ID=surf.comma.desktop.pion\n") == "app_id=surf.comma.desktop.pion\n", "macOS")
+  debug_assert(packed_identity_report("") == "app_id=\n", "none")
+  debug_assert(packed_identity_report("MBUI_APP_NAME=x=y\n=surf.comma.desktop\n") == "app_id=\n", "no MBUI_APP_ID line")
 }

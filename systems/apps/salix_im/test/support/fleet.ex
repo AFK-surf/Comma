@@ -50,7 +50,13 @@ defmodule SalixIM.TestSupport.Fleet do
   end
 
   def stop_all!(supervisor, registry) do
-    quiesce(@max_attempts, 0, supervisor, registry)
+    case {current_children(supervisor), diagnostics(supervisor, registry)} do
+      {[], %{active: 0, specs: 0, registry_count: 0}} ->
+        :ok
+
+      _ ->
+        quiesce(@max_attempts, 0, supervisor, registry)
+    end
   end
 
   defp quiesce(0, _stable_empty_observations, supervisor, registry) do

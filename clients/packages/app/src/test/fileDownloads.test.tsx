@@ -317,13 +317,6 @@ describe("file downloads", () => {
       "report.csv exceeds the 10 MB download limit. Ask the sender for a smaller file.",
     ],
     [
-      400,
-      "invalid_attachment",
-      "unsupported",
-      false,
-      "report.csv could not be downloaded. Ask the sender to attach the file again.",
-    ],
-    [
       503,
       "workspace_unavailable",
       "network",

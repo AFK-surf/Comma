@@ -90,7 +90,7 @@ defmodule SalixWeb.ConnectorResponseChunksTest do
 
     state = state |> chunks(body) |> final(body)
 
-    assert_receive {:env_rpc_reply, ^ref, {:ok, result}}
+    assert_received {:env_rpc_reply, ^ref, {:ok, result}}
     assert result["body_binary"] == body
     assert result["body_encoding"] == "binary"
     assert result["body_bytes"] == byte_size(body)

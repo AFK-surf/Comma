@@ -157,8 +157,8 @@ defmodule BridgeForTeams.TriageEngineLiveAcceptanceTest do
 
     for id <- ["bare_forwarded_reply", "token_report_no_tools"] do
       assert {:error, :invalid_triage_decision} = Online.replay(id, profile)
-      refute_receive {:slack_link_read, _}
-      refute_receive {:slack_reply_posted, _}
+      refute_received {:slack_link_read, _}
+      refute_received {:slack_reply_posted, _}
     end
   end
 
@@ -332,8 +332,8 @@ defmodule BridgeForTeams.TriageEngineLiveAcceptanceTest do
     assert {:error, :invalid_triage_decision} =
              Online.replay("token_report_no_tools", profile, source_projection: :current)
 
-    refute_receive {:slack_link_read, _}
-    refute_receive {:slack_reply_posted, _}
+    refute_received {:slack_link_read, _}
+    refute_received {:slack_reply_posted, _}
   end
 
   # Use the same transport as the captured-input evaluator replays.
@@ -758,10 +758,10 @@ defmodule BridgeForTeams.TriageEngineLiveHarnessWireTest do
 
     assert {:ok, :accepted} = SalixIM.Triage.accept_current(server, spec.authority, receipt)
 
-    # The provider was reached and answered.
-    assert_receive {:wire_request, "v1/responses", _body}
-
     run = Fixture.await_run!(server)
+
+    # The provider was reached and answered.
+    assert_received {:wire_request, "v1/responses", _body}
 
     # The forged decision is refused as a `failed` terminal carrying the
     # engine's own diagnostic, and carries NO

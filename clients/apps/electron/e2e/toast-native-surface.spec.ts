@@ -78,30 +78,97 @@ test(
         });
       const expectClearOfNativeView = async (label: string) => {
         try {
-          await expect
-            .poll(async () => {
-              const box = await geometry();
-              return {
-                clearsNativeView:
-                  box.toastRight !== null &&
-                  box.nativeLeft !== null &&
-                  box.toastRight <= box.nativeLeft,
-                hasNativeViewport: box.hasNativeViewport,
-                hasToast: box.hasToast,
-                insideWindow: box.toastLeft !== null && box.toastLeft >= 0,
-                // Guards the two above from passing on a collapsed box.
-                nativeViewShowing: box.nativeWidth >= 1,
-                toastShowing: box.toastWidth >= 1,
-              };
-            })
-            .toEqual({
-              clearsNativeView: true,
-              hasNativeViewport: true,
-              hasToast: true,
-              insideWindow: true,
-              nativeViewShowing: true,
-              toastShowing: true,
-            });
+          const settled = await appWindow.evaluate(
+            () =>
+              new Promise<{
+                clearsNativeView: boolean;
+                hasNativeViewport: boolean;
+                hasToast: boolean;
+                insideWindow: boolean;
+                nativeViewShowing: boolean;
+                toastShowing: boolean;
+              }>((resolve) => {
+                const observed = new Set<Element>();
+                const observeTargets = () => {
+                  for (const selector of [
+                    '[data-testid="browser-error"]',
+                    ".comma-chat-sidebar-browser-viewport",
+                    '[data-slot="toast-host"]',
+                  ]) {
+                    const el = document.querySelector(selector);
+                    if (el && !observed.has(el)) {
+                      observed.add(el);
+                      resizeObserver.observe(el);
+                    }
+                  }
+                };
+                const check = () => {
+                  observeTargets();
+                  const card = document.querySelector<HTMLElement>(
+                    '[data-testid="browser-error"]'
+                  );
+                  const view = document.querySelector<HTMLElement>(
+                    ".comma-chat-sidebar-browser-viewport"
+                  );
+                  const toast = card?.getBoundingClientRect();
+                  const native = view?.getBoundingClientRect();
+                  const toastLeft = toast ? Math.round(toast.x) : null;
+                  const toastRight = toast ? Math.round(toast.right) : null;
+                  const toastWidth = toast ? Math.round(toast.width) : 0;
+                  const nativeLeft = native ? Math.round(native.x) : null;
+                  const nativeWidth = native ? Math.round(native.width) : 0;
+                  const value = {
+                    clearsNativeView:
+                      toastRight !== null &&
+                      nativeLeft !== null &&
+                      toastRight <= nativeLeft,
+                    hasNativeViewport: Boolean(view),
+                    hasToast: Boolean(card),
+                    insideWindow: toastLeft !== null && toastLeft >= 0,
+                    // Guards the two above from passing on a collapsed box.
+                    nativeViewShowing: nativeWidth >= 1,
+                    toastShowing: toastWidth >= 1,
+                  };
+                  if (
+                    value.clearsNativeView &&
+                    value.hasNativeViewport &&
+                    value.hasToast &&
+                    value.insideWindow &&
+                    value.nativeViewShowing &&
+                    value.toastShowing
+                  ) {
+                    cleanup();
+                    resolve(value);
+                  }
+                };
+                const resizeObserver = new ResizeObserver(check);
+                const mutationObserver = new MutationObserver(check);
+                const cleanup = () => {
+                  resizeObserver.disconnect();
+                  mutationObserver.disconnect();
+                  window.removeEventListener("resize", check);
+                  document.removeEventListener("transitionend", check, true);
+                  document.removeEventListener("animationend", check, true);
+                };
+                mutationObserver.observe(document.body, {
+                  attributes: true,
+                  childList: true,
+                  subtree: true,
+                });
+                window.addEventListener("resize", check);
+                document.addEventListener("transitionend", check, true);
+                document.addEventListener("animationend", check, true);
+                check();
+              })
+          );
+          expect(settled).toEqual({
+            clearsNativeView: true,
+            hasNativeViewport: true,
+            hasToast: true,
+            insideWindow: true,
+            nativeViewShowing: true,
+            toastShowing: true,
+          });
         } catch (failure) {
           // Booleans alone are near-impossible to diagnose from a remote run:
           // whether the claim was never published or published and not applied

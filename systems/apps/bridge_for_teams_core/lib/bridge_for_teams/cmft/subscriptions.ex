@@ -87,8 +87,13 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
   # ── Accounts ───────────────────────────────────────────────────────────
 
   def add_account(pool_id, attrs) when is_binary(pool_id) and is_map(attrs) do
-    with :ok <- validate_optional_target_sandbox(attrs["sandbox_id"] || attrs[:sandbox_id]),
-         {:ok, account, affected_sandboxes} <- rpc(:add_account, [pool_id, attrs]) do
+    target_sandbox_id = attrs["sandbox_id"] || attrs[:sandbox_id]
+
+    with {:ok, account, affected_sandboxes} <-
+           with_live_target_sandbox(target_sandbox_id, fn canonical_id ->
+             attrs = put_canonical_sandbox_id(attrs, canonical_id)
+             rpc(:add_account, [pool_id, attrs])
+           end) do
       bump_and_notify_sandboxes(affected_sandboxes)
       {:ok, enrich_account(account)}
     end
@@ -109,9 +114,10 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
   end
 
   def assign_account(account_id, target_sandbox_id) when is_binary(account_id) do
-    with :ok <- validate_optional_target_sandbox(target_sandbox_id),
-         {:ok, account, affected_sandboxes} <-
-           rpc(:assign_account, [account_id, target_sandbox_id]) do
+    with {:ok, account, affected_sandboxes} <-
+           with_live_target_sandbox(target_sandbox_id, fn canonical_id ->
+             rpc(:assign_account, [account_id, canonical_id])
+           end) do
       bump_and_notify_sandboxes(affected_sandboxes)
       {:ok, enrich_account(account)}
     end
@@ -132,7 +138,13 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
   end
 
   def unassign_sandbox_accounts(sandbox_id) when is_binary(sandbox_id) do
-    rpc(:unassign_sandbox_accounts, [sandbox_id])
+    canonical_id =
+      case Ecto.UUID.cast(String.trim(sandbox_id)) do
+        {:ok, uuid} -> uuid
+        :error -> String.downcase(String.trim(sandbox_id))
+      end
+
+    rpc(:unassign_sandbox_accounts, [canonical_id])
   end
 
   def enabled_account_counts_by_sandbox([]), do: %{}
@@ -162,10 +174,11 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
 
   # ── Monoid v3 `managed_profiles` wire protocol ─────────────────────────
 
-  def managed_profiles_frame(station_id) when is_binary(station_id) do
+  def managed_profiles_frame(station_id, expected_enrolled_at_us \\ nil)
+      when is_binary(station_id) do
     case Repo.one(
            from(s in CmftSandbox,
-             where: s.station_id == ^station_id and s.state != "deleted",
+             where: s.station_id == ^station_id and s.state not in ["deleting", "deleted"],
              limit: 1
            )
          ) do
@@ -173,25 +186,32 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
         :not_managed
 
       %CmftSandbox{} = sandbox ->
-        case BridgeForTeams.Cmft.verify_station_roster_group(
-               station_id,
-               sandbox.salix_tenant_id,
-               sandbox.salix_group_id
-             ) do
-          :ok ->
-            rpc(:build_managed_profiles_frame, [sandbox.id, sandbox.profile_revision])
-
+        with :ok <-
+               BridgeForTeams.Cmft.verify_station_roster_group(
+                 station_id,
+                 sandbox.salix_tenant_id,
+                 sandbox.salix_group_id,
+                 sandbox
+               ),
+             :ok <-
+               BridgeForTeams.Cmft.verify_socket_generation(sandbox, expected_enrolled_at_us) do
+          rpc(:build_managed_profiles_frame, [
+            sandbox.id,
+            sandbox.profile_revision,
+            sandbox.binding_seq || 0
+          ])
+        else
           {:error, _reason} ->
             :not_managed
         end
     end
   end
 
-  def record_managed_profiles_status(station_id, payload)
+  def record_managed_profiles_status(station_id, payload, expected_enrolled_at_us \\ nil)
       when is_binary(station_id) and is_map(payload) do
     case Repo.one(
            from(s in CmftSandbox,
-             where: s.station_id == ^station_id and s.state != "deleted",
+             where: s.station_id == ^station_id and s.state not in ["deleting", "deleted"],
              limit: 1
            )
          ) do
@@ -199,41 +219,80 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
         {:error, :not_managed}
 
       %CmftSandbox{} = sandbox ->
-        case BridgeForTeams.Cmft.verify_station_roster_group(
-               station_id,
-               sandbox.salix_tenant_id,
-               sandbox.salix_group_id
-             ) do
-          :ok ->
-            do_record_managed_profiles_status(sandbox, payload)
-
-          {:error, reason} ->
-            {:error, reason}
+        with :ok <-
+               BridgeForTeams.Cmft.verify_station_roster_group(
+                 station_id,
+                 sandbox.salix_tenant_id,
+                 sandbox.salix_group_id,
+                 sandbox
+               ),
+             :ok <-
+               BridgeForTeams.Cmft.verify_socket_generation(sandbox, expected_enrolled_at_us) do
+          do_record_managed_profiles_status(sandbox, payload, expected_enrolled_at_us)
         end
     end
   end
 
-  defp do_record_managed_profiles_status(sandbox, payload) do
+  defp do_record_managed_profiles_status(sandbox, payload, expected_enrolled_at_us) do
     now = SystemsClock.timestamp(:utc_datetime_usec)
     applied_rev = parse_optional_int(payload["applied_revision"])
     sync_error = parse_optional_string(payload["error"], 1000)
 
-    sandbox_updates =
-      %{last_synced_at: now, profile_sync_error: sync_error}
-      |> then(fn map ->
+    set_fields =
+      [last_synced_at: now, profile_sync_error: sync_error, updated_at: now]
+      |> then(fn fields ->
         if is_integer(applied_rev),
-          do: Map.put(map, :applied_profile_revision, applied_rev),
-          else: map
+          do: Keyword.put(fields, :applied_profile_revision, applied_rev),
+          else: fields
       end)
 
-    {:ok, _} =
-      sandbox
-      |> CmftSandbox.changeset(sandbox_updates)
-      |> Repo.update()
+    binding_query =
+      from(s in CmftSandbox,
+        where:
+          s.id == ^sandbox.id and s.station_id == ^sandbox.station_id and
+            s.state not in ["deleting", "deleted"],
+        select: s.binding_seq
+      )
+      |> then(fn q ->
+        if is_integer(expected_enrolled_at_us) do
+          from(s in q, where: s.bound_station_enrolled_at_us == ^expected_enrolled_at_us)
+        else
+          q
+        end
+      end)
 
-    profiles_list = if is_list(payload["profiles"]), do: payload["profiles"], else: []
-    _ = rpc(:record_profiles_status, [sandbox.id, profiles_list])
-    :ok
+    update_query =
+      if is_integer(applied_rev) do
+        from(s in binding_query,
+          where: is_nil(s.applied_profile_revision) or s.applied_profile_revision <= ^applied_rev
+        )
+      else
+        from(s in binding_query, where: is_nil(s.applied_profile_revision))
+      end
+
+    case Repo.update_all(update_query, set: set_fields) do
+      {1, [binding_seq]} ->
+        profiles_list = if is_list(payload["profiles"]), do: payload["profiles"], else: []
+
+        _ =
+          rpc(:record_profiles_status, [
+            sandbox.id,
+            profiles_list,
+            {binding_seq || 0, applied_rev}
+          ])
+
+        :ok
+
+      _ ->
+        # Distinguish a benign stale/unversioned status report (where the
+        # binding is still current, only `applied_profile_revision` moved
+        # ahead) from a genuine binding/generation mismatch.
+        if Repo.exists?(binding_query) do
+          :ok
+        else
+          {:error, :station_generation_mismatch}
+        end
+    end
   end
 
   # ── Helpers ────────────────────────────────────────────────────────────
@@ -241,24 +300,23 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
   defp bump_and_notify_sandboxes([]), do: :ok
 
   defp bump_and_notify_sandboxes(sandbox_ids) do
-    station_ids =
+    ids =
       sandbox_ids
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
-      |> Enum.flat_map(fn sandbox_id ->
-        case Repo.get(CmftSandbox, sandbox_id) do
-          nil ->
-            []
 
-          %CmftSandbox{} = sandbox ->
-            {:ok, updated} =
-              sandbox
-              |> CmftSandbox.changeset(%{profile_revision: sandbox.profile_revision + 1})
-              |> Repo.update()
+    now = SystemsClock.timestamp(:utc_datetime_usec)
 
-            if is_binary(updated.station_id), do: [updated.station_id], else: []
-        end
-      end)
+    station_ids =
+      if ids == [] do
+        []
+      else
+        {_count, returned_station_ids} =
+          from(s in CmftSandbox, where: s.id in ^ids, select: s.station_id)
+          |> Repo.update_all(inc: [profile_revision: 1], set: [updated_at: now])
+
+        Enum.filter(returned_station_ids, &is_binary/1)
+      end
 
     Enum.each(Enum.uniq(station_ids), fn station_id ->
       broadcast_station(station_id, {:comma_station_cmft_profiles, station_id})
@@ -284,14 +342,26 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
     end
   end
 
-  defp validate_optional_target_sandbox(nil), do: :ok
+  defp with_live_target_sandbox(nil, fun), do: fun.(nil)
+  defp with_live_target_sandbox("", fun), do: fun.(nil)
 
-  defp validate_optional_target_sandbox(sandbox_id) when is_binary(sandbox_id) do
-    case Ecto.UUID.cast(sandbox_id) do
+  defp with_live_target_sandbox(sandbox_id, fun) when is_binary(sandbox_id) do
+    case Ecto.UUID.cast(String.trim(sandbox_id)) do
       {:ok, uuid} ->
-        case Repo.get(CmftSandbox, uuid) do
-          %CmftSandbox{state: state} when state != "deleted" -> :ok
-          _ -> {:error, :sandbox_not_found}
+        case Repo.transaction(fn ->
+               case Repo.one(from(s in CmftSandbox, where: s.id == ^uuid, lock: "FOR UPDATE")) do
+                 %CmftSandbox{state: state} when state not in ["deleting", "deleted"] ->
+                   case fun.(uuid) do
+                     {:ok, _, _} = ok -> ok
+                     {:error, reason} -> Repo.rollback(reason)
+                   end
+
+                 _ ->
+                   Repo.rollback(:sandbox_not_found)
+               end
+             end) do
+          {:ok, res} -> res
+          {:error, reason} -> {:error, reason}
         end
 
       :error ->
@@ -299,7 +369,15 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
     end
   end
 
-  defp validate_optional_target_sandbox(_), do: {:error, :sandbox_not_found}
+  defp with_live_target_sandbox(_other, _fun), do: {:error, :sandbox_not_found}
+
+  defp put_canonical_sandbox_id(attrs, nil), do: attrs
+
+  defp put_canonical_sandbox_id(attrs, canonical_id) when is_binary(canonical_id) do
+    attrs
+    |> Map.delete(:sandbox_id)
+    |> Map.put("sandbox_id", canonical_id)
+  end
 
   defp broadcast_station(station_id, msg) do
     try do
@@ -312,8 +390,11 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
   end
 
   defp rpc(fun, args) do
-    if Code.ensure_loaded?(@profiles_mod) and SystemsRuntime.Proc.whereis(@salix_repo) != nil do
-      apply(@profiles_mod, fun, args)
+    profiles_mod =
+      SystemsRuntime.get_env(:bridge_for_teams_core, :cmft_profiles_mod, @profiles_mod)
+
+    if Code.ensure_loaded?(profiles_mod) and SystemsRuntime.Proc.whereis(@salix_repo) != nil do
+      apply(profiles_mod, fun, args)
     else
       case find_salix_agent_node() do
         nil ->

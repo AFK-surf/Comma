@@ -1,15 +1,24 @@
 import { expect, type Locator, type Page } from "@playwright/test";
 
 /**
- * Opens the floating bottom-right Router chat window if it is collapsed, waits
- * for its open morph transition to settle (so layout geometry and streaming
- * assertions never measure mid-scale frames), and returns the Content region.
+ * Ensures Router Chat is visible and ready for interaction:
+ * - On Home, Router Chat is embedded directly in the center column (no floating
+ *   launcher), so this waits for its composer and returns the Content region.
+ * - On other routes, opens the floating bottom-right Router window if collapsed,
+ *   waits for its open transition to settle, and returns the Content region.
  */
 export async function openFloatingRouter(page: Page): Promise<Locator> {
+  const homeComposer = page
+    .getByTestId("fp-router-hemisphere")
+    .locator(".comma-chat-composer");
   const win = page.getByTestId("floating-router-window");
+  const button = page.getByTestId("floating-router-button");
+  await expect(homeComposer.or(button).or(win).first()).toBeVisible();
+  if (await homeComposer.isVisible().catch(() => false)) {
+    return page.getByRole("region", { name: "Content" });
+  }
   const isOpen = (await win.getAttribute("data-open").catch(() => null)) === "true";
   if (!isOpen) {
-    const button = page.getByTestId("floating-router-button");
     await expect(button).toBeVisible();
     await button.click();
   }

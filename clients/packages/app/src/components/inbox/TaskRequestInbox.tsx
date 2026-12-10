@@ -20,6 +20,8 @@ import {
   CircleXIcon,
   InviteIcon,
   MoreHorizontalIcon,
+  InviteFilledIcon,
+  PeopleCircleFilledIcon,
   ResetIcon,
   TrashCanIcon,
 } from "@comma/ui/components/icons";
@@ -29,7 +31,7 @@ import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/m
 import { MarkdownStream } from "@comma/ui/components/markdown-stream";
 import { taskStatusIcon } from "@comma/ui/components/task-workspace";
 import { ContentHeader } from "@comma/ui/components/content-header";
-import { TaskListItem } from "@comma/ui/components/TaskListItem";
+import { InboxItem, inboxItemHover } from "@comma/ui/components/inbox-item";
 import { taskRequestAcceptBillingFailure } from "../billing/billingError";
 import { useActiveWorkspaceId } from "../activeWorkspace";
 import { toast } from "@comma/ui/components/toast";
@@ -50,11 +52,11 @@ import { useOptionalCommaClientSettings } from "../commaClientSettings";
 import { getNativeBridge } from "@comma/native-bridge";
 import { playRequestSound } from "../notifications/notificationSound";
 import { UserAvatar } from "../UserAvatar";
+import { InboxPersonAvatar, inboxStatusBadge } from "./InboxAvatars";
 import { useAvatarUrl } from "../useProfileAvatarUrl";
 import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
 import { readFileBlob } from "../../runtime-files/fileSources";
 import { TaskRequestPersonSection } from "../tasks/TaskRequestPersonSection";
-import { TaskRequestChip } from "../tasks/taskChips";
 import { NewStationTaskDialog } from "../tasks/station/NewStationTaskDialog";
 import { formatCompactRelative } from "./InboxGroup";
 import { CftReplyReview, CftSourceHeading } from "./CftReplyReview";
@@ -217,7 +219,7 @@ function SenderAvatar({
   workspace,
 }: {
   request: TaskRequestIncoming;
-  size: "compact" | "xs";
+  size: "compact" | "xs" | "sm";
   workspace: string;
 }) {
   const revision = request.sender?.avatar_id;
@@ -724,22 +726,22 @@ export function InboxJoinedRowView({
         ref={rowRef}
         type="button"
       >
-        <TaskListItem
-          icon={
+        <InboxItem
+          avatar={
             <UserAvatar
               {...(avatarUrl ? { avatarUrl } : {})}
               displayName={row.person.name ?? undefined}
               email={row.person.email ?? ""}
-              size="compact"
+              size="sm"
             />
           }
-          layout="sidebar"
+          avatarLabel={personName(row.person, messages)}
+          badge={<PeopleCircleFilledIcon />}
+          badgeTone="success"
+          className={inboxItemHover}
           selected={menu.isOpen}
-          tail={
-            <span>
-              {row.updatedAt ? formatCompactRelative(row.updatedAt, locale) : ""}
-            </span>
-          }
+          subtitle={messages.people_joined_detail()}
+          time={row.updatedAt ? formatCompactRelative(row.updatedAt, locale) : ""}
           title={messages.people_joined({ name: personName(row.person, messages) })}
           titleIdentity={row.id}
         />
@@ -887,55 +889,41 @@ export function InboxSentRowView({
         ref={rowRef}
         type="button"
       >
-        <TaskListItem
-          // Once it is accepted: whom it went to.
-          badges={
-            sent.status === "accepted" ? (
-              <TaskRequestChip
-                avatar={
-                  sent.workspace?.owner?.avatar_id
-                    ? {
-                        source: "recipient-avatar",
-                        request: sent.id,
-                        revision: sent.workspace.owner.avatar_id,
-                        ...(workspace ? { workspace } : {}),
-                      }
-                    : undefined
-                }
-                direction="to"
-                email={sent.workspace?.owner?.email}
-                iconOnly
-                name={recipientName(sent) || messages.task_requests_unknown_person()}
-                nested
-                testId="inbox-sent-request-chip"
-              />
-            ) : undefined
+        <InboxItem
+          // Whom it went to, with what came of it on their side.
+          avatar={
+            <InboxPersonAvatar
+              email={sent.workspace?.owner?.email}
+              name={recipientName(sent) || messages.task_requests_unknown_person()}
+              source={
+                sent.workspace?.owner?.avatar_id
+                  ? {
+                      source: "recipient-avatar",
+                      request: sent.id,
+                      revision: sent.workspace.owner.avatar_id,
+                      ...(workspace ? { workspace } : {}),
+                    }
+                  : undefined
+              }
+            />
           }
-          icon={
-            sent.status === "accepted" && bucket ? (
-              taskStatusIcon(bucket)
-            ) : (
-              <InviteIcon
-                className={
+          {...(sent.status === "accepted" && bucket
+            ? inboxStatusBadge(bucket)
+            : {
+                badge: <InviteFilledIcon />,
+                badgeTone:
                   sent.status === "declined" || sent.status === "expired"
-                    ? "text-fg-quaternary"
-                    : "text-orange-500"
-                }
-              />
-            )
-          }
-          layout="sidebar"
+                    ? ("gray" as const)
+                    : ("orange" as const),
+              })}
+          className={inboxItemHover}
           selected={selected || menu.isOpen}
-          // When it changed, as the Tasks beside it; only an end that left no Task says it in words.
-          tail={
-            <span>
-              {sent.status === "declined" || sent.status === "expired"
-                ? sentStatusLabel(sent, messages, locale)
-                : row.updatedAt
-                  ? formatCompactRelative(row.updatedAt, locale)
-                  : ""}
-            </span>
-          }
+          avatarLabel={recipientName(sent) || messages.task_requests_unknown_person()}
+          // Whom it went to, then their reply or where it stands.
+          subtitle={`${messages.task_request_chip_to({
+            name: recipientName(sent) || messages.task_requests_unknown_person(),
+          })} · ${sent.reply || sentStatusLabel(sent, messages, locale)}`}
+          time={row.updatedAt ? formatCompactRelative(row.updatedAt, locale) : ""}
           title={sent.title}
           titleIdentity={sent.id}
         />
@@ -1258,6 +1246,20 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
   );
 }
 
+/** Where an accepted company request's reply stands, as an Inbox row's second line. */
+function cftReplyLine(status: string | undefined, m: Messages) {
+  switch (status) {
+    case "pending_review":
+      return m.cft_review_source();
+    case "publishing":
+      return m.cft_review_publishing();
+    case "publish_uncertain":
+      return m.cft_review_uncertain();
+    default:
+      return undefined;
+  }
+}
+
 /**
  * One request's row in the Inbox's list: the sender's avatar, the request's title and when it came. Opens it in the
  * detail pane. Its menu declines it: a request the owner only hid would still hold a place of its sender's pending
@@ -1301,33 +1303,35 @@ export function InboxRequestRowView({
         ref={rowRef}
         type="button"
       >
-        <TaskListItem
-          // A request waits for the owner, as a Task to review does: it carries the attention dot until answered.
-          dot={
+        <InboxItem
+          avatar={
+            <SenderAvatar request={request} size="sm" workspace={workspace ?? ""} />
+          }
+          badge={<InviteFilledIcon />}
+          badgeTone="orange"
+          className={inboxItemHover}
+          selected={selected || menu.isOpen}
+          avatarLabel={senderName(request) || messages.task_requests_unknown_person()}
+          // Waiting, who sent it; accepted, where its company reply stands.
+          subtitle={[
+            waiting
+              ? messages.task_requests_arrived({
+                  name: senderName(request) || messages.task_requests_unknown_person(),
+                })
+              : cftReplyLine(request.cft?.reply?.status, messages),
+            request.cft?.org_name,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+          time={row.updatedAt ? formatCompactRelative(row.updatedAt, locale) : ""}
+          title={request.title}
+          titleIdentity={request.id}
+          // A request waits for the owner, as a Task to review does: it reads as unread until answered.
+          unread={
             waiting ||
             request.cft?.reply?.status === "pending_review" ||
             request.cft?.reply?.status === "publish_uncertain"
           }
-          icon={
-            <SenderAvatar
-              request={request}
-              size="compact"
-              workspace={workspace ?? ""}
-            />
-          }
-          layout="sidebar"
-          selected={selected || menu.isOpen}
-          tail={
-            <span>
-              {row.updatedAt ? formatCompactRelative(row.updatedAt, locale) : ""}
-            </span>
-          }
-          title={
-            request.cft?.org_name
-              ? `${request.title} — ${request.cft.org_name}`
-              : request.title
-          }
-          titleIdentity={request.id}
         />
       </button>
       {waiting ? (

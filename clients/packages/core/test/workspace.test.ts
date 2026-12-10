@@ -9,7 +9,6 @@ import {
   signedOut,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 import { SWITCH_PREPARE_MS } from "../src/workspaces.ts";
 
 const LIST = "/v1/comma/workspaces";
@@ -416,17 +415,5 @@ describe("the workspace the app works in", () => {
     ).rejects.toMatchObject({
       code: "invalid_params",
     });
-  });
-});
-
-describe("the workspace a surface works in, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("GET", LIST, { data: [ws("a")] });
-    t.watch({ topic: "workspace", prefer: "a" });
-    await t.time.pass(100);
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });

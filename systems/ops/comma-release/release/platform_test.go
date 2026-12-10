@@ -1273,6 +1273,14 @@ func (r *verifyRunner) Run(_ context.Context, _ []byte, args ...string) ([]byte,
 			return []byte(`{"items":[]}`), nil
 		}
 		return []byte(`{"items":[{"endpoints":[{"addresses":["10.0.1.1"],"conditions":{"ready":true}}]}]}`), nil
+	case strings.Contains(joined, "deactivate_cmft_generation_protocol_rpc"):
+		return []byte(`COMMA_CMFT_PROTOCOL_DEACTIVATE:{"activated":false}`), nil
+	case strings.Contains(joined, "get pods -o json"):
+		return []byte(`{"items":[{"metadata":{"name":"comma-0"},"spec":{"containers":[{"name":"comma"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}]}`), nil
+	case strings.Contains(joined, "cmft_generation_protocol_probe_rpc"):
+		return []byte(`COMMA_CMFT_PROTOCOL_PROBE:{"supported":true,"comma_product":true,"bridge_for_teams":true,"deployed_subsystems":["comma_product","bridge_for_teams","salix"],"protocol_version":1}`), nil
+	case strings.Contains(joined, "activate_cmft_generation_protocol_rpc"):
+		return []byte(`COMMA_CMFT_PROTOCOL_ACTIVATE:{"activated":true,"protocol_version":1}`), nil
 	case strings.Contains(joined, "get endpointslice"):
 		return []byte(`{"items":[{"endpoints":[{"addresses":["10.0.0.1"],"conditions":{"ready":true},"targetRef":{"name":"comma-0"}},{"addresses":["10.0.0.2"],"conditions":{"ready":true},"targetRef":{"name":"comma-1"}},{"addresses":["10.0.0.3"],"conditions":{"ready":true},"targetRef":{"name":"comma-2"}}]}]}`), nil
 	case strings.Contains(joined, "get deployment/comma-alert-router -o json"):

@@ -20,10 +20,17 @@ enum Conn {
   Secure(comma_tls::SecureConn)
 }
 
-fn conn_open(w : World, o : Origin, proxy : Option[ProxyServer], intr : comma_tls::Interrupt) -> Result[(Conn, Bool), String] {
+fn conn_open(
+  w : World,
+  o : Origin,
+  proxy : Option[ProxyServer],
+  intr : comma_tls::Interrupt,
+  verify_cert~ : Bool = true,
+) -> Result[(Conn, Bool), String] {
   if o.scheme != "https" && !is_loopback_host(o.host) {
     return Err("plain http is only for a loopback API, not " + o.host)
   }
+  let insecure_loopback = !verify_cert && is_loopback_host(o.host)
   // (through the proxy when it answers; an unreachable one leaves the request direct)
   let via = match proxy {
     Some(p) =>
@@ -43,7 +50,12 @@ fn conn_open(w : World, o : Origin, proxy : Option[ProxyServer], intr : comma_tl
           return Err(if intr.fired() { "cancelled" } else { e })
         }
       }
-      match comma_tls::secure_over(w, fd, o.host, intr) {
+      let res = if insecure_loopback {
+        comma_tls::secure_over_insecure_for_test(w, fd, o.host, intr)
+      } else {
+        comma_tls::secure_over(w, fd, o.host, intr)
+      }
+      match res {
         Ok(c) => Ok((Conn::Secure(c), false))
         Err(e) => Err(e)
       }
@@ -52,7 +64,15 @@ fn conn_open(w : World, o : Origin, proxy : Option[ProxyServer], intr : comma_tl
     }
     None =>
     if o.scheme == "https" {
-      match comma_tls::secure_connect(w, o.host, o.port, intr) {
+      let res = if insecure_loopback {
+        match comma_tls::plain_connect(w, o.host, o.port, intr) {
+          Ok(fd) => comma_tls::secure_over_insecure_for_test(w, fd, o.host, intr)
+          Err(e) => Err(e)
+        }
+      } else {
+        comma_tls::secure_connect(w, o.host, o.port, intr)
+      }
+      match res {
         Ok(c) => Ok((Conn::Secure(c), false))
         Err(e) => Err(e)
       }
@@ -237,6 +257,164 @@ fn conn_close(w : World, c : Conn) -> Unit {
   }
 }
 
+fn conn_detach(c : Conn) -> Unit {
+  match c {
+    Conn::Plain(_, intr) => intr.detach()
+    Conn::Secure(t) => t.detach_interrupt()
+  }
+}
+
+fn conn_reattach(c : Conn, next : comma_tls::Interrupt) -> Option[Conn] {
+  match c {
+    Conn::Plain(fd, _) =>
+    if next.attach(fd) {
+      Some(Conn::Plain(fd, next))
+    } else {
+      None
+    }
+    Conn::Secure(t) =>
+    if t.reattach_interrupt(next) {
+      Some(Conn::Secure(t))
+    } else {
+      None
+    }
+  }
+}
+
+fn conn_is_readable_or_closed(c : Conn) -> Bool {
+  match c {
+    Conn::Plain(fd, _) => comma_tls::plain_readable(fd, 0)
+    Conn::Secure(t) => comma_tls::secure_readable(t, 0)
+  }
+}
+
+// Bounded HTTP/1.1 Keep-Alive connection pool (shared across NetHost workers; LIFO checkout for warmest sockets).
+let KEEP_ALIVE_MAX_TOTAL : Int = 8
+
+let KEEP_ALIVE_MAX_PER_KEY : Int = 4
+
+let KEEP_ALIVE_IDLE_TTL_MS : Int64 = 25000L
+
+struct PooledConn {
+  key : String
+  conn : Conn
+  parked_at_ms : Int64
+}
+
+let http_conn_pool : Mutex[Array[PooledConn]] = Mutex::new([])
+
+fn pool_key(o : Origin, proxy : Option[ProxyServer]) -> String {
+  let base = o.scheme + "://" + o.host + ":" + o.port.to_string()
+  match proxy {
+    None => base
+    Some(p) => base + "|p=" + p.host + ":" + p.port.to_string() + "|" + p.authorization.unwrap_or("")
+  }
+}
+
+fn pool_checkout(w : World, key : String, intr : comma_tls::Interrupt) -> Option[Conn] {
+  while !intr.fired() {
+    let now = clock_now_ms(w)
+    let mut picked : Option[Conn] = None
+    let expired : Array[Conn] = []
+    http_conn_pool.with_lock(fn(entries : Array[PooledConn]) -> Unit {
+      // Sweep expired entries first.
+      let mut i = 0
+      while i < entries.length() {
+        let e = entries[i]
+        let age = now - e.parked_at_ms
+        if age < 0L || age >= KEEP_ALIVE_IDLE_TTL_MS {
+          expired.push(e.conn)
+          let _ = entries.remove(i)
+        } else {
+          i = i + 1
+        }
+      }
+      // LIFO checkout: pick the most recently parked matching socket.
+      let mut j = entries.length() - 1
+      while j >= 0 {
+        if entries[j].key == key {
+          let e = entries.remove(j)
+          picked = Some(e.conn)
+          break
+        }
+        j = j - 1
+      }
+    })
+    for dead in expired {
+      conn_close(w, dead)
+    }
+    match picked {
+      None => return None
+      Some(c) => {
+        if conn_is_readable_or_closed(c) {
+          conn_close(w, c)
+          continue
+        }
+        match conn_reattach(c, intr) {
+          Some(bound) => return Some(bound)
+          None => {
+            conn_close(w, c)
+            return None
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+fn pool_park(w : World, key : String, c : Conn) -> Unit {
+  if conn_is_readable_or_closed(c) {
+    conn_close(w, c)
+    return
+  }
+  conn_detach(c)
+  let now = clock_now_ms(w)
+  let evicted : Array[Conn] = []
+  http_conn_pool.with_lock(fn(entries : Array[PooledConn]) -> Unit {
+    let mut i = 0
+    while i < entries.length() {
+      let e = entries[i]
+      let age = now - e.parked_at_ms
+      if age < 0L || age >= KEEP_ALIVE_IDLE_TTL_MS {
+        evicted.push(e.conn)
+        let _ = entries.remove(i)
+      } else {
+        i = i + 1
+      }
+    }
+    let mut same_count = 0
+    let mut first_same = -1
+    for idx, e in entries {
+      if e.key == key {
+        if first_same < 0 {
+          first_same = idx
+        }
+        same_count = same_count + 1
+      }
+    }
+    if same_count >= KEEP_ALIVE_MAX_PER_KEY && first_same >= 0 {
+      evicted.push(entries.remove(first_same).conn)
+    }
+    while entries.length() >= KEEP_ALIVE_MAX_TOTAL {
+      evicted.push(entries.remove(0).conn)
+    }
+    entries.push(PooledConn::{ key, conn: c, parked_at_ms: now })
+  })
+  for old in evicted {
+    conn_close(w, old)
+  }
+}
+
+fn resolve_proxy_for_origin(w : World, o : Origin) -> Option[ProxyServer] {
+  // Loopback hosts never traverse a proxy (`proxy.pion:379`); bypass OS proxy subprocess discovery completely.
+  if is_loopback_name(o.host) {
+    None
+  } else {
+    current_proxy_settings(w).for_origin(o)
+  }
+}
+
 // Sends `request` (its encoded bytes) and reads the answer, telling `on_event` each part as it arrives; `on_event`
 // answers false to stop (the core closed the stream or gave the request up). Firing `intr` from another thread ends a
 // connect, write or read under way at once (the socket is shut down), so a cancelled stream stops now rather than at
@@ -248,7 +426,20 @@ pub fn exchange(
   intr : comma_tls::Interrupt,
   on_event : (ResponseEvent) -> Bool,
 ) -> Result[Unit, String] {
-  exchange_via(w, o, current_proxy_settings(w).for_origin(o), request, intr, on_event)
+  exchange_via(w, o, resolve_proxy_for_origin(w, o), request, intr, on_event)
+}
+
+///|
+/// Like `exchange`, reusing idle HTTP/1.1 Keep-Alive connections for the same origin+proxy when the server allows it.
+/// Callers must pass a request encoded with `keep_alive=true`.
+pub fn exchange_pooled(
+  w : World,
+  o : Origin,
+  request : String,
+  intr : comma_tls::Interrupt,
+  on_event : (ResponseEvent) -> Bool,
+) -> Result[Unit, String] {
+  exchange_via_inner(w, o, resolve_proxy_for_origin(w, o), request, intr, on_event, true)
 }
 
 // `exchange` through `proxy` (None: direct).
@@ -260,57 +451,136 @@ pub fn exchange_via(
   intr : comma_tls::Interrupt,
   on_event : (ResponseEvent) -> Bool,
 ) -> Result[Unit, String] {
-  let (c, absolute) = conn_open(w, o, proxy, intr)?
-  let wire = match proxy {
-    Some(p) if absolute => absolute_request(request, o, p)
-    _ => request
+  exchange_via_inner(w, o, proxy, request, intr, on_event, false)
+}
+
+///|
+/// Like `exchange_via`, with Keep-Alive connection pooling enabled for direct and CONNECT-tunneled connections.
+pub fn exchange_via_pooled(
+  w : World,
+  o : Origin,
+  proxy : Option[ProxyServer],
+  request : String,
+  intr : comma_tls::Interrupt,
+  on_event : (ResponseEvent) -> Bool,
+) -> Result[Unit, String] {
+  exchange_via_inner(w, o, proxy, request, intr, on_event, true)
+}
+
+///|
+/// Like `exchange_pooled`, for loopback self-signed HTTPS regression tests only (refuses non-loopback hosts).
+pub fn exchange_pooled_insecure_for_test(
+  w : World,
+  o : Origin,
+  request : String,
+  intr : comma_tls::Interrupt,
+  on_event : (ResponseEvent) -> Bool,
+) -> Result[Unit, String] {
+  if !is_loopback_host(o.host) {
+    return Err("insecure_tls_for_test is only allowed for loopback hosts")
   }
-  match conn_write(w, c, wire) {
-    Ok(_) => ()
-    Err(e) => {
-      conn_close(w, c)
-      return Err(e)
-    }
-  }
-  let reader = ResponseReader::new()
-  while !intr.fired() {
-    let data = conn_read(w, c)
-    let events = if data.length() == 0 {
-      match reader.close() {
-        Ok(evs) => evs
-        Err(e) => {
-          conn_close(w, c)
-          return Err(e)
+  exchange_via_inner(w, o, None, request, intr, on_event, true, verify_cert=false)
+}
+
+fn exchange_via_inner(
+  w : World,
+  o : Origin,
+  proxy : Option[ProxyServer],
+  request : String,
+  intr : comma_tls::Interrupt,
+  on_event : (ResponseEvent) -> Bool,
+  pool : Bool,
+  verify_cert~ : Bool = true,
+) -> Result[Unit, String] {
+  let key = if pool { pool_key(o, proxy) + (if verify_cert { "" } else { "|insecure_test" }) } else { "" }
+  let mut attempt = 0
+  while attempt < 2 {
+    let mut from_pool = false
+    let (c, absolute) = if pool && attempt == 0 {
+      match pool_checkout(w, key, intr) {
+        Some(reused) => {
+          from_pool = true
+          (reused, false)
         }
+        None => conn_open(w, o, proxy, intr, verify_cert~)?
       }
     } else {
-      match reader.feed(data) {
-        Ok(evs) => evs
-        Err(e) => {
-          conn_close(w, c)
-          return Err(e)
+      conn_open(w, o, proxy, intr, verify_cert~)?
+    }
+    let wire = match proxy {
+      Some(p) if absolute => absolute_request(request, o, p)
+      _ => request
+    }
+    match conn_write(w, c, wire) {
+      Ok(_) => ()
+      Err(e) => {
+        conn_close(w, c)
+        if from_pool && !intr.fired() {
+          attempt = attempt + 1
+          continue
         }
+        return Err(e)
       }
     }
-    for e in events {
-      if !on_event(e) {
-        conn_close(w, c)
-        return Ok(())
+    let reader = ResponseReader::new()
+    let mut head_sent = false
+    let mut retry_stale = false
+    while !intr.fired() {
+      let data = conn_read(w, c)
+      if data.length() == 0 && !head_sent && from_pool && !intr.fired() {
+        retry_stale = true
+        break
       }
-      match e {
-        ResponseEvent::End => {
+      let events = if data.length() == 0 {
+        match reader.close() {
+          Ok(evs) => evs
+          Err(e) => {
+            conn_close(w, c)
+            return Err(e)
+          }
+        }
+      } else {
+        match reader.feed(data) {
+          Ok(evs) => evs
+          Err(e) => {
+            conn_close(w, c)
+            return Err(e)
+          }
+        }
+      }
+      for e in events {
+        match e {
+          ResponseEvent::Head(_, _) => head_sent = true
+          _ => ()
+        }
+        if !on_event(e) {
           conn_close(w, c)
           return Ok(())
         }
-        _ => ()
+        match e {
+          ResponseEvent::End => {
+            if pool && !absolute && reader.can_reuse() && !intr.fired() {
+              pool_park(w, key, c)
+            } else {
+              conn_close(w, c)
+            }
+            return Ok(())
+          }
+          _ => ()
+        }
+      }
+      if data.length() == 0 {
+        break
       }
     }
-    if data.length() == 0 {
-      break
+    conn_close(w, c)
+    if retry_stale {
+      attempt = attempt + 1
+      continue
     }
+    return Ok(())
   }
-  conn_close(w, c)
-  Ok(())
+  Err("keep-alive connection retry exhausted")
 }
 
 // The platform TLS stack this build links (for diagnostics).

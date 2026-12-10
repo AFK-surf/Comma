@@ -20,6 +20,7 @@ to this file.
 - `comma_desktop`: the desktop app. The render thread runs Invar's window and the core; one worker thread runs `comma_net::NetHost`; only `Send` values cross (`HostCall`, `NetEvent`), and a bearer never does. The OS integration goes through Invar's `hostapi` only. Optional helpers are found where they are, never pretended. On Windows the net worker starts once the window is up, so a second launch handing over never opens the vault or the cache. It needs Invar's native host: build it on its own, never in the pure packages' test run.
 - `comma_web`: the app in the browser on Invar's Web host (no DOM widgets). The bearer stays in the page's memory; nothing goes to the browser's storage.
 - `comma_mobile`: the phone app (iOS and Android, one code) laid out as the native iOS app; no IO and no native host in the package (`app/` is the entry). Secrets are kept by the platform (Keychain, Android Keystore-sealed file).
+- `comma_mesh`: this device's endpoint on the mesh: the clients' iroh (`clients/packages/mesh/native`), never rewritten in Pion, loaded at run time where the package carries it (a build without it reaches no station, and says so), and `comma/mesh/1` on it. Outside the workspace: it has native code.
 - `comma_host`: what the native apps share around the core: the net worker, the Mini App host (bundle served from memory under a strict CSP, calls only through comma_core's broker), the file picker and the desktop's window book.
 
 ## Rules
@@ -65,11 +66,16 @@ node clients/pion/scripts/gen-brand-logos.mjs --central <dir> [--check]
 node clients/pion/scripts/gen-code-theme.mjs --central <dir> [--check]
 node clients/pion/scripts/gen-file-type-icons.mjs [--check]
 node clients/pion/scripts/gen-app-icon.mjs [--check]
+clients/pion/scripts/check-generated.sh <dir>      # every generator's --check and the messages' use, as CI runs them
 pionc check --json clients/pion/packages/<p>
 pionc test --json clients/pion/packages/<p>
 PIONC=<pionc2> clients/pion/scripts/shots.sh [dir]  # light and dark PNGs, macOS Metal or Linux EGL
 pionc run clients/pion/packages/comma_net/e2e      # the core and the native host over loopback sockets
-PIONC=<pionc2> clients/pion/packages/comma_desktop/scripts/package.sh <dir>   # release build, .app/.dmg/.tar.gz, sizes
+PIONC=<pionc2> clients/pion/packages/comma_mesh/e2e/run.sh  # the desktop's mesh through the iroh C ABI to a loopback station
+PIONC=<pionc2> clients/pion/packages/comma_net/mesh_e2e/run.sh  # the core and native host to an own computer's loopback station
+PIONC=<pionc2> clients/pion/packages/comma_desktop/scripts/package.sh <dir> [--identity inherit]   # release build, .app/.dmg/.tar.gz, sizes
+node clients/pion/packages/comma_desktop/scripts/velopack-bridge.mjs --app <app> --version <v> --out <dir>  # an inheriting build as the Electron app's next Velopack release, for local drills: never notarized
+DOTNET_ROOT=<.NET> VPK=<vpk 1.2.0> bash clients/pion/packages/comma_desktop/scripts/velopack-bridge-matrix.sh  # macOS: the bridge with the real vpk, every way; rerun after changing it
 python3 clients/pion/packages/comma_desktop/scripts/stub_api.py   # prints PORT <n>; then:
 <dir>/comma_desktop --smoke-test http://127.0.0.1:<n>  # the whole app chain, no window; JSON, exit 0 if it held
 <dir>/comma_desktop --probe https://salix-staging.comma.surf  # one unauthenticated HTTPS exchange

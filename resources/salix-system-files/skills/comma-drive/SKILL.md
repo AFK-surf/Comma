@@ -27,6 +27,11 @@ promise anything.
 
 - Call `drive.status` first when a task depends on the Drive. If it is not
   available, say so and use the workspace instead. Do not retry in a loop.
+- In a Team Workspace or CFT Swarm the organization's shared Drive is `/org`,
+  not `/drive`. When `drive.status` lists `organization_drive` as available,
+  that is the Drive people mean: use `/org/...` with the same file tools
+  (`fs.glob` and `fs.move_file` do not work there) and do not say that no
+  Drive is bound.
 - `fs.glob` and `fs.grep` over the whole tree do not include the Drive. Name
   `/drive/...` as the prefix to search it. A listing stops at the first 2,000
   files. Ask the user for a folder when the Drive is larger.

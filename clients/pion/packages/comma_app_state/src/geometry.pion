@@ -3,6 +3,7 @@
 // where Home's rails fold (no hysteresis), the Chat Sidebar's bounds, whether the rail keeps its column, and the rail
 // fold's spring (railFoldSpring.ts over @comma/ui/motion, motionRailFold 275 / 30).
 
+import "comma_tokens"
 import "dmath"
 
 ///|
@@ -24,6 +25,11 @@ pub let chat_sidebar_min_width : Double = 320.0
 ///|
 /// RightSidebar.tsx RIGHT_SIDEBAR_MAX_WIDTH.
 pub let chat_sidebar_max_width : Double = 720.0
+
+///|
+/// shellGeometry.ts commaSplitPanelGap (shell-layout.css `--comma-split-panel-gap: var(--spacing-md)`): the clear gap
+/// between the route's card and the open Chat Sidebar's.
+pub let split_panel_gap : Double = comma_tokens::space_md
 
 ///|
 /// shellGeometry.ts commaDefaultPrimaryContentMinWidth.
@@ -153,23 +159,24 @@ pub fn greet_max_width(route_width : Double, greet_width : Double, tasks_shut : 
 }
 
 ///|
-/// chatSidebarMaxWidthForFrame: the Chat Sidebar grows until the route reaches its minimum (None: frame unmeasured).
+/// chatSidebarMaxWidthForFrame: the Chat Sidebar grows until the route reaches its minimum, the gap between their cards
+/// kept (None: frame unmeasured).
 pub fn chat_sidebar_max_for_frame(frame_width : Double, rail_floor : Double, content_min_width : Double) -> Option[Double] {
   if frame_width <= 0.0 {
     return None
   }
-  let w = (frame_width - rail_floor - content_min_width).floor()
+  let w = (frame_width - rail_floor - content_min_width - split_panel_gap).floor()
   Some(if w > chat_sidebar_min_width { w } else { chat_sidebar_min_width })
 }
 
 ///|
-/// railFitsFrame: whether the frame holds the rail beside the route's minimum (and the Chat Sidebar's while it is
-/// open); an unmeasured frame keeps it.
+/// railFitsFrame: whether the frame holds the rail beside the route's minimum (and the Chat Sidebar's with the gap before
+/// it while it is open); an unmeasured frame keeps it.
 pub fn rail_fits_frame(frame_width : Double, content_min_width : Double, chat_sidebar_open~ : Bool = false) -> Bool {
   if frame_width <= 0.0 {
     return true
   }
-  frame_width >= left_rail_width + content_min_width + (if chat_sidebar_open { chat_sidebar_min_width } else { 0.0 })
+  frame_width >= left_rail_width + content_min_width + (if chat_sidebar_open { chat_sidebar_min_width + split_panel_gap } else { 0.0 })
 }
 
 ///|

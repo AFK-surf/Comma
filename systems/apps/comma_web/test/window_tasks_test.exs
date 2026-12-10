@@ -24,6 +24,7 @@ defmodule CommaWeb.WindowTasksTest do
     %{
       url: "http://127.0.0.1:#{port}/v1/comma/workspaces/#{workspace.id}/tasks",
       workspace: workspace,
+      owner_user: owner_user,
       owner: owner_session,
       viewer: viewer_session
     }
@@ -162,6 +163,64 @@ defmodule CommaWeb.WindowTasksTest do
              )
 
     assert is_binary(message) and message != ""
+  end
+
+  test "work_device names only the caller's own connected computer, for a Task in the cloud",
+       ctx do
+    {member, member_session} = user!()
+    member!(ctx.workspace, member, "member")
+    owner_id = ctx.owner_user["id"]
+
+    others =
+      connect_device!(ctx.workspace, "dev-others-mac", %{
+        "device_kind" => "desktop",
+        "owner_user_id" => member["id"]
+      })
+
+    unowned = connect_device!(ctx.workspace, "dev-cloud-vm", %{"device_kind" => "desktop"})
+
+    {offline, offline_run} =
+      connect_device_run!(ctx.workspace, "dev-own-offline", %{
+        "device_kind" => "desktop",
+        "owner_user_id" => owner_id
+      })
+
+    {:ok, _} = SalixEnv.Registry.mark_disconnected(offline_run)
+
+    base = %{"text" => "open my folder", "client_request_id" => "k-work-device-1"}
+    at = &Map.put(base, "work_device", %{"device_id" => &1})
+
+    # Another member's computer and a computer nobody owns are refused.
+    for device <- [others, unowned, "dev-unknown"] do
+      assert %{status: 409, body: %{"error" => "refused"}} =
+               post(ctx.url, ctx.owner, at.(device))
+    end
+
+    # Their owner gets past this check (on to the Group, which this test does not make).
+    refute match?(
+             %{status: 409, body: %{"error" => "refused"}},
+             post(ctx.url, member_session, at.(others))
+           )
+
+    assert %{status: 409, body: %{"error" => "machine_offline"}} =
+             post(ctx.url, ctx.owner, at.(offline))
+
+    # A Task on a station is not a cloud Task: it takes no work device.
+    assert %{status: 400, body: %{"error" => "bad_request"}} =
+             post(
+               ctx.url,
+               ctx.owner,
+               base
+               |> Map.put("runs_on", %{"kind" => "station", "device_id" => "dev_1"})
+               |> Map.put("work_device", %{"device_id" => offline})
+             )
+
+    assert %{status: 400, body: %{"error" => "bad_request"}} =
+             post(
+               ctx.url,
+               ctx.owner,
+               Map.put(base, "work_device", %{"device_id" => " ", "x" => 1})
+             )
   end
 
   defp connect_device!(workspace, prefix, meta) do

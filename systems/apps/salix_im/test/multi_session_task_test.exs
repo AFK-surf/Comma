@@ -196,9 +196,11 @@ defmodule SalixIM.MultiSessionTaskTest do
     prev_task_stations = SystemsRuntime.get_env(:salix_im, :task_stations_mod)
     prev_activity = SystemsRuntime.get_env(:salix_im, :session_activity_mod)
     prev_placement = SystemsRuntime.get_env(:salix_im, :conversation_placement)
+    prev_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
     SystemsRuntime.put_env(:salix_im, :task_create_mod, FakeTaskCreate)
     SystemsRuntime.put_env(:salix_im, :task_stations_mod, FakeTaskStations)
     SystemsRuntime.put_env(:salix_im, :session_activity_mod, FakeSessionActivity)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.NoopAgentDelivery)
 
     SystemsRuntime.put_env(
       :salix_im,
@@ -220,6 +222,7 @@ defmodule SalixIM.MultiSessionTaskTest do
       restore_env(:salix_im, :task_stations_mod, prev_task_stations)
       restore_env(:salix_im, :session_activity_mod, prev_activity)
       restore_env(:salix_im, :conversation_placement, prev_placement)
+      restore_env(:salix_im, :agent_delivery_mod, prev_delivery)
       SystemsRuntime.PersistentTerm.erase({FakeSessionActivity, :snapshots})
       SystemsRuntime.PersistentTerm.erase({FakeSessionActivity, :subscribe_errors})
       SystemsRuntime.PersistentTerm.erase({FakeTaskStations, :sessions})
@@ -873,6 +876,77 @@ defmodule SalixIM.MultiSessionTaskTest do
                  nil,
                  "v1"
                )
+    end
+
+    test "TaskWorkerWatch.decide reminds a Worker whose model requests failed before telling the Router",
+         _f do
+      ids = %{worker_participant_id: "prt1_primary", worker_agent_id: "agt1_w", primary?: true}
+
+      delegation = %{
+        "seq" => 2,
+        "message_id" => "msg1_del",
+        "actor_type" => "user",
+        "participant_id" => "prt1_user",
+        "content" => [%{"type" => "text", "text" => "@lead please check"}],
+        "metadata" => %{"wake_targets" => ["prt1_primary"]}
+      }
+
+      nudge = %{
+        "seq" => 3,
+        "message_id" => "msg1_nudge",
+        "actor_type" => "system",
+        "content" => [%{"type" => "text", "text" => "nudge"}],
+        "delivery_filter" => %{"participant_ids" => ["prt1_primary"]},
+        "metadata" => %{
+          "message_type" => "task_worker_nudge",
+          "task_worker_watch" => %{
+            "target_participant_id" => "prt1_primary",
+            "delegation_seq" => 2,
+            "delegation_message_id" => "msg1_del",
+            "activity_version" => "v1"
+          }
+        }
+      }
+
+      # A model failure may pass: the Worker is reminded first.
+      assert {:nudge, 2, "msg1_del"} =
+               TaskWorkerWatch.decide([delegation], ids, :error, "model_connection_failed", "v1")
+
+      assert :none =
+               TaskWorkerWatch.decide(
+                 [delegation, nudge],
+                 ids,
+                 :error,
+                 "model_connection_failed",
+                 "v1"
+               )
+
+      # Failing again after the reminder tells the Router.
+      assert {:notify, 2, "stopped_after_reminder"} =
+               TaskWorkerWatch.decide(
+                 [delegation, nudge],
+                 ids,
+                 :error,
+                 "model_connection_failed",
+                 "v2"
+               )
+
+      # The Router still learns that the model failed.
+      content =
+        TaskWorkerWatch.notify_content("stopped_after_reminder", %{
+          "state" => "error",
+          "issue" => "model_connection_failed"
+        })
+
+      assert content =~ "stopped without publishing a result (stopped_after_reminder)"
+      assert content =~ "model_connection_failed"
+
+      refute TaskWorkerWatch.notify_content("stopped_after_reminder", %{"state" => "stopped"}) =~
+               "model_connection_failed"
+
+      # A runtime that cannot run the Worker still tells the Router at once.
+      assert {:notify, 2, "runtime_failed"} =
+               TaskWorkerWatch.decide([delegation], ids, :error, "runtime_failed", "v1")
     end
 
     test "TaskRun.switch rejects multi-session task and RouterWaitProbe checks all active workers",

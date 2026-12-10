@@ -2,6 +2,7 @@
 // that says what was left out, the centered empty or failed state, the view toggle and actions in the panel toolbar,
 // and the way a link in the file opens. One look for every type: a type
 // builds its body and composes these, and does not restyle them.
+import { SegmentedIndicator, useSegmentedIndicator } from "@comma/ui/components/Button";
 import { CircleInfoIcon } from "@comma/ui/components/icons";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import { cx } from "@comma/ui/components/utils";
@@ -106,12 +107,21 @@ export function PreviewViewToggle<T extends string>({
   onChange: (value: T) => void;
   testId?: string | undefined;
 }) {
+  const { containerRef, indicatorRef, ready } =
+    useSegmentedIndicator<HTMLFieldSetElement>(value);
+
   return (
     <fieldset
       aria-label={label}
-      className="m-0 flex min-w-0 shrink-0 items-center gap-xxs rounded-md border-0 bg-quaternary p-xxs dark:bg-secondary"
+      className="comma-segmented-track m-0 flex min-w-0 shrink-0 items-center gap-xxs rounded-md border-0 bg-quaternary p-xxs dark:bg-secondary"
+      data-segmented-ready={ready ? "true" : undefined}
       data-testid={testId}
+      ref={containerRef}
     >
+      <SegmentedIndicator
+        className="rounded-sm bg-primary shadow-xs dark:bg-quaternary"
+        indicatorRef={indicatorRef}
+      />
       {options.map((option) => {
         const pressed = option.value === value;
         return (
@@ -122,7 +132,9 @@ export function PreviewViewToggle<T extends string>({
               className={cx(
                 "inline-flex size-6 items-center justify-center rounded-sm border-0 outline-none transition-colors focus-visible:shadow-focus-gray [&_svg]:size-4",
                 pressed
-                  ? "bg-primary text-fg-primary shadow-xs dark:bg-quaternary"
+                  ? ready
+                    ? "bg-transparent text-fg-primary"
+                    : "bg-primary text-fg-primary shadow-xs dark:bg-quaternary"
                   : "bg-transparent text-fg-tertiary hover:text-fg-primary"
               )}
               onClick={() => onChange(option.value)}

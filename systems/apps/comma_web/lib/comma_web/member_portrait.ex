@@ -482,7 +482,7 @@ defmodule CommaWeb.MemberPortrait do
     code_marked? = get_in(item.attention || %{}, ["assessment", "code"]) == true
 
     item.toolkit in ~w(gmail outlook) and
-      item.relationship != "in_your_junk_folder" and
+      not CommaWeb.ProactiveTrust.untrusted?(item) and
       not calendar_event?(item) and
       not code_marked?
   end
@@ -742,7 +742,8 @@ defmodule CommaWeb.MemberPortrait do
 
   # Bounded titles and brief notes of the owner's recent Comma Tasks and
   # connected station chats, using existing indexes with zero external API calls.
-  defp recent_tasks(group_id, owner_id, workspace) do
+  @doc false
+  def recent_tasks(group_id, owner_id, workspace) do
     since = SystemsClock.system_time(:millisecond) - @tasks_days * 86_400_000
     personal? = CommaWeb.ProactiveOwner.personal_workspace_owner?(workspace, owner_id)
 
@@ -769,9 +770,21 @@ defmodule CommaWeb.MemberPortrait do
           []
       end
 
+    station_rows =
+      case CommaWeb.ProactiveOwner.owner_station_rows_result(group_id, owner_id, 20, workspace) do
+        {:ok, rows} ->
+          rows
+
+        {:error, reason} ->
+          Logger.warning(
+            "member_portrait_station_rows_failed group_id=#{group_id} owner_id=#{owner_id} reason=#{inspect(reason)}"
+          )
+
+          []
+      end
+
     station_tasks =
-      group_id
-      |> CommaWeb.ProactiveOwner.owner_station_rows(owner_id, 20, workspace)
+      station_rows
       |> Enum.flat_map(fn row ->
         title = clean_text(row.title, 140)
         note = clean_text(row.note, 180)
@@ -796,7 +809,12 @@ defmodule CommaWeb.MemberPortrait do
     |> Enum.take(@tasks_limit)
     |> bound_entries(@tasks_bytes)
   rescue
-    _ -> []
+    e ->
+      Logger.warning(
+        "member_portrait_recent_tasks_failed group_id=#{group_id} owner_id=#{owner_id} error=#{inspect(e.__struct__)}"
+      )
+
+      []
   end
 
   defp clean_text(text, max_chars) when is_binary(text) do
@@ -1014,6 +1032,9 @@ defmodule CommaWeb.MemberPortrait do
   def feedback_signals(_profile, _pool_items, _mail_interactions, _home_messages, _now_ms), do: []
 
   @doc false
+  def feedback_noise_threshold_bp, do: @feedback_noise_threshold_bp
+
+  @doc false
   def feedback_noise_request(signal) when is_map(signal) do
     %{
       "state" => Map.take(signal, ~w(signal bucket channel count samples)),
@@ -1035,18 +1056,19 @@ defmodule CommaWeb.MemberPortrait do
 
   @doc false
   def filter_feedback_signals_with_jev(signals, ctx) when is_list(signals) and is_map(ctx) do
-    {ignored, explicit} = Enum.split_with(signals, &(&1["signal"] == "ignored_automatic"))
+    {needs_jev, explicit} =
+      Enum.split_with(signals, &(&1["signal"] in ~w(ignored_automatic router_quiet)))
 
-    verified_ignored =
-      ignored
+    verified =
+      needs_jev
       |> Enum.take(@feedback_jev_limit)
       |> Enum.filter(&jev_confirms_automated_noise?(&1, ctx))
 
-    explicit ++ verified_ignored
+    explicit ++ verified
   end
 
   def filter_feedback_signals_with_jev(signals, _ctx) when is_list(signals) do
-    Enum.reject(signals, &(&1["signal"] == "ignored_automatic"))
+    Enum.reject(signals, &(&1["signal"] in ~w(ignored_automatic router_quiet)))
   end
 
   defp jev_confirms_automated_noise?(signal, ctx) do
@@ -1697,27 +1719,27 @@ defmodule CommaWeb.MemberPortrait do
 
   @doc """
   Selects up to 12 portrait lines for the Decide pre-gate in priority order
-  without re-parsing localized Markdown strings: exclusions/preferences first,
-  then candidate-matched entries (exact channel or term/repo match), then up to
-  8 newest duties/ongoing work, then up to 3 interests, then remaining facts.
+  without re-parsing localized Markdown strings or re-scanning candidate text:
+  exclusions/preferences first, then channel or precomputed `matchedPortraitTerms`
+  matches, then up to 8 newest duties/ongoing work, then up to 3 interests, then
+  remaining facts.
   """
-  def select_for_pregate(statements, matter, matcher_fun)
-      when is_list(statements) and is_map(matter) and is_function(matcher_fun, 1) do
+  def select_for_pregate(statements, matter)
+      when is_list(statements) and is_map(matter) do
     parsed =
       statements
       |> entries()
       |> Enum.reject(&(&1["kind"] == "alias"))
 
     facts =
-      statements
-      |> Enum.reject(&portrait?/1)
-      |> Enum.map(& &1["text"])
-      |> Enum.filter(&is_binary/1)
+      for stmt <- statements,
+          not portrait?(stmt),
+          text = stmt["text"],
+          is_binary(text),
+          do: text
 
     channel =
-      matter
-      |> get_in(["facts", "channelName"])
-      |> case do
+      case get_in(matter, ["facts", "channelName"]) do
         name when is_binary(name) and name != "" ->
           name |> String.trim() |> String.trim_leading("#") |> String.downcase()
 
@@ -1725,56 +1747,41 @@ defmodule CommaWeb.MemberPortrait do
           nil
       end
 
-    precomputed_terms =
+    matched_terms =
       matter
       |> Map.get("matchedPortraitTerms")
       |> List.wrap()
       |> Enum.filter(&(is_binary(&1) and &1 != ""))
       |> MapSet.new(&String.downcase/1)
 
-    matches_entry? = fn entry ->
-      watch = entry["watch"] || []
+    groups =
+      parsed
+      |> Enum.with_index()
+      |> Enum.group_by(fn {entry, _} ->
+        cond do
+          entry["kind"] in ~w(exclusion preference) -> :guard
+          pregate_entry_matches?(entry, channel, matched_terms) -> :matched
+          entry["kind"] == "duty" -> :duty
+          entry["kind"] == "ongoing" -> :ongoing
+          entry["kind"] == "interest" -> :interest
+          true -> :rest
+        end
+      end)
 
-      watch_terms =
-        for "term:" <> raw <- watch, t = String.trim(raw), t != "", do: t
-
-      watch_repos =
-        for "repo:" <> raw <- watch, r = String.trim(raw), r != "", do: r
-
-      watch_channels =
-        for "#" <> raw <- watch, c = String.trim(raw), c != "", do: String.downcase(c)
-
-      precomputed_hit? =
-        MapSet.size(precomputed_terms) > 0 and
-          Enum.any?(watch_terms, &MapSet.member?(precomputed_terms, String.downcase(&1)))
-
-      channel_hit? = is_binary(channel) and channel in watch_channels
-
-      text_hit? =
-        watch_terms ++ watch_repos != [] and matcher_fun.(watch_terms ++ watch_repos) != []
-
-      precomputed_hit? or channel_hit? or text_hit?
-    end
-
-    indexed = Enum.with_index(parsed)
-
-    {guards, non_guards} =
-      Enum.split_with(indexed, fn {e, _} -> e["kind"] in ~w(exclusion preference) end)
-
-    {matched, unmatched} = Enum.split_with(non_guards, fn {e, _} -> matches_entry?.(e) end)
-    {duties, after_duties} = Enum.split_with(unmatched, fn {e, _} -> e["kind"] == "duty" end)
-    {ongoing, non_work} = Enum.split_with(after_duties, fn {e, _} -> e["kind"] == "ongoing" end)
-    {interests, rest} = Enum.split_with(non_work, fn {e, _} -> e["kind"] == "interest" end)
-
-    work = sort_newest_first(duties) ++ sort_newest_first(ongoing)
+    work = sort_newest_first(groups[:duty] || []) ++ sort_newest_first(groups[:ongoing] || [])
     {primary_work, extra_work} = Enum.split(work, 8)
-    {primary_interests, extra_interests} = Enum.split(sort_newest_first(interests), 3)
+
+    {primary_interests, extra_interests} =
+      Enum.split(sort_newest_first(groups[:interest] || []), 3)
 
     ordered_portrait =
-      (sort_newest_first(guards) ++
-         sort_newest_first(matched) ++
+      (sort_newest_first(groups[:guard] || []) ++
+         sort_newest_first(groups[:matched] || []) ++
          primary_work ++
-         primary_interests ++ extra_work ++ sort_newest_first(rest) ++ extra_interests)
+         primary_interests ++
+         extra_work ++
+         sort_newest_first(groups[:rest] || []) ++
+         extra_interests)
       |> Enum.map(fn {e, _} -> e["raw"] end)
 
     (ordered_portrait ++ facts)
@@ -1782,7 +1789,21 @@ defmodule CommaWeb.MemberPortrait do
     |> Enum.map(&slice_utf8(&1, 280))
   end
 
-  def select_for_pregate(_statements, _matter, _matcher_fun), do: []
+  def select_for_pregate(_statements, _matter), do: []
+
+  defp pregate_entry_matches?(entry, channel, matched_terms) do
+    Enum.any?(entry["watch"] || [], fn
+      "#" <> raw when is_binary(channel) ->
+        String.downcase(String.trim(raw)) == channel
+
+      "term:" <> raw ->
+        MapSet.size(matched_terms) > 0 and
+          MapSet.member?(matched_terms, String.downcase(String.trim(raw)))
+
+      _ ->
+        false
+    end)
+  end
 
   @doc """
   What the collection reads for the owner, from the portrait lines: Slack
@@ -1815,8 +1836,11 @@ defmodule CommaWeb.MemberPortrait do
       |> Enum.uniq_by(&String.downcase/1)
       |> Enum.take(3)
 
+    reserved_interest = Enum.take(interest_terms, 2)
+    work_slots = max(5 - length(reserved_interest), 0)
+
     combined_terms =
-      (work_terms ++ interest_terms)
+      (Enum.take(work_terms, work_slots) ++ reserved_interest ++ work_terms ++ interest_terms)
       |> Enum.uniq_by(&String.downcase/1)
       |> Enum.take(5)
 
@@ -1866,9 +1890,9 @@ defmodule CommaWeb.MemberPortrait do
   every collection. Slack receives work terms only; Gmail receives work terms
   first plus interest terms within the 5-term cap.
   """
-  def with_targets(%{"appId" => app} = source, targets, now)
+  def with_targets(%{"appId" => app} = source, targets, _now)
       when app in ~w(slack github gmail) do
-    if now.minute < 15 and targets_for(app, targets) != %{},
+    if targets_for(app, targets) != %{},
       do: Map.put(source, "memberTargets", targets_for(app, targets)),
       else: source
   end

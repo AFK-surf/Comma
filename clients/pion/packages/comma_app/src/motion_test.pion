@@ -30,7 +30,7 @@ fn reduce_motion(m : comma_app_state::AppModel, on : Bool) -> Unit {
 }
 
 test "Chat Sidebar: slides in from the panel's edge over panel-enter and back out; Reduce motion opens it at once" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = moving(m)
   t.run_shown(600.0)
   // (a page open in it: its tab in the sidebar's strip)
@@ -58,7 +58,7 @@ test "Chat Sidebar: slides in from the panel's edge over panel-enter and back ou
 }
 
 test "Drive: the preview slides in as a file is chosen and out as it closes, the file kept while it goes" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), tasks=[])
   let t = moving(m)
   t.run_shown(600.0)
   t.tap_text("greet.ts")
@@ -89,7 +89,7 @@ test "Apps: a running app's details open and close their way down the column; th
     elsewhere: fn(_id : String) { false },
     move_back: fn(_id : String) { () },
   }))
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps), tasks=[])
   let t = moving(m)
   t.run_shown(600.0)
   t.tap_text("Standup Board")
@@ -106,7 +106,7 @@ test "Apps: a running app's details open and close their way down the column; th
 }
 
 test "Settings and the palette come and go as dialogs: on their way at 40 ms, there after, gone after closing" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = moving(m)
   t.run_shown(600.0)
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
@@ -126,7 +126,7 @@ test "Settings and the palette come and go as dialogs: on their way at 40 ms, th
 }
 
 test "a route's page comes in: Drive from nothing over state-swap-enter" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = moving(m)
   t.run_shown(600.0)
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))

@@ -311,3 +311,20 @@ test "markdown: Chinese bold labels ending in a full-width colon are bold while 
   }
   debug_assert(!html.contains("**") && html.contains("它是模型。"), "the words after the label: " + html)
 }
+
+// (schemas.ts:35,39-42: a suspended workspace and its organization's status read; a status the app does not know reads
+// as none; old behavior: `suspended` or an unknown status refused the row, so the whole list failed to read)
+test "workspace: suspended reads, an unknown status is none, the organization's status kept" {
+  let row = fn(extra : String) -> (Option[String], Option[String]) {
+    match decode_workspace(cj("{\"group_id\":\"g\",\"id\":\"w\",\"name\":\"W\"" + extra + "}"), "$") {
+      Ok(w) => (w.status, w.org_status)
+      Err(e) => {
+        debug_assert(false, e.to_string())
+        (None, None)
+      }
+    }
+  }
+  debug_assert(row(",\"status\":\"suspended\",\"org_status\":\"suspended\"") == (Some("suspended"), Some("suspended")), "suspended, and its organization")
+  debug_assert(row(",\"status\":\"archived\"") == (None, None), "unknown: none")
+  debug_assert(row(",\"org_status\":null") == (None, None) && row("") == (None, None), "none said")
+}

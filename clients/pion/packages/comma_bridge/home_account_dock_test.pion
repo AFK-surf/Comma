@@ -1,0 +1,471 @@
+// Home and the Inbox over the core as a person who has used Comma elsewhere sees them: the greeting's name is the
+// profile's; the apps the briefing reads come with Home's own briefing; Home's Router chat has its own follow-ups; a
+// question stays open under the chat's hidden notes; an open Task loses its Inbox dot once read at its revision.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn ha_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+// A bridge over a bare fake host, signed in as lin@example.com whose session names nobody, at Home.
+fn ha_fake() -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<6 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "verify")
+  settle()
+  (host, b, settle)
+}
+
+test "greeting: the account's name is its profile's when the session names nobody, told when the profile comes" {
+  let (host, b, settle) = ha_fake()
+  let m = b.model
+  // (before the profile: the address before its `@`, as getUserDisplayName says)
+  debug_assert(comma_app::greeting_name(m.account.get()) == "lin", "no name yet: \{m.account.get().name}")
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin Park\",\"locale\":\"en\"}"), "profile")
+  settle()
+  debug_assert(m.account.get().name == "Lin Park" && m.account.get().email == "lin@example.com", "the profile's name: \{m.account.get().name}")
+  debug_assert(comma_app::greeting_title(comma_app::greeting_name(m.account.get()), comma_app_state::fixture_now_ms).contains("Lin Park"), "the greeting names Lin Park")
+}
+
+test "Home's daily reminders: the apps the briefing reads come with Home's briefing, Settings › Briefing never opened" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  debug_assert(m.recommendations.get().state == "fresh", "Home's briefing read: \{m.recommendations.get().state}")
+  debug_assert(m.settings_feed.get().briefing is None, "Settings › Briefing not read")
+  let names : Array[String] = []
+  for x in m.recommendations.get().sources {
+    names.push(x.app_name + "/" + x.app_id)
+  }
+  debug_assert(names == ["Slack/slack"], "the envelope's sources turned on: " + names.join(","))
+  debug_assert(comma_app::daily_sources(m) == ["Slack"], "the footer's apps: " + comma_app::daily_sources(m).join(","))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("home_daily_sources_manage")) is Some(_), "Manage under the apps: " + ha_words(t).join(" | "))
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("home_daily_sources_add")) is None, "never + Connect apps")
+  t.dispose()
+}
+
+test "Home's Router chat: its settled turn's follow-ups are asked for and shown under it, beside an open Task's own" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, router_history=[("user", "What is on today?"), ("agent", "Two meetings and a review.")])
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) { app.dispatch(c) },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let r = Run::{ app, b, cmds: [], opened: [] }
+  let m = b.model
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/suggestions") == 1, "asked once for Home's settled turn")
+  debug_assert(m.suggestions_of("home").length() == 2, "Home's follow-ups in the model: " + m.suggestions_of("home").length().to_string())
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  debug_assert(ha_words(t).contains("Summarize it") && ha_words(t).contains("Next steps"), "the chips under Home's chat: " + ha_words(t).join(" | "))
+  // (a Task opened beside it: its own follow-ups, Home's kept)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  debug_assert(m.suggestions_of("t-smoke").length() == 2 && m.suggestions_of("home").length() == 2, "each thread its own")
+  // (Home's chip sends to Home's chat, the Task's stay)
+  b.act(comma_app_state::AppAction::ChooseSuggestion("home", "sg-1"))
+  debug_assert(m.suggestions_of("home").length() == 0 && m.suggestions_of("t-smoke").length() == 2, "only Home's turn hidden")
+  t.dispose()
+}
+
+test "Router chat's question: a hidden context note or a platform's Agent message after it leaves it open in the dock" {
+  let (host, b, settle) = ha_fake()
+  let m = b.model
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_p/assistant-chat", 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "Home's chat")
+  settle()
+  let question = "{\"message_id\":\"m-q\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Two fixes are ready.\"},{\"type\":\"question\",\"prompt\":\"Draft the replies now?\",\"choices\":[{\"id\":\"y\",\"label\":\"Yes\"},{\"id\":\"n\",\"label\":\"No\"}]}]}"
+  // (the client's own context, never shown: no words of the person's)
+  let context = "{\"message_id\":\"m-c\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1720000001,\"content\":[{\"type\":\"text\",\"text\":\"[[comma-context]] page=home\"}]}"
+  // (what the Agent said in a channel, relayed under the person's account: the Agent's, as its platform says)
+  let relayed = "{\"message_id\":\"m-s\",\"seq\":3,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1720000002,\"content\":[{\"type\":\"text\",\"text\":\"Posted in #team\"}],\"platform_message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Posted in #team\"}]}}"
+  let _ = host.respond("GET", "/v1/comma/groups/g_p/conversations/r_home/messages", 200, "{\"data\":[" + question + "," + context + "," + relayed + "]}")
+  settle()
+  let cards = host.core.chat_cards("r_home")
+  debug_assert(cards.questions.length() == 1, "the question read: \{cards.questions.length()}")
+  debug_assert(cards.questions[0].state is comma_core::CardState::Open, "still open for the person")
+  let open = comma_app::open_question_cards(m.chat.get(), fn(c) { m.card_state(c) })
+  debug_assert(open.length() == 1 && open[0].title == "Draft the replies now?", "the dock's Question: \{open.length()}")
+}
+
+test "Inbox: an open Task that comes to wait for review loses its dot only once its conversation is read at that revision" {
+  let (host, b, settle) = ha_fake()
+  let g = "/v1/comma/groups/g_p"
+  let row = fn(id : String, status : String, at : Int) {
+    "{\"group_id\":\"g_p\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"Fix " + id + "\",\"updated_at\":" + at.to_string() + "}"
+  }
+  let list = fn(status : String, at : Int) { "{\"data\":[" + row("t1", status, at) + "," + row("t2", status, at) + "],\"has_more\":false}" }
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)), "the Tasks, both at work")
+  settle()
+  while host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)) {
+    settle()
+  }
+  // (t1 open on the Tasks page: its history and its conversation read at revision 100)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  settle()
+  while host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)) {
+    settle()
+  }
+  // (both come to wait for review at 200 while t1 shows)
+  let list_events = g + "/conversations/events?with=station_tasks"
+  if host.find("GET", list_events).is_some() {
+    debug_assert(host.stream_accept(list_events, 200, ""), "the list's events open")
+    settle()
+  }
+  debug_assert(host.stream_push(list_events, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_p\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "the list changed")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("needs_review", 200)), "both wait for review")
+  settle()
+  let unread = fn(id : String) {
+    for it in host.core.inbox().items {
+      if it.task.id == id {
+        return it.unread
+      }
+    }
+    false
+  }
+  // (the list at 200, what t1 shows still read at 100: its dot stays, and its conversation is read again)
+  debug_assert(unread("t1") && b.model.inbox_unread.get().contains("t1"), "list 200, conversation 100: the dot stays")
+  debug_assert(unread("t2"), "the one nobody opened: a dot")
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "needs_review", 200)), "t1 read again at the list's revision")
+  settle()
+  debug_assert(!unread("t1") && !b.model.inbox_unread.get().contains("t1"), "conversation read at 200: no dot")
+  debug_assert(unread("t2") && b.model.inbox_unread.get().contains("t2"), "the one nobody opened keeps its dot")
+}
+
+test "Home's Router chat: follow-ups are asked for the newest visible reply, past a hidden context note" {
+  let (host, b, settle) = ha_fake()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_p/assistant-chat", 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "Home's chat")
+  settle()
+  let rows = "{\"data\":[{\"message_id\":\"reply\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000001,\"content\":[{\"type\":\"text\",\"text\":\"Ready to review.\"}]},{\"message_id\":\"hidden\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1720000002,\"content\":[{\"type\":\"text\",\"text\":\"[[comma-context]] page=home\"}]}]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_p/conversations/r_home/messages", 200, rows), "history")
+  settle()
+  debug_assert(host.has_request("POST", "/v1/comma/groups/g_p/conversations/r_home/suggestions?locale=en&message_id=reply"), "asked for the visible reply's follow-ups")
+}
+
+test "Home's Router chat: a reply relayed from a platform as the Agent's is a settled turn with follow-ups" {
+  let (host, b, settle) = ha_fake()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_p/assistant-chat", 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "Home's chat")
+  settle()
+  let rows = "{\"data\":[{\"message_id\":\"forwarded\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1720000001,\"content\":[{\"type\":\"text\",\"text\":\"Forwarded answer\"}],\"platform_message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Forwarded answer\"}]}}]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_p/conversations/r_home/messages", 200, rows), "history")
+  settle()
+  debug_assert(host.has_request("POST", "/v1/comma/groups/g_p/conversations/r_home/suggestions?locale=en&message_id=forwarded"), "asked for the relayed reply's follow-ups")
+}
+
+test "Home's connected apps: one per app by its id (dedupeSourcesByApp), two apps of one name both shown" {
+  let src = fn(conn : String, app : String, name : String, on : Bool) {
+    "{\"appId\":\"" + app + "\",\"appName\":\"" + name + "\",\"connectionId\":\"" + conn + "\",\"enabled\":" + (if on { "true" } else { "false" }) + ",\"kind\":\"plugin\",\"label\":\"" + name + "\"}"
+  }
+  let raw = "{\"state\":\"fresh\",\"lastError\":null,\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"UTC\"},\"sourcesCheckedAt\":\"2026-12-10T01:00:00Z\",\"sourceRevision\":1,\"sources\":[" +
+    src("c1", "gmail", "Mail", true) + "," + src("c2", "outlook", "Mail", true) + "," + src("c3", "gmail", "Mail", true) + "," + src("c4", "slack", "Slack", false) + "]},\"snapshot\":null}"
+  let env = match json::parse(raw) {
+    Ok(v) =>
+    match comma_protocol::decode_recommendation_envelope(v, "$") {
+      Ok(e) => e
+      Err(_) => abort("envelope")
+    }
+    Err(_) => abort("json")
+  }
+  let feed = routines_feed(comma_core::RecommendationsView::{ workspace: "ws_p", envelope: Some(env), failure: None, discovering: false, refreshing: false, dismiss_failed_seq: 0, dismiss_settled_seq: 0 })
+  let ids : Array[String] = []
+  for x in feed.sources {
+    ids.push(x.app_id)
+  }
+  debug_assert(ids == ["gmail", "outlook", "gmail"], "the sources turned on, with their apps' ids: " + ids.join(","))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(feed))
+  debug_assert(comma_app::daily_sources(m) == ["Mail", "Mail"], "Gmail and Outlook both, Gmail's second account once: " + comma_app::daily_sources(m).join(","))
+}
+
+test "Inbox: an open Task's read that comes back older than the list keeps the list's row and its dot, and is read again" {
+  let (host, b, settle) = ha_fake()
+  let g = "/v1/comma/groups/g_p"
+  let row = fn(id : String, status : String, at : Int) {
+    "{\"group_id\":\"g_p\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"Fix " + id + "\",\"updated_at\":" + at.to_string() + "}"
+  }
+  let list = fn(status : String, at : Int) { "{\"data\":[" + row("t1", status, at) + "," + row("t2", status, at) + "],\"has_more\":false}" }
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)), "the Tasks, both at work")
+  settle()
+  while host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)) {
+    settle()
+  }
+  // (t1 open: its history read, its conversation's read still under way)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  settle()
+  debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "t1's conversation asked for")
+  // (the list moves to 200 first)
+  let list_events = g + "/conversations/events?with=station_tasks"
+  if host.find("GET", list_events).is_some() {
+    debug_assert(host.stream_accept(list_events, 200, ""), "the list's events open")
+    settle()
+  }
+  debug_assert(host.stream_push(list_events, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_p\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "the list changed")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("needs_review", 200)), "both wait for review")
+  settle()
+  let row_of = fn(id : String) {
+    for it in host.core.inbox().items {
+      if it.task.id == id {
+        return (it.task.updated_at.unwrap_or(0.0), it.unread)
+      }
+    }
+    (0.0, false)
+  }
+  // (then the read asked before it comes back, at 100)
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)), "the late read at 100")
+  settle()
+  debug_assert(row_of("t1") == (200.0, true), "the row stays at 200 with its dot: " + row_of("t1").0.to_string())
+  debug_assert(row_of("t2") == (200.0, true), "t2 untouched")
+  // (read again at the list's revision: the dot goes)
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "needs_review", 200)), "t1 read again at 200")
+  settle()
+  debug_assert(row_of("t1") == (200.0, false), "read at 200: no dot")
+  debug_assert(row_of("t2") == (200.0, true), "t2 keeps its dot")
+}
+
+test "Inbox: a Task read again while a read of it is under way is read once more as that ends, and its dot goes only at the list's revision" {
+  let (host, b, settle) = ha_fake()
+  let g = "/v1/comma/groups/g_p"
+  let row = fn(id : String, status : String, at : Int) {
+    "{\"group_id\":\"g_p\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"Fix " + id + "\",\"updated_at\":" + at.to_string() + "}"
+  }
+  let list = fn(status : String, at : Int) { "{\"data\":[" + row("t1", status, at) + "," + row("t2", status, at) + "],\"has_more\":false}" }
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)), "the Tasks, both at work")
+  settle()
+  while host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)) {
+    settle()
+  }
+  // (t1 open: its history read, its conversation's read still under way)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  settle()
+  debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "t1's conversation asked for")
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)), "first read at 100")
+  settle()
+  debug_assert(host.core.task_read_revision("t1") == Some(100.0), "100 already rendered")
+  b.model.ask_work(comma_app_state::WorkCmd::ReadTask("t1"))
+  settle()
+  debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "details panel requests its initial snapshot")
+  // (the list moves to 200 first)
+  let list_events = g + "/conversations/events?with=station_tasks"
+  if host.find("GET", list_events).is_some() {
+    debug_assert(host.stream_accept(list_events, 200, ""), "the list's events open")
+    settle()
+  }
+  debug_assert(host.stream_push(list_events, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_p\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "the list changed")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("needs_review", 200)), "both wait for review")
+  settle()
+  let row_of = fn(id : String) {
+    for it in host.core.inbox().items {
+      if it.task.id == id {
+        return (it.task.updated_at.unwrap_or(0.0), it.unread)
+      }
+    }
+    (0.0, false)
+  }
+  // (then the read asked before it comes back, at 100)
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)), "the late read at 100")
+  settle()
+  debug_assert(row_of("t1") == (200.0, true), "the row stays at 200 with its dot: " + row_of("t1").0.to_string())
+  debug_assert(row_of("t2") == (200.0, true), "t2 untouched")
+  // (read again at the list's revision: the dot goes)
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "needs_review", 200)), "t1 read again at 200")
+  settle()
+  debug_assert(row_of("t1") == (200.0, false), "read at 200: no dot")
+  debug_assert(row_of("t2") == (200.0, true), "t2 keeps its dot")
+}
+
+test "Inbox: a label change's answer is no read of the Task: its dot stays until its conversation is read at the new revision" {
+  let (host, b, settle) = ha_fake()
+  let g = "/v1/comma/groups/g_p"
+  let row = fn(id : String, status : String, at : Int) {
+    "{\"group_id\":\"g_p\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"Fix " + id + "\",\"updated_at\":" + at.to_string() + "}"
+  }
+  let list = fn(status : String, at : Int) { "{\"data\":[" + row("t1", status, at) + "," + row("t2", status, at) + "],\"has_more\":false}" }
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)), "the Tasks, both at work")
+  settle()
+  while host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)) {
+    settle()
+  }
+  // (t1 open: its history read, its conversation's read still under way)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  settle()
+  debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "t1's conversation asked for")
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)), "first read at 100")
+  settle()
+  debug_assert(host.core.task_read_revision("t1") == Some(100.0), "100 already rendered")
+  b.model.ask_work(comma_app_state::WorkCmd::ReadTask("t1"))
+  settle()
+  debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "details panel requests its initial snapshot")
+  // (the list moves to 200 first)
+  let list_events = g + "/conversations/events?with=station_tasks"
+  if host.find("GET", list_events).is_some() {
+    debug_assert(host.stream_accept(list_events, 200, ""), "the list's events open")
+    settle()
+  }
+  debug_assert(host.stream_push(list_events, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_p\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "the list changed")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("needs_review", 200)), "both wait for review")
+  settle()
+  let row_of = fn(id : String) {
+    for it in host.core.inbox().items {
+      if it.task.id == id {
+        return (it.task.updated_at.unwrap_or(0.0), it.unread)
+      }
+    }
+    (0.0, false)
+  }
+  debug_assert(row_of("t1") == (200.0, true), "list shows new review before the label change")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetTaskLabels("t1", ["lbl_2"]))))
+  settle()
+  let ack = row("t1", "needs_review", 201).replace("}", ",\"labels\":[\"lbl_2\"]}")
+  debug_assert(host.respond("PATCH", g + "/conversations/t1", 200, ack), "label assignment acknowledged")
+  settle()
+  debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "detail request still in flight")
+  debug_assert(row_of("t1") == (201.0, true), "unread until detail arrives; actual unread=" + row_of("t1").1.to_string())
+  debug_assert(host.core.task_read_revision("t1") == Some(100.0), "last detail read at 100")
+}
+
+test "Inbox: reads asked in a burst while one fails are one more read, and its dot goes only at the list's revision" {
+  let (host, b, settle) = ha_fake()
+  let g = "/v1/comma/groups/g_p"
+  let row = fn(id : String, status : String, at : Int) {
+    "{\"group_id\":\"g_p\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"Fix " + id + "\",\"updated_at\":" + at.to_string() + "}"
+  }
+  let list = fn(status : String, at : Int) { "{\"data\":[" + row("t1", status, at) + "," + row("t2", status, at) + "],\"has_more\":false}" }
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)), "the Tasks, both at work")
+  settle()
+  while host.respond("GET", g + "/conversations?archive=include", 200, list("active", 100)) {
+    settle()
+  }
+  // (t1 open: its history read, its conversation's read still under way)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t1"))))
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Working.\"}]}]}"), "t1's history")
+  settle()
+  debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "t1's conversation asked for")
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "active", 100)), "first read at 100")
+  settle()
+  debug_assert(host.core.task_read_revision("t1") == Some(100.0), "100 already rendered")
+  b.model.ask_work(comma_app_state::WorkCmd::ReadTask("t1"))
+  settle()
+  debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "details panel requests its initial snapshot")
+  // (the list moves to 200 first)
+  let list_events = g + "/conversations/events?with=station_tasks"
+  if host.find("GET", list_events).is_some() {
+    debug_assert(host.stream_accept(list_events, 200, ""), "the list's events open")
+    settle()
+  }
+  debug_assert(host.stream_push(list_events, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_p\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "the list changed")
+  settle()
+  debug_assert(host.respond("GET", g + "/conversations?archive=include", 200, list("needs_review", 200)), "both wait for review")
+  settle()
+  let row_of = fn(id : String) {
+    for it in host.core.inbox().items {
+      if it.task.id == id {
+        return (it.task.updated_at.unwrap_or(0.0), it.unread)
+      }
+    }
+    (0.0, false)
+  }
+  for _n in [1, 2, 3, 4] {
+    b.model.ask_work(comma_app_state::WorkCmd::ReadTask("t1"))
+    settle()
+  }
+  // (then the read asked before it comes back, at 100)
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 503, "{}"), "first detail failed")
+  settle()
+  debug_assert(row_of("t1") == (200.0, true), "the row stays at 200 with its dot: " + row_of("t1").0.to_string())
+  debug_assert(row_of("t2") == (200.0, true), "t2 untouched")
+  // (read again at the list's revision: the dot goes)
+  debug_assert(host.respond("GET", g + "/conversations/t1?message_limit", 200, row("t1", "needs_review", 200)), "t1 read again at 200")
+  settle()
+  debug_assert(row_of("t1") == (200.0, false), "read at 200: no dot")
+  debug_assert(row_of("t2") == (200.0, true), "t2 keeps its dot")
+  debug_assert(!host.has_request("GET", g + "/conversations/t1?message_limit"), "no third request")
+}

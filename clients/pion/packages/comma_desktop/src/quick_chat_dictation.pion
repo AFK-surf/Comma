@@ -420,7 +420,7 @@ pub fn qc_ws_step(w : World, cmd : QcWsCmd, emit : (QcDictEv) -> Unit) -> Unit {
 
       while !done && !ws_intr.fired() {
         let mut send_err = false
-        let _ = ws_out_q.drain(fn(msg : QcWsOut) {
+        let _ = ws_out_q.drain_raw(fn(msg : QcWsOut) {
           if send_err || done {
             return
           }
@@ -667,7 +667,7 @@ fn qc_run_dictation(
     // Check ticket/fallback signals from render thread.
     if mode == 0 {
       let mut sig : Option[QcTicketSignal] = None
-      let _ = ticket_q.drain(fn(x : QcTicketSignal) { sig = Some(x) })
+      let _ = ticket_q.drain_raw(fn(x : QcTicketSignal) { sig = Some(x) })
       match sig {
         Some(QcTicketSignal::UseClips) => switch_to_clips()
         _ => ()

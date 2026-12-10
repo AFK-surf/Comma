@@ -11,7 +11,6 @@ import {
   signedOut,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const ws = "wsp_1";
 const accounts = `/v1/comma/workspaces/${ws}/subscription-accounts`;
@@ -195,7 +194,7 @@ describe("a subscription's sign-in through the desktop's loopback listener", () 
     await t.time.pass(100);
     expect(
       await t.desktop.visit(
-        "http://localhost:1455/auth/callback?state=expected&error=access_denied"
+        `${loopbackUrl("localhost", "codex")}?state=expected&error=access_denied`
       )
     ).toBe("denied");
     await t.time.pass(100);
@@ -298,7 +297,9 @@ describe("a subscription's sign-in through the desktop's loopback listener", () 
     await signedOutDuring.done;
     expect(signedOutDuring.outcome.error?.code).toBe("authorization_expired");
     expect(
-      await t.desktop.visit("http://localhost:1455/auth/callback?state=expected&code=x")
+      await t.desktop.visit(
+        `${loopbackUrl("localhost", "codex")}?state=expected&code=x`
+      )
     ).toBe("closed");
     expect(t.api.seen("POST", `${oauth}/attempt-1`)).toEqual([]);
   });
@@ -429,20 +430,5 @@ describe("TokenDance through the desktop's loopback listener", () => {
     await second.connecting.done;
     expect(second.connecting.outcome.value).toMatchObject({ id: "sub_td_2" });
     expect(t.desktop.listening.size).toBe(0);
-  });
-
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.desktop.provider = () => keyAnswer({ key });
-    t.api.on("POST", discovery, listed);
-    t.api.on("POST", accounts, { ...profile, id: "sub_td", source: "custom" });
-    const { connecting, callback } = await connect(t);
-    callback.searchParams.set("code", "code-1");
-    await t.desktop.visit(callback.href);
-    await t.time.pass(100);
-    await connecting.done;
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });

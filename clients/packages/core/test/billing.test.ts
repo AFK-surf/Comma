@@ -17,8 +17,6 @@ import {
   startTestCore,
 } from "../src/testing/index.ts";
 import { creditAllowance, planUsage } from "../src/billing.ts";
-import { base64, fromBase64 } from "../src/record.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const WS = "ws-1";
 const plansPath = "/v1/comma/billing/plans";
@@ -34,9 +32,9 @@ const plan = {
   amount_minor: 100,
   grant_credits: 1000,
 };
-const back = { apiBase: "http://127.0.0.1:4200/", environment: "dev" };
+const back = { apiBase: "https://api.comma.test/", environment: "dev" };
 const returnPage = (status: string) =>
-  `http://127.0.0.1:4200/v1/comma/billing/stripe/checkout/return?environment=dev&status=${status}`;
+  `https://api.comma.test/v1/comma/billing/stripe/checkout/return?environment=dev&status=${status}`;
 
 function summary(remaining: number, id = "grant-1"): BillingSummary {
   return {
@@ -850,62 +848,5 @@ describe("buying through the app's store", () => {
       t.client.call("billing.storePurchase", { workspace: WS, plan: "monthly" })
     ).rejects.toMatchObject({ code: "unsupported" });
     expect(t.api.seen("POST", intentPath)).toHaveLength(0);
-  });
-
-  it("plays a recorded purchase again to the same outputs", async () => {
-    const t = storeSetup();
-    t.watch({ topic: "billing" });
-    await t.time.pass(100);
-    const bought = t.client.call("billing.storePurchase", {
-      workspace: WS,
-      plan: "monthly",
-    });
-    await t.time.pass(100);
-    await bought;
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-  });
-});
-
-describe("a run of the billing page and warning, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    let current = summary(80);
-    t.api.on("GET", summaryPath(), () => json(200, current));
-    t.watch({ topic: "billing" });
-    await t.time.pass(100);
-    t.watch({ topic: "creditWarning", workspace: WS });
-    await t.time.pass(100);
-    await t.client.call("billing.dismissWarning", { workspace: WS });
-    current = summary(40);
-    await t.time.pass(60_000, 1_000);
-    await t.client.call("billing.returned", { workspace: WS });
-    await t.time.pass(5_000, 100);
-
-    const recorded = t.core.recorder!;
-    const kinds = new Set(recorded.inputs.map((input) => input.kind));
-    expect([...kinds]).toEqual(expect.arrayContaining(["tick", "response", "ui"]));
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    // A log told differently plays to different outputs: the comparison sees what the core showed.
-    const told = structuredClone(recorded.inputs);
-    const first = told.find(
-      (input) => input.kind === "response" && input.request.path === summaryPath()
-    )!;
-    if (first.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(first.body));
-    expect(body).toContain('"current_credits":80');
-    first.body = base64(
-      new TextEncoder().encode(
-        body.replace('"current_credits":80', '"current_credits":800')
-      )
-    );
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

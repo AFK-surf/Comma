@@ -27,7 +27,7 @@ defmodule BridgeForTeams.TriageInvestigationReasoningProbeTest do
   test "compare original framing, neutral premise and critique on the same evidence" do
     fixture = @fixture |> File.read!() |> Jason.decode!()
     opts = profile!()
-    started = System.monotonic_time(:millisecond)
+    started = SystemsClock.monotonic_time(:millisecond)
 
     system =
       SalixAgent.ToolPolicy.session_prompt("worker", %{}, nil, :internal, %{"tools" => []}) <>
@@ -153,7 +153,7 @@ defmodule BridgeForTeams.TriageInvestigationReasoningProbeTest do
     IO.puts(
       Jason.encode!(%{
         "triage_reasoning_comparison" => %{
-          "elapsed_ms" => System.monotonic_time(:millisecond) - started,
+          "elapsed_ms" => SystemsClock.monotonic_time(:millisecond) - started,
           "provider_entries" => 4,
           "assessments" => assessments,
           "scope" => "inference-only differential; not original Task/runtime/delivery acceptance"
@@ -375,7 +375,7 @@ defmodule BridgeForTeams.TriageInvestigationReasoningProbeTest do
   end
 
   defp complete!(arm, messages, opts) do
-    started = System.monotonic_time(:millisecond)
+    started = SystemsClock.monotonic_time(:millisecond)
     result = SalixLlm.Provider.complete(messages, [], opts)
 
     usage =
@@ -389,7 +389,7 @@ defmodule BridgeForTeams.TriageInvestigationReasoningProbeTest do
       Jason.encode!(%{
         "triage_reasoning_request" => %{
           arm: arm,
-          elapsed_ms: System.monotonic_time(:millisecond) - started,
+          elapsed_ms: SystemsClock.monotonic_time(:millisecond) - started,
           model: opts["model"],
           reasoning_effort: opts["reasoning_effort"],
           max_tokens: opts["max_tokens"],

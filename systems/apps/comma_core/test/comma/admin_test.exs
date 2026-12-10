@@ -425,7 +425,7 @@ defmodule Comma.AdminTest do
       )
     end
 
-    assert_receive {:billing_committed, created}
+    assert_received {:billing_committed, created}
 
     event =
       Repo.get_by!(AuditEvent,
@@ -524,13 +524,13 @@ defmodule Comma.AdminTest do
     assert {:ok, %{result_revision: 8}} =
              apply(Comma.Admin, :run_human_receipted_external_command, args)
 
-    assert_receive :executed
+    assert_received :executed
     refute_received :replayed
 
     assert {:ok, %{result_revision: 8}} =
              apply(Comma.Admin, :run_human_receipted_external_command, args)
 
-    assert_receive :replayed
+    assert_received :replayed
     refute_received :executed
   end
 

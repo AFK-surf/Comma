@@ -401,7 +401,7 @@ defmodule SalixIM.LarkInbound do
         if command?(connect, message, sender) do
           at_most_once(connect, message_id, deliver)
         else
-          # A request for the bot gets `OnIt` from its progress card
+          # A request for the bot gets a receipt reaction from its progress card
           # (`SalixIM.LarkSuiteProgressCardActor`), which removes it again.
           until_received(connect, message_id, deliver)
         end
@@ -969,7 +969,7 @@ defmodule SalixIM.LarkInbound do
       {:ok, result} ->
         lifecycle.(:delivered)
 
-        # A request for the bot gets `OnIt` until the Worker's turn ends.
+        # A request for the bot gets a receipt reaction until the Worker's turn ends.
         if assigned?,
           do:
             SalixIM.LarkSuiteProgressCard.record_conversation_inbound(

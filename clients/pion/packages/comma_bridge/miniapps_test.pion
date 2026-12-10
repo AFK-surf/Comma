@@ -97,3 +97,18 @@ test "mini apps: the page's host — status, details, reload — and a link run 
   r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkMiniApp("tok_unknown")))
   debug_assert(asked(r, "GET", "/v1/comma/apps/links/tok_unknown") == 1, "the link resolved")
 }
+
+test "mini apps P1-187: camera.capture asks no confirm of its own: the host's camera sheet is it, as MiniAppFrame's" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-release")))
+  let key = r.b.mini_app_key("a-release").unwrap_or("")
+  debug_assert(key != "", "a session")
+  r.b.mini_app_invoke(key, "c1", "camera.capture", "{\"facing\":\"environment\"}")
+  let got = r.b.mini_app_take(key)
+  got.extend(r.b.mini_app_take(key))
+  debug_assert(r.b.mini_app_prompt().is_none(), "no confirm prompt over the app")
+  debug_assert(got.length() == 1 && got[0].0 == "c1" && got[0].1.get_str("status") == Some("host") && got[0].1.get_str("op") == Some("camera.capture"), "the host's to do: its sheet")
+  debug_assert(r.b.mini.calls.length() == 0, "nothing left waiting")
+  debug_assert(mini_call(r, key, "c2", "camera.capture", "{\"facing\":\"sideways\"}").get_str("code") == Some("invalid"), "bad args still refused by the core")
+}

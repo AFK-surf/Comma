@@ -14,7 +14,7 @@
 
 ///|
 /// The apps, in their order (native-bridge `macAppIds`).
-pub let mac_app_ids : Array[String] = ["calendar", "reminders", "contacts", "messages", "mail", "notes", "music", "maps", "system", "vision"]
+pub let mac_app_ids : ImmArray[String] = ImmArray::from_array(["calendar", "reminders", "contacts", "messages", "mail", "notes", "music", "maps", "system", "vision"])
 
 ///|
 /// The plugin's id (MacApps.tsx `MAC_APPS_PLUGIN_ID`).

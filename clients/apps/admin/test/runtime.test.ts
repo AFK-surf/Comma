@@ -67,8 +67,8 @@ describe("Comma Admin runtime boundary", () => {
   });
 
   it("requires a build-injected API origin", () => {
-    expect(resolveAdminApiBaseUrl("http://127.0.0.1:4200")).toBe(
-      "http://127.0.0.1:4200"
+    expect(resolveAdminApiBaseUrl("https://salix.example")).toBe(
+      "https://salix.example"
     );
     expect(() => resolveAdminApiBaseUrl(undefined)).toThrow(
       "was not injected by the build"

@@ -8252,6 +8252,24 @@
       ]
     },
     {
+      "id": "salix-20261209090000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261209090000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261209090000_add_workspace_binding_version_to_agent_vmm_registrations.exs",
+      "checksum": "sha256:f083bec13dca0c4078a541eb5e003b4cc8adb676ee15d077329beed67fd8945f",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/agent_vmm_registrations.workspace_binding_version=present-nullable"
+      ],
+      "repair": "rerun_step"
+    },
+    {
       "id": "comma-20261209120000",
       "owner": "comma_core",
       "store": "postgres",
@@ -8264,6 +8282,17 @@
         "postgres.column/comma_task_requests.sender_archived_at=present-nullable",
         "postgres.column/comma_task_requests.sender_status_updated_at=present-nullable",
         "postgres.column/comma_task_requests.recipient_archived_at=present-nullable"
+      ]
+    },
+    {
+      "id": "bridge-20261209170000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261209170000,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261209170000_add_cmft_sandbox_binding_generation_and_delete_seq.exs",
+      "checksum": "sha256:a171473d7720511e3ca81401e98ab2aae2a30a1f06687c58733e228216b3805f",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261209170000=applied-and-schema-ready"
       ]
     }
   ],

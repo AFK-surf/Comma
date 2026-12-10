@@ -30,10 +30,6 @@ const isRequest = (entry: InboxListEntry): entry is InboxRequestEntry =>
     entry.kind === "people_joined");
 import { isInboxItemUnread, type InboxUnreadMarks } from "./inboxDeletion";
 
-/** A Task's row is two lines high when it has the latest Agent text to show. */
-const hasSubtitle = (entry: InboxListEntry) =>
-  !isRequest(entry) && Boolean(entry.latestAgentText);
-
 export function InboxList({
   groups,
   renderRequest,
@@ -68,8 +64,8 @@ export function InboxList({
   >(undefined);
   const [probe, setProbe] = useState<HTMLDivElement | null>(null);
   const [rowHeight, setRowHeight] = useState(36);
-  // What a Task's second line, its latest Agent text, adds to its row.
-  const [subtitleHeight, setSubtitleHeight] = useState(20);
+  // What every row's second line (what was said, or what came of it) adds to it.
+  const [subtitleHeight, setSubtitleHeight] = useState(22);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const rows = useMemo(
     () =>
@@ -106,7 +102,7 @@ export function InboxList({
     getItemKey: useCallback((index) => rows[index]!.item.id, [rows]),
     estimateSize: (index) =>
       rowHeight +
-      (hasSubtitle(rows[index]!.item) ? subtitleHeight : 0) +
+      subtitleHeight +
       (rows[index]!.heading ? rowHeight - 8 : 0) +
       (index === rows.length - 1 ? 0 : rows[index]!.last ? 12 : 2),
     overscan: 5,
@@ -172,7 +168,7 @@ export function InboxList({
         }}
       >
         <div
-          style={{ height: "calc(var(--text-xs--line-height) + var(--spacing-xxs))" }}
+          style={{ height: "calc(var(--text-sm--line-height) + var(--spacing-xxs))" }}
         />
       </div>
       <ul

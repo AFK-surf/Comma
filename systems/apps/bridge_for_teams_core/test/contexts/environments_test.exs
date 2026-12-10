@@ -226,11 +226,11 @@ defmodule BridgeForTeams.EnvironmentsTest do
     end)
 
     assert {:ok, []} = Environments.list_projected_environments(project.id, limit: 1)
-    refute_receive {:page_group_envs, _, _, _}
+    refute_received {:page_group_envs, _, _, _}
 
     assert {:ok, %{projected: 1}} = ProvisioningReconciler.drain_once()
 
-    assert_receive {:page_group_envs, group_id, tenant_id, opts}
+    assert_received {:page_group_envs, group_id, tenant_id, opts}
     assert group_id == project.salix_group_id
     assert tenant_id == org.salix_tenant_id
     assert opts[:limit] == 50
@@ -329,13 +329,13 @@ defmodule BridgeForTeams.EnvironmentsTest do
     assert {:ok, %{"auth" => ^auth}} =
              Environments.read_runtime_auth(project.id, "device-codex", @device_runtime_id)
 
-    assert_receive {:runtime_auth_call, :read,
-                    [
-                      "device-codex",
-                      @device_runtime_id,
-                      ^group_id,
-                      ^tenant_id
-                    ]}
+    assert_received {:runtime_auth_call, :read,
+                     [
+                       "device-codex",
+                       @device_runtime_id,
+                       ^group_id,
+                       ^tenant_id
+                     ]}
 
     assert {:ok, ^ceremony} =
              Environments.start_runtime_login(
@@ -347,14 +347,14 @@ defmodule BridgeForTeams.EnvironmentsTest do
                request_id: "req_runtime_auth_start"
              )
 
-    assert_receive {:runtime_auth_call, :start,
-                    [
-                      "device-codex",
-                      @device_runtime_id,
-                      "device_code",
-                      ^group_id,
-                      ^tenant_id
-                    ]}
+    assert_received {:runtime_auth_call, :start,
+                     [
+                       "device-codex",
+                       @device_runtime_id,
+                       "device_code",
+                       ^group_id,
+                       ^tenant_id
+                     ]}
 
     assert {:ok, %{"canceled" => true, "auth" => ^auth}} =
              Environments.cancel_runtime_login(
@@ -366,14 +366,14 @@ defmodule BridgeForTeams.EnvironmentsTest do
                request_id: "req_runtime_auth_cancel"
              )
 
-    assert_receive {:runtime_auth_call, :cancel,
-                    [
-                      "device-codex",
-                      @device_runtime_id,
-                      "rta_project",
-                      ^group_id,
-                      ^tenant_id
-                    ]}
+    assert_received {:runtime_auth_call, :cancel,
+                     [
+                       "device-codex",
+                       @device_runtime_id,
+                       "rta_project",
+                       ^group_id,
+                       ^tenant_id
+                     ]}
 
     assert [start_audit] =
              Observability.list_audit_logs(org.id,
@@ -429,7 +429,7 @@ defmodule BridgeForTeams.EnvironmentsTest do
                @device_runtime_id
              )
 
-    refute_receive {:runtime_auth_call, _, _}
+    refute_received {:runtime_auth_call, _, _}
   end
 
   test "project runtime auth rejects caller injection and unsafe Connector responses", %{
@@ -479,7 +479,7 @@ defmodule BridgeForTeams.EnvironmentsTest do
                "unsafe\nvalue"
              )
 
-    refute_receive {:runtime_auth_call, _, _}
+    refute_received {:runtime_auth_call, _, _}
 
     assert {:error, :invalid_runtime_auth_response} =
              Environments.read_runtime_auth(project.id, "device-codex", @device_runtime_id)

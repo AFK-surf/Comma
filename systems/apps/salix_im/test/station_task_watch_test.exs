@@ -729,7 +729,7 @@ defmodule SalixIM.StationTaskWatchTest do
     # The sweep after the start, kept to this test's Group (the test database
     # is shared): one page per Task here, the ended one left out.
     assert {:ok, %{tasks: 2, started: 2, skipped: 0, failed: []}} =
-             SalixIM.StationTaskWatchRecovery.sweep(group_id: ctx.group_id, page_size: 1)
+             SalixIM.TaskWatchRecovery.sweep(group_id: ctx.group_id, page_size: 1)
 
     assert SalixIM.ConversationFleet.running?(ctx.group_id, first_id)
     assert SalixIM.ConversationFleet.running?(ctx.group_id, second_id)
@@ -744,7 +744,7 @@ defmodule SalixIM.StationTaskWatchTest do
 
     # A second sweep finds the owners running and starts nothing twice.
     assert {:ok, %{tasks: 2, started: 2, skipped: 0, failed: []}} =
-             SalixIM.StationTaskWatchRecovery.sweep(group_id: ctx.group_id)
+             SalixIM.TaskWatchRecovery.sweep(group_id: ctx.group_id)
 
     assert length(watch_messages(ctx, first_id)) == 1
   end
@@ -762,7 +762,7 @@ defmodule SalixIM.StationTaskWatchTest do
     SystemsRuntime.put_env(:salix_im, :conversation_placement, __MODULE__.PlacedElsewhere)
 
     assert {:ok, %{tasks: 1, started: 0, skipped: 1, failed: []}} =
-             SalixIM.StationTaskWatchRecovery.sweep(group_id: ctx.group_id)
+             SalixIM.TaskWatchRecovery.sweep(group_id: ctx.group_id)
 
     refute SalixIM.ConversationFleet.running?(ctx.group_id, conversation_id)
     settle_after(2_500)
@@ -772,7 +772,7 @@ defmodule SalixIM.StationTaskWatchTest do
     SystemsRuntime.delete_env(:salix_im, :conversation_placement)
 
     assert {:ok, %{tasks: 1, started: 1, skipped: 0, failed: []}} =
-             SalixIM.StationTaskWatchRecovery.sweep(group_id: ctx.group_id)
+             SalixIM.TaskWatchRecovery.sweep(group_id: ctx.group_id)
 
     assert SalixIM.ConversationFleet.running?(ctx.group_id, conversation_id)
     settle_until(fn -> watch_messages(ctx, conversation_id) != [] end)

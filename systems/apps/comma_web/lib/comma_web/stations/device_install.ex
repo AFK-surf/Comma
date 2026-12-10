@@ -9,9 +9,7 @@ defmodule CommaWeb.Stations.DeviceInstall do
   turn whose requester is no known member is refused, unless the product allows
   open enrollment: then the device has no owner. A Group no product owns or one
   not in use, a request with no known public origin, or a control plane without
-  its signing keys answers `{:error, :station_install_unavailable}`. A Team
-  Workspace's Group runs only in the cloud and answers
-  `{:error, :team_workspace_cloud_only}`.
+  its signing keys answers `{:error, :station_install_unavailable}`.
   """
 
   @behaviour SalixEnv.DeviceInstall
@@ -20,8 +18,7 @@ defmodule CommaWeb.Stations.DeviceInstall do
 
   @impl true
   def station_command(tenant_id, group_id, name, requester) do
-    with :ok <- cloud_only(group_id),
-         {:ok, issuer} <- issuer(tenant_id, group_id, requester),
+    with {:ok, issuer} <- issuer(tenant_id, group_id, requester),
          {:ok, origin} <- enrollable(tenant_id, group_id, requester),
          {:ok, enrollment} <- enroll(tenant_id, group_id, issuer, name, origin, requester) do
       {:ok,
@@ -35,12 +32,6 @@ defmodule CommaWeb.Stations.DeviceInstall do
            "Give command unchanged to the user to run on the target computer. It installs the Comma station as a user service and enrolls it in this Workspace. The command works once and expires after one hour. After enrollment, use station.list to find the station and its device_id."
        }}
     end
-  end
-
-  defp cloud_only(group_id) do
-    if Comma.Workspaces.team_group?(group_id),
-      do: {:error, :team_workspace_cloud_only},
-      else: :ok
   end
 
   # A Group a product owns and serves, with the signing keys and a public origin to enroll at.

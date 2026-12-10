@@ -3654,7 +3654,7 @@ defmodule CommaWeb.Router do
   end
 
   defp catalog_models(_user, _session, nil),
-    do: {:ok, SalixAgent.Models.list(), "private, max-age=300"}
+    do: {:ok, SalixAgent.Models.with_listed(), "private, max-age=300"}
 
   defp catalog_models(user, session, workspace_id) do
     with {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
@@ -3666,7 +3666,7 @@ defmodule CommaWeb.Router do
   defp workspace_catalog(workspace) do
     if Capabilities.allowed?(workspace["kind"], :org_model_policy),
       do: Comma.TeamModelPolicy.platform_catalog_models(workspace["org_model_policy"]),
-      else: {:ok, SalixAgent.Models.list()}
+      else: {:ok, SalixAgent.Models.with_listed()}
   end
 
   post "/v1/comma/workspaces/:workspace_id/model-discovery",
@@ -5137,6 +5137,13 @@ defmodule CommaWeb.Router do
         {:ok, result} -> send_json(conn, 200, result)
         {:error, reason} -> compute_error(conn, reason)
       end
+    end)
+  end
+
+  # Proactive file recommendation ranking for any signed-in Workspace member.
+  post "/v1/comma/proactive/file-decide" do
+    with_user(conn, fn user, session ->
+      CommaWeb.ProactiveFileDecideEndpoints.decide(conn, user, session)
     end)
   end
 
@@ -8342,12 +8349,15 @@ defmodule CommaWeb.Router do
     do: send_error(conn, 403, :team_workspace_billing_managed_by_org)
 
   defp comma_error(conn, :not_found), do: send_error(conn, 404, :not_found)
+  defp comma_error(conn, :unauthorized), do: send_error(conn, 401, :unauthorized)
+
   defp comma_error(conn, :forbidden), do: send_error(conn, 403, :forbidden)
 
   defp comma_error(conn, reason)
        when reason in [
               :guest_workspace_not_supported,
               :team_workspace_not_supported,
+              :workspace_suspended,
               :task_request_blocked,
               :personal_meeting_bot_disabled,
               :personal_meeting_not_supported
@@ -8469,8 +8479,6 @@ defmodule CommaWeb.Router do
 
   defp comma_error(conn, :stable_device_unavailable),
     do: send_error(conn, 403, :stable_device_unavailable)
-
-  defp comma_error(conn, :team_workspace_cloud_only), do: send_error(conn, 403, :forbidden)
 
   defp comma_error(conn, :station_install_unavailable),
     do: send_error(conn, 503, :station_install_unavailable)
@@ -8968,16 +8976,42 @@ defmodule CommaWeb.Router do
     )
   end
 
-  # A Connector credential connects a member's own computer: a Team Workspace
-  # never takes one (`Comma.Workspaces.team_group?/1`). Revoking stays open.
+  # Minting a Connector credential requires `:local_computers`; revoking stays open.
   defp create_workspace_connector_token(conn, user, session, workspace_id, attrs, station_origin) do
     with :ok <- full_workspace_session(session),
          {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
          {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
          {:ok, token} <-
-           mint_workspace_connector(workspace, user, attrs, station_origin) do
+           mint_workspace_connector_locked(workspace, user, session, attrs, station_origin) do
       {:ok, token}
     end
+  end
+
+  defp mint_workspace_connector_locked(
+         %{"kind" => "team"} = workspace,
+         user,
+         session,
+         attrs,
+         origin
+       ) do
+    Comma.TeamWorkspaces.with_active_team_connector_lock(
+      workspace["default_group_id"],
+      workspace["id"],
+      user["id"],
+      fn locked_ws ->
+        mint_workspace_connector(
+          Map.put(workspace, "binding_version", locked_ws.binding_version),
+          user,
+          attrs,
+          origin
+        )
+      end,
+      session: session
+    )
+  end
+
+  defp mint_workspace_connector_locked(workspace, user, _session, attrs, origin) do
+    mint_workspace_connector(workspace, user, attrs, origin)
   end
 
   defp mint_workspace_connector(workspace, user, %{"installation" => true} = attrs, origin) do
@@ -9405,11 +9439,18 @@ defmodule CommaWeb.Router do
       "registration_expires_in_seconds" => attrs["registration_expires_in_seconds"],
       "scope" => attrs["scope"],
       "stable_device_id" => attrs["stable_device_id"],
-      "meta" => %{
-        "owner_user_id" => user["id"],
-        "workspace_id" => workspace["id"],
-        "surface" => "comma"
-      }
+      "meta" =>
+        %{
+          "owner_user_id" => user["id"],
+          "workspace_id" => workspace["id"],
+          "surface" => "comma",
+          "credential_origin" => "workspace_connector"
+        }
+        |> then(fn meta ->
+          if workspace["kind"] == "team" and is_integer(workspace["binding_version"]),
+            do: Map.put(meta, "workspace_binding_version", workspace["binding_version"]),
+            else: meta
+        end)
     }
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()

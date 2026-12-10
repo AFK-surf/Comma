@@ -1,0 +1,508 @@
+// Settings › Models › Local model servers (`useLocalModelServers.ts`) and desktop host RPC dispatch between
+// `comma_app` / `comma_core` and `comma_desktop`'s local Station / Connector / LocalFileSnapshot worker.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+pub struct MixedLocalSend {
+  req_id : Int
+  thread : String
+  conv : String
+  text : String
+  reply_to : Option[String]
+  cloud_files : Array[(String, String)]
+  local_items : Array[(String, String, String, String, Int64)]
+  mut local_blocks : Option[Array[(String, String, String, Int64)]]
+}
+
+pub struct LocalModelsBridge {
+  mut available : Bool
+  mut open : Bool
+  mut ws : String
+  mut host_rpc_seen : Int
+  mut next_local_send_id : Int
+  mut on_refresh : Option[(String) -> Unit]
+  // (ws, runtime, base_url, api_key)
+  mut on_set_endpoint : Option[(String, String, String, String) -> Unit]
+  // (ws, runtime)
+  mut on_disable : Option[(String, String) -> Unit]
+  mut on_host_rpc : Option[(comma_core::HostRpcResult) -> Unit]
+  // Desktop local-file snapshot hook (`P1-301`): ready(ws) -> Bool, send(req_id, ws, conv, text, [(path, name, media_type)])
+  mut on_local_files_ready : Option[(String) -> Bool]
+  mut on_local_files_send : Option[(Int, String, String, String, Array[(String, String, String)]) -> Unit]
+  // thread -> [(key, path, name, media_type, size)]
+  staged_local_files : Map[String, Array[(String, String, String, String, Int64)]]
+  // req_id -> (conv, thread, reply_to, [(key, path, name, media_type, size)]) preserved while snapshot/register is in flight
+  in_flight_local_files : Map[Int, (String, String, Option[String], Array[(String, String, String, String, Int64)])]
+  // Mixed sends combining in-flight cloud uploads and local-file snapshots, matched strictly by req_id
+  mixed_sends : Array[MixedLocalSend]
+}
+
+pub fn LocalModelsBridge::new() -> LocalModelsBridge {
+  LocalModelsBridge::{
+    available: false,
+    open: false,
+    ws: "",
+    host_rpc_seen: -1,
+    next_local_send_id: 1,
+    on_refresh: None,
+    on_set_endpoint: None,
+    on_disable: None,
+    on_host_rpc: None,
+    on_local_files_ready: None,
+    on_local_files_send: None,
+    staged_local_files: Map::new(),
+    in_flight_local_files: Map::new(),
+    mixed_sends: [],
+  }
+}
+
+fn LocalModelsBridge::forget(self : LocalModelsBridge) -> Unit {
+  self.open = false
+  self.ws = ""
+  self.staged_local_files.clear()
+  self.in_flight_local_files.clear()
+  self.mixed_sends.clear()
+}
+
+pub fn Bridge::set_local_models_available(self : Bridge, on : Bool) -> Unit {
+  let x = self.extra.local_models
+  x.available = on
+  let cur = signals::untracked(fn() { self.model.local_models.get() })
+  if cur.available != on {
+    self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..cur, available: on })))
+  }
+}
+
+pub fn Bridge::on_local_models_refresh(self : Bridge, f : (String) -> Unit) -> Unit {
+  self.extra.local_models.on_refresh = Some(f)
+}
+
+pub fn Bridge::on_local_models_set_endpoint(self : Bridge, f : (String, String, String, String) -> Unit) -> Unit {
+  self.extra.local_models.on_set_endpoint = Some(f)
+}
+
+pub fn Bridge::on_local_models_disable(self : Bridge, f : (String, String) -> Unit) -> Unit {
+  self.extra.local_models.on_disable = Some(f)
+}
+
+pub fn Bridge::on_host_rpc(self : Bridge, f : (comma_core::HostRpcResult) -> Unit) -> Unit {
+  self.extra.local_models.on_host_rpc = Some(f)
+}
+
+pub fn Bridge::dispatch_host_rpc(self : Bridge, cmd : comma_core::HostRpcCmd) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::HostRpc(cmd))
+}
+
+fn Bridge::restore_local_items(self : Bridge, thread : String, items : Array[(String, String, String, String, Int64)]) -> Unit {
+  let cur = match self.extra.local_models.staged_local_files.get(thread) {
+    Some(xs) => xs
+    None => []
+  }
+  let existing = self.more.attachments.of(thread)
+  let to_add : Array[(String, String, Int64)] = []
+  for item in items {
+    cur.push(item)
+    let mut present = false
+    for it in existing.items {
+      if it.key == item.0 {
+        present = true
+      }
+    }
+    if !present {
+      to_add.push((item.0, item.2, item.4))
+    }
+  }
+  self.extra.local_models.staged_local_files.set(thread, cur)
+  let (with_added, _) = existing.add(to_add, false)
+  let mut restored = with_added
+  for item in items {
+    restored = restored.mark_local_staged(item.0)
+  }
+  self.more.attachments = self.more.attachments.with(thread, restored)
+}
+
+fn Bridge::flush_mixed_local_sends(self : Bridge) -> Unit {
+  let ms_list = self.extra.local_models.mixed_sends
+  if ms_list.length() == 0 {
+    return
+  }
+  let keep : Array[MixedLocalSend] = []
+  let mut changed = false
+  for ms in ms_list {
+    let cloud_named : Array[(String, String)] = []
+    let mut cloud_failed = false
+    let mut cloud_waiting = false
+    for cf in ms.cloud_files {
+      match self.ports.core.group_upload(cf.1) {
+        Some(comma_core::GroupUpload::Uploaded(p)) => cloud_named.push((cf.0, p))
+        Some(comma_core::GroupUpload::UploadFailed(_)) => cloud_failed = true
+        _ => cloud_waiting = true
+      }
+    }
+    if cloud_failed {
+      self.restore_local_items(ms.thread, ms.local_items)
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+        comma_app::en_zh("Could not upload all attachments. Your local files were kept — try sending again.", "部分云端附件上传失败，已保留本地文件附件，请重试。"),
+        "chat_upload_failed",
+        comma_app_state::NoticeTone::NoticeFailed,
+      )))
+      changed = true
+      continue
+    }
+    match (cloud_waiting, ms.local_blocks) {
+      (false, Some(blocks)) => {
+        for item in ms.local_items {
+          self.more.attachments = self.more.attachments.remove(item.0)
+        }
+        let merged_text = comma_app_state::compose_with_attachments(ms.text, cloud_named)
+        match ms.reply_to {
+          Some(rid) if rid != "" => (self.ports.dispatch)(comma_core::CoreCmd::SetReplyTo(ms.conv, Some(rid)))
+          _ => ()
+        }
+        (self.ports.dispatch)(comma_core::CoreCmd::SendLocalFiles(ms.conv, merged_text, blocks.to_imm()))
+        changed = true
+      }
+      _ => keep.push(ms)
+    }
+  }
+  if changed || keep.length() != ms_list.length() {
+    ms_list.clear()
+    for ms in keep {
+      ms_list.push(ms)
+    }
+    if changed {
+      self.sync()
+    }
+  }
+}
+
+fn LocalModelsBridge::fresh_send_id(self : LocalModelsBridge) -> Int {
+  let id = self.next_local_send_id
+  self.next_local_send_id = self.next_local_send_id + 1
+  id
+}
+
+pub fn Bridge::send_local_files(self : Bridge, req_id : Int, conv : String, text : String, files : Array[(String, String, String, Int64)]) -> Unit {
+  for ms in self.extra.local_models.mixed_sends {
+    if ms.req_id == req_id && ms.local_blocks.is_none() {
+      ms.local_blocks = Some(files)
+      self.flush_mixed_local_sends()
+      return
+    }
+  }
+  match self.extra.local_models.in_flight_local_files.get(req_id) {
+    Some((saved_conv, _thread, reply_to, items)) => {
+      self.extra.local_models.in_flight_local_files.remove(req_id)
+      for item in items {
+        self.more.attachments = self.more.attachments.remove(item.0)
+      }
+      let target_conv = if saved_conv != "" { saved_conv } else { conv }
+      match reply_to {
+        Some(rid) if rid != "" => (self.ports.dispatch)(comma_core::CoreCmd::SetReplyTo(target_conv, Some(rid)))
+        _ => ()
+      }
+      (self.ports.dispatch)(comma_core::CoreCmd::SendLocalFiles(target_conv, text, files.to_imm()))
+      self.sync()
+    }
+    // Cancelled/stale callback (e.g., mixed send already aborted after a cloud upload error, or signed out):
+    // silently drop and NEVER blindly post a partial message.
+    None => ()
+  }
+}
+
+///|
+/// Restores in-flight local-file attachments back to the composer for retry and notifies the user on snapshot/register failure.
+pub fn Bridge::local_files_failed(self : Bridge, req_id : Int, _conv : String, reason : String) -> Unit {
+  let mut matched = false
+  let ms_list = self.extra.local_models.mixed_sends
+  if ms_list.length() > 0 {
+    let keep : Array[MixedLocalSend] = []
+    for ms in ms_list {
+      if !matched && ms.req_id == req_id {
+        matched = true
+        self.restore_local_items(ms.thread, ms.local_items)
+      } else {
+        keep.push(ms)
+      }
+    }
+    if matched {
+      ms_list.clear()
+      for ms in keep {
+        ms_list.push(ms)
+      }
+    }
+  }
+  if !matched {
+    match self.extra.local_models.in_flight_local_files.get(req_id) {
+      Some((_c, thread, _reply_to, items)) => {
+        matched = true
+        self.extra.local_models.in_flight_local_files.remove(req_id)
+        self.restore_local_items(thread, items)
+      }
+      None => ()
+    }
+  }
+  if !matched {
+    return
+  }
+  let detail = if reason != "" { reason } else { "local_file_snapshot_failed" }
+  self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+    comma_app::en_zh("Could not attach local files. Your files were kept — try sending again.", "本地文件附件发送失败，已保留附件，请重试。"),
+    detail,
+    comma_app_state::NoticeTone::NoticeFailed,
+  )))
+  self.sync()
+}
+
+///|
+/// Registers the desktop host's local-file snapshot readiness check and send handler (`P1-301`).
+pub fn Bridge::on_local_files_send(
+  self : Bridge,
+  ready : (String) -> Bool,
+  send : (Int, String, String, String, Array[(String, String, String)]) -> Unit,
+) -> Unit {
+  self.extra.local_models.on_local_files_ready = Some(ready)
+  self.extra.local_models.on_local_files_send = Some(send)
+}
+
+fn is_local_image_name(name : String) -> Bool {
+  let lo = comma_protocol::ascii_lower(name)
+  lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".gif") || lo.ends_with(".webp") || lo.ends_with(".heic") || lo.ends_with(".heif") || lo.ends_with(".bmp")
+}
+
+fn guess_local_media_type(name : String) -> String {
+  let lo = comma_protocol::ascii_lower(name)
+  if lo.ends_with(".txt") || lo.ends_with(".log") { "text/plain" }
+  else if lo.ends_with(".md") { "text/markdown" }
+  else if lo.ends_with(".json") { "application/json" }
+  else if lo.ends_with(".csv") { "text/csv" }
+  else if lo.ends_with(".pdf") { "application/pdf" }
+  else if lo.ends_with(".zip") { "application/zip" }
+  else if lo.ends_with(".tar.gz") || lo.ends_with(".tgz") { "application/gzip" }
+  else { "application/octet-stream" }
+}
+
+fn Bridge::local_files_ready_for(self : Bridge, ws : String) -> Bool {
+  if ws == "" || self.is_team_workspace(ws) {
+    return false
+  }
+  match self.extra.local_models.on_local_files_ready {
+    Some(f) => f(ws)
+    None => false
+  }
+}
+
+fn Bridge::stage_local_file(self : Bridge, thread : String, key : String, name : String, path : String, size : Int64) -> Unit {
+  let cur = match self.extra.local_models.staged_local_files.get(thread) {
+    Some(xs) => xs
+    None => []
+  }
+  cur.push((key, path, name, guess_local_media_type(name), size))
+  self.extra.local_models.staged_local_files.set(thread, cur)
+}
+
+fn Bridge::unstage_local_file(self : Bridge, key : String) -> Unit {
+  let m = self.extra.local_models.staged_local_files
+  for t in m.keys() {
+    match m.get(t) {
+      Some(xs) => {
+        let keep : Array[(String, String, String, String, Int64)] = []
+        for item in xs {
+          if item.0 != key {
+            keep.push(item)
+          }
+        }
+        if keep.length() == 0 {
+          m.remove(t)
+        } else {
+          m.set(t, keep)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+fn Bridge::try_send_staged_local_files(self : Bridge, thread : String, text : String, reply_to~ : Option[String] = None) -> Bool {
+  let staged = match self.extra.local_models.staged_local_files.get(thread) {
+    Some(xs) if xs.length() > 0 => xs
+    _ => return false
+  }
+  let send_fn = match self.extra.local_models.on_local_files_send {
+    Some(f) => f
+    None => return false
+  }
+  let ws = self.upload_workspace_for(thread)
+  let conv = self.resolve_thread_conv(thread)
+  if ws == "" || conv == "" {
+    return false
+  }
+  self.extra.local_models.staged_local_files.remove(thread)
+  let req_id = self.extra.local_models.fresh_send_id()
+  self.extra.local_models.in_flight_local_files.set(req_id, (conv, thread, reply_to, staged))
+  let files : Array[(String, String, String)] = []
+  let mut atts = self.more.attachments.of(thread)
+  for item in staged {
+    atts = atts.mark_uploading(item.0)
+    files.push((item.1, item.2, item.3))
+  }
+  self.more.attachments = self.more.attachments.with(thread, atts)
+  send_fn(req_id, ws, conv, text, files)
+  self.sync()
+  true
+}
+
+fn Bridge::has_mixed_cloud_upload(self : Bridge, key : String) -> Bool {
+  for ms in self.extra.local_models.mixed_sends {
+    for cf in ms.cloud_files {
+      if cf.1 == key {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn Bridge::try_send_mixed_local_files(
+  self : Bridge,
+  thread : String,
+  text : String,
+  cloud_files : Array[(String, String)],
+  reply_to~ : Option[String] = None,
+) -> Bool {
+  let staged = match self.extra.local_models.staged_local_files.get(thread) {
+    Some(xs) if xs.length() > 0 => xs
+    _ => return false
+  }
+  let send_fn = match self.extra.local_models.on_local_files_send {
+    Some(f) => f
+    None => return false
+  }
+  let ws = self.upload_workspace_for(thread)
+  let conv = self.resolve_thread_conv(thread)
+  if ws == "" || conv == "" {
+    return false
+  }
+  self.extra.local_models.staged_local_files.remove(thread)
+  let req_id = self.extra.local_models.fresh_send_id()
+  let local_files : Array[(String, String, String)] = []
+  let mut atts = self.more.attachments.of(thread)
+  for item in staged {
+    atts = atts.mark_uploading(item.0)
+    local_files.push((item.1, item.2, item.3))
+  }
+  self.more.attachments = self.more.attachments.with(thread, atts)
+  self.extra.local_models.mixed_sends.push(MixedLocalSend::{
+    req_id,
+    thread,
+    conv,
+    text,
+    reply_to,
+    cloud_files: cloud_files.copy(),
+    local_items: staged,
+    local_blocks: None,
+  })
+  send_fn(req_id, ws, conv, text, local_files)
+  self.sync()
+  true
+}
+
+pub fn Bridge::session_user_id(self : Bridge) -> String {
+  self.ports.core.session_user_id()
+}
+
+pub fn Bridge::session_id(self : Bridge) -> String {
+  self.ports.core.session_id()
+}
+
+pub fn Bridge::is_team_workspace(self : Bridge, ws : String) -> Bool {
+  self.ports.core.is_team_workspace(ws)
+}
+
+pub fn Bridge::local_models_loaded(self : Bridge, feed : comma_app_state::LocalModelsFeed) -> Unit {
+  self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(feed)))
+}
+
+fn Bridge::local_models_from_core(self : Bridge) -> Unit {
+  self.flush_mixed_local_sends()
+  let x = self.extra.local_models
+  let ver = self.ports.core.version_host_rpc()
+  if ver == x.host_rpc_seen {
+    return
+  }
+  x.host_rpc_seen = ver
+  let items = self.ports.core.drain_host_rpc()
+  match x.on_host_rpc {
+    Some(f) => {
+      for r in items {
+        f(r)
+      }
+    }
+    None => ()
+  }
+}
+
+fn Bridge::local_models_from_model(self : Bridge, tab : Option[comma_app_state::SettingsTab]) -> Unit {
+  let x = self.extra.local_models
+  let open = tab == Some(comma_app_state::SettingsTab::Models)
+  let ws = self.ports.core.current_workspace().unwrap_or("")
+  if open == x.open && (!open || ws == x.ws) {
+    return
+  }
+  x.open = open
+  x.ws = ws
+  if open && x.available && ws != "" {
+    let cur = signals::untracked(fn() { self.model.local_models.get() })
+    self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..cur, available: true, loading: true, error: "" })))
+    match x.on_refresh {
+      Some(f) => f(ws)
+      None => ()
+    }
+  }
+}
+
+fn Bridge::local_models_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> Unit {
+  let x = self.extra.local_models
+  let ws = self.ports.core.current_workspace().unwrap_or("")
+  match c {
+    comma_app_state::SettingsCmd::RefreshLocalModels => {
+      if !x.available || ws == "" {
+        return
+      }
+      let cur = signals::untracked(fn() { self.model.local_models.get() })
+      self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..cur, available: true, loading: true, error: "", action_error: "" })))
+      match x.on_refresh {
+        Some(f) => f(ws)
+        None => ()
+      }
+    }
+    comma_app_state::SettingsCmd::SetLocalModelEndpoint(runtime, base_url, api_key) => {
+      let cur = signals::untracked(fn() { self.model.local_models.get() })
+      self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..cur, saving: true, action_error: "" })))
+      match x.on_set_endpoint {
+        Some(f) => f(ws, runtime, base_url, api_key)
+        None =>
+          self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..cur, saving: false, action_error: "LOCAL_STATION_UNAVAILABLE" })))
+      }
+    }
+    comma_app_state::SettingsCmd::DisableLocalModel(runtime) => {
+      let cur = signals::untracked(fn() { self.model.local_models.get() })
+      self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..cur, saving: true, action_error: "" })))
+      match x.on_disable {
+        Some(f) => f(ws, runtime)
+        None =>
+          self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..cur, saving: false, action_error: "LOCAL_STATION_UNAVAILABLE" })))
+      }
+    }
+    comma_app_state::SettingsCmd::ClearLocalModelError => {
+      let cur = signals::untracked(fn() { self.model.local_models.get() })
+      if cur.error != "" || cur.action_error != "" {
+        self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..cur, error: "", action_error: "" })))
+      }
+    }
+    _ => ()
+  }
+}

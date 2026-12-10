@@ -252,9 +252,29 @@ defmodule Comma.TeamModelPolicy do
 
   @doc "The allowed catalog entries that the platform can serve."
   def platform_catalog_models(policy) do
-    policy
-    |> catalog_models(SalixAgent.Models.list())
-    |> SalixAgent.AccountPool.platform_catalog_models()
+    models =
+      if restricted?(policy) do
+        catalog_models(policy, SalixAgent.Models.list())
+      else
+        SalixAgent.Models.listed()
+        |> include_configured_defaults(policy)
+      end
+
+    SalixAgent.AccountPool.platform_catalog_models(models)
+  end
+
+  defp include_configured_defaults(models, policy) do
+    present = MapSet.new(models, & &1["id"])
+
+    extras =
+      for role <- ~w(router worker),
+          %{"kind" => "catalog", "model" => id} <- [default_for(policy, role)],
+          not MapSet.member?(present, id),
+          {:ok, model} <- [SalixAgent.Models.get(id)],
+          uniq: true,
+          do: model
+
+    models ++ extras
   end
 
   # The model with the efforts that `choices` allow, or nil when no choice

@@ -158,8 +158,8 @@ defmodule SalixIM.ProviderHTTPIngressTelemetryTest do
                  ""
                )
 
-      assert_receive {:im_ingress, _measurements, %{outcome: "error"}}
-      refute_receive {:im_ingress, _measurements, _metadata}
+      assert_received {:im_ingress, _measurements, %{outcome: "error"}}
+      refute_received {:im_ingress, _measurements, _metadata}
     end
 
     test "a matched verification token still attributes and answers the challenge",
@@ -179,8 +179,8 @@ defmodule SalixIM.ProviderHTTPIngressTelemetryTest do
                  ""
                )
 
-      assert_receive {:im_ingress, _measurements, %{outcome: "ok"}}
-      refute_receive {:im_ingress, _measurements, _metadata}
+      assert_received {:im_ingress, _measurements, %{outcome: "ok"}}
+      refute_received {:im_ingress, _measurements, _metadata}
     end
   end
 
@@ -201,8 +201,8 @@ defmodule SalixIM.ProviderHTTPIngressTelemetryTest do
         end
 
       assert {:raised, _module} = outcome
-      assert_receive {:im_ingress, _measurements, %{outcome: "error"}}
-      refute_receive {:im_ingress, _measurements, _metadata}
+      assert_received {:im_ingress, _measurements, %{outcome: "error"}}
+      refute_received {:im_ingress, _measurements, _metadata}
     end
   end
 

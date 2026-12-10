@@ -1,4 +1,3 @@
-import { setFloatingLayoutEnabled } from "../components/home/floatingLayoutPreference";
 import userEvent from "@testing-library/user-event";
 import {
   chordKeybinding,
@@ -288,7 +287,6 @@ describe("authenticated session layout", () => {
   });
 
   afterEach(() => {
-    setFloatingLayoutEnabled(true);
     localStorage.removeItem(commaClientSettingsStorageKey);
     vi.unstubAllGlobals();
     initializeCommaI18n(["en"]);
@@ -608,9 +606,7 @@ describe("authenticated session layout", () => {
     expect(routeErrors).toEqual([]);
   });
 
-  it("keeps the Two-Hemisphere Home deck narrow-folding live after a same-session lease remount", async () => {
-    // Opt out of the floating Router layout to exercise the embedded Two-Hemisphere Home.
-    setFloatingLayoutEnabled(false);
+  it("keeps the Three-Column Home deck narrow-folding live after a same-session lease remount", async () => {
     const observers = new Set<ResizeObserverProbe>();
     class ResizeObserverProbe {
       targets = new Set<Element>();
@@ -653,9 +649,9 @@ describe("authenticated session layout", () => {
     renderSessionApp(controller, router);
     await flush();
     const original = screen.getByTestId("home-first-principles");
-    Object.defineProperty(original, "clientWidth", { configurable: true, value: 780 });
+    Object.defineProperty(original, "clientWidth", { configurable: true, value: 600 });
     act(() => deliverResize(original));
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
+    expect(screen.getByTestId("home-greet-rail")).toHaveAttribute(
       "data-folded",
       "true"
     );
@@ -666,10 +662,10 @@ describe("authenticated session layout", () => {
     expect(replacement).not.toBe(original);
     Object.defineProperty(replacement, "clientWidth", {
       configurable: true,
-      value: 780,
+      value: 600,
     });
     act(() => deliverResize(replacement));
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
+    expect(screen.getByTestId("home-greet-rail")).toHaveAttribute(
       "data-folded",
       "true"
     );
@@ -679,7 +675,7 @@ describe("authenticated session layout", () => {
       value: 1400,
     });
     act(() => deliverResize(replacement));
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
+    expect(screen.getByTestId("home-greet-rail")).toHaveAttribute(
       "data-folded",
       "false"
     );
@@ -695,7 +691,7 @@ describe("authenticated session layout", () => {
       value: 1400,
     });
     await act(() => router.navigate({ to: "/" }));
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
+    expect(screen.getByTestId("home-greet-rail")).toHaveAttribute(
       "data-folded",
       "false"
     );

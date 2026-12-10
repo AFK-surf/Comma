@@ -164,26 +164,22 @@ function expectSendClearsFab(routeTestId: string, sendLabel = "Send message") {
 }
 
 describe("Floating Router FAB composer clearance", () => {
-  it("keeps the Tasks split-pane Send button clear of the FAB and clickable with the Right Sidebar closed", async () => {
+  it("keeps a split-pane chat Send button clear of the FAB and clickable with the Right Sidebar closed", async () => {
     await page.viewport(960, 640);
     const submitted: string[] = [];
 
     render(
       <ShellHarness chatSidebarOpen={false}>
-        <div className="flex size-full min-h-0 min-w-0" data-slot="task-inbox-view">
+        <div className="flex size-full min-h-0 min-w-0">
           <div
             className="shrink-0 bg-main-panel-bg shadow-[inset_-0.5px_0_0_0_var(--color-border-primary)]"
-            data-slot="task-inbox-rail"
             style={{ flexBasis: 312, width: 312 }}
           />
-          <div
-            className="flex min-h-0 min-w-0 flex-1 flex-col bg-main-panel-bg"
-            data-slot="task-inbox-detail"
-          >
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-main-panel-bg">
             <div className="flex min-h-0 min-w-0 flex-1 flex-col [&_.comma-chat-column]:max-w-none [&_.comma-chat-composer-frame]:max-w-none">
               <ChatSurface
                 onSubmitted={(text) => submitted.push(text)}
-                testId="tasks-inbox-chat"
+                testId="split-pane-chat"
               />
             </div>
           </div>
@@ -191,9 +187,9 @@ describe("Floating Router FAB composer clearance", () => {
       </ShellHarness>
     );
 
-    const { composerRect, sendButton } = expectSendClearsFab("tasks-inbox-chat");
+    const { composerRect, sendButton } = expectSendClearsFab("split-pane-chat");
     const messageRect = document
-      .querySelector<HTMLElement>('[data-testid="tasks-inbox-chat-message"]')!
+      .querySelector<HTMLElement>('[data-testid="split-pane-chat-message"]')!
       .getBoundingClientRect();
     expect(Math.abs(composerRect.left - messageRect.left)).toBeLessThanOrEqual(1);
 

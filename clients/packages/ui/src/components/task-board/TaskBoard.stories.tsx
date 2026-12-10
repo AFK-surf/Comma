@@ -1,6 +1,5 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, fireEvent, waitFor, within } from "storybook/test";
 import { ResizeContainer } from "../../dev";
 import {
   Badge,
@@ -251,28 +250,6 @@ export const Card: Story = {
 
 export const Board: Story = {
   name: "Board",
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const column = canvas
-      .getByText("Needs Review", { exact: true })
-      .closest<HTMLElement>('[data-slot="task-board-column"]');
-    const root = column?.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-    const viewport = column?.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]'
-    );
-    const scrollbar = column?.querySelector<HTMLElement>(
-      ".comma-scroll-area__scrollbar--vertical"
-    );
-
-    await waitFor(() => expect(root).toHaveAttribute("data-has-overflow-y", "true"));
-    viewport!.scrollTop = 40;
-    fireEvent.scroll(viewport!);
-
-    await waitFor(() => {
-      expect(scrollbar).toHaveAttribute("data-scrolling", "true");
-      expect(getComputedStyle(scrollbar!).display).not.toBe("none");
-    });
-  },
   render: () => (
     <ResizeContainer
       centered

@@ -65,7 +65,18 @@ test("channel activity follows live participant updates, reconnects, and failure
           };
         })
       ).toEqual(thinkingFrame);
-      await page.waitForTimeout(800);
+      await pill.evaluate((element) =>
+        Promise.allSettled(
+          element
+            .getAnimations({ subtree: true })
+            .filter(
+              (animation) =>
+                animation.effect?.getComputedTiming().iterations !==
+                Number.POSITIVE_INFINITY
+            )
+            .map((animation) => animation.finished)
+        )
+      );
       await page.screenshot({ path: testInfo.outputPath(`${provider}-page.png`) });
       await pill.screenshot({
         path: testInfo.outputPath(`${provider}.png`),
@@ -113,7 +124,7 @@ test("Router Task work names the Task, shows its Worker's steps and opens the Ta
   // The Worker ran five commands and is thinking again. A cold hover must
   // still show the last four, with their descriptions, through a server that
   // honors the request limit. Only the owner's live overlay makes "Now".
-  const startedAt = Date.now() - 60_000;
+  const startedAt = 1_750_000_000_000;
   const workerRecords: SessionHistoryRecord[] = [1, 2, 3, 4, 5].flatMap((step) => {
     const at = startedAt + step * 10_000;
     return [
@@ -206,7 +217,7 @@ test("Router Task work names the Task, shows its Worker's steps and opens the Ta
           phase: "checkpoint",
           records: [],
           live_records: [thinking],
-          server_time_ms: Date.now(),
+          server_time_ms: startedAt + 60_000,
           checkpoint: workerRecords.at(-1)!.id,
         })}\n\n`
       );
@@ -304,7 +315,7 @@ test("Router Task work names the Task, shows its Worker's steps and opens the Ta
     hold.resolve();
     historyHeld = undefined;
 
-    // Router follows the Task's feed while it is shown, and releases it once closed.
+    // Home follows the Task's feed while it is shown, and releases it once hidden.
     expect(stub.openTaskStatusStreamCount).toBe(1);
     const feedRequests = stub.taskStatusStreamRequestCount;
     await row.hover();
@@ -314,15 +325,10 @@ test("Router Task work names the Task, shows its Worker's steps and opens the Ta
         `#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}$`
       )
     );
-    await expect
-      .poll(() => stub.taskStatusStreamRequestCount)
-      .toBeGreaterThan(feedRequests);
-    await page.getByTestId("floating-router-close").click();
-    await expect(page.getByTestId("floating-router-window")).toHaveAttribute(
-      "data-open",
-      "false"
-    );
-    await expect.poll(() => stub.openTaskStatusStreamCount).toBe(1);
+    await stub.waitForTaskStatusStreamRequestCount(feedRequests + 1);
+    expect(stub.taskStatusStreamRequestCount).toBeGreaterThan(feedRequests);
+    await stub.waitForOpenTaskStatusStreamCount(1);
+    expect(stub.openTaskStatusStreamCount).toBe(1);
   } finally {
     await stub.close();
   }

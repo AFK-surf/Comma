@@ -904,8 +904,9 @@ pub fn take_files_for(bridge : comma_bridge::Bridge, thread : String, files : Ar
       reserved_bytes=f.1.length().to_int64(),
     ))
   }
-  if comma_app_state::quick_chat_thread_workspace(thread).is_some() {
-    bridge.model.bump_quick_chat_draft_epoch()
+  match comma_app_state::quick_chat_thread_workspace(thread) {
+    Some(ws_id) => bridge.model.bump_quick_chat_draft_epoch(ws_id~)
+    None => ()
   }
   h.batches.push(batch)
   h.say()
@@ -960,8 +961,9 @@ pub fn take_dropped_paths(bridge : comma_bridge::Bridge, thread : String, paths 
       if wants_path_fitting(f.name, f.size) { FilePhase::FileWaits } else { FilePhase::FileReady },
     ))
   }
-  if comma_app_state::quick_chat_thread_workspace(thread).is_some() {
-    bridge.model.bump_quick_chat_draft_epoch()
+  match comma_app_state::quick_chat_thread_workspace(thread) {
+    Some(ws_id) => bridge.model.bump_quick_chat_draft_epoch(ws_id~)
+    None => ()
   }
   h.batches.push(batch)
   h.say()
@@ -1087,8 +1089,9 @@ fn enqueue_held_attachments(
       reserved_bytes=if expected_size > 0L { expected_size } else { 0L },
     ))
   }
-  if comma_app_state::quick_chat_thread_workspace(thread).is_some() {
-    h.bridge.model.bump_quick_chat_draft_epoch()
+  match comma_app_state::quick_chat_thread_workspace(thread) {
+    Some(ws_id) => h.bridge.model.bump_quick_chat_draft_epoch(ws_id~)
+    None => ()
   }
   h.batches.push(batch)
   h.say()
@@ -1501,18 +1504,18 @@ pub enum LocalPathMode {
 
 // Files a Salix conversation takes as they are, uploaded, within the upload bound (picker.ts
 // `CHAT_UPLOADED_EXTENSIONS`: the server's list less the images and `.zip`).
-let UPLOADED_EXTENSIONS : Array[String] = [
+let UPLOADED_EXTENSIONS : ImmArray[String] = ImmArray::from_array([
   ".md", ".markdown", ".txt", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml", ".toml", ".html", ".htm", ".log",
   ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".svg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg",
   ".mp4", ".mov", ".m4v", ".webm",
-]
+])
 
 // Archives, disk images and installers (picker.ts `CHAT_ARCHIVE_PATTERN`), named by their path at any size: the agent
 // unpacks them where they are.
-let ARCHIVE_SUFFIXES : Array[String] = [
+let ARCHIVE_SUFFIXES : ImmArray[String] = ImmArray::from_array([
   ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst",
   ".tzst", ".7z", ".rar", ".dmg", ".pkg", ".iso", ".apk", ".ipa",
-]
+])
 
 ///|
 /// An archive, disk image or installer.

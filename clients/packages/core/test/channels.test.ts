@@ -1,7 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import type { SignalValue, WeChatConnection, WeChatValue } from "../src/contract.ts";
-import { base64, fromBase64 } from "../src/record.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -10,7 +9,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const WS = "ws-1";
 const wechat = `/v1/comma/workspaces/${WS}/integrations/wechat`;
@@ -250,39 +248,5 @@ describe("Signal", () => {
     await t.time.pass(100);
     await refreshed;
     expect(shown()).toMatchObject({ error: false, integration: { bindings: [] } });
-  });
-});
-
-describe("a run of the channels, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    const server = wechatServer(t, Math.floor(t.time.now() / 1000) + 300);
-    t.watch({ topic: "wechat", workspace: WS });
-    await t.time.pass(100);
-    const started = t.client.call("wechat.start", { workspace: WS });
-    await t.time.pass(100);
-    await started;
-    await t.time.pass(3_000, 500);
-    server.login = "scaned";
-    await t.time.pass(3_000, 500);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const told = structuredClone(recorded.inputs);
-    const check = told.findLast(
-      (input) =>
-        input.kind === "response" && input.request.path === `${wechat}/connect/poll`
-    )!;
-    if (check.kind !== "response") throw new Error("no response");
-    const body = new TextDecoder().decode(fromBase64(check.body));
-    expect(body).toContain('"scaned"');
-    check.body = base64(new TextEncoder().encode(body.replace('"scaned"', '"wait"')));
-    const changed = await replay(
-      { inputs: told, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(changed.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

@@ -166,8 +166,8 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
   end
 
   describe "AI models" do
-    @opus %{"kind" => "catalog", "model" => "claude-opus-4-8", "allow_paid" => false}
-    @haiku %{"kind" => "catalog", "model" => "claude-haiku-4-5", "allow_paid" => false}
+    @opus %{"kind" => "catalog", "model" => "claude-opus-5-5", "allow_paid" => false}
+    @haiku %{"kind" => "catalog", "model" => "claude-haiku-5-5", "allow_paid" => false}
 
     test "saves the allowed models and defaults as model choices", %{
       conn: conn,
@@ -178,8 +178,11 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
 
       assert data["catalog_status"] == "ok"
 
-      assert %{"key" => "catalog:claude-opus-4-8", "choice" => @opus, "label" => "Opus 4.8"} =
+      assert %{"key" => "catalog:claude-opus-5-5", "choice" => @opus, "label" => "Opus 5.5"} =
                Enum.find(data["catalog"], &(&1["choice"] == @opus))
+
+      refute Enum.any?(data["catalog"], &(&1["choice"]["model"] == "claude-opus-4-8"))
+      refute Enum.any?(data["catalog"], &(&1["choice"]["model"] == "claude-haiku-4-5"))
 
       assert Enum.any?(data["default_options"]["task"], &(&1["choice"] == @haiku))
       assert data["allowed_models"] == []
@@ -196,7 +199,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
         |> data()
 
       assert Enum.map(data["allowed_models"], & &1["choice"]) == [@opus, @haiku]
-      assert data["default_task_model"]["key"] == "catalog:claude-opus-4-8"
+      assert data["default_task_model"]["key"] == "catalog:claude-opus-5-5"
       assert data["default_router_model"] == nil
       assert Enum.map(data["default_options"]["router"], & &1["choice"]) == [@opus, @haiku]
 
@@ -210,7 +213,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
 
       assert audit.actor_user_id == user.id
 
-      assert %{"from" => nil, "to" => %{"kind" => "catalog", "model" => "claude-opus-4-8"}} =
+      assert %{"from" => nil, "to" => %{"kind" => "catalog", "model" => "claude-opus-5-5"}} =
                audit.redacted_diff["default_task_model"]
     end
 
@@ -294,7 +297,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
                option["choice"] == %{
                  "kind" => "platform",
                  "tier" => "worker",
-                 "model" => "gpt-5.5"
+                 "model" => "gpt-6.1-sol"
                } and option["served_by"] == "platform"
              end)
 
@@ -302,12 +305,14 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
                option["choice"] == %{
                  "kind" => "platform",
                  "tier" => "router",
-                 "model" => "gpt-5.5"
+                 "model" => "gpt-6.1-sol"
                } and option["served_by"] == "platform"
              end)
 
-      platform_task = %{"kind" => "platform", "tier" => "worker", "model" => "gpt-5.5"}
-      platform_router = %{"kind" => "platform", "tier" => "router", "model" => "gpt-5.5"}
+      refute Enum.any?(data["platform_options"]["task"], &(&1["choice"]["model"] == "gpt-5.5"))
+
+      platform_task = %{"kind" => "platform", "tier" => "worker", "model" => "gpt-6.1-sol"}
+      platform_router = %{"kind" => "platform", "tier" => "router", "model" => "gpt-6.1-sol"}
 
       # Mismatched tier (router choice in default_task_model) is refused.
       assert %{"error" => %{"code" => "invalid_model_settings"}} =

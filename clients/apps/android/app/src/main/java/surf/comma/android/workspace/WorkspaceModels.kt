@@ -51,6 +51,7 @@ data class MentionModel(val id: String, val name: String, val vendor: String, va
             val models = json.optJSONArray("models") ?: return emptyList()
             return (0 until models.length()).mapNotNull { index ->
                 val row = models.optJSONObject(index) ?: return@mapNotNull null
+                if (!row.optBoolean("listed", true)) return@mapNotNull null
                 val id = row.optString("id").takeIf(String::isNotEmpty) ?: return@mapNotNull null
                 if (wireStrings(row.optJSONArray("serving")).isEmpty()) return@mapNotNull null
                 MentionModel(id, row.optString("name").ifBlank { id }, row.optString("vendor"), wireStrings(row.optJSONArray("efforts")))

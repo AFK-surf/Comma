@@ -1082,6 +1082,7 @@ export class Chat {
                 message: "stillfail model requires provider",
               })
               .optional(),
+            computer: z.object({ deviceId: z.string().min(1).max(256) }).optional(),
             text: z.string().trim(),
             uploads: z
               .array(z.object({ name: z.string().min(1), path: z.string().min(1) }))
@@ -1090,6 +1091,9 @@ export class Chat {
           })
           .refine((i) => !(i.stillfail && i.model !== undefined), {
             message: "stillfail and cloud model cannot both be set",
+          })
+          .refine((i) => !(i.stillfail && i.computer), {
+            message: "a Monoid station and a computer cannot both be set",
           })
           .refine((i) => i.text !== "" || (i.uploads?.length ?? 0) > 0, {
             message: "text is required",
@@ -1106,6 +1110,9 @@ export class Chat {
                 {
                   client_request_id: i.key,
                   text: composeMessageWithAttachments(i.text, i.uploads ?? []),
+                  ...(i.computer
+                    ? { work_device: { device_id: i.computer.deviceId } }
+                    : {}),
                   ...(i.stillfail
                     ? {
                         runs_on: {

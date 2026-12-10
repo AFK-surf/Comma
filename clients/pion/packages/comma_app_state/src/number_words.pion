@@ -1,0 +1,98 @@
+// Numbers as the React app's `Intl.NumberFormat("en-US", { maximumFractionDigits })` writes them, for every page that
+// shows one (Usage, Drive, Plugins): from the number's shortest decimal (as ICU reads a double, so 1.005 is "1.005",
+// not the binary value just under it), rounded half away from zero (`roundingMode: "halfExpand"`) at the last fraction
+// digit kept, trailing zeros dropped, the whole part grouped by thousands, "-" before any negative number (-0.001 is
+// "-0", as Intl writes it).
+
+///|
+/// `x` as `Intl.NumberFormat("en-US", { maximumFractionDigits: max_fraction })` writes it; None where it is no finite
+/// number.
+pub fn intl_number_words(x : Double, max_fraction~ : Int = 3) -> Option[String] {
+  if x != x || x - x != 0.0 {
+    return None
+  }
+  let neg = x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)
+  // (the shortest decimal that reads back as `x`: its digits, where its point falls among them)
+  let s = (if neg { -x } else { x }).to_string()
+  let digits : Array[Int] = []
+  let mut point = -1
+  let mut exp = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x30 && c <= 0x39 {
+      digits.push(c - 0x30)
+    } else if c == 0x2E {
+      point = digits.length()
+    } else if c == 0x65 || c == 0x45 {
+      let mut e = 0
+      let mut minus = false
+      for j in (i + 1)..<s.length() {
+        let d = s.code_unit_at(j)
+        if d == 0x2D {
+          minus = true
+        } else if d >= 0x30 && d <= 0x39 {
+          e = e * 10 + (d - 0x30)
+        }
+      }
+      exp = if minus { -e } else { e }
+      break
+    }
+    i += 1
+  }
+  if point < 0 {
+    point = digits.length()
+  }
+  point += exp
+  // (the digits kept: the whole part and `max_fraction` decimals; the next one rounds them, half away from zero)
+  let kept = point + max_fraction
+  // (zeros ahead, so a carry and a number under 1 have their places)
+  let pad = max_fraction + 1
+  let out : Array[Int] = []
+  for _k in 0..<pad {
+    out.push(0)
+  }
+  for k in 0..<(if kept > 0 { kept } else { 0 }) {
+    out.push(if k < digits.length() { digits[k] } else { 0 })
+  }
+  let next = if kept >= 0 && kept < digits.length() { digits[kept] } else { 0 }
+  if next >= 5 {
+    let mut k = out.length() - 1
+    let mut carry = true
+    while carry {
+      if out[k] == 9 {
+        out[k] = 0
+        k -= 1
+      } else {
+        out[k] = out[k] + 1
+        carry = false
+      }
+    }
+  }
+  let whole_len = out.length() - max_fraction
+  let mut lead = 0
+  while lead < whole_len - 1 && out[lead] == 0 {
+    lead += 1
+  }
+  let mut end = out.length()
+  while end > whole_len && out[end - 1] == 0 {
+    end -= 1
+  }
+  let b = StringBuilder::new()
+  if neg {
+    b.write_string("-")
+  }
+  for k in lead..<whole_len {
+    if k > lead && (whole_len - k) % 3 == 0 {
+      b.write_string(",")
+    }
+    b.write_string(out[k].to_string())
+  }
+  if end > whole_len {
+    b.write_string(".")
+    for k in whole_len..<end {
+      b.write_string(out[k].to_string())
+    }
+  }
+  Some(b.to_string())
+}

@@ -842,7 +842,7 @@ export const Composer = memo(function Composer({
             icon: (
               <svg
                 aria-hidden
-                className="size-4"
+                className="size-4 text-primary"
                 fill="currentColor"
                 viewBox="0 0 20 20"
               >

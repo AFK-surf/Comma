@@ -5,6 +5,7 @@ import {
   existsSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -12,6 +13,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { mergeReleaseFeed } from "./release-feed.mjs";
 
 const channelMetadata = {
@@ -106,7 +108,8 @@ function formatCommand(arguments_) {
 
 function runAws(storage, arguments_, { allowFailure = false, capture = false } = {}) {
   const awsArguments = getAwsArguments(storage, arguments_);
-  const result = spawnSync("aws", awsArguments, {
+  const spawnSyncAws = storage.aws?.spawnSync ?? spawnSync;
+  const result = spawnSyncAws("aws", awsArguments, {
     encoding: capture ? "utf8" : undefined,
     maxBuffer: 10 * 1024 * 1024,
     stdio: capture ? "pipe" : "inherit",
@@ -346,9 +349,10 @@ async function getRemoteHashes(storage, fileName) {
     "-",
     "--only-show-errors",
   ]);
+  const spawnAws = storage.aws?.spawn ?? spawn;
 
   await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn("aws", awsArguments, {
+    const child = spawnAws("aws", awsArguments, {
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stderr = "";
@@ -709,10 +713,10 @@ async function promoteProduction(storage, { requireDmg }) {
   }
 }
 
-async function main() {
-  const [command, ...values] = process.argv.slice(2);
+export async function runReleaseStorageCommand(argv, { aws } = {}) {
+  const [command, ...values] = argv;
   const options = parseOptions(values);
-  const storage = getStorage(options);
+  const storage = aws ? { ...getStorage(options), aws } : getStorage(options);
 
   // A Windows feed has no DMG (`--dmg none`); a macOS one must.
   const requireDmg = options.get("--dmg") !== "none";
@@ -747,7 +751,19 @@ async function main() {
   );
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exitCode = 1;
-});
+function isDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(selfPath);
+  } catch {
+    return resolve(process.argv[1]) === selfPath;
+  }
+}
+
+if (isDirectEntrypoint()) {
+  runReleaseStorageCommand(process.argv.slice(2)).catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+}

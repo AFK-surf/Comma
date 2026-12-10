@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# 0/1 completeness gate for a packaged comma_desktop bundle (macOS `.app` or Linux package directory).
+# 0/1 completeness gate for a packaged comma_desktop bundle (macOS `.app`, Windows program folder or Linux package
+# directory).
 # Checks fonts, build.json, notification/onboarding WAVs (>44B, 48 kHz stereo PCM16 for onboarding),
 # Info.plist required keys and MacAppsHost executable on macOS, and installer metadata on Linux.
 #
 # Usage:
-#   check-package-bundle.sh <bundle_dir> [--arch <arm64|x64>]
+#   check-package-bundle.sh <bundle_dir> [--arch <arm64|x64>] [--staging-full]
 set -euo pipefail
 
 bundle=""
 arch=""
+staging_full=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --arch) arch="${2:?--arch needs arm64 or x64}"; shift 2 ;;
+    --staging-full) staging_full=1; shift ;;
     -*) echo "check-package-bundle: unknown option $1" >&2; exit 2 ;;
     *) [ -z "$bundle" ] || { echo "check-package-bundle: one bundle path" >&2; exit 2; }; bundle="$1"; shift ;;
   esac
 done
-[ -n "$bundle" ] || { echo "usage: check-package-bundle.sh <bundle_dir> [--arch <arm64|x64>]" >&2; exit 2; }
+[ -n "$bundle" ] || { echo "usage: check-package-bundle.sh <bundle_dir> [--arch <arm64|x64>] [--staging-full]" >&2; exit 2; }
 [ -d "$bundle" ] || { echo "check-package-bundle: bundle directory not found: $bundle" >&2; exit 1; }
 
 fail=0
@@ -130,6 +133,57 @@ if [ -d "$bundle/Contents/Resources" ]; then
     esac
   fi
   check_exec "$res/native/darwin/$arch/MacAppsHost" "MacAppsHost ($arch)"
+  # Never ship legacy Swift UI NotchHost in Comma Pion packages.
+  notch_hits="$(find "$bundle" -name 'NotchHost' 2>/dev/null || true)"
+  if [ -n "$notch_hits" ]; then
+    err "forbidden legacy Swift UI NotchHost found in bundle: $notch_hits"
+  fi
+  if [ "$staging_full" -eq 1 ]; then
+    check_exec "$res/mesh/target/release/comma-station" "comma-station launcher"
+    check_exec "$res/node/bin/node" "comma-station bundled node"
+    check_file_nonempty "$res/station/main.js" "comma-station main.js"
+    check_exec "$res/native/darwin/$arch/synch" "synch ($arch)"
+    check_exec "$res/native/darwin/$arch/opendropkit" "opendropkit ($arch)"
+    check_exec "$res/native/macos/CommaSleepGuard" "CommaSleepGuard daemon"
+    sg_plist="$(find "$bundle/Contents/Library/LaunchDaemons" -maxdepth 1 -type f -name '*.plist' 2>/dev/null | head -n 1 || true)"
+    if [ -z "$sg_plist" ]; then
+      err "SleepGuard LaunchDaemon plist missing under $bundle/Contents/Library/LaunchDaemons"
+    else
+      check_file_nonempty "$sg_plist" "SleepGuard LaunchDaemon plist"
+      if [ -x /usr/libexec/PlistBuddy ]; then
+        sg_prog="$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$sg_plist" 2>/dev/null || true)"
+      elif command -v python3 > /dev/null 2>&1; then
+        sg_prog="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("BundleProgram",""))' "$sg_plist" 2>/dev/null || true)"
+      else
+        sg_prog=""
+      fi
+      if [ -z "$sg_prog" ]; then
+        err "SleepGuard LaunchDaemon plist missing BundleProgram: $sg_plist"
+      else
+        check_exec "$bundle/$sg_prog" "SleepGuard BundleProgram ($sg_prog)"
+      fi
+    fi
+  fi
+elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle/$n" ] && { echo "$n"; break; }; done)" && [ -n "$win_exe" ]; then
+  # (an own build's Comma.exe; an inheriting build's is the Electron app's name, comma.exe or comma-staging.exe)
+  kind="windows"
+  res="$bundle/resources"
+  check_file_nonempty "$bundle/$win_exe" "Windows main executable"
+  if [ -z "$arch" ]; then arch="x64"; fi
+  notch_hits="$(find "$bundle" -name 'NotchHost' 2>/dev/null || true)"
+  if [ -n "$notch_hits" ]; then
+    err "forbidden legacy Swift UI NotchHost found in bundle: $notch_hits"
+  fi
+  if [ "$staging_full" -eq 1 ]; then
+    check_file_nonempty "$res/mesh/target/release/comma-station.exe" "comma-station launcher (win)"
+    check_file_nonempty "$res/node/node.exe" "comma-station bundled node.exe"
+    check_file_nonempty "$res/station/main.js" "comma-station main.js"
+    check_file_nonempty "$res/native/win32/$arch/synch.exe" "synch.exe ($arch)"
+    check_file_nonempty "$res/native/win32/$arch/cua-driver.exe" "cua-driver.exe ($arch)"
+    check_file_nonempty "$res/native/win32/$arch/cua-driver-uia.exe" "cua-driver-uia.exe ($arch)"
+    check_file_nonempty "$res/native/win32/$arch/cua-cursor-theme.exe" "cua-cursor-theme.exe ($arch)"
+    check_file_nonempty "$res/native/win32/$arch/cursor-themes/comma.brand.cua-theme" "comma.brand.cua-theme ($arch)"
+  fi
 else
   kind="linux"
   res="$bundle/resources"
@@ -137,6 +191,23 @@ else
   check_exec "$bundle/install.sh" "Linux install.sh"
   check_file_nonempty "$bundle/VERSION" "Linux VERSION"
   check_file_nonempty "$res/comma.png" "Linux app icon"
+  if [ -z "$arch" ]; then
+    case "$(uname -m)" in
+      arm64 | aarch64) arch="arm64" ;;
+      x86_64 | amd64) arch="x64" ;;
+      *) arch="x64" ;;
+    esac
+  fi
+  notch_hits="$(find "$bundle" -name 'NotchHost' 2>/dev/null || true)"
+  if [ -n "$notch_hits" ]; then
+    err "forbidden legacy Swift UI NotchHost found in bundle: $notch_hits"
+  fi
+  if [ "$staging_full" -eq 1 ]; then
+    check_exec "$res/native/linux/$arch/synch" "synch ($arch)"
+    check_exec "$res/mesh/target/release/comma-station" "comma-station launcher"
+    check_exec "$res/node/bin/node" "comma-station bundled node"
+    check_file_nonempty "$res/station/main.js" "comma-station main.js"
+  fi
 fi
 
 check_file_nonempty "$res/fonts/InterVariable.ttf" "InterVariable font"

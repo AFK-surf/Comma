@@ -1,0 +1,499 @@
+// Stations reached from this device directly (`clients/packages/core/src/stations/index.ts` and `tasks.ts`): the
+// person's own computers, over this device's endpoint on the mesh (`Effect::MeshOpen`, `Effect::MeshAsk`). A request
+// to a station (`station_ask`) waits for what it needs, each asked once whoever waits: who the account is to its
+// stations and the relays (`/v1/comma/stations/me`, read once a session), the endpoint (bound once, with this
+// device's key, made once and kept in the store), and the workspace's member credential for this endpoint
+// (`station-credential`, kept until a minute before it expires). A station that refuses a credential kept is asked
+// again with one issued afresh; one that refuses a fresh one is not given another until it admitted one (`#admitted`).
+// A station that cannot be reached is said offline (`machine_offline`, as `reached` says it).
+//
+// Built on it: the profiles a new Task can run on (`stations.profiles`: `GET /overview`), and a new Task with its first
+// message (`stations.newTask`: `POST /sessions` once by its key, then `POST /threads/:id/messages` once by its key);
+// the Task is the station's chat, `station:<station>:<thread>` in the workspace's Group.
+//
+// Bounds: one `me` read and one endpoint per session; one credential request per workspace a day (its life), and one
+// more when a station refuses the one kept; one request per profiles read; two per new Task.
+
+import "comma_protocol"
+import "json"
+
+/// Where this device's endpoint key is kept (device storage: the same device whoever is signed in).
+let STATION_KEY_DOC : String = "stations.endpointKey"
+
+enum StationPurpose {
+  Profiles(String, String)
+  // A new Task's chat: its key, its first message, its Group.
+  NewTaskMade(String, String, String)
+  // A station chat's read (station_chat.pion): its conversation, the opening that asked, what is read.
+  ChatRead(String, Int, StationChatRead)
+  // A message sent to a station chat: its conversation, its client request id.
+  ChatSend(String, String)
+}
+
+struct StationCall {
+  ws : String
+  station : String
+  method : String
+  path : String
+  body : Option[String]
+  once_key : String
+  purpose : StationPurpose
+  // The credential it waits for was issued for it (a refusal of it is final).
+  mut issued : Bool
+  // It was asked again with a credential issued afresh.
+  mut again : Bool
+  // The credential it was last sent with.
+  mut sent_with : String
+}
+
+///|
+/// What is known of a station's profiles (`stations.profiles`).
+pub struct StationProfilesView {
+  pub loading : Bool
+  // The failure's code ("" none): `machine_offline`, `unavailable`, `bad_response`, …
+  pub failed : String
+  pub profiles : Array[comma_protocol::StationProfile]
+}
+
+pub struct StationsState {
+  mut key : String
+  mut endpoint : String
+  mut opening : Int
+  mut me : Option[comma_protocol::StationsMe]
+  mut me_reading : Bool
+  // workspace → its credential and when it expires (s)
+  creds : Map[String, (String, Int64)]
+  creds_reading : Map[String, Bool]
+  // links whose station refused a credential issued afresh
+  refusing : Map[String, Bool]
+  queue : Array[StationCall]
+  asked : Map[Int, StationCall]
+  profiles : Map[String, StationProfilesView]
+  // A station chat's message sent from here: its message id there → the client request id it was sent under, so the
+  // pending copy goes once the chat holds it (`sentAs`).
+  sent_as : Map[String, String]
+  // The station chats' outboxes (`#outboxes`): by chat, each message sent from here that the chat does not hold yet,
+  // as read from the device or changed since (station_chat.pion).
+  outboxes : Map[String, Array[StationOutgoing]]
+  // A new Task's first message being sent: its client request id → the Task's start key.
+  firsts : Map[String, String]
+  // Each open station chat's opening, and how many were made (station_chat.pion `Open`).
+  open : Map[String, StationOpen]
+  mut opens : Int
+  // Each held workspace's stations, and how many records were made (station_list.pion `Shown`).
+  lists : Map[String, StationList]
+  mut lists_made : Int
+  // Whether this host reaches stations; the kept rows read, by workspace; the holders to hold again once the account
+  // changed (station_list.pion).
+  mut mesh : Bool
+  listed : Map[String, Option[Array[json::Json]]]
+  rehold : Array[(String, String)]
+  mut ver : Int
+}
+
+pub fn new_stations_state() -> StationsState {
+  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], asked: Map::new(), profiles: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], ver: 0 }
+}
+
+pub enum StationsReq {
+  Me
+  Credential(String)
+  // A held workspace's station list (station_list.pion): the workspace, the record that asked, and when it was asked
+  // (its answer reaches the record while its Account stays open).
+  List(String, Int, RequestMark)
+}
+
+fn Core::stations_start(self : Core, entries : Array[(String, String)]) -> Unit {
+  for e in entries {
+    if e.0 == STATION_KEY_DOC && e.1.length() == 64 {
+      self.stations.key = e.1
+    }
+  }
+}
+
+/// The account changed: what was asked for the other is dropped, and the endpoint (bound with this device's key, the
+/// same for every account) is kept.
+fn Core::stations_forget(self : Core) -> Unit {
+  let st = self.stations
+  st.me = None
+  st.me_reading = false
+  st.creds.clear()
+  st.creds_reading.clear()
+  st.refusing.clear()
+  // (every link of the other account's goes, its connections closed, what it asked given up)
+  if st.endpoint != "" {
+    self.emit(Effect::MeshReset)
+  }
+  st.asked.clear()
+  for conv in st.open.keys() {
+    match st.open.get(conv) {
+      Some(o) => if o.poll >= 0 { self.cancel_timer(o.poll) }
+      None => ()
+    }
+  }
+  st.open.clear()
+  st.queue.clear()
+  st.profiles.clear()
+  st.sent_as.clear()
+  st.outboxes.clear()
+  st.firsts.clear()
+  self.forget_station_lists()
+  st.ver = st.ver + 1
+}
+
+pub fn Core::version_stations(self : Core) -> Int {
+  self.stations.ver
+}
+
+fn profiles_key(ws : String, station : String) -> String {
+  station + "@" + ws
+}
+
+///|
+/// What is known of `station`'s profiles in `ws` (nothing until `ReadStationProfiles`).
+pub fn Core::station_profiles(self : Core, ws : String, station : String) -> Option[StationProfilesView] {
+  self.stations.profiles.get(profiles_key(ws, station))
+}
+
+fn Core::read_station_profiles(self : Core, ws : String, station : String) -> Unit {
+  let k = profiles_key(ws, station)
+  match self.stations.profiles.get(k) {
+    Some(v) => if v.loading { return }
+    None => ()
+  }
+  let kept = match self.stations.profiles.get(k) {
+    Some(v) => v.profiles
+    None => []
+  }
+  self.stations.profiles.set(k, StationProfilesView::{ loading: true, failed: "", profiles: kept })
+  self.stations.ver = self.stations.ver + 1
+  self.station_ask(ws, station, "GET", "/overview", None, "", StationPurpose::Profiles(ws, station))
+}
+
+/// A new Task on `station` of `ws` with its first message `text` (`stations.newTask`), its start kept under `key`.
+fn Core::start_station_task(self : Core, key : String, ws : String, text : String, station : String, runtime : String, profile : String, model : String, effort : String, title~ : String = "") -> Unit {
+  let group = match self.workspace(ws) {
+    Some(w) => w.group_id
+    None => {
+      self.live.starts.set(key, StartState::StartFailed("no_workspace", ""))
+      self.bump_starts()
+      return
+    }
+  }
+  if runtime == "" {
+    self.live.starts.set(key, StartState::StartFailed("invalid", "runtime is required"))
+    self.bump_starts()
+    return
+  }
+  let body = comma_protocol::station_new_task_body(runtime, profile, model, effort, title, key)
+  self.station_ask(ws, station, "POST", "/sessions", Some(comma_protocol::encode(body)), "task:" + key, StationPurpose::NewTaskMade(key, text, group))
+  self.live.starts.set(key, StartState::Starting)
+  self.bump_starts()
+}
+
+fn Core::station_ask(self : Core, ws : String, station : String, method : String, path : String, body : Option[String], once_key : String, purpose : StationPurpose) -> Unit {
+  self.stations.queue.push(StationCall::{ ws, station, method, path, body, once_key, purpose, issued: false, again: false, sent_with: "" })
+  self.stations_pump()
+}
+
+/// What waits is sent once what it needs is there; what is missing is asked for, once.
+fn Core::stations_pump(self : Core) -> Unit {
+  let st = self.stations
+  if st.queue.length() == 0 {
+    return
+  }
+  let me = match st.me {
+    Some(m) => m
+    None => {
+      if !st.me_reading {
+        match self.api_request("GET", comma_protocol::STATIONS_ME_PATH, None, Pending::Stations(self.lease_gen(), StationsReq::Me)) {
+          Some(_) => st.me_reading = true
+          None => self.stations_fail_all("signed_out", "")
+        }
+      }
+      return
+    }
+  }
+  if st.endpoint == "" {
+    if st.opening < 0 {
+      let id = self.fresh_id()
+      st.opening = id
+      self.emit(Effect::MeshOpen(id, st.key, me.relay_urls, me.route_policy))
+    }
+    return
+  }
+  let waiting = st.queue.copy()
+  st.queue.clear()
+  for call in waiting {
+    match self.station_credential(call.ws) {
+      Some(cred) => self.station_send(call, cred, me)
+      None => {
+        st.queue.push(call)
+        if !(st.creds_reading.get(call.ws) is Some(_)) {
+          let body = comma_protocol::station_credential_body(st.endpoint)
+          match self.api_request("POST", comma_protocol::station_credential_path(call.ws), Some(body), Pending::Stations(self.lease_gen(), StationsReq::Credential(call.ws))) {
+            Some(_) => st.creds_reading.set(call.ws, true)
+            None => ()
+          }
+        }
+      }
+    }
+  }
+}
+
+/// `station` as the workspace's roster lists it (its reach), when the New task window's reads hold that workspace's.
+fn Core::listed_station(self : Core, ws : String, station : String) -> Option[comma_protocol::EnrolledStation] {
+  self.named_station(ws, station)
+}
+
+/// The workspace's credential while it lasts a minute more.
+fn Core::station_credential(self : Core, ws : String) -> Option[String] {
+  match self.stations.creds.get(ws) {
+    Some((c, exp)) => if exp * 1000L - self.now > comma_protocol::STATION_CREDENTIAL_MARGIN_MS { Some(c) } else { None }
+    None => None
+  }
+}
+
+fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma_protocol::StationsMe) -> Unit {
+  let headers : Array[(String, String)] = [("accept", "application/json")]
+  match call.body {
+    Some(_) => headers.push(("content-type", "application/json"))
+    None => ()
+  }
+  if call.method != "GET" {
+    headers.push(("idempotency-key", if call.once_key != "" { call.once_key } else { self.random_id("once") }))
+  }
+  // An enrolled station is dialed where the control plane says it is (its home relay and addresses); a computer's
+  // station announces nothing and is in no list: it keeps to the control plane's first relay (`#linkTo`).
+  let (relays, ips) = match self.listed_station(call.ws, call.station) {
+    Some(es) => ((if es.home_relay != "" { [es.home_relay] } else { [] }), es.addrs)
+    None => ((if me.relay_urls.length() > 0 { [me.relay_urls[0]] } else { [] }), [])
+  }
+  let id = self.fresh_id()
+  call.sent_with = cred
+  self.stations.asked.set(id, call)
+  let req = MeshAskRequest::{ link: comma_protocol::station_link(call.ws, call.station), station: call.station, relays, ips, credential: cred, method: call.method, path: call.path, headers, body: call.body }
+  self.emit(Effect::MeshAsk(id, req, comma_protocol::STATION_TIMEOUT_MS))
+}
+
+fn Core::stations_fail_all(self : Core, code : String, message : String) -> Unit {
+  let waiting = self.stations.queue.copy()
+  self.stations.queue.clear()
+  for call in waiting {
+    self.station_answered(call, Err((code, message)))
+  }
+}
+
+fn Core::on_stations_http(self : Core, gen : Int, req : StationsReq, r : HttpResult, timed_out : Bool) -> Unit {
+  let st = self.stations
+  match req {
+    StationsReq::Me => {
+      st.me_reading = false
+      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+        match comma_protocol::decode_stations_me(v, "$") {
+          Ok(me) => {
+            st.me = Some(me)
+            self.stations_pump()
+          }
+          Err(_) => self.stations_fail_all("bad_response", "")
+        }
+      }, fn(e : comma_protocol::ApiError) { self.stations_fail_all(e.code, e.message) })
+    }
+    StationsReq::List(ws, id, mark) => self.station_list_read(ws, id, mark, r, timed_out)
+    StationsReq::Credential(ws) => {
+      st.creds_reading.remove(ws)
+      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+        match comma_protocol::decode_station_credential(v, "$") {
+          Ok(c) => {
+            st.creds.set(ws, (c.credential, c.expires_at))
+            for call in st.queue {
+              if call.ws == ws {
+                call.issued = true
+              }
+            }
+            self.stations_pump()
+          }
+          Err(_) => self.stations_fail_ws(ws, "bad_response", "")
+        }
+      }, fn(e : comma_protocol::ApiError) { self.stations_fail_ws(ws, e.code, e.message) })
+    }
+  }
+}
+
+fn Core::stations_fail_ws(self : Core, ws : String, code : String, message : String) -> Unit {
+  let waiting = self.stations.queue.copy()
+  self.stations.queue.clear()
+  for call in waiting {
+    if call.ws == ws {
+      self.station_answered(call, Err((code, message)))
+    } else {
+      self.stations.queue.push(call)
+    }
+  }
+}
+
+fn Core::on_mesh_opened(self : Core, id : Int, r : Result[(String, String), String]) -> Unit {
+  let st = self.stations
+  if id != st.opening {
+    return
+  }
+  st.opening = -1
+  match r {
+    Ok((endpoint, key)) => {
+      st.endpoint = endpoint
+      if key != st.key {
+        st.key = key
+        self.emit(Effect::StorePut(STATION_KEY_DOC, key))
+      }
+      self.stations_pump()
+    }
+    // (no mesh in this build, or it could not bind: nothing waiting can be sent)
+    Err(why) => self.stations_fail_all("unavailable", why)
+  }
+}
+
+fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
+  let st = self.stations
+  let call = match st.asked.get(id) {
+    Some(c) => c
+    None => return
+  }
+  st.asked.remove(id)
+  let link = comma_protocol::station_link(call.ws, call.station)
+  match r {
+    MeshResult::MeshAnswered(status, _headers, body) => {
+      st.refusing.remove(link)
+      let value = comma_protocol::parse_body(body)
+      if status >= 200 && status < 300 {
+        self.station_answered(call, Ok(value.unwrap_or(json::Json::Null)))
+      } else {
+        let said = match value {
+          Some(v) =>
+          match v.get("error") {
+            Some(json::Json::Str(s)) => s
+            _ => ""
+          }
+          None => ""
+        }
+        let code = if status == 403 { "forbidden" } else { "http_" + status.to_string() }
+        self.station_answered(call, Err((code, if said != "" { said } else { "The station answered " + status.to_string() + "." })))
+      }
+    }
+    MeshResult::MeshRefused(code, message) =>
+    if call.issued || call.again || st.refusing.get(link) is Some(_) {
+      st.refusing.set(link, true)
+      self.station_answered(call, Err((code, message)))
+    } else {
+      // The kept one goes, and the request waits for one issued afresh.
+      st.creds.remove(call.ws)
+      call.again = true
+      st.queue.push(call)
+      self.stations_pump()
+    }
+    // A credential the station says expired: the kept one goes, and the request waits for one issued afresh, which
+    // the link takes (renewed on the connection) before the request goes again; once.
+    MeshResult::MeshFailed(code, message) =>
+    if code == "credential_expired" && !call.again {
+      match st.creds.get(call.ws) {
+        Some((c, _)) => if c == call.sent_with { st.creds.remove(call.ws) }
+        None => ()
+      }
+      call.again = true
+      st.queue.push(call)
+      self.stations_pump()
+    } else {
+      self.station_answered(call, Err((if code == "unreachable" || code == "timeout" { "machine_offline" } else { code }, message)))
+    }
+  }
+}
+
+/// A station's answer (its JSON) to `call`, or why there is none.
+fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json, (String, String)]) -> Unit {
+  match call.purpose {
+    StationPurpose::ChatRead(conv, id, read) => self.station_chat_answered(conv, id, read, r)
+    StationPurpose::ChatSend(conv, crid) => self.station_chat_sent(conv, crid, r)
+    StationPurpose::Profiles(ws, station) => {
+      let k = profiles_key(ws, station)
+      let kept = match self.stations.profiles.get(k) {
+        Some(v) => v.profiles
+        None => []
+      }
+      let view = match r {
+        Ok(v) =>
+        match comma_protocol::decode_station_profiles(v, "$") {
+          Ok(ps) => StationProfilesView::{ loading: false, failed: "", profiles: ps }
+          Err(_) => StationProfilesView::{ loading: false, failed: "bad_response", profiles: kept }
+        }
+        Err((code, _)) => StationProfilesView::{ loading: false, failed: code, profiles: kept }
+      }
+      self.stations.profiles.set(k, view)
+      self.stations.ver = self.stations.ver + 1
+    }
+    StationPurpose::NewTaskMade(key, text, group) =>
+    match r {
+      Ok(v) =>
+      match comma_protocol::decode_station_made(v, "$") {
+        Ok(made) => {
+          // (its first message goes through its chat's outbox, once by its key: `chats.post`)
+          let conv = comma_protocol::station_hosted_id(call.station, made.thread.to_string())
+          let c = self.chat(group, conv)
+          if self.station_chat_post(c, text.trim(), "first:" + key) {
+            let outbox = self.station_outbox(conv)
+            self.stations.firsts.set(outbox[outbox.length() - 1].id, key)
+          } else {
+            self.station_task_made(key, conv)
+          }
+        }
+        Err(_) => self.station_start_failed(key, "bad_response", "The station made no Task.")
+      }
+      Err((code, message)) => self.station_start_failed(key, code, message)
+    }
+  }
+}
+
+/// A new Task made on a station: it is its chat, in its workspace's Group; the Tasks list holds it once the station's
+/// index says so.
+fn Core::station_task_made(self : Core, key : String, conv : String) -> Unit {
+  let group = match self.chats.get(conv) {
+    Some(c) => c.group_id
+    None => ""
+  }
+  self.live.starts.set(key, StartState::Started(group, conv))
+  self.bump_starts()
+  if self.tasks.station_loading {
+    self.tasks.station_dirty = true
+  } else {
+    self.refresh_station_tasks()
+  }
+}
+
+fn Core::station_start_failed(self : Core, key : String, code : String, message : String) -> Unit {
+  self.live.starts.set(key, StartState::StartFailed(code, message))
+  self.bump_starts()
+}
+
+fn Core::start_station_task_cmd(self : Core, key : String, workspace : String, text : String, station : String, runtime : String, profile : String, model : String, effort : String, title~ : String = "") -> Unit {
+  if key.length() < comma_protocol::START_TASK_KEY_MIN || key.length() > comma_protocol::START_TASK_KEY_MAX {
+    return
+  }
+  match self.live.starts.get(key) {
+    Some(StartState::Starting) | Some(StartState::Started(_, _)) => return
+    _ => ()
+  }
+  if text.trim() == "" || station == "" {
+    self.station_start_failed(key, "invalid", "")
+    return
+  }
+  let ws = if workspace != "" { workspace } else { self.current_workspace.unwrap_or("") }
+  if ws == "" {
+    self.station_start_failed(key, "no_workspace", "")
+    return
+  }
+  self.start_station_task(key, ws, text, station, runtime, profile, model, effort, title~)
+}
+
+///|
+/// What is known of `station`'s profiles in the current workspace.
+pub fn Core::station_profiles_here(self : Core, station : String) -> Option[StationProfilesView] {
+  self.station_profiles(self.current_workspace.unwrap_or(""), station)
+}

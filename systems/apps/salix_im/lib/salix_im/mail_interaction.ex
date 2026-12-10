@@ -178,94 +178,118 @@ defmodule SalixIM.MailInteraction do
         Map.put(conversation["metadata"] || %{}, "proactive", Map.put(owners, owner, value))
       )
 
-  @doc """
-  The owner's automatic handoff budget: `{:open, remaining}`, or
-  `{:closed, next_at}` with the Unix millisecond time it opens again. With
-  `reserve` true, a closed ordinary pool falls back to the reserve.
-  """
-  def automatic_budget(conversation, owner, now, reserve \\ false),
-    do:
-      pooled_budget(conversation, owner, :handoff, now, reserve)
-      |> elem(1)
+  @pool_strings %{
+    "ordinary" => :ordinary,
+    "reserve" => :reserve,
+    "code" => :code,
+    "prep" => :prep,
+    "signal" => :signal,
+    "agent" => :agent,
+    "agent_code" => :agent_code
+  }
+  @status_pools [:reserve, :prep, :signal, :agent, :agent_code]
+
+  @doc "All configured budget pools."
+  def pools, do: Map.keys(@budgets)
+
+  @doc "Normalizes a pool atom or string to a known budget pool; unknown pools fall back to `:ordinary`."
+  def normalize_pool(pool) when is_atom(pool) and is_map_key(@budgets, pool), do: pool
+  def normalize_pool(pool) when is_binary(pool), do: Map.get(@pool_strings, pool, :ordinary)
+  def normalize_pool(_pool), do: :ordinary
 
   @doc """
-  The owner's notification budget, in the shape of `automatic_budget/4`. A
-  reserve-eligible matter skips the spacing and falls back to the reserve.
-  """
-  def notification_budget(conversation, owner, now, reserve \\ false),
-    do:
-      pooled_budget(conversation, owner, :notification, now, reserve)
-      |> elem(1)
+  Unified table-driven budget evaluator shared by pre-check, race re-read,
+  status projection, and admission.
 
-  @doc """
-  The code pool of `:handoff` or `:notification`, in the shape of
-  `automatic_budget/4`: what a login or verification code spends instead of
-  the ordinary pools and the reserve.
+  Options:
+    * `:include_inflight` (boolean, default `false`) — when `kind == :notification`,
+      counts active short-TTL in-flight automatic handoffs (excluding `:exclude_key`).
+    * `:exclude_key` — matter key excluded from in-flight counting.
+    * `:standalone` (boolean, default `false`) — when `true` and `pool == :reserve`,
+      inspects the reserve pool directly instead of ordinary-with-reserve-fallback.
   """
-  def code_budget(conversation, owner, kind, now),
-    do: budget(conversation, owner, budget_for(:code, kind), now, false)
+  def pool_budget(conversation, owner, pool, kind, now, opts \\ [])
+      when kind in [:handoff, :notification] do
+    pool_atom = normalize_pool(pool)
 
-  @doc """
-  The pre-meeting prep pool of `:handoff` or `:notification`, in the shape of
-  `automatic_budget/4`: what a `meeting_prep` brief (`pool` `"prep"`, with
-  `prep` true in the stored assessment) spends instead of `signal`, `ordinary`,
-  or `reserve`.
-  """
-  def prep_budget(conversation, owner, kind, now),
-    do: budget(conversation, owner, budget_for(:prep, kind), now, false)
+    cond do
+      kind == :notification and Keyword.get(opts, :include_inflight, false) ->
+        handoff_notification_selection(
+          conversation,
+          owner,
+          now,
+          pool_atom,
+          Keyword.get(opts, :exclude_key)
+        )
+        |> elem(1)
 
-  @doc """
-  The notification budget checked when admitting an automatic handoff into
-  `pool`, including active short-TTL in-flight reservations from other matters
-  awaiting a Router decision (`exclude_key` prevents a matter from blocking
-  itself).
-  """
-  def handoff_notification_budget(conversation, owner, pool, now, exclude_key \\ nil) do
-    pool_atom =
-      case pool do
-        atom when is_atom(atom) and is_map_key(@budgets, atom) -> atom
-        "code" -> :code
-        "prep" -> :prep
-        "signal" -> :signal
-        "reserve" -> :reserve
-        "agent" -> :agent
-        "agent_code" -> :agent_code
-        _ -> :ordinary
-      end
+      pool_atom == :reserve and not Keyword.get(opts, :standalone, false) ->
+        pooled_budget(conversation, owner, kind, now, true) |> elem(1)
 
-    handoff_notification_selection(conversation, owner, now, pool_atom, exclude_key)
-    |> elem(1)
+      true ->
+        budget(conversation, owner, budget_for(pool_atom, kind), now, false)
+    end
   end
 
   @doc """
-  The signal pool of `:handoff` or `:notification`, in the shape of
-  `automatic_budget/4`: what a non-obligation proactive insight (`pool`
-  `"signal"`, with `signal` true in the stored assessment) spends instead of
-  the ordinary pools and the reserve.
+  Projects all owner budget status maps directly from `@budgets` using `format/1`
+  for `HomeMail.status/3` so status keys never drift from the budget table.
   """
+  def budget_status(conversation, owner, now, format) when is_function(format, 1) do
+    base = %{
+      "automatic_budget" => format.(pool_budget(conversation, owner, :ordinary, :handoff, now)),
+      "notification_budget" =>
+        format.(pool_budget(conversation, owner, :ordinary, :notification, now))
+    }
+
+    Enum.reduce(@status_pools, base, fn pool, acc ->
+      Map.put(acc, "#{pool}_budget", %{
+        "handoff" =>
+          format.(pool_budget(conversation, owner, pool, :handoff, now, standalone: true)),
+        "notification" =>
+          format.(pool_budget(conversation, owner, pool, :notification, now, standalone: true))
+      })
+    end)
+  end
+
+  def automatic_budget(conversation, owner, now, reserve \\ false),
+    do:
+      pool_budget(conversation, owner, if(reserve, do: :reserve, else: :ordinary), :handoff, now)
+
+  def notification_budget(conversation, owner, now, reserve \\ false),
+    do:
+      pool_budget(
+        conversation,
+        owner,
+        if(reserve, do: :reserve, else: :ordinary),
+        :notification,
+        now
+      )
+
+  def code_budget(conversation, owner, kind, now),
+    do: pool_budget(conversation, owner, :code, kind, now)
+
+  def prep_budget(conversation, owner, kind, now),
+    do: pool_budget(conversation, owner, :prep, kind, now)
+
+  def handoff_notification_budget(conversation, owner, pool, now, exclude_key \\ nil),
+    do:
+      pool_budget(conversation, owner, pool, :notification, now,
+        include_inflight: true,
+        exclude_key: exclude_key
+      )
+
   def signal_budget(conversation, owner, kind, now),
-    do: budget(conversation, owner, budget_for(:signal, kind), now, false)
+    do: pool_budget(conversation, owner, :signal, kind, now)
 
-  @doc """
-  The agent pool of `:handoff` or `:notification`, in the shape of
-  `automatic_budget/4`: what owner-initiated agent stops (`station_task` and
-  `task`) spend instead of the passive inbox pools.
-  """
   def agent_budget(conversation, owner, kind, now),
-    do: budget(conversation, owner, budget_for(:agent, kind), now, false)
+    do: pool_budget(conversation, owner, :agent, kind, now)
 
-  @doc """
-  The agent code pool of `:handoff` or `:notification`, in the shape of
-  `automatic_budget/4`: what expiring interactive agent cards (CLI login,
-  vault/secret approval, sign-in, device grant) spend instead of email OTP or
-  passive inbox pools.
-  """
   def agent_code_budget(conversation, owner, kind, now),
-    do: budget(conversation, owner, budget_for(:agent_code, kind), now, false)
+    do: pool_budget(conversation, owner, :agent_code, kind, now)
 
-  @doc "The reserve pool alone of `:handoff` or `:notification`, for status views."
   def reserve_budget(conversation, owner, kind, now),
-    do: budget(conversation, owner, budget_for(:reserve, kind), now, false)
+    do: pool_budget(conversation, owner, :reserve, kind, now, standalone: true)
 
   @doc """
   Whether an assessment makes its matter reserve-eligible at `now` (Unix
@@ -273,7 +297,9 @@ defmodule SalixIM.MailInteraction do
   lands inside the action window or cannot be undone and names no time.
   """
   def reserve_eligible?(assessment, now) when is_map(assessment) do
-    with false <- assessment["signal"] == true or assessment["prep"] == true,
+    with false <-
+           assessment["signal"] == true or assessment["prep"] == true or
+             assessment["junk"] == true,
          "act" <- assessment["role"],
          cost when is_binary(cost) and cost != "" <- assessment["cost"] do
       case DateTime.from_iso8601(assessment["due"] || "") do
@@ -871,6 +897,40 @@ defmodule SalixIM.MailInteraction do
           _ -> {nil, nil, base["schedule_id"]}
         end
 
+      due_wakeup? = action == "present" and is_binary(command["due_schedule_id"])
+      base_junk? = get_in(base, ["assessment", "junk"]) == true
+
+      next_automatic =
+        cond do
+          action != "present" ->
+            base["automatic"]
+
+          due_wakeup? ->
+            command["automatic"] == true or
+              (base["automatic"] == true and is_nil(base["decision"]))
+
+          true ->
+            command["automatic"] == true
+        end
+
+      next_assessment =
+        cond do
+          action != "present" ->
+            base["assessment"]
+
+          due_wakeup? ->
+            (command["assessment"] || base["assessment"])
+            |> compact_assessment(:active)
+            |> then(fn
+              %{} = a when base_junk? -> Map.put(a, "junk", true)
+              nil when base_junk? -> %{"junk" => true}
+              other -> other
+            end)
+
+          true ->
+            compact_assessment(command["assessment"], :active)
+        end
+
       next =
         Map.merge(base, %{
           # Linking a Task or recording a notification keeps the generation, so a
@@ -896,19 +956,22 @@ defmodule SalixIM.MailInteraction do
           "changed_at" => now,
           # Whether the latest handoff was automatic. The Router's decision on
           # an automatic matter spends the notification budget.
-          "automatic" =>
-            if(action == "present", do: command["automatic"] == true, else: base["automatic"]),
-          "urgency" => if(action == "present", do: command["urgency"], else: base["urgency"]),
+          "automatic" => next_automatic,
+          "urgency" =>
+            if(action == "present",
+              do: command["urgency"] || if(due_wakeup?, do: base["urgency"]),
+              else: base["urgency"]
+            ),
           # The pool the latest automatic handoff may spend: the Router's
           # notification on a reserve-eligible matter may use the reserve.
-          "pool" => if(action == "present", do: command["pool"], else: base["pool"]),
+          "pool" =>
+            if(action == "present",
+              do: command["pool"] || if(due_wakeup?, do: base["pool"]),
+              else: base["pool"]
+            ),
           # What happens if the owner does nothing, and the earlier matter this
           # one continues, as the latest automatic handoff judged them.
-          "assessment" =>
-            if(action == "present",
-              do: compact_assessment(command["assessment"], :active),
-              else: base["assessment"]
-            ),
+          "assessment" => next_assessment,
           "continues" =>
             if(action == "present",
               do: compact_continues(command["continues"]) || compact_continues(base["continues"]),
@@ -1317,9 +1380,10 @@ defmodule SalixIM.MailInteraction do
   defp compact_assessment(%{} = assessment, :stale) do
     kept =
       assessment
-      |> Map.take(["code", "signal", "prep"])
+      |> Map.take(["code", "signal", "prep", "junk"])
       |> Enum.filter(fn {_k, v} -> v == true end)
       |> Map.new()
+      |> preserve_feedback_guards(assessment)
 
     if kept == %{}, do: nil, else: kept
   end
@@ -1327,15 +1391,10 @@ defmodule SalixIM.MailInteraction do
   defp compact_assessment(%{} = assessment, :terminal_recent) do
     kept =
       assessment
-      |> Map.take(["code", "signal", "prep"])
+      |> Map.take(["code", "signal", "prep", "junk"])
       |> Enum.filter(fn {_k, v} -> v == true end)
       |> Map.new()
-      |> then(fn map ->
-        case assessment["due"] do
-          due when is_binary(due) and due != "" -> Map.put(map, "due", due)
-          _ -> map
-        end
-      end)
+      |> preserve_feedback_guards(assessment)
 
     if kept == %{}, do: nil, else: kept
   end
@@ -1345,6 +1404,25 @@ defmodule SalixIM.MailInteraction do
 
   defp compact_assessment(%{} = assessment, :active), do: assessment
   defp compact_assessment(_, _), do: nil
+
+  defp preserve_feedback_guards(map, assessment) do
+    map
+    |> then(fn acc ->
+      if assessment["reversible"] == false, do: Map.put(acc, "reversible", false), else: acc
+    end)
+    |> then(fn acc ->
+      case assessment["due"] do
+        due when is_binary(due) and due != "" -> Map.put(acc, "due", due)
+        _ -> acc
+      end
+    end)
+    |> then(fn acc ->
+      case assessment["link"] do
+        link when is_binary(link) and link != "" -> Map.put(acc, "link", link)
+        _ -> acc
+      end
+    end)
+  end
 
   defp slim_read(%{"tool" => tool} = read) when is_binary(tool) do
     case get_in(read, ["arguments", "tool_slug"]) do

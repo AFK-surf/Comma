@@ -162,4 +162,17 @@ test "people tasks: the requests either side sent and the Tasks together others 
   let sf = signals::untracked(fn() { m.settings_feed.get() })
   let rows = comma_app_state::person_task_rows("u_a", [], [], sf.collabs.unwrap_or([]), sf.incoming_requests.unwrap_or([]), sf.sent_requests.unwrap_or([]))
   debug_assert(rows.length() == 2 && rows[0].key == "member:c1" && rows[0].together && rows[1].key == "from:rq1" && rows[1].waiting, "Ann's Task together and her request: \{rows.length()}")
+  // Opening a member collaboration by its Task id resolves its host Group from collaborations and reads its messages.
+  let collab_json = "{\"data\":[{\"id\":\"c1\",\"status\":\"active\",\"title\":\"Offsite\",\"task\":{\"id\":\"t_c\",\"group_id\":\"g_h\",\"workspace_id\":\"ws_h\"},\"host\":{\"id\":\"u_h\",\"name\":\"Hal\",\"email\":null},\"members\":[{\"person\":{\"id\":\"u_a\",\"name\":\"Ann\",\"email\":null},\"status\":\"active\"},{\"person\":{\"id\":\"u_1\",\"name\":\"Ana\",\"email\":null},\"status\":\"active\"}],\"member_count\":2,\"invited_at\":1719990000}]}"
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_c"))))
+  (r.settle)()
+  let _ = r.host.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, collab_json)
+  (r.settle)()
+  let mut opened_member_route = false
+  for s in r.host.sent {
+    if s.req.method == "GET" && s.req.path.starts_with("/v1/comma/collaborations/g_h/t_c") {
+      opened_member_route = true
+    }
+  }
+  debug_assert(opened_member_route, "opening member collaboration resolves group from collabs and reads its member chat route")
 }

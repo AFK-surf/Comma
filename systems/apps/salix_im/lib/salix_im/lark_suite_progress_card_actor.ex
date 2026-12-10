@@ -34,7 +34,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   time as the turn grows; at most one activity read per second. There is one actor per
   chat with a pending source, at most 1024 per node.
 
-  The actor also owns the `OnIt` reaction of each source it accepts, and of
+  The actor also owns the receipt reaction of each source it accepts, and of
   each request in a Task thread of the chat that the Router handed to a
   Worker (no card there: the Worker's step shows in the Task's own surfaces)
   (`SalixIM.LarkMessageAck`). It adds the reaction as the source arrives and
@@ -96,7 +96,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   def activate(pid, source, session_id),
     do: SystemsRuntime.Server.cast(pid, {:activate, source, session_id})
 
-  @doc "A request of a Task thread, for its `OnIt` alone. Call it on the actor's node."
+  @doc "A request of a Task thread, for its receipt reaction alone. Call it on the actor's node."
   def activate_conversation(pid, source),
     do: SystemsRuntime.Server.cast(pid, {:activate_conversation, source})
 
@@ -150,7 +150,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     end
   end
 
-  # A request in a Task thread the Router handed to a Worker: `OnIt` only, no
+  # A request in a Task thread the Router handed to a Worker: receipt reaction only, no
   # card. It is sent from this node (`activate_conversation_local/3`), never
   # across versions.
   def handle_cast({:activate_conversation, source}, state) do

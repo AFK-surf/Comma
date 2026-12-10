@@ -1,0 +1,691 @@
+// What the Mini App host carries out for a running app's screen and this Mac's calendar, as the Electron app's
+// MiniAppFrame does for its frame (miniAppDevices.ts `#keepAwake` and `#fullscreen`, its `calendar.events` through
+// `macApps.calendarEvents`), once the core allowed the call:
+//
+// - `screen.keepAwake`: the screen kept on while the window the app's page is in shows (the wake lock the system lets
+//   go as the page hides, taken again as it shows), until the app asks `false` or stops; each app its own reason in
+//   the desktop's awake guard (the lid guard's), so one app letting go never lets go of another's or the desk's.
+// - `screen.fullscreen`: the app over all of its window and the window over all of the screen (the frame's container
+//   made full screen: the app and its grant or confirm sheet, nothing else); out again as the app asks, as the viewer
+//   leaves full screen (the system's own way, or Escape in the app), and as the app stops. A window the viewer had
+//   made full screen before is left so.
+// - `calendar.events`: this Mac's events in the range, read by the desktop (MacAppsHost's `calendar_list_events`),
+//   answered as MiniAppFrame answers them.
+
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// What reading this Mac's calendar answered (MacAppsCalendarEventsResult): its events (each `{title, start, end,
+/// allDay, location?}`), Calendar off in Comma, macOS not allowing Comma, no Mac apps here; or the read failed (why).
+#derive(Debug)
+pub enum CalendarRead {
+  CalendarEvents(json::Json)
+  CalendarOff
+  CalendarDenied
+  CalendarUnavailable
+  CalendarFailed(String)
+}
+
+///|
+/// The app's answer to `calendar.events` for what the read said (MiniAppFrame's `calendar.events`).
+pub fn calendar_answer(read : CalendarRead) -> json::Json {
+  match read {
+    CalendarRead::CalendarEvents(events) => done(events)
+    CalendarRead::CalendarDenied => refused("denied", "macOS does not allow Comma to read the calendar.")
+    CalendarRead::CalendarOff => refused("unavailable", "Calendar is off in Comma > Plugins > Mac apps.")
+    CalendarRead::CalendarUnavailable => refused("unsupported", "The calendar is not available here.")
+    CalendarRead::CalendarFailed(why) => refused("failed", if why == "" { "The call failed." } else { why })
+  }
+}
+
+///|
+/// The screen kept on for the apps that asked (`screen.keepAwake`): each app's reason (`mini-app:<id>`) held through
+/// `hold` while `shown` says the window its page is in shows, let go as it hides and held again as it shows, until
+/// the app asks `false` or stops.
+pub struct ScreenWake {
+  hold : (String, Bool) -> Unit
+  shown : (Int) -> Bool
+  // App id -> how its watch ends (its reason let go).
+  held : Map[String, () -> Unit]
+}
+
+///|
+/// The apps' wake, held through `hold` (reason, on), each while `shown` (window id) says its window shows.
+pub fn ScreenWake::new(hold~ : (String, Bool) -> Unit, shown~ : (Int) -> Bool) -> ScreenWake {
+  ScreenWake::{ hold, shown, held: Map::new() }
+}
+
+///|
+/// The reason app `app` keeps the screen on by.
+pub fn wake_reason(app : String) -> String {
+  "mini-app:" + app
+}
+
+///|
+/// App `app`, its page in window `wid`, asks the screen kept on (`on`) or let sleep again.
+pub fn ScreenWake::keep(self : ScreenWake, app : String, wid : Int, on : Bool) -> Unit {
+  self.stop(app)
+  if !on {
+    return
+  }
+  let reason = wake_reason(app)
+  let hold = self.hold
+  let shown = self.shown
+  let end = signals::effect(fn() { hold(reason, shown(wid)) })
+  self.held.set(app, fn() {
+    end()
+    hold(reason, false)
+  })
+}
+
+///|
+/// App `app` stopped (or asked `false`): its reason let go.
+pub fn ScreenWake::stop(self : ScreenWake, app : String) -> Unit {
+  match self.held.get(app) {
+    Some(end) => {
+      self.held.remove(app)
+      end()
+    }
+    None => ()
+  }
+}
+
+///|
+/// Whether app `app` asks the screen kept on now.
+pub fn ScreenWake::keeps(self : ScreenWake, app : String) -> Bool {
+  self.held.get(app).is_some()
+}
+
+///|
+/// One window's full screen for its apps (`screen.fullscreen`): the app its page lets go of in its place (`away`),
+/// then, at the window's next frame, the app shown over all of the window (`shown`), so one web view is never in two
+/// places; out the same way round. The window made full screen with it where it was not already, put back as the app
+/// leaves: asked out each frame until the window is seen out of full screen (macOS says it is full screen as its way
+/// in begins, and lets no way out begin until that way in is done), after it was seen in where the app left before;
+/// a window the viewer made full screen is left so. What an app asks is done as the window's own frame comes (`step`, in that window's place), the app answered
+/// then.
+pub struct FullCover {
+  pub shown : signals::Signal[String]
+  pub away : signals::Signal[String]
+  // (asked and not done yet: the app, in or out, how it is answered)
+  mut want : Option[(String, Bool, () -> Unit)]
+  // (the window was made full screen for the app, not by the viewer before)
+  mut ours : Bool
+  // (the window has been seen full screen since the app went over it)
+  mut seen : Bool
+  // (frames left to put back a window made full screen for an app that left: asked out each frame it is full screen,
+  // done once it is seen out after it was seen in; 0 none)
+  mut release : Int
+  // (the window seen full screen while it is put back)
+  mut release_seen : Bool
+  // (what the window's next frame does: the second half of a move)
+  next : Array[() -> Unit]
+}
+
+// (how many frames a window made full screen for an app that left is waited for, at most: macOS's way in is some
+// 40 frames)
+let RELEASE_FRAMES : Int = 240
+
+///|
+/// A window's full screen, no app over it.
+pub fn FullCover::new() -> FullCover {
+  FullCover::{ shown: signals::signal(""), away: signals::signal(""), want: None, ours: false, seen: false, release: 0, release_seen: false, next: [] }
+}
+
+///|
+/// App `app` asks to be over all of the screen (`on`) or out of it; `answer` told once it is done. An earlier ask
+/// not done yet is answered as done, this one taking its place.
+pub fn FullCover::ask(self : FullCover, app : String, on : Bool, answer~ : () -> Unit = fn() { () }) -> Unit {
+  match self.want {
+    Some((_, _, before)) => before()
+    None => ()
+  }
+  self.want = Some((app, on, answer))
+}
+
+///|
+/// Which app is over all of the window, or on its way there or out ("" none).
+pub fn FullCover::app(self : FullCover) -> String {
+  let a = self.away.untracked()
+  if a != "" {
+    a
+  } else {
+    self.shown.untracked()
+  }
+}
+
+///|
+/// The window's frame: what the frame before left for it done, then what was asked, given whether the window is full
+/// screen now (`full`) and how to make it so or not (`set_full`); the viewer having left full screen the system's own
+/// way (the window seen full screen, now not) takes the app out too.
+pub fn FullCover::step(self : FullCover, full : Bool, set_full~ : (Bool) -> Unit) -> Unit {
+  if self.next.length() > 0 {
+    let now = self.next.copy()
+    self.next.clear()
+    for f in now {
+      f()
+    }
+  }
+  if self.release > 0 {
+    // (an app asking in again keeps the window as it is, its own now)
+    let again = match self.want {
+      Some((_, on, _)) => on
+      None => false
+    }
+    if !again {
+      if full {
+        // (asked out again each frame: macOS lets it go only once its way in is done)
+        self.release_seen = true
+        set_full(false)
+      } else if self.release_seen {
+        // (out: put back)
+        self.release = 0
+        self.release_seen = false
+      }
+      if self.release > 0 {
+        self.release = self.release - 1
+        if self.release == 0 {
+          self.release_seen = false
+        }
+      }
+    }
+  }
+  match self.want {
+    Some((app, on, answer)) => {
+      self.want = None
+      let now = self.app()
+      let shown = self.shown
+      let away = self.away
+      let next = self.next
+      if on && now != app {
+        if now != "" {
+          // (another app over the window: it goes back to its place first; this one leaves its own a frame later and
+          // is over the window the frame after; the window kept as it is)
+          shown.set("")
+          next.push(fn() {
+            away.set(app)
+            next.push(fn() { shown.set(app) })
+          })
+        } else {
+          if self.release > 0 {
+            // (made full screen for an app that left while the system was on its way in or out: this one's now)
+            self.release = 0
+            self.release_seen = false
+            self.ours = true
+            if !full {
+              set_full(true)
+            }
+          } else {
+            self.ours = !full
+            if !full {
+              set_full(true)
+            }
+          }
+          self.seen = full
+          away.set(app)
+          next.push(fn() { shown.set(app) })
+        }
+      } else if !on && now == app {
+        self.out(full, set_full)
+      }
+      answer()
+      return
+    }
+    None => ()
+  }
+  if self.app() == "" {
+    return
+  }
+  if full {
+    self.seen = true
+  } else if self.seen {
+    // (the viewer left full screen: the green button, the menu, the keys; the window is already out of it)
+    self.ours = false
+    self.out(false, set_full)
+  }
+}
+
+// The app over the window taken out: the cover lets go of its page first, its place takes it back at the next frame;
+// the window put back where it was made full screen for the app, at once or as soon as the system says it is.
+fn FullCover::out(self : FullCover, full : Bool, set_full : (Bool) -> Unit) -> Unit {
+  self.shown.set("")
+  let away = self.away
+  self.next.push(fn() { away.set("") })
+  if self.ours {
+    // (asked out now and each frame after until the window is seen out of full screen)
+    self.release = RELEASE_FRAMES
+    self.release_seen = full
+    if full {
+      set_full(false)
+    }
+  }
+  self.ours = false
+  self.seen = false
+}
+
+///|
+/// App `app` stopped: out of full screen as the window's next frame comes, if it is over it (no answer owed).
+pub fn FullCover::stop(self : FullCover, app : String) -> Unit {
+  let asked = match self.want {
+    Some((a, _, _)) => a == app
+    None => false
+  }
+  if self.app() == app || asked {
+    self.ask(app, false)
+  }
+}
+
+///|
+/// Whether anything waits for the window's next frame.
+pub fn FullCover::waiting(self : FullCover) -> Bool {
+  self.want.is_some() || self.next.length() > 0 || self.release > 0
+}
+
+// (an app's answer, kept for the calls the system answers later)
+fn later_answer() -> signals::Ref[Option[json::Json]] {
+  signals::ref_new(None)
+}
+
+// --- The microphone: the app's page's own, each recording the person's grant let through ----------------------------
+
+///|
+/// How long a recording the core let through waits for the page to ask the system's web view for it (the SDK asks at
+/// once; a page that asks later asks again through the SDK).
+pub let MEDIA_ARM_MS : Double = 15000.0
+
+///|
+/// Whether this system's site view checks the origin of the frame that asks for the camera or the microphone, as
+/// Invar's `NativeView::site` says of its hosts (invar fc00101599ed, `packages/ui/src/native.pion`, `NativeView::site`'s
+/// `media_ask` paragraph: "Apple, Windows and Android check the requesting frame's own origin is the site's [...]
+/// Linux (WebKitGTK 6.0, whose request names neither the frame that asked nor its origin) checks its page's own
+/// address instead"): every host but Linux's (`ui::platform` 5). The one place this host reads it; Invar says it of its
+/// hosts in words only, no capability of its own yet.
+pub fn site_asker_origin_checked() -> Bool {
+  ui::platform() != 5
+}
+
+///|
+/// Whether an app's page's ask of `main_frame` (`media_ask`'s word of its frame: `Some(true)` asked through the page's
+/// own document, `Some(false)` through a frame in it, `None` its host cannot tell) may be let through, its host checking
+/// the asking frame's origin or not (`origin_checked`, `site_asker_origin_checked`). What the site view's host checks
+/// before any ask reaches the app:
+/// - Apple, Windows and Android: the origin of the frame that asks is the site's own; another origin's ask (a
+///   sandboxed frame's included) is refused there. Apple and Windows say the frame (WebView2 at times `None`);
+///   Android never can (`None`). A frame of the site's own origin can run script in its main frame: on Apple one that
+///   calls `top.navigator.mediaDevices.getUserMedia`, or puts a script into `top.document`, is told `Some(true)`, so
+///   `Some(true)` only says the ask went through the document's own objects and draws no line between the frames of
+///   one origin. That line is the origin, which the host checked: an ask it cannot place (`None`) is the site's own
+///   origin's, let through like the document's.
+/// - Linux: WebKitGTK names neither the frame that asked nor its origin; the host can only check the page's own
+///   address. A frame the app sandboxed (an opaque origin, another web security party) and handed the microphone
+///   (`allow="microphone *"`) is told as the site's, and would hold the track itself. So there an app's page is let
+///   through nothing: its asks are denied, and the microphone is not offered to the app (`host_offers`).
+/// A frame's word (`Some(false)`) is refused everywhere. What lets an ask through besides is the rest (the core's
+/// grant, one call, `MEDIA_ARM_MS`, the microphone alone). A browser view's third-party pages keep their own rule, an
+/// ask whose frame is not told judged as a frame's; the host's own camera sheet has its own (`camera_sheet`).
+pub fn site_frame_allows(main_frame : Option[Bool], origin_checked~ : Bool) -> Bool {
+  match main_frame {
+    Some(true) => origin_checked
+    None => origin_checked
+    Some(false) => false
+  }
+}
+
+///|
+/// The recordings the apps' pages may start now (MiniAppFrame's `getUserMedia` the host runs for its frame, here run in
+/// the page: `ui::NativeView::site`'s `media_ask`): one ask of the page for each microphone call the core let through
+/// (its grant held), within `MEDIA_ARM_MS`, for the microphone alone, from the site's own origin as its host checked it
+/// and not a frame's word (`site_frame_allows`). Anything else the page asks (the camera, which is only ever the host's
+/// own sheet's; any ask where the host cannot check the asker's origin; a frame of another origin or one said to be a
+/// frame; an ask with no call before it, or one too late) is denied: no system prompt shown.
+pub struct MediaGate {
+  // (app, until when, in host ms)
+  arms : Array[(String, Double)]
+}
+
+///|
+/// No recording let through yet.
+pub fn MediaGate::new() -> MediaGate {
+  MediaGate::{ arms: [] }
+}
+
+///|
+/// The core let through a microphone call of app `app` at `now`: its page may ask once.
+pub fn MediaGate::arm(self : MediaGate, app : String, now : Double) -> Unit {
+  self.arms.push((app, now + MEDIA_ARM_MS))
+}
+
+///|
+/// Whether app `app`'s page may capture `kinds` asked from `origin` (its frame `main_frame`, as `site_frame_allows`
+/// reads it) at `now`: the microphone alone, one call let through for it, used up by this ask.
+pub fn MediaGate::allows(self : MediaGate, app : String, origin : String, main_frame : Option[Bool], kinds : Array[String], now : Double, origin_checked~ : Bool) -> Bool {
+  let live : Array[(String, Double)] = []
+  for a in self.arms {
+    if a.1 >= now {
+      live.push(a)
+    }
+  }
+  self.arms.clear()
+  self.arms.extend(live)
+  if origin != "site://svc" || !site_frame_allows(main_frame, origin_checked~) || kinds != ["audio"] {
+    return false
+  }
+  for i, a in self.arms {
+    if a.0 == app {
+      let _ = self.arms.remove(i)
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// App `app` stopped: nothing it was let through is left.
+pub fn MediaGate::stop(self : MediaGate, app : String) -> Unit {
+  let keep : Array[(String, Double)] = []
+  for a in self.arms {
+    if a.0 != app {
+      keep.push(a)
+    }
+  }
+  self.arms.clear()
+  self.arms.extend(keep)
+}
+
+// --- The camera: the host's own sheet (MiniAppFrame's CameraCapture and MiniAppCameraSheet), never the app's page --
+
+let CAMERA_PAGE : String = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>html,body{margin:0;height:100%;background:transparent;font:14px/20px system-ui,-apple-system,\"Segoe UI\",sans-serif}.s{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.4)}.c{width:min(400px,calc(100% - 32px));box-sizing:border-box;padding:24px;border-radius:var(--comma-radius-xl,16px);background:var(--comma-background,#fff);color:var(--comma-foreground,#181d27);box-shadow:0 20px 24px -4px rgba(10,13,18,.08)}h2{margin:0;font-size:16px;line-height:24px;font-weight:600}p{margin:4px 0 16px;color:var(--comma-subtle,#535862)}.v{position:relative;aspect-ratio:4/3;width:100%;overflow:hidden;border-radius:var(--comma-radius-lg,8px);background:var(--comma-surface-strong,#f5f5f5);display:flex;align-items:center;justify-content:center}video{width:100%;height:100%;object-fit:cover}.e{position:absolute;left:16px;right:16px;text-align:center;color:var(--comma-muted,#414651)}.a{display:flex;gap:12px;margin-top:24px}button{flex:1;height:40px;border-radius:var(--comma-radius-md,8px);font:inherit;font-weight:600;cursor:pointer;border:1px solid var(--comma-border,#d5d7da);background:var(--comma-background,#fff);color:var(--comma-muted,#414651)}button.t{border-color:transparent;background:var(--comma-primary,#000);color:var(--comma-primary-foreground,#fff)}button:disabled{opacity:.5;cursor:default}</style></head><body><div class=\"s\"><div class=\"c\" role=\"dialog\" aria-modal=\"true\"><h2></h2><p></p><div class=\"v\"><video autoplay muted playsinline></video><span class=\"e\" hidden></span></div><div class=\"a\"><button class=\"n\" type=\"button\"></button><button class=\"t\" type=\"button\" disabled></button></div></div></div><script>\n" +
+"(()=>{\"use strict\";\n" +
+"const W=__WORDS__;const T=__TOKENS__;const facing=__FACING__;\n" +
+"const r=document.documentElement;r.style.colorScheme=__DARK__?\"dark\":\"light\";for(const n of Object.keys(T))if(/^--[a-zA-Z0-9-]{1,64}$/.test(n)&&typeof T[n]===\"string\")r.style.setProperty(n,T[n]);\n" +
+"const post=(m)=>{if(window.mbuiHost)window.mbuiHost.post(JSON.stringify(m));};\n" +
+"const q=(x)=>document.querySelector(x);q(\"h2\").textContent=W.title||\"\";q(\"p\").textContent=W.description||\"\";q(\".n\").textContent=W.cancel||\"Cancel\";q(\".t\").textContent=W.take||\"Take photo\";\n" +
+"let media=null;let over=false;const video=q(\"video\");\n" +
+"const stop=()=>{if(media)for(const t of media.getTracks())t.stop();media=null;video.srcObject=null;};\n" +
+"const close=(m)=>{if(over)return;over=true;stop();post(m);};\n" +
+"q(\".n\").onclick=()=>close({t:\"cancel\"});addEventListener(\"keydown\",(e)=>{if(e.key===\"Escape\")close({t:\"cancel\"});});addEventListener(\"pagehide\",()=>{over=true;stop();});\n" +
+"video.onplaying=()=>{q(\".t\").disabled=false;};\n" +
+"q(\".t\").onclick=()=>{const k=Math.min(1,2048/Math.max(video.videoWidth,video.videoHeight,1));const w=Math.round(video.videoWidth*k),h=Math.round(video.videoHeight*k);if(!w||!h){close({t:\"cancel\"});return;}const cv=document.createElement(\"canvas\");cv.width=w;cv.height=h;const g=cv.getContext(\"2d\");if(g)g.drawImage(video,0,0,w,h);stop();cv.toBlob((b)=>{if(!b){close({t:\"cancel\"});return;}const fr=new FileReader();fr.onload=()=>{const u=String(fr.result);close({t:\"photo\",mime:\"image/jpeg\",width:w,height:h,data:{$bytes:u.slice(u.indexOf(\",\")+1)}});};fr.onerror=()=>close({t:\"cancel\"});fr.readAsDataURL(b);},\"image/jpeg\",0.9);};\n" +
+"q(\".n\").focus();\n" +
+"if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){const e=q(\".e\");e.textContent=W.failed||\"\";e.hidden=false;}\n" +
+"else navigator.mediaDevices.getUserMedia({video:facing?{facingMode:facing}:true,audio:false}).then((s)=>{if(over){for(const t of s.getTracks())t.stop();return;}media=s;video.srcObject=s;},()=>{if(over)return;const e=q(\".e\");e.textContent=W.failed||\"\";e.hidden=false;});\n" +
+"})();\n" +
+"</script></body></html>"
+
+///|
+/// What the camera sheet's page may load: its own inline style and script, the camera's picture; nothing else, no
+/// frame.
+pub let CAMERA_CSP : String = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src blob: mediastream:; frame-src 'none'; form-action 'none'; base-uri 'none'"
+
+// (JSON put in the page's script: no `</script>` in it can end the script)
+fn in_script(json : String) -> String {
+  json.split("<").join("\\u003c")
+}
+
+///|
+/// The camera sheet's page: its words (`camera_words`), Comma's tokens (`mini_app_tokens`, as JSON), dark or light,
+/// facing `facing` ("user", "environment" or "" any): the camera's picture, Cancel and Take photo (MiniAppCameraSheet);
+/// the photo taken a JPEG of at most 2048 on its longer side, quality 0.9 (`takePhoto`), every track stopped first;
+/// the camera stopped too as the page goes (`pagehide`), and a camera granted after it was closed or went is stopped at
+/// once, never shown.
+pub fn camera_page(words : String, tokens : String, dark : Bool, facing : String) -> String {
+  let f = if facing == "user" || facing == "environment" { "\"" + facing + "\"" } else { "\"\"" }
+  CAMERA_PAGE.replace("__WORDS__", in_script(words)).replace("__TOKENS__", in_script(tokens)).replace("__FACING__", f).replace("__DARK__", if dark { "true" } else { "false" })
+}
+
+///|
+/// What the camera sheet's page said, once it is over: the photo taken (`{mime, width, height, data}`, as the app gets
+/// it) or none (closed, or what it said is no photo); None while it said nothing that ends it. A photo is checked as
+/// far as the host can without decoding it: said `image/jpeg`, said 1 to 2048 wide and high, 4 bytes to 20 MiB, and
+/// starting with JPEG's start-of-image marker (FF D8) and ending with its end-of-image marker (FF D9); its pixels are
+/// not decoded here (the host's own page made it with `canvas.toBlob`).
+pub fn camera_said(text : String) -> Option[Option[json::Json]] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  match v.get_str("t") {
+    Some("cancel") => Some(None)
+    Some("photo") => {
+      let side = fn(k : String) -> Int64 {
+        match v.get(k) {
+          Some(json::Json::Int(n)) => n
+          Some(json::Json::Float(d)) => if d == d.floor() { d.to_int64() } else { 0L }
+          _ => 0L
+        }
+      }
+      let w = side("width")
+      let h = side("height")
+      let data = match v.get("data") {
+        Some(d) => comma_protocol::mini_app_bytes_of(d)
+        None => None
+      }
+      match data {
+        Some(b) if v.get_str("mime") == Some("image/jpeg") && w >= 1L && w <= 2048L && h >= 1L && h <= 2048L && b.length() >= 4 && b.length() <= 20 * 1048576 && b[0] == b'\xFF' && b[1] == b'\xD8' && b[b.length() - 2] == b'\xFF' && b[b.length() - 1] == b'\xD9' =>
+          Some(Some(comma_protocol::jobj([("mime", comma_protocol::jstr("image/jpeg")), ("width", json::Json::Int(w)), ("height", json::Json::Int(h)), ("data", comma_protocol::mini_app_bytes_json(b))])))
+        _ => Some(None)
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+/// A camera sheet in `parent`: its page (`camera_page`) in a web view of its own, which alone may ask the camera, once,
+/// from its own origin and not a frame's word (`camera_sheet_frame_allows`), never the microphone; `done` told once, with the photo taken or none. Its view closes as `parent` goes, which stops the camera
+/// too.
+pub struct CameraSheet {
+  view : ui::NativeView
+  mut asked : Bool
+  mut over : Bool
+}
+
+///|
+/// The sheet of `page` in `parent`, `done` told what came of it.
+pub fn camera_sheet(parent : view::View, page : String, done : (Option[json::Json]) -> Unit) -> CameraSheet {
+  let held : signals::Ref[Option[CameraSheet]] = signals::ref_new(None)
+  let v = ui::NativeView::site("/", fn(req : ui::SiteRequest, reply : ui::SiteReply) {
+    let _ = req
+    reply.head(200, [("content-type", "text/html; charset=utf-8"), ("content-security-policy", CAMERA_CSP), ("cache-control", "no-store"), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer")])
+    reply.chunk(page.to_bytes())
+    reply.end()
+  }, said=fn(text : String) {
+    match (held.v, camera_said(text)) {
+      (Some(sheet), Some(photo)) if !sheet.over => {
+        sheet.over = true
+        done(photo)
+      }
+      _ => ()
+    }
+  }, media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) {
+    match held.v {
+      Some(sheet) => {
+        let allow = !sheet.asked && !sheet.over && origin == "site://svc" && camera_sheet_frame_allows(main_frame) && kinds == ["video"]
+        if allow {
+          sheet.asked = true
+        }
+        sheet.view.media_answer(ask, allow)
+      }
+      None => ()
+    }
+  })
+  let sheet = CameraSheet::{ view: v, asked: false, over: false }
+  held.v = Some(sheet)
+  let _ = ui::native(parent, v).fill().fills_across(view::Live::Is(true))
+  sheet
+}
+
+///|
+/// Whether the camera sheet's page may have an ask of `main_frame`: all but a frame's word. Its document is the host's
+/// own (`CAMERA_PAGE`, `default-src 'none'`), making no frame and holding no one else's content, so an ask its host
+/// cannot place (`None`, as on Android and Linux) is that document's; the sheet works on every host.
+pub fn camera_sheet_frame_allows(main_frame : Option[Bool]) -> Bool {
+  main_frame != Some(false)
+}
+
+///|
+/// The sheet's web view.
+pub fn CameraSheet::native(self : CameraSheet) -> ui::NativeView {
+  self.view
+}
+
+// --- MIDI: the system's inputs heard for the app (miniAppDevices.ts `#midi`), through Invar's `ui::MidiAccess` ------
+
+///|
+/// At most this many streams of one app at once (miniAppDevices.ts MAX_STREAMS).
+pub let MAX_APP_STREAMS : Int = 4
+
+// One app's `midi.start`: its access, every input open, what it heard since the page was last told.
+struct MidiStream {
+  app : String
+  access : ui::MidiAccess
+  heard : Array[ui::MidiMessage]
+}
+
+///|
+/// The apps' MIDI streams (`midi.start` .. `midi.stop`): every MIDI input of the system heard (`sysex: false`), one
+/// plugged in later too, each message told to the app's page as `{input, data, age}` (`age`: ms since the host heard
+/// it, the SDK making it the page's own time), until the app stops it, stops, or the system's MIDI goes away
+/// (`unavailable`).
+pub struct MidiStreams {
+  open : Map[Int, MidiStream]
+  mut next : Int
+}
+
+///|
+/// None open.
+pub fn MidiStreams::new() -> MidiStreams {
+  MidiStreams::{ open: Map::new(), next: 0 }
+}
+
+///|
+/// How many streams app `app` has open.
+pub fn MidiStreams::count(self : MidiStreams, app : String) -> Int {
+  let mut n = 0
+  for id in self.open.keys() {
+    match self.open.get(id) {
+      Some(s) => if s.app == app { n = n + 1 }
+      None => ()
+    }
+  }
+  n
+}
+
+///|
+/// App `app` starts listening (`midi.start`): its answer, `{stream, inputs}` or why not (code, message).
+pub fn MidiStreams::start(self : MidiStreams, app : String) -> Result[json::Json, (String, String)] {
+  if self.count(app) >= MAX_APP_STREAMS {
+    return Err(("rate_limited", "Too many open streams."))
+  }
+  let access = ui::MidiAccess::new()
+  if !access.start() {
+    let st = signals::untracked(fn() { access.state() })
+    access.destroy()
+    return match st {
+      ui::MidiState::Unavailable => Err(("unsupported", "MIDI is not available here."))
+      _ => Err(("denied", "MIDI is not allowed for Comma."))
+    }
+  }
+  self.next = self.next + 1
+  let id = self.next
+  let s = MidiStream::{ app, access, heard: [] }
+  let listen = fn(devices : Array[ui::MidiDevice]) {
+    for d in devices {
+      if !access.is_input_open(d.id) {
+        let _ = access.open_input(d.id, fn(m : ui::MidiMessage) {
+          s.heard.push(m)
+          hostapi::request_frame()
+        })
+      }
+    }
+  }
+  let inputs = signals::untracked(fn() { access.inputs() })
+  listen(inputs)
+  // (a device plugged in later is heard too)
+  access.on_state_change(listen)
+  self.open.set(id, s)
+  let named : Array[json::Json] = []
+  for d in inputs {
+    named.push(comma_protocol::jobj([("id", comma_protocol::jstr(d.id)), ("name", comma_protocol::jstr(d.name))]))
+  }
+  Ok(comma_protocol::jobj([("stream", json::Json::Int(id.to_int64())), ("inputs", json::Json::Array(named))]))
+}
+
+///|
+/// App `app` stops its stream `id` (`midi.stop`); another app's left as it is.
+pub fn MidiStreams::stop(self : MidiStreams, app : String, id : Int) -> Unit {
+  match self.open.get(id) {
+    Some(s) if s.app == app => {
+      self.open.remove(id)
+      s.access.destroy()
+    }
+    _ => ()
+  }
+}
+
+///|
+/// App `app` stopped: every stream of it ended.
+pub fn MidiStreams::stop_app(self : MidiStreams, app : String) -> Unit {
+  let ids : Array[Int] = []
+  for id in self.open.keys() {
+    match self.open.get(id) {
+      Some(s) => if s.app == app { ids.push(id) }
+      None => ()
+    }
+  }
+  for id in ids {
+    self.stop(app, id)
+  }
+}
+
+///|
+/// What app `app`'s page is told now, at host time `now`: each stream's messages heard since (`(stream, messages)`,
+/// each `{input, data, age}`), and the streams the system ended (`(stream, reason)`), let go of.
+pub fn MidiStreams::take(self : MidiStreams, app : String, now : Double) -> (Array[(Int, json::Json)], Array[(Int, String)]) {
+  let told : Array[(Int, json::Json)] = []
+  let ended : Array[(Int, String)] = []
+  for id in self.open.keys() {
+    match self.open.get(id) {
+      Some(s) if s.app == app => {
+        if s.heard.length() > 0 {
+          let out : Array[json::Json] = []
+          for m in s.heard {
+            let age = now - m.time
+            let data : Array[json::Json] = []
+            for b in m.data {
+              data.push(json::Json::Int(b.to_int64()))
+            }
+            out.push(comma_protocol::jobj([("input", comma_protocol::jstr(m.input)), ("data", json::Json::Array(data)), ("age", json::Json::Float(if age > 0.0 { age } else { 0.0 }))]))
+          }
+          s.heard.clear()
+          told.push((id, json::Json::Array(out)))
+        }
+        if !signals::untracked(fn() { s.access.is_active() }) {
+          ended.push((id, "unavailable"))
+        }
+      }
+      _ => ()
+    }
+  }
+  for e in ended {
+    match self.open.get(e.0) {
+      Some(s) => {
+        self.open.remove(e.0)
+        s.access.destroy()
+      }
+      None => ()
+    }
+  }
+  (told, ended)
+}
+
+///|
+/// Whether any stream is open (the host keeps pumping while one is).
+pub fn MidiStreams::any(self : MidiStreams) -> Bool {
+  self.open.length() > 0
+}

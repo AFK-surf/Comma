@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { act, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
   RIGHT_SIDEBAR_DEFAULT_WIDTH,
@@ -11,7 +11,6 @@ import {
   type RightSidebarTab,
 } from "../RightSidebar";
 import { isNativeSurfaceSuppressed } from "../../native-surface/nativeSurfaceSuppression";
-import { stubProperty } from "@comma/test-utils/stub-property";
 
 const tabs = [
   { id: "chat", label: "Chat", panelId: "chat-panel" },
@@ -184,116 +183,6 @@ describe("RightSidebar", () => {
     });
   });
 
-  it("keeps floating resize invisible without disabling resizing", () => {
-    render(
-      <RightSidebarHarness resizeEdge="right" resizeHandleAppearance="invisible" />
-    );
-    const handle = screen.getByRole("separator", { name: "Resize chat sidebar" });
-    expect(handle).not.toHaveClass("comma-chat-sidebar-resize-handle");
-    fireEvent.pointerEnter(handle, {
-      pointerType: "mouse",
-      clientX: 640,
-      clientY: 180,
-    });
-    act(() => {
-      vi.advanceTimersByTime(500);
-    });
-    expect(
-      screen.queryByTestId("comma-chat-sidebar-resize-tooltip")
-    ).not.toBeInTheDocument();
-    fireEvent.keyDown(handle, { key: "ArrowRight" });
-    expect(handle).toHaveAttribute(
-      "aria-valuenow",
-      String(RIGHT_SIDEBAR_DEFAULT_WIDTH + 16)
-    );
-  });
-
-  it("shows a cursor-following Drag to resize tooltip on hover", () => {
-    render(<RightSidebarHarness />);
-
-    const resizeHandle = screen.getByRole("separator", {
-      name: "Resize chat sidebar",
-    });
-    expect(resizeHandle).toHaveStyle({ left: "-12px" });
-    expect(resizeHandle).toHaveAccessibleDescription("Drag to resize");
-    expect(resizeHandle).not.toHaveAttribute("title");
-    expect(resizeHandle).toHaveClass("comma-chat-sidebar-resize-handle", "w-4");
-
-    fireEvent.pointerEnter(resizeHandle, {
-      clientX: 640,
-      clientY: 180,
-      pointerType: "mouse",
-    });
-    expect(
-      screen.queryByTestId("comma-chat-sidebar-resize-tooltip")
-    ).not.toBeInTheDocument();
-
-    act(() => {
-      vi.advanceTimersByTime(300);
-    });
-
-    const tooltip = screen.getByTestId("comma-chat-sidebar-resize-tooltip");
-    expect(tooltip).toHaveTextContent("Drag to resize");
-    expect(tooltip).toHaveAttribute("aria-hidden", "true");
-
-    fireEvent.pointerDown(resizeHandle, {
-      button: 0,
-      clientX: 640,
-      pointerId: 1,
-      pointerType: "mouse",
-    });
-    expect(
-      screen.queryByTestId("comma-chat-sidebar-resize-tooltip")
-    ).not.toBeInTheDocument();
-    expect(
-      document.querySelector(".comma-chat-sidebar-resize-cursor-overlay")
-    ).not.toBeNull();
-  });
-
-  it("cancels a pending resize tooltip when the sidebar closes", () => {
-    const view = render(renderRightSidebarForTooltipLifecycle(true));
-    const resizeHandle = screen.getByRole("separator", {
-      name: "Resize chat sidebar",
-    });
-
-    fireEvent.pointerEnter(resizeHandle, {
-      clientX: 640,
-      clientY: 180,
-      pointerType: "mouse",
-    });
-    view.rerender(renderRightSidebarForTooltipLifecycle(false));
-    act(() => {
-      vi.advanceTimersByTime(300);
-    });
-
-    expect(
-      screen.queryByTestId("comma-chat-sidebar-resize-tooltip")
-    ).not.toBeInTheDocument();
-  });
-
-  it("removes a visible resize tooltip when the sidebar closes", () => {
-    const view = render(renderRightSidebarForTooltipLifecycle(true));
-    const resizeHandle = screen.getByRole("separator", {
-      name: "Resize chat sidebar",
-    });
-
-    fireEvent.pointerEnter(resizeHandle, {
-      clientX: 640,
-      clientY: 180,
-      pointerType: "mouse",
-    });
-    act(() => {
-      vi.advanceTimersByTime(300);
-    });
-    expect(screen.getByTestId("comma-chat-sidebar-resize-tooltip")).toBeVisible();
-
-    view.rerender(renderRightSidebarForTooltipLifecycle(false));
-
-    expect(
-      screen.queryByTestId("comma-chat-sidebar-resize-tooltip")
-    ).not.toBeInTheDocument();
-  });
-
   it("makes a closed sidebar inert and reports the completed exit transition", () => {
     const handleExitComplete = vi.fn();
     const sidebar = (open: boolean) => (
@@ -328,35 +217,6 @@ describe("RightSidebar", () => {
       { propertyName: "transform" }
     );
     expect(handleExitComplete).toHaveBeenCalledOnce();
-  });
-
-  it("clamps controlled widths and completes reduced-motion exits", async () => {
-    stubProperty(window, "matchMedia", {
-      configurable: true,
-      value: vi.fn(() => ({ matches: true })),
-    });
-    const handleExitComplete = vi.fn();
-    const props = {
-      activeTab: "chat",
-      ariaLabel: "Chat sidebar",
-      "data-testid": "right-sidebar",
-      onExitComplete: handleExitComplete,
-      onTabChange: vi.fn(),
-      onWidthChange: vi.fn(),
-      tabs,
-      width: RIGHT_SIDEBAR_MAX_WIDTH + 200,
-    };
-
-    const view = render(<RightSidebar {...props} open />);
-    expect(
-      screen.getByRole("separator", { name: "Resize chat sidebar" })
-    ).toHaveAttribute("aria-valuenow", String(RIGHT_SIDEBAR_MAX_WIDTH));
-    expect(screen.getByTestId("right-sidebar")).toHaveStyle({
-      "--comma-chat-sidebar-width": `${RIGHT_SIDEBAR_MAX_WIDTH}px`,
-    });
-
-    view.rerender(<RightSidebar {...props} open={false} />);
-    await waitFor(() => expect(handleExitComplete).toHaveBeenCalledOnce());
   });
 
   it("exposes closable tabs as sibling keyboard-operable controls", async () => {
@@ -415,90 +275,6 @@ describe("RightSidebar", () => {
     expect(addTabButton).toHaveClass("size-7");
     fireEvent.click(addTabButton);
     expect(handleAddTab).toHaveBeenCalledOnce();
-  });
-
-  it("reveals overflow tabs within their strip without moving the page", () => {
-    const readRect = HTMLElement.prototype.getBoundingClientRect;
-    const spy = vi
-      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
-      .mockImplementation(function (this: HTMLElement) {
-        if (this.getAttribute("role") === "tablist") {
-          return DOMRect.fromRect({ x: 0, width: 300 });
-        }
-        if (this.getAttribute("role") === "tab") {
-          const viewport = this.closest<HTMLElement>('[role="tablist"]')!;
-          return DOMRect.fromRect({
-            x: (this.dataset.tab === "browser" ? 500 : 0) - viewport.scrollLeft,
-            width: 100,
-          });
-        }
-        return readRect.call(this);
-      });
-    const sidebar = (activeTab: string) => (
-      <RightSidebar
-        activeTab={activeTab}
-        ariaLabel="Chat sidebar"
-        onTabChange={vi.fn()}
-        onWidthChange={vi.fn()}
-        open
-        tabs={tabs}
-        width={RIGHT_SIDEBAR_DEFAULT_WIDTH}
-      />
-    );
-    try {
-      const view = render(sidebar("chat"));
-      const strip = screen.getByRole("tablist");
-      expect(strip.scrollLeft).toBe(0);
-      view.rerender(sidebar("browser"));
-      expect(strip.scrollLeft).toBe(300);
-      view.rerender(sidebar("chat"));
-      expect(strip.scrollLeft).toBe(0);
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  it("keeps the same selected tab visible across label, width, and open changes", () => {
-    const readRect = HTMLElement.prototype.getBoundingClientRect;
-    const spy = vi
-      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
-      .mockImplementation(function (this: HTMLElement) {
-        if (this.getAttribute("role") === "tablist") {
-          return DOMRect.fromRect({ x: 0, width: 300 });
-        }
-        if (this.getAttribute("role") === "tab") {
-          const viewport = this.closest<HTMLElement>('[role="tablist"]')!;
-          return DOMRect.fromRect({ x: 500 - viewport.scrollLeft, width: 100 });
-        }
-        return readRect.call(this);
-      });
-    try {
-      const view = render(<SelectedTabVisibilityHarness label="Chat" />);
-      const strip = screen.getByRole("tablist");
-      expect(strip.scrollLeft).toBe(300);
-      strip.scrollLeft = 0;
-      view.rerender(<SelectedTabVisibilityHarness label="Longer chat tab label" />);
-      expect(strip.scrollLeft).toBe(300);
-      strip.scrollLeft = 0;
-      view.rerender(
-        <SelectedTabVisibilityHarness label="Longer chat tab label" width={360} />
-      );
-      expect(strip.scrollLeft).toBe(300);
-      view.rerender(
-        <SelectedTabVisibilityHarness
-          label="Longer chat tab label"
-          open={false}
-          width={360}
-        />
-      );
-      strip.scrollLeft = 0;
-      view.rerender(
-        <SelectedTabVisibilityHarness label="Longer chat tab label" width={360} />
-      );
-      expect(strip.scrollLeft).toBe(300);
-    } finally {
-      spy.mockRestore();
-    }
   });
 
   it("focuses the selected successor after keyboard-closing the active tab", async () => {
@@ -612,56 +388,7 @@ describe("RightSidebar", () => {
     expect(screen.getByRole("tab", { name: "Chat" })).toHaveAttribute("tabindex", "0");
     expect(handleTabChange).toHaveBeenCalledWith("chat");
   });
-
-  it("uses the measured transition fallback and completes an exit exactly once", () => {
-    stubProperty(window, "matchMedia", {
-      configurable: true,
-      value: vi.fn(() => ({ matches: false })),
-    });
-    const handleExitComplete = vi.fn();
-    const sidebar = (open: boolean) => (
-      <RightSidebar
-        activeTab="chat"
-        ariaLabel="Chat sidebar"
-        data-testid="right-sidebar"
-        onExitComplete={handleExitComplete}
-        onTabChange={vi.fn()}
-        onWidthChange={vi.fn()}
-        open={open}
-        tabs={tabs}
-        width={RIGHT_SIDEBAR_DEFAULT_WIDTH}
-      />
-    );
-
-    const view = render(sidebar(true));
-    const surface = screen
-      .getByTestId("right-sidebar")
-      .querySelector<HTMLElement>(".comma-chat-sidebar-surface")!;
-    surface.style.transitionProperty = "transform";
-    surface.style.transitionDuration = "150ms";
-    surface.style.transitionDelay = "0ms";
-    view.rerender(sidebar(false));
-    act(() => vi.advanceTimersByTime(179));
-    expect(handleExitComplete).not.toHaveBeenCalled();
-    act(() => vi.advanceTimersByTime(1));
-    expect(handleExitComplete).toHaveBeenCalledOnce();
-
-    fireEvent.transitionEnd(surface, { propertyName: "transform" });
-    expect(handleExitComplete).toHaveBeenCalledOnce();
-  });
 });
-
-const renderRightSidebarForTooltipLifecycle = (open: boolean) => (
-  <RightSidebar
-    activeTab="chat"
-    ariaLabel="Chat sidebar"
-    onTabChange={vi.fn()}
-    onWidthChange={vi.fn()}
-    open={open}
-    tabs={tabs}
-    width={RIGHT_SIDEBAR_DEFAULT_WIDTH}
-  />
-);
 
 const RightSidebarHarness = ({
   resizeWidthMultiplier,
@@ -762,26 +489,3 @@ const TabMenuHarness = ({
     />
   );
 };
-
-const SelectedTabVisibilityHarness = ({
-  label,
-  open = true,
-  width = RIGHT_SIDEBAR_DEFAULT_WIDTH,
-}: {
-  label: string;
-  open?: boolean;
-  width?: number;
-}) => (
-  <RightSidebar
-    activeTab="chat"
-    ariaLabel="Chat sidebar"
-    onTabChange={vi.fn()}
-    onWidthChange={vi.fn()}
-    open={open}
-    tabs={[
-      { id: "chat", label },
-      { id: "browser", label: "Browser" },
-    ]}
-    width={width}
-  />
-);

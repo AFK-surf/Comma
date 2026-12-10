@@ -50,9 +50,11 @@ pub enum MeetingCmd {
   Settle(String, Bool, ImmArray[String])
   // An archive write the host carried out (its id, whether it was saved).
   OutputWritten(Int, Bool)
-  // Sync personal cloud meeting assistant settings and active sessions for the current personal workspace
-  // (bounds: at most 1 settings + 1 list request in flight per group; 5 s poll timer ONLY while a bot session is active).
+  // Sync personal cloud meeting assistant settings and active sessions for the desktop local-recorder subscriber.
   SyncCloudBot
+  // Subscribe/unsubscribe the upcoming-meeting reminder UI independently from desktop local-recorder polling.
+  SubscribeCloudBotReminder
+  UnsubscribeCloudBotReminder
 }
 
 ///|
@@ -188,8 +190,12 @@ pub struct MeetingLane {
   mut cloud_bot_settings_at : Int64
   mut cloud_bot_list_at : Int64
   mut cloud_bot_retry_ms : Int64
-  mut cloud_bot_settings_in_flight : Bool
-  mut cloud_bot_list_in_flight : Bool
+  mut cloud_bot_settings_gen : Int
+  mut cloud_bot_settings_inflight_gen : Int
+  mut cloud_bot_list_gen : Int
+  mut cloud_bot_list_inflight_gen : Int
+  mut cloud_bot_sub_recorder : Bool
+  mut cloud_bot_sub_reminder : Bool
   mut cloud_bot_poll_timer : Int
   mut cloud_bot_poll_ms : Int64
   mut rev : Int
@@ -221,8 +227,12 @@ pub fn new_meeting_lane() -> MeetingLane {
     cloud_bot_settings_at: 0L,
     cloud_bot_list_at: 0L,
     cloud_bot_retry_ms: 0L,
-    cloud_bot_settings_in_flight: false,
-    cloud_bot_list_in_flight: false,
+    cloud_bot_settings_gen: 0,
+    cloud_bot_settings_inflight_gen: 0,
+    cloud_bot_list_gen: 0,
+    cloud_bot_list_inflight_gen: 0,
+    cloud_bot_sub_recorder: false,
+    cloud_bot_sub_reminder: false,
     cloud_bot_poll_timer: 0,
     cloud_bot_poll_ms: 0L,
     rev: 0,
@@ -501,7 +511,20 @@ fn Core::on_meeting_cmd(self : Core, c : MeetingCmd) -> Unit {
     MeetingCmd::DiscardPending(id) => self.meeting_discard_pending(id)
     MeetingCmd::Settle(live, known, deferred) => self.meeting_settle(live, known, deferred)
     MeetingCmd::OutputWritten(id, ok) => self.meeting_output_written(id, ok)
-    MeetingCmd::SyncCloudBot => self.meeting_sync_cloud_bot(true)
+    MeetingCmd::SyncCloudBot => {
+      self.meeting.cloud_bot_sub_recorder = true
+      self.meeting_sync_cloud_bot(true)
+    }
+    MeetingCmd::SubscribeCloudBotReminder => {
+      self.meeting.cloud_bot_sub_reminder = true
+      self.meeting_sync_cloud_bot(true)
+    }
+    MeetingCmd::UnsubscribeCloudBotReminder => {
+      self.meeting.cloud_bot_sub_reminder = false
+      if !self.meeting_cloud_bot_has_subscribers() {
+        self.meeting_stop_cloud_bot_sync()
+      }
+    }
   }
   self.meeting_bump()
 }
@@ -509,7 +532,7 @@ fn Core::on_meeting_cmd(self : Core, c : MeetingCmd) -> Unit {
 fn normalize_cloud_bot_status(s : String) -> String {
   if s == "provisioning" || s == "scheduled" {
     "joining"
-  } else if s == "active" {
+  } else if s == "active" || s == "already_in_meeting" || s == "already_active" {
     "in_meeting"
   } else {
     s
@@ -534,12 +557,28 @@ fn Core::meeting_stop_cloud_bot_poll(self : Core) -> Unit {
   }
 }
 
-fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool) -> Unit {
+fn Core::meeting_cloud_bot_has_subscribers(self : Core) -> Bool {
+  self.meeting.cloud_bot_sub_recorder || self.meeting.cloud_bot_sub_reminder
+}
+
+fn Core::meeting_stop_cloud_bot_sync(self : Core) -> Unit {
+  self.meeting_stop_cloud_bot_poll()
+  self.meeting.cloud_bot_group = ""
+  self.meeting.cloud_bot_gen = -1
+  self.meeting.cloud_bot_settings_inflight_gen = 0
+  self.meeting.cloud_bot_list_inflight_gen = 0
+  self.meeting.cloud_bot_settings_gen = self.meeting.cloud_bot_settings_gen + 1
+  self.meeting.cloud_bot_list_gen = self.meeting.cloud_bot_list_gen + 1
+}
+
+fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool, force_list~ : Bool = false) -> Unit {
   let gen = self.lease_gen()
   if gen < 0 {
     self.meeting_stop_cloud_bot_poll()
     self.meeting.cloud_bot_group = ""
     self.meeting.cloud_bot_gen = -1
+    self.meeting.cloud_bot_sub_recorder = false
+    self.meeting.cloud_bot_sub_reminder = false
     self.meeting.cloud_bot_prefer_local = true
     self.meeting.cloud_bot_suppressing = false
     self.meeting.cloud_bot_any_active = false
@@ -550,8 +589,8 @@ fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool) -> Unit {
     self.meeting.cloud_bot_settings_at = 0L
     self.meeting.cloud_bot_list_at = 0L
     self.meeting.cloud_bot_retry_ms = 0L
-    self.meeting.cloud_bot_settings_in_flight = false
-    self.meeting.cloud_bot_list_in_flight = false
+    self.meeting.cloud_bot_settings_inflight_gen = 0
+    self.meeting.cloud_bot_list_inflight_gen = 0
     return
   }
   let group = self.meeting_personal_group()
@@ -570,8 +609,8 @@ fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool) -> Unit {
     self.meeting.cloud_bot_settings_at = if has_ws { self.now } else { 0L }
     self.meeting.cloud_bot_list_at = if has_ws { self.now } else { 0L }
     self.meeting.cloud_bot_retry_ms = 0L
-    self.meeting.cloud_bot_settings_in_flight = false
-    self.meeting.cloud_bot_list_in_flight = false
+    self.meeting.cloud_bot_settings_inflight_gen = 0
+    self.meeting.cloud_bot_list_inflight_gen = 0
     return
   }
   if self.meeting.cloud_bot_gen != gen || self.meeting.cloud_bot_group != group {
@@ -588,22 +627,73 @@ fn Core::meeting_sync_cloud_bot(self : Core, include_settings : Bool) -> Unit {
     self.meeting.cloud_bot_settings_at = 0L
     self.meeting.cloud_bot_list_at = 0L
     self.meeting.cloud_bot_retry_ms = 0L
-    self.meeting.cloud_bot_settings_in_flight = false
-    self.meeting.cloud_bot_list_in_flight = false
+    self.meeting.cloud_bot_settings_inflight_gen = 0
+    self.meeting.cloud_bot_list_inflight_gen = 0
   }
   let base = "/v1/comma/groups/" + comma_protocol::enc(group) + "/personal-meetings"
-  if include_settings && !self.meeting.cloud_bot_settings_in_flight {
-    self.meeting.cloud_bot_settings_in_flight = true
-    let _ = self.api_request("GET", base + "/settings", None, Pending::Meeting(gen, MeetingReq::CloudBotSettings(group)))
+  let settings_idle = self.meeting.cloud_bot_settings_inflight_gen == 0 || self.meeting.cloud_bot_settings_inflight_gen < self.meeting.cloud_bot_settings_gen
+  if include_settings && settings_idle {
+    self.meeting.cloud_bot_settings_gen = self.meeting.cloud_bot_settings_gen + 1
+    let sgen = self.meeting.cloud_bot_settings_gen
+    self.meeting.cloud_bot_settings_inflight_gen = sgen
+    let _ = self.api_request("GET", base + "/settings", None, Pending::Meeting(gen, MeetingReq::CloudBotSettings(group, sgen)))
   }
-  if !self.meeting.cloud_bot_list_in_flight {
-    self.meeting.cloud_bot_list_in_flight = true
-    let _ = self.api_request("GET", base + "?limit=20", None, Pending::Meeting(gen, MeetingReq::CloudBotList(group)))
+  let list_idle = self.meeting.cloud_bot_list_inflight_gen == 0 || self.meeting.cloud_bot_list_inflight_gen < self.meeting.cloud_bot_list_gen
+  if force_list || list_idle {
+    self.meeting.cloud_bot_list_gen = self.meeting.cloud_bot_list_gen + 1
+    let list_gen = self.meeting.cloud_bot_list_gen
+    self.meeting.cloud_bot_list_inflight_gen = list_gen
+    let _ = self.api_request("GET", base + "?limit=20", None, Pending::Meeting(gen, MeetingReq::CloudBotList(group, list_gen)))
   }
+  self.ensure_cloud_bot_poll_timer()
 }
 
-fn Core::meeting_cloud_bot_schedule_poll(self : Core, group : String) -> Unit {
-  if self.meeting.cloud_bot_group == group && self.meeting.cloud_bot_gen == self.lease_gen() && group != "" {
+fn Core::accept_cloud_bot_settings(
+  self : Core,
+  group : String,
+  v : json::Json,
+  bump_gen~ : Bool = false,
+  default_enabled~ : Bool = false,
+) -> Bool {
+  let same_group = self.extra.personal_meeting_loaded && self.extra.personal_meeting_group == group
+  let resp_rev = match v.get("revision") {
+    Some(json::Json::Int(n)) => Some(n.to_int())
+    _ => None
+  }
+  match resp_rev {
+    Some(rv) => if same_group && rv < self.extra.personal_meeting_revision {
+      return false
+    }
+    None => ()
+  }
+  self.extra.personal_meeting_group = group
+  self.extra.personal_meeting_loaded = true
+  self.extra.personal_meeting_enabled = v.get_bool("enabled").unwrap_or(default_enabled)
+  let bn = v.get_str("effective_bot_name").unwrap_or(v.get_str("bot_name").unwrap_or(""))
+  if bn != "" {
+    self.extra.personal_meeting_bot_name = bn
+  }
+  match resp_rev {
+    Some(rv) => self.extra.personal_meeting_revision = rv
+    None => if default_enabled {
+      self.extra.personal_meeting_revision = self.extra.personal_meeting_revision + 1
+    }
+  }
+  if self.meeting.cloud_bot_group == group {
+    match v.get_bool("prefer_local_when_desktop_active") {
+      Some(prefer) => self.meeting.cloud_bot_prefer_local = prefer
+      None => ()
+    }
+  }
+  if bump_gen {
+    self.meeting.cloud_bot_settings_gen = self.meeting.cloud_bot_settings_gen + 1
+  }
+  true
+}
+
+fn Core::ensure_cloud_bot_poll_timer(self : Core) -> Unit {
+  let group = self.meeting.cloud_bot_group
+  if self.meeting_cloud_bot_has_subscribers() && group != "" && self.meeting.cloud_bot_gen == self.lease_gen() {
     // Bounded refresh while signed in: bounded retry backoff (5 s -> 10 s -> 30 s) on HTTP error,
     // 5 s while a cloud bot is active (fast exit reaction), 30 s while idle.
     let want_ms : Int64 = if self.meeting.cloud_bot_retry_ms > 0L {
@@ -1395,23 +1485,29 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         }
       }
     }
-    MeetingReq::CloudBotSettings(group) => {
-      if gen != self.lease_gen() || group != self.meeting.cloud_bot_group {
+    MeetingReq::CloudBotSettings(group, sgen) => {
+      if self.meeting.cloud_bot_settings_inflight_gen == sgen {
+        self.meeting.cloud_bot_settings_inflight_gen = 0
+      }
+      if gen != self.lease_gen() || group != self.meeting.cloud_bot_group || sgen < self.meeting.cloud_bot_settings_gen {
+        self.ensure_cloud_bot_poll_timer()
         return
       }
-      self.meeting.cloud_bot_settings_in_flight = false
       let prev_gate = self.meeting_cloud_bot_gate()
       let was_loaded = self.meeting.cloud_bot_settings_loaded
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
-        let prefer = v.get_bool("prefer_local_when_desktop_active").unwrap_or(true)
+        if !self.accept_cloud_bot_settings(group, v) {
+          self.ensure_cloud_bot_poll_timer()
+          return
+        }
+        let prefer = self.meeting.cloud_bot_prefer_local
         self.meeting.cloud_bot_settings_loaded = true
         self.meeting.cloud_bot_settings_ok = true
         self.meeting.cloud_bot_settings_at = self.now
-        self.meeting.cloud_bot_prefer_local = prefer
         if prefer || self.meeting.cloud_bot_list_ok {
           self.meeting.cloud_bot_retry_ms = 0L
         }
-        self.meeting_cloud_bot_schedule_poll(group)
+        self.ensure_cloud_bot_poll_timer()
         if !was_loaded || self.meeting_cloud_bot_gate() != prev_gate {
           self.meeting_bump()
         }
@@ -1420,33 +1516,52 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         // (pausing `auto` while keeping manual recording available) and retry with bounded backoff.
         self.meeting.cloud_bot_settings_ok = false
         self.meeting.cloud_bot_retry_ms = next_cloud_bot_retry_ms(self.meeting.cloud_bot_retry_ms)
-        self.meeting_cloud_bot_schedule_poll(group)
+        self.ensure_cloud_bot_poll_timer()
         self.meeting_bump()
       })
     }
-    MeetingReq::CloudBotList(group) => {
-      if gen != self.lease_gen() || group != self.meeting.cloud_bot_group {
+    MeetingReq::CloudBotList(group, list_gen) => {
+      if self.meeting.cloud_bot_list_inflight_gen == list_gen {
+        self.meeting.cloud_bot_list_inflight_gen = 0
+      }
+      if gen != self.lease_gen() || group != self.meeting.cloud_bot_group || list_gen < self.meeting.cloud_bot_list_gen {
+        self.ensure_cloud_bot_poll_timer()
         return
       }
-      self.meeting.cloud_bot_list_in_flight = false
       let prev_gate = self.meeting_cloud_bot_gate()
       let was_loaded = self.meeting.cloud_bot_list_loaded
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
         let mut sup = false
         let mut any = false
+        let active_sessions : Array[PersonalMeetingSession] = []
         match v.get("meetings") {
           Some(mv) => {
             for it in mv.as_array().unwrap_or([]) {
-              let st = it.get_str("status").unwrap_or("")
+              let st = normalize_cloud_bot_status(it.get_str("status").unwrap_or(""))
               if cloud_bot_suppressing_status(st) {
                 sup = true
               }
               if cloud_bot_active_status(st) {
                 any = true
+                let mid = it.get_str("meeting_id").unwrap_or("")
+                if mid != "" {
+                  active_sessions.push(PersonalMeetingSession::{
+                    meeting_id: mid,
+                    status: st,
+                    meet_url: it.get_str("meet_url").unwrap_or(""),
+                    meet_code: it.get_str("meet_code").unwrap_or(""),
+                    conversation_id: session_conversation_id(it),
+                  })
+                }
               }
             }
           }
           None => ()
+        }
+        if active_sessions != self.extra.personal_meeting_sessions {
+          self.extra.personal_meeting_group = group
+          self.extra.personal_meeting_sessions = active_sessions
+          self.bump_extra()
         }
         let changed = !was_loaded || sup != self.meeting.cloud_bot_suppressing || any != self.meeting.cloud_bot_any_active
         self.meeting.cloud_bot_list_loaded = true
@@ -1457,7 +1572,7 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         if self.meeting.cloud_bot_settings_ok {
           self.meeting.cloud_bot_retry_ms = 0L
         }
-        self.meeting_cloud_bot_schedule_poll(group)
+        self.ensure_cloud_bot_poll_timer()
         if changed || self.meeting_cloud_bot_gate() != prev_gate {
           self.meeting_bump()
         }
@@ -1466,7 +1581,7 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         // when cloud bot priority is enabled and retry with bounded backoff.
         self.meeting.cloud_bot_list_ok = false
         self.meeting.cloud_bot_retry_ms = next_cloud_bot_retry_ms(self.meeting.cloud_bot_retry_ms)
-        self.meeting_cloud_bot_schedule_poll(group)
+        self.ensure_cloud_bot_poll_timer()
         self.meeting_bump()
       })
     }
@@ -1670,7 +1785,7 @@ fn Core::on_meeting_timer(self : Core, t : MeetingTimer) -> Unit {
     MeetingTimer::CloudBotPoll(gen, group) => {
       self.meeting.cloud_bot_poll_timer = 0
       self.meeting.cloud_bot_poll_ms = 0L
-      if gen == self.lease_gen() && group == self.meeting.cloud_bot_group {
+      if self.meeting_cloud_bot_has_subscribers() && gen == self.lease_gen() && group == self.meeting.cloud_bot_group {
         self.meeting_sync_cloud_bot(true)
       }
     }

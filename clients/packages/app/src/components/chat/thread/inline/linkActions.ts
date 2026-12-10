@@ -2,6 +2,7 @@ import {
   nativePlatformClipboard,
   openNativePlatformExternalUrl,
 } from "../../../../nativePlatformActions";
+import { parseSystemFileLink } from "../../../links/useLinkPreview";
 
 /** Opens an App run link in Comma, or an http(s) URL in the OS browser (Electron) or a new tab (web). */
 export async function openUrlInExternalBrowser(url: string): Promise<void> {
@@ -10,6 +11,23 @@ export async function openUrlInExternalBrowser(url: string): Promise<void> {
 
 export async function copyTextToClipboard(text: string): Promise<void> {
   await nativePlatformClipboard.writeText(text);
+}
+
+export function resolveSystemFileLinkFromEventTarget(
+  target: EventTarget | null,
+  root: Element
+): string | null {
+  const element =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  const anchor = element?.closest<HTMLAnchorElement>("a[href]");
+  if (!anchor || !root.contains(anchor)) return null;
+  const rawHref = anchor.getAttribute("href")?.trim();
+  if (!rawHref || !parseSystemFileLink(rawHref)) return null;
+  return rawHref;
 }
 
 export function resolveHttpLinkFromEventTarget(

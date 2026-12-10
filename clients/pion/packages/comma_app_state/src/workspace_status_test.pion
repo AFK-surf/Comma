@@ -1,0 +1,26 @@
+// isActiveTeamWorkspace held to its own outputs: every row below was generated, never written by hand, by the real
+// Electron modules at Cue ff052a4cac: comma/schemas.ts `workspaceSchema.parse`, workspaces.ts `toWorkspaceSummary`, and
+// ForwardToCollaborationDialog.tsx:515-518 `isActiveTeamWorkspace` as declared there, bundled and run with the leader's
+// requests-oracle-kit (Node 24.22.1, pvg-office-1, run-ws.sh).
+
+// (review P2: an organization's status said empty is said, so not active; old behavior: "" stood for none, so it was)
+test "is_active_team_workspace: a team's, ready, its organization active or silent" {
+  let rows : Array[(String, String, Option[String], Bool)] = [
+    ("team", "", None, true),
+    ("team", "", Some("active"), true),
+    ("team", "suspended", None, false),
+    ("team", "", Some("suspended"), false),
+    ("team", "provisioning", Some("disabled"), false),
+    ("team", "failed", None, false),
+    ("team", "", None, true),
+    ("team", "", None, true),
+    ("team", "", None, true),
+    ("standard", "", None, false),
+    ("guest", "", Some("active"), false),
+    ("team", "", Some(""), false),
+  ]
+  for i, r in rows {
+    let w = WorkspaceRef::{ id: "ws", name: "W", kind: r.0, org_name: "", icon_hash: "", status: r.1, org_status: r.2 }
+    debug_assert(is_active_team_workspace(w) == r.3, "row \{i}")
+  }
+}

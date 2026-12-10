@@ -35,6 +35,13 @@ fn new_chat(group : String, conv : String) -> ChatState {
     reply_for: Map::new(),
     participant_status: None,
     activity: None,
+    activity_history: [],
+    activity_before: None,
+    reading_activity: false,
+    activity_read: false,
+    activity_earlier: "",
+    context: [],
+    context_req: -1,
   }
 }
 
@@ -72,6 +79,10 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
   }
   // Sends the server had not taken when the core stopped come back under their own request ids, so a retry after the
   // restart is the same request (Cue #6543): shown failed, sent again when the chat opens.
+  if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
+    self.station_outbox_shown(c)
+    return
+  }
   match self.kept_json("sends:" + c.conversation_id) {
     Some(json::Json::Array(rows)) => {
       let _ = self.decode_kept_sends_into(c, rows, false)
@@ -279,6 +290,10 @@ fn Core::encode_kept_sends_rows(self : Core, c : ChatState) -> Array[json::Json]
 // The sends the server has not taken, kept on the device with their request ids (a card's answer is not: it goes as
 // its question's answer, made again from the card).
 fn Core::keep_sends(self : Core, c : ChatState) -> Unit {
+  // (a station chat's pending sends are its outbox's, which keeps itself: station_chat.pion)
+  if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
+    return
+  }
   let rows = self.encode_kept_sends_rows(c)
   let k = self.acct_key("sends:" + c.conversation_id)
   if rows.length() == 0 {
@@ -368,13 +383,10 @@ fn Core::open_chat_now(self : Core, group : String, conv : String) -> Unit {
   let c = self.chat(group, conv)
   c.open = true
   c.stopped = false
-  // Station-hosted Tasks (`station:<id>:<thread>`) have no Salix conversation on the server:
-  // never issue a Salix messages GET or SSE stream for the synthetic ID (`station-tasks.ts:259`).
+  // Station-hosted Tasks (`station:<id>:<thread>`) have no Salix conversation on the server: never a Salix messages
+  // GET or SSE stream for the synthetic ID (`station-tasks.ts:259`); the chat is its station's, over the mesh.
   if comma_protocol::is_station_hosted_task_id(conv) {
-    c.loading = false
-    c.history_known = true
-    c.error = None
-    self.ver_chats = self.ver_chats + 1
+    self.open_station_chat(c)
     return
   }
   self.ver_chats = self.ver_chats + 1
@@ -409,10 +421,14 @@ fn Core::advance_restored_sends(self : Core, c : ChatState) -> Unit {
 }
 
 fn Core::close_chat(self : Core, conv : String) -> Unit {
+  self.close_station_chat(conv)
   match self.chats.get(conv) {
     Some(c) => {
       c.open = false
       self.stop_chat_stream(c)
+      // (the messages around a message were the thread's, read for it alone: gone with it (useReplyHistory.ts))
+      c.context = []
+      c.context_req = -1
       self.ver_chats = self.ver_chats + 1
     }
     None => ()
@@ -451,6 +467,9 @@ fn newest_seq(c : ChatState) -> Option[Int64] {
 
 fn Core::request_history(self : Core, c : ChatState, older : Bool) -> Unit {
   if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
+    if older {
+      self.station_chat_older(c)
+    }
     return
   }
   let before = if older { oldest_seq(c) } else { None }
@@ -475,6 +494,170 @@ fn Core::request_history(self : Core, c : ChatState, older : Bool) -> Unit {
 fn Core::load_older(self : Core, conv : String) -> Unit {
   match self.chats.get(conv) {
     Some(c) => if c.has_older && !c.loading_older { self.request_history(c, true) }
+    None => ()
+  }
+}
+
+// --- A Task's Activity history; the messages around one message ------------------------------------------------
+
+///|
+/// Messages a page of a Task's history read for its Activity asks for (conversationChannel.ts `ACTIVITY_PAGE`).
+pub let ACTIVITY_PAGE : Int = 200
+
+// Reads a Task's history before the transcript held, for its Activity (conversationChannel.ts `readActivityHistory`):
+// pages cut to what it reads (`view=activity`), newest first, back to the Task's first message; read only once it
+// reaches that message. One read at a time; a failure, or a page that reaches no further back, keeps what was read
+// and the next call goes on from there. (A Task its station hosts is not read here, as its history is not.)
+fn Core::read_activity_history(self : Core, conv : String) -> Unit {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return }
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    return
+  }
+  if c.reading_activity || c.activity_read {
+    return
+  }
+  if c.activity_before.is_none() && !c.has_older {
+    return
+  }
+  c.reading_activity = true
+  c.activity_earlier = "reading"
+  self.ver_chats = self.ver_chats + 1
+  if !self.request_activity_page(c) {
+    self.activity_stopped(conv)
+  }
+}
+
+// (the next page: before the oldest seq read for the Activity, else the oldest the transcript holds)
+fn Core::request_activity_page(self : Core, c : ChatState) -> Bool {
+  let before = match c.activity_before {
+    Some(b) => b
+    None => match oldest_seq(c) { Some(b) => b; None => return false }
+  }
+  let gen = self.lease_gen()
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::activity_messages_path(c.group_id, c.conversation_id, ACTIVITY_PAGE, before))
+  self.api_request("GET", path, None, Pending::ActivityPage(gen, c.conversation_id, before)).is_some()
+}
+
+fn Core::on_activity_page(self : Core, conv : String, before : Int64, v : json::Json) -> Unit {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return }
+  let page = match comma_protocol::decode_message_page(v, "$") {
+    Ok(p) => p
+    Err(_) => return self.activity_stopped(conv)
+  }
+  match page.covered {
+    // (a page that reaches no further back would read the same page forever)
+    Some(r) if r.first >= before => return self.activity_stopped(conv)
+    Some(r) => c.activity_before = Some(r.first)
+    None => ()
+  }
+  let older = page.messages.copy()
+  for m in c.activity_history {
+    older.push(m)
+  }
+  c.activity_history = older
+  self.ver_chats = self.ver_chats + 1
+  if page.covered.is_none() || !page.has_older {
+    c.activity_read = true
+    c.reading_activity = false
+    c.activity_earlier = ""
+    return
+  }
+  if !self.request_activity_page(c) {
+    self.activity_stopped(conv)
+  }
+}
+
+// (stopped short of the first message: the Activity says so, and the next call goes on)
+fn Core::activity_stopped(self : Core, conv : String) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => {
+      c.reading_activity = false
+      if !c.activity_read && c.activity_earlier == "reading" {
+        c.activity_earlier = "unread"
+      }
+      self.ver_chats = self.ver_chats + 1
+    }
+    None => ()
+  }
+}
+
+// What a Task's Activity reads (taskActivity.ts `withActivityHistory`): the history read for it before the first seq
+// the transcript holds, then what the transcript holds.
+fn with_activity_history(c : ChatState) -> Array[comma_protocol::SalixMessage] {
+  if c.activity_history.length() == 0 {
+    return c.messages
+  }
+  let mut first : Option[Int64] = None
+  for m in c.messages {
+    if m.seq is Some(_) {
+      first = m.seq
+      break
+    }
+  }
+  let all : Array[comma_protocol::SalixMessage] = []
+  for m in c.activity_history {
+    match (first, m.seq) {
+      (None, _) => all.push(m)
+      (Some(f), Some(s)) => if s < f { all.push(m) }
+      (Some(_), None) => ()
+    }
+  }
+  if all.length() == 0 {
+    return c.messages
+  }
+  for m in c.messages {
+    all.push(m)
+  }
+  all
+}
+
+// Reads the messages around `message`, one the transcript does not hold, so the thread shows it in place
+// (useReplyHistory.ts `loadReplyTarget`, chat/message-context.ts `readMessageContext`): a new read stands for the one
+// under way; an answer without the message changes nothing. Only an open thread reads (`live`). (A Task its station
+// hosts is read back on its station in Electron (stations/conversation.ts `messageContext`), not here: its history is
+// not read here either.)
+fn Core::read_message_context(self : Core, conv : String, message : String) -> Unit {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return }
+  if !c.open || message == "" || comma_protocol::is_station_hosted_task_id(conv) {
+    return
+  }
+  let gen = self.lease_gen()
+  match self.api_request("GET", comma_protocol::message_context_path(c.group_id, conv, message), None, Pending::MessageContext(gen, conv, message)) {
+    Some(id) => c.context_req = id
+    None => ()
+  }
+}
+
+fn Core::on_message_context(self : Core, conv : String, id : Int, message : String, v : json::Json) -> Unit {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return }
+  if c.context_req != id {
+    return
+  }
+  c.context_req = -1
+  match comma_protocol::decode_message_page(v, "$") {
+    Ok(page) =>
+      if holds_message(page.messages, message) {
+        c.context = page.messages
+        self.ver_chats = self.ver_chats + 1
+      }
+    Err(_) => ()
+  }
+}
+
+// (whether `ms` holds the message `id`)
+fn holds_message(ms : Array[comma_protocol::SalixMessage], id : String) -> Bool {
+  for m in ms {
+    if m.message_id == id {
+      return true
+    }
+  }
+  false
+}
+
+// (the read `id` failed or its answer was dropped: over, if it is still the one under way)
+fn Core::message_context_ended(self : Core, conv : String, id : Int) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => if c.context_req == id { c.context_req = -1 }
     None => ()
   }
 }
@@ -688,6 +871,11 @@ fn Core::send(self : Core, conv : String) -> Unit {
     None => ()
   }
   self.set_composer(conv, "")
+  // (a station chat's message goes into its outbox and on to its station at once, none waiting for another: `#add`)
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    self.station_chat_add(c, crid, text)
+    return
+  }
   if self.conv_busy(conv, crid~) {
     self.enqueue_ordered_send(conv, crid, text)
   } else {
@@ -698,13 +886,14 @@ fn Core::send(self : Core, conv : String) -> Unit {
 
 fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> Unit {
   if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
-    self.set_send_status(c, crid, SendStatus::Failed("station_mesh_unavailable"))
-    self.ver_chats = self.ver_chats + 1
+    self.station_chat_add(c, crid, text)
     return
   }
   let gen = self.lease_gen()
-  // A card's answer goes as its `question_answer` (cards.pion); a Quick Chat message preserves `message_type: "quick_chat"`
-  // through the same frozen request encoder used by Quick Chat panel sends (`quick_chat_send_body`), while normal chat omits it.
+  let loc = self.location_for_group(c.group_id)
+  // A card's answer goes as its `question_answer` (cards.pion); a local-file snapshot send goes as `local_file`
+  // content blocks (`local_station.pion`); a Quick Chat message preserves `message_type: "quick_chat"` through the
+  // same frozen request encoder used by Quick Chat panel sends (`quick_chat_send_body`), while normal chat omits it.
   let mut msg_type : Option[String] = None
   for s in c.sends {
     if s.client_request_id == crid {
@@ -713,12 +902,16 @@ fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> 
     }
   }
   let body = match self.live.card_answers.get(crid) {
-    Some(a) => comma_protocol::send_question_answer_body(text, a, self.info.timezone)
+    Some(a) => comma_protocol::send_question_answer_body(text, a, self.info.timezone, client_location=loc)
     None =>
-      if msg_type == Some("quick_chat") {
-        comma_protocol::quick_chat_send_body(text, crid, self.info.timezone)
-      } else {
-        comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone, skills=self.mentioned_skills(text))
+      match self.host_rpc.local_file_sends.get(crid) {
+        Some(files) if files.length() > 0 => comma_protocol::send_local_files_body(text, files, crid, c.reply_for.get(crid), self.info.timezone, skills=self.mentioned_skills(text))
+        _ =>
+          if msg_type == Some("quick_chat") {
+            comma_protocol::quick_chat_send_body(text, crid, self.info.timezone)
+          } else {
+            comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone, skills=self.mentioned_skills(text), client_location=loc)
+          }
       }
   }
   match self.api_request("POST", self.chat_path(c.group_id, c.conversation_id, comma_protocol::send_message_path(c.group_id, c.conversation_id)), Some(body), Pending::SendMsg(gen, c.conversation_id, crid)) {
@@ -762,6 +955,7 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
       for s in c.sends {
         if s.client_request_id == crid {
           match s.status {
+            SendStatus::Failed(_) if comma_protocol::is_station_hosted_task_id(target) => self.station_chat_retry(c, crid)
             SendStatus::Failed(_) =>
               match self.live.held_files.get(crid) {
                 Some(files) => {
@@ -924,6 +1118,10 @@ fn Core::discard_send(self : Core, conv : String, crid : String) -> Unit {
         }
       }
       if gone {
+        if comma_protocol::is_station_hosted_task_id(target) {
+          self.station_chat_discard(c, crid)
+          return
+        }
         c.sends.clear()
         c.sends.extend(kept)
         c.reply_for.remove(crid)
@@ -1004,7 +1202,7 @@ fn Core::stop_reply(self : Core, conv : String) -> Unit {
 }
 
 fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
-  if self.agent_browser_stream_opened(id, status, body) {
+  if self.agent_browser_stream_opened(id, status, body) || self.station_events_opened(id, status, body) {
     return
   }
   if self.meeting_stream_opened(id, status, body) {
@@ -1050,6 +1248,11 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
           comma_protocol::SessionRefusal::NotSession => self.tasks_stream_failed()
         }
       } else {
+        // (answered again after it had failed: the connection is back)
+        if self.tasks.down {
+          self.tasks.down = false
+          self.tasks.back = self.tasks.back + 1
+        }
         self.tasks.retry = 0
       }
     } else if self.chatx.history_stream_id == Some(id) {
@@ -1063,7 +1266,7 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
 }
 
 fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
-  if self.agent_browser_stream_chunk(id, bytes) {
+  if self.agent_browser_stream_chunk(id, bytes) || self.station_events_chunk(id, bytes) {
     return
   }
   if self.meeting_stream_chunk(id, bytes) {
@@ -1089,7 +1292,7 @@ fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
 }
 
 fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit {
-  if self.agent_browser_stream_ended(id, reason) {
+  if self.agent_browser_stream_ended(id, reason) || self.station_events_closed(id) {
     return
   }
   if self.meeting_stream_ended(id, reason) {
@@ -1178,9 +1381,15 @@ fn Core::on_chat_chunk(self : Core, c : ChatState, id : Int, bytes : Bytes) -> U
     if c.incarnation != inc || c.stream_id != Some(id) {
       break
     }
-    // (a member's stream says only that the Task changed: what is new of it is read)
+    // (a member's stream is the Task's list events: its participants' statuses are the line's, as the Tasks stream's are
+    // the host's (conversationChannel.ts `onParticipantStatuses`); anything else says the Task changed: what is new of it
+    // is read)
     if self.joined_task(c.group_id, c.conversation_id) {
-      self.member_changed(c)
+      if e.event == Some("task_participant_statuses") {
+        self.member_statuses(c, e.value)
+      } else {
+        self.member_changed(c)
+      }
       continue
     }
     match comma_protocol::decode_conversation_event(e.value, "$") {
@@ -1297,4 +1506,11 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     Some(ps) if ps.conversation_id == c.conversation_id => c.participant_status = Some(ps)
     _ => ()
   }
+}
+
+///|
+/// How many times the connection came back: the Tasks' stream answered 2xx again after it had failed (what the
+/// browser's `online` tells the React app).
+pub fn Core::connection_back(self : Core) -> Int {
+  self.tasks.back
 }

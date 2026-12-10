@@ -64,7 +64,7 @@ test "requests: a request newly waiting plays the request sound while it is on (
   let m = AppModel::new()
   let fx : Array[Effect] = []
   m.on_effect(fn(e : Effect) { fx.push(e) })
-  let row = IncomingRequestRow::{ id: "r1", sender_id: "", task: "", sender: "Alice", email: "", title: "Review", content: "", status: "pending", task_status: "", created_ms: 0L, decline_reason: "", cft: None }
+  let row = IncomingRequestRow::{ avatar: "", id: "r1", sender_id: "", task: "", sender: "Alice", email: "", title: "Review", content: "", status: "pending", task_status: "", created_ms: 0L, decline_reason: "", cft: None }
   m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([]) })))
   m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([row]) })))
   debug_assert(fx.contains(Effect::Settings(SettingsCmd::PlaySound("request"))), "played")

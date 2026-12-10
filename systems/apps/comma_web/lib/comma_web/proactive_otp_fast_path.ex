@@ -45,17 +45,39 @@ defmodule CommaWeb.ProactiveOtpFastPath do
   def threshold_bp, do: @threshold_bp
 
   @doc """
+  Classifies a verification-code matter's age against the shared 10-minute
+  freshness window (`:fresh`, `:expired`, or `:unknown`).
+  """
+  def freshness(matter, now_ms) when is_map(matter) and is_integer(now_ms) do
+    case ProactiveAttentionSource.age_from(matter) do
+      %DateTime{} = at ->
+        age_ms = now_ms - DateTime.to_unix(at, :millisecond)
+
+        cond do
+          age_ms > @max_age_ms -> :expired
+          age_ms < -@future_skew_ms -> :unknown
+          true -> :fresh
+        end
+
+      _ ->
+        :unknown
+    end
+  end
+
+  def freshness(_matter, _now_ms), do: :unknown
+
+  @doc """
   Whether `matter` is eligible for the Decide OTP fast path before heavy batch
   screening, returning `{:ok, code}` when exactly one unambiguous code is
   extracted or `:none` otherwise.
   """
   def candidate_code(matter, now_ms) when is_map(matter) and is_integer(now_ms) do
     with true <- matter["toolkit"] in ~w(gmail outlook),
-         true <- matter["relationship"] != "in_your_junk_folder",
+         true <- not CommaWeb.ProactiveTrust.untrusted?(matter),
          true <- matter["meeting_prep"] != true,
          true <- single_member?(matter),
          true <- complete_context?(matter),
-         true <- fresh?(matter, now_ms),
+         true <- freshness(matter, now_ms) == :fresh,
          true <- hint_match?(matter),
          {:ok, code} <- extract_unique_code(matter) do
       {:ok, code}
@@ -134,36 +156,7 @@ defmodule CommaWeb.ProactiveOtpFastPath do
            admission_deadline: deadline
          ) do
       {:ok, answer} ->
-        bp = get_in(answer, ["answers", "active_login_code", "probability_bp"])
-
-        if is_integer(bp) and bp >= @threshold_bp do
-          reason = "Fast-passed by high-confidence Decide OTP screen"
-
-          assessment = %{
-            "role" => "act",
-            "link" => "account",
-            "cost" => "Verification code expires shortly",
-            "due" => nil,
-            "reversible" => true,
-            "repeats" => false,
-            "code" => true,
-            "reason" => reason
-          }
-
-          fast_item =
-            matter
-            |> Map.put("decision", "interrupt")
-            |> Map.put("urgency", "high")
-            |> Map.put("role", "act")
-            |> Map.put("link", "account")
-            |> Map.put("reason", reason)
-            |> Map.put("assessment", assessment)
-
-          message = format_message(service_label(matter), code, locale)
-          {:fast_pass, fast_item, message}
-        else
-          :escalate
-        end
+        evaluate_answer(matter, code, locale, answer)
 
       {:error, _reason} ->
         :escalate
@@ -171,6 +164,43 @@ defmodule CommaWeb.ProactiveOtpFastPath do
   end
 
   def classify_and_build(_ctx, _matter, _code, _locale), do: :escalate
+
+  @doc false
+  def evaluate_answer(matter, code, locale, answer)
+      when is_map(matter) and is_binary(code) and code != "" and is_map(answer) do
+    bp = get_in(answer, ["answers", "active_login_code", "probability_bp"])
+
+    if is_integer(bp) and bp >= @threshold_bp do
+      reason = "Fast-passed by high-confidence Decide OTP screen"
+
+      assessment = %{
+        "role" => "act",
+        "link" => "account",
+        "cost" => "Verification code expires shortly",
+        "due" => nil,
+        "reversible" => true,
+        "repeats" => false,
+        "code" => true,
+        "reason" => reason
+      }
+
+      fast_item =
+        matter
+        |> Map.put("decision", "interrupt")
+        |> Map.put("urgency", "high")
+        |> Map.put("role", "act")
+        |> Map.put("link", "account")
+        |> Map.put("reason", reason)
+        |> Map.put("assessment", assessment)
+
+      message = format_message(service_label(matter), code, locale)
+      {:fast_pass, fast_item, message}
+    else
+      :escalate
+    end
+  end
+
+  def evaluate_answer(_matter, _code, _locale, _answer), do: :escalate
 
   @doc false
   def format_message(service, code, locale) do
@@ -192,7 +222,8 @@ defmodule CommaWeb.ProactiveOtpFastPath do
     end
   end
 
-  defp decide_request(matter) do
+  @doc "Builds the Decide request payload for OTP fast-path classification."
+  def decide_request(matter) do
     %{
       "state" => %{
         "toolkit" => matter["toolkit"],
@@ -224,7 +255,13 @@ defmodule CommaWeb.ProactiveOtpFastPath do
         _ -> nil
       end
 
-    from_quote || sender_from_context(matter) || clean_title_label(matter["title"])
+    from_facts =
+      case get_in(matter, ["facts", "sender"]) do
+        sender when is_binary(sender) -> clean_sender(sender)
+        _ -> nil
+      end
+
+    from_quote || from_facts || sender_from_context(matter) || clean_title_label(matter["title"])
   end
 
   defp sender_from_context(matter) do
@@ -288,17 +325,6 @@ defmodule CommaWeb.ProactiveOtpFastPath do
   defp complete_context?(matter) do
     get_in(matter, ["context", "truncated"]) != true and
       get_in(matter, ["context", "attachments"]) != "unread"
-  end
-
-  defp fresh?(matter, now_ms) do
-    case ProactiveAttentionSource.age_from(matter) do
-      %DateTime{} = at ->
-        age_ms = now_ms - DateTime.to_unix(at, :millisecond)
-        age_ms <= @max_age_ms and age_ms >= -@future_skew_ms
-
-      _ ->
-        false
-    end
   end
 
   defp hint_match?(matter) do

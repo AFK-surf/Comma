@@ -69,17 +69,20 @@ test "settings: a session signed out, a policy and a model chosen show at once; 
 
 test "device preferences: the default Home view lands after sign-in, now or as the preferences come" {
   let m = AppModel::new(route=Route::Login)
-  // (known before sign-in: landed at once; legacy inbox resolves to Home when floating layout is on,
-  // and lands in Inbox when floatingLayout=0)
-  let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("floatingLayout", "0"), ("defaultHomeView", "inbox")])))
+  // (known before sign-in: inbox lands in Inbox, drive lands in Drive)
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "inbox")])))
   let _ = m.dispatch(AppAction::SignedIn)
-  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && !m.can_back(), "landed in the Inbox with floatingLayout=0, no way back")
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && !m.can_back(), "landed in Inbox, no way back")
+  let drive = AppModel::new(route=Route::Login)
+  let _ = drive.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "drive")])))
+  let _ = drive.dispatch(AppAction::SignedIn)
+  debug_assert(drive.route.get() == Route::Place(Nav::Drive) && !drive.can_back(), "landed in Drive, no way back")
   // (coming after sign-in: on to it, unless the person moved first)
   let late = AppModel::new(route=Route::Login)
   let _ = late.dispatch(AppAction::SignedIn)
   debug_assert(late.route.get() == Route::Home, "Home while the preferences are not known")
   let _ = late.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "tasks")])))
-  debug_assert(late.route.get() == Route::Tasks(TasksView::Inbox, None, None), "on to Tasks")
+  debug_assert(late.route.get() == Route::Tasks(TasksView::Board, None, None), "on to Tasks")
   let moved = AppModel::new(route=Route::Login)
   let _ = moved.dispatch(AppAction::SignedIn)
   let _ = moved.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
@@ -106,7 +109,7 @@ test "device preferences: notifications off post none; Router replies need both 
   debug_assert(r.dispatch(AppAction::RouterUnread(4L)).length() == 0, "System notifications off")
   let _ = r.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
   let _ = r.dispatch(AppAction::NoticeOpened(ROUTER_NOTICE))
-  debug_assert(r.route.get() == Route::Home, "a Router reply's notification opens Home")
+  debug_assert(r.router_open() && r.router_expanded() && r.route.get() == Route::Place(Nav::Drive), "a Router reply's notification opens and expands floating Router in place")
   debug_assert(font_scale_for("small") == 0.9 && font_scale_for("large") == 1.1 && font_scale_for("default") == 1.0, "font sizes")
 }
 
@@ -133,4 +136,31 @@ test "the Inbox: Unread only keeps the unread rows under the status filter" {
   }
   let _ = m.dispatch(AppAction::SetInboxUnreadOnly(false))
   debug_assert(m.inbox_shown().length() == all, "all again")
+}
+
+test "per-key AppModel::pref isolation avoids unrelated fan-out" {
+  let m = AppModel::new(w=1200.0, h=800.0)
+  let font_evals = signals::ref_new(0)
+  let font_size = signals::computed(fn(_last : Option[String]) {
+    font_evals.v = font_evals.v + 1
+    m.pref("fontSize", "default")
+  })
+  let rail_evals = signals::ref_new(0)
+  let rail_w = signals::computed(fn(_last : Option[Double]) {
+    rail_evals.v = rail_evals.v + 1
+    m.home_greet_width()
+  })
+  debug_assert(font_size.get() == "default" && font_evals.v == 1, "initial fontSize read")
+  debug_assert(rail_w.get() == home_greet_preferred_min_width && rail_evals.v == 1, "initial rail width read")
+
+  // Repeated rail-width updates must wake ONLY rail_w, never unrelated pref readers like fontSize.
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("homeGreetWidth", "360"))))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("homeGreetWidth", "420"))))
+  debug_assert(rail_w.get() == 420.0 && rail_evals.v == 2, "rail width recomputed once on read")
+  debug_assert(font_size.get() == "default" && font_evals.v == 1, "fontSize never invalidated by SetPref(homeGreetWidth): \{font_evals.v}")
+
+  // PrefsLoaded updates both changed keys and preserves reactivity.
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("fontSize", "large"), ("homeGreetWidth", "384")])))
+  debug_assert(font_size.get() == "large" && font_evals.v == 2, "PrefsLoaded updates fontSize")
+  debug_assert(rail_w.get() == 384.0 && rail_evals.v == 3, "PrefsLoaded updates rail width")
 }

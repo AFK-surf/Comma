@@ -108,6 +108,10 @@ test "P1-6: onboarding assistant rename sends real GET agent-models and PATCH ag
   app.on_step(fn() { b.sync() })
   app.start()
   e20c_login(app, "ren")
+  // (the Router's name, read once the workspace is known (RouterIdentityProvider.tsx): answered first, so the agent
+  // models read below is the rename's own)
+  b.sync()
+  debug_assert(answer(app, "/v1/comma/workspaces/ws_1/agent-models", 200, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_router\",\"name\":\"Router\"}}}"), "the Router's name read at sign-in")
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(false, true)))
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], false))))

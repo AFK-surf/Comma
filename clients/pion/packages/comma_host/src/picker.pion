@@ -2,7 +2,7 @@
 // the phone app, through Invar's `hostapi::pick` only (the open panel, IFileOpenDialog, the GTK chooser; the document
 // picker on iOS, ACTION_OPEN_DOCUMENT on Android): the system asks on its own, its answer is read each frame until it
 // comes, bound explicitly to the `(thread, workspace, account)` active when the picker opened.
-// Chat attachments (`PickAttach`, `PickNewTask`, `PickSplitNewTask`, `PickRebindAttachment`) pass both `hold=true` and
+// Chat attachments (`PickAttach`, `PickNewTask`, `PickRebindAttachment`) pass both `hold=true` and
 // `by_path=true` (bits 16 + 32):
 // - On macOS / Windows / Linux desktop (local files): Invar honors `by_path=true` and returns zero-copy path metadata
 //   (`held == 0`, empty `bytes`, exact `stat` `size`, local path `src`) up to 512 MiB / 50 files; non-images stream
@@ -39,7 +39,7 @@ pub struct PickWait {
 
 fn pick_is_chat_attachment(purpose : comma_app_state::PickFor) -> Bool {
   match purpose {
-    comma_app_state::PickFor::PickAttach | comma_app_state::PickFor::PickNewTask | comma_app_state::PickFor::PickSplitNewTask | comma_app_state::PickFor::PickRebindAttachment(_, _, _) => true
+    comma_app_state::PickFor::PickAttach | comma_app_state::PickFor::PickNewTask | comma_app_state::PickFor::PickRebindAttachment(_, _, _) => true
     _ => false
   }
 }
@@ -47,7 +47,6 @@ fn pick_is_chat_attachment(purpose : comma_app_state::PickFor) -> Bool {
 fn pick_target_thread(purpose : comma_app_state::PickFor, thread : String) -> String {
   match purpose {
     comma_app_state::PickFor::PickNewTask => comma_app_state::new_task_thread
-    comma_app_state::PickFor::PickSplitNewTask => comma_app_state::split_new_task_thread
     comma_app_state::PickFor::PickRebindAttachment(conv, _, _) => conv
     _ => thread
   }
@@ -95,7 +94,7 @@ fn notify_unsupported_held(bridge : comma_bridge::Bridge, count : Int) -> Unit {
 }
 
 ///|
-/// Delivers files answered by a chat-attachment picker (`PickAttach`, `PickNewTask`, `PickSplitNewTask`) onto `thread`:
+/// Delivers files answered by a chat-attachment picker (`PickAttach`, `PickNewTask`) onto `thread`:
 /// - Desktop zero-copy path entries (`held == 0`, empty `bytes`, non-empty `src`) route through `take_dropped_paths`
 ///   so non-images stream directly from disk via `Effect::HttpFile` with zero core byte buffering and images resize off
 ///   the render thread via `FilesHost::FitPath`.

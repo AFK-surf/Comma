@@ -88,7 +88,7 @@ internal class ModelSelectionPage(ctx: SettingsContext, private val model: Model
 
     override fun render() {
         super.render()
-        val offered = model.models.filter { it.serving.isNotEmpty() }
+        val offered = model.models.filter { it.listed && it.serving.isNotEmpty() }
         val option = model.models.firstOrNull { it.id == selection.model }
         val options = mutableListOf<Pair<String, CharSequence>>("" to activity.getString(R.string.ds_models_default))
         offered.sortedWith(compareBy({ it.vendor }, { it.name })).forEach { options += it.id to listOf(it.vendor, it.name).filter(String::isNotEmpty).joinToString(" · ") }

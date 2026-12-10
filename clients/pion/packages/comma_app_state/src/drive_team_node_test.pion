@@ -1,0 +1,39 @@
+// A Team Workspace's Drive has no local node (drive/index.ts:278-281, 787-790): the node's state reads off and its
+// spaces and files are not Drive's there; back in a Standard workspace they are as the host last said them.
+
+import "signals"
+
+fn tn_local_space() -> DriveSpace {
+  DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
+}
+
+fn tn_has(m : AppModel, id : String) -> Bool {
+  let mut found = false
+  for sp in signals::untracked(fn() { m.drive_spaces.get() }) {
+    if sp.id == id {
+      found = true
+    }
+  }
+  found
+}
+
+test "drive: a Team Workspace shows no local node (no filter, no sync, no node spaces); a Standard one shows it again" {
+  let m = AppModel::new(clock=fixture_now_ms)
+  let _ = m.dispatch(AppAction::DriveLoaded([DriveSpace::{ id: "comma-drive", name: "Acme", remote: true, synced: true, writable: true }], []))
+  let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([tn_local_space()], []))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalUpdated(fixture_drive_local())))
+  debug_assert(signals::untracked(fn() { m.ui.drive_local.get() }).is_active() && tn_has(m, "s-mine"), "a Standard workspace: the node and its space")
+  let _ = m.dispatch(AppAction::WorkspaceKind(true))
+  debug_assert(!signals::untracked(fn() { m.ui.drive_local.get() }).is_active(), "a Team Workspace: the node off")
+  debug_assert(!tn_has(m, "s-mine") && tn_has(m, "comma-drive"), "its own space only")
+  // (the host says more while there: still none of it shown)
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalUpdated(fixture_drive_local())))
+  let _ = m.dispatch(AppAction::DriveLocalSpacesLoaded([tn_local_space()], []))
+  debug_assert(!signals::untracked(fn() { m.ui.drive_local.get() }).is_active() && !tn_has(m, "s-mine"), "still off")
+  // (what a sheet opened before the switch still asks of the node goes nowhere)
+  debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalRenameSpace("s-mine", "Renamed"))) == [], "no rename")
+  debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalRemoveSpace("s-mine"))) == [], "no removal")
+  debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalSetSpacesSynced([("s-mine", false)]))) == [], "no sync change")
+  let _ = m.dispatch(AppAction::WorkspaceKind(false))
+  debug_assert(signals::untracked(fn() { m.ui.drive_local.get() }).is_active() && tn_has(m, "s-mine"), "back in a Standard workspace: as the host last said")
+}

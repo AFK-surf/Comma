@@ -5,6 +5,7 @@ import {
   commaClientSettingsSchema,
   defaultAppPreferences,
   defaultCommaClientSettings,
+  mergeProactivitySettings,
   defaultOpenCommaShortcut,
   retiredCommaClientSettings,
   withoutRetiredAppPreferences,
@@ -760,6 +761,8 @@ function mergeClientSettings(
       ...base.appearance,
       ...patch.appearance,
     },
+    // A proactivity patch names only the fields it changes.
+    proactivity: mergeProactivitySettings(base.proactivity, patch.proactivity),
   });
 }
 

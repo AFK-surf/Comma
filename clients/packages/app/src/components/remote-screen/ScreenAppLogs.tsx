@@ -6,7 +6,11 @@ import {
 } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Badge } from "@comma/ui/components/Badge";
-import { Button } from "@comma/ui/components/Button";
+import {
+  Button,
+  SegmentedIndicator,
+  useSegmentedIndicator,
+} from "@comma/ui/components/Button";
 import { Collapse, CollapseContent } from "@comma/ui/components/collapse";
 import {
   ChevronDownSmallIcon,
@@ -209,6 +213,14 @@ export function ScreenAppLogs({
     state === "stopped"
       ? messages.remote_screen_logs_stopped({ why: why ?? "" })
       : undefined;
+  const {
+    containerRef: filterTrackRef,
+    indicatorRef: filterIndicatorRef,
+    ready: filterIndicatorReady,
+  } = useSegmentedIndicator<HTMLFieldSetElement>(mode, {
+    enabled: open && state !== "unavailable",
+  });
+
   return (
     <section
       aria-label={messages.remote_screen_logs()}
@@ -249,8 +261,14 @@ export function ScreenAppLogs({
           <div className="comma-remote-screen-action-group">
             <fieldset
               aria-label={messages.remote_screen_logs_filter()}
-              className="comma-remote-screen-segments"
+              className="comma-segmented-track comma-remote-screen-segments"
+              data-segmented-ready={filterIndicatorReady ? "true" : undefined}
+              ref={filterTrackRef}
             >
+              <SegmentedIndicator
+                className="rounded-sm bg-sidebar-bg-item"
+                indicatorRef={filterIndicatorRef}
+              />
               {(
                 [
                   ["app", messages.remote_screen_logs_app()],
@@ -260,7 +278,13 @@ export function ScreenAppLogs({
                 <Tooltip key={value} content={label} placement="top">
                   <Button
                     aria-pressed={mode === value}
-                    className={mode === value ? "bg-sidebar-bg-item" : ""}
+                    className={
+                      mode === value
+                        ? filterIndicatorReady
+                          ? "bg-transparent [--comma-button-hover-bg:transparent]"
+                          : "bg-sidebar-bg-item"
+                        : ""
+                    }
                     hierarchy="tertiary-gray"
                     onPress={() => setMode(value)}
                     size="xs"

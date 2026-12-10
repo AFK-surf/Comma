@@ -19,6 +19,7 @@ fn pcg_plugin(id : String, category : String, status : comma_app_state::PluginSt
     kind: comma_app_state::PluginKind::Mcp,
     category,
     status,
+    installed: status == comma_app_state::PluginStatus::Connected,
     tools: [],
     mcp_ids: [],
     skills: [],
@@ -58,7 +59,7 @@ fn pcg_page(ps : Array[comma_app_state::Plugin]) -> (comma_app_state::AppModel, 
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=ps)
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   (m, fx, t)
 }
 
@@ -135,19 +136,19 @@ test "Plugins P1-058: a row, its Add too, an installed card and Show all light a
   for dark in [false, true] {
     let (_m, _fx, t) = pcg_page(pcg_catalog())
     comma_ui::set_dark(Some(dark))
-    t.run_shown(200.0)
+    t.run_for(200.0)
     let c = comma_ui::colors()
     let lights = fn(name : String, r : (Double, Double, Double, Double), by : Double, at : (Double, Double), rest : Int64, on : Int64) {
       t.move_to(2.0, 2.0)
-      t.run_shown(300.0)
+      t.run_for(300.0)
       let was = pcg_ground(t, r, by)
       debug_assert(was == rest, "\{name} at rest (dark \{dark}): \{was} for \{rest}")
       t.move_to(at.0, at.1)
-      t.run_shown(300.0)
+      t.run_for(300.0)
       let lit = pcg_ground(t, r, by)
       debug_assert(lit == on, "\{name} pointed at (dark \{dark}): \{lit} for \{on}")
       t.move_to(2.0, 2.0)
-      t.run_shown(150.0)
+      t.run_for(150.0)
       let out = pcg_ground(t, r, by)
       debug_assert(out == rest, "\{name} left for 150 ms (dark \{dark}): \{out} for \{rest}")
     }
@@ -171,12 +172,12 @@ test "Plugins P1-059: Add in a category shown whole leaves it whole, the rest of
   let (m, fx, t) = pcg_page(pcg_catalog())
   debug_assert(pcg_at(t, "a3").is_some() && pcg_at(t, "a4").is_none(), "three rows, then Show all")
   t.click(view::Role::Button, label=msg("plugins_show_all_category", args=[("category", "Aa")]))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   for i in 1..<7 {
     debug_assert(pcg_at(t, "a\{i}").is_some(), "a\{i} listed")
   }
   t.wheel(720.0, 500.0, 120.0)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let top = pcg_top(t)
   match pcg_add(t, "a5") {
     Some((r, _)) => t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
@@ -191,19 +192,19 @@ test "Plugins P1-059: Add in a category shown whole leaves it whole, the rest of
     }
     debug_assert(t.query(view::Role::Button, label=msg("plugins_show_all_category", args=[("category", "Aa")])) is None, "\{when}: no Show all")
   }
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("a5", true)), "asked of the host")
   holds("pressed", true)
   pcg_fed(m, pcg_catalog(), acting=[("a5", comma_app_state::PluginActivity::PluginInstalling)])
-  t.run_shown(200.0)
+  t.run_for(200.0)
   holds("installing", true)
   // (what else comes meanwhile: the MCP servers, the skills, the catalog read again)
   let _ = m.dispatch(comma_app_state::AppAction::McpServersLoaded([comma_app_state::McpServerItem::{ id: "x", name: "X", url: "", status: "connected", tools: 1 }]))
   pcg_fed(m, pcg_catalog(), acting=[("a5", comma_app_state::PluginActivity::PluginInstalling)])
-  t.run_shown(200.0)
+  t.run_for(200.0)
   holds("read again", true)
   pcg_fed(m, pcg_catalog(added=["a5"]))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   holds("added", false)
   t.dispose()
 }
@@ -212,24 +213,24 @@ test "Plugins P1-248: being read shows only that; a failure says so with Retry, 
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=[])
   let fx = effects_of(m)
   let t = page(m)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "being read")
   debug_assert(!shows(t, msg("plugins_no_results")) && !shows(t, msg("plugins_load_failed")) && t.query(view::Role::Button, label=msg("common_retry")) is None, "and nothing else: \{drawn_words(t).join(" | ")}")
   let fail = fn() {
     let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsFailed, acting: [] }))
-    t.run_shown(300.0)
+    t.run_for(300.0)
   }
   fail()
   debug_assert(shows(t, msg("plugins_load_failed")) && !shows(t, msg("plugins_no_results")), "what failed: \{drawn_words(t).join(" | ")}")
   t.click(view::Role::Button, label=msg("common_retry"))
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(fx.contains(comma_app_state::Effect::RefreshChannels), "the catalog asked for again")
   pcg_fed(m, pcg_catalog())
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(pcg_at(t, "a1").is_some() && !shows(t, msg("plugins_load_failed")), "the catalog")
   // (a catalog read and empty is no failure, and no wait)
   pcg_fed(m, [])
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(shows(t, msg("plugins_no_results")), "nothing to list")
   t.dispose()
 }
@@ -312,20 +313,20 @@ test "Plugins P1-246: an install waiting on the browser stays in its category, i
     waits.push(if p.id == "a1" { comma_app_state::Plugin::{ ..p, status: comma_app_state::PluginStatus::NeedsSetup } } else { p })
   }
   pcg_fed(m, waits, acting=[("a1", comma_app_state::PluginActivity::PluginAuthorizing)])
-  t.run_shown(300.0)
+  t.run_for(300.0)
   // (a row as React's PluginListItem is, with no state badge: P2-047)
   debug_assert(pcg_rect(t, "a1").2 > 200.0 && !shows(t, msg("plugins_personal_source_needs_authorization")), "a row, no badge")
   match pcg_add(t, "a1") {
     Some((r, off)) => {
       debug_assert(!off, "its page can be opened again")
       t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
-      t.run_shown(50.0)
+      t.run_for(50.0)
     }
     None => debug_assert(false, "its Add")
   }
   debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("a1", true)), "asked again")
   pcg_fed(m, pcg_catalog(added=["a1"]))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(pcg_rect(t, "a1").2 < 200.0 && !shows(t, msg("plugins_personal_source_needs_authorization")), "a card, nothing waited on")
   t.dispose()
 }

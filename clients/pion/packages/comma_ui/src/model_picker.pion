@@ -314,17 +314,44 @@ fn picker_heading(parent : view::View, words : String, weight~ : Int = comma_tok
 /// the chosen model's efforts beside them (`w-36`, its default first), then the account row under a
 /// `border-secondary` line (`mt-sm pt-sm`) opening the accounts (`w-72`): the system's choice with its note and the
 /// pay-per-use switch, then each account with its note; a note under them where the panel turned pay-per-use on.
-/// Read out a button named `label`, its panel a dialog.
-pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicker, value : () -> ModelChoice, label~ : String = "Model", labels~ : PickerLabels = picker_labels(), builtin_icon? : comma_icons::Icon, fixed~ : Bool = false, disabled~ : () -> Bool = fn() { false }) -> view::View {
+/// Read out a button named `label`, its panel a dialog. `button`: ModelPicker's `trigger` (its words and icon) drawn
+/// as a `secondary-gray` `sm` button (`settingsCompactButtonClassName`: `h-auto px-lg py-xs`) in place of the choice's
+/// look; `builtin`: the built-in model offered first (ModelPicker's `builtin`, none where it is not given).
+/// `loading` (with `button`: `trigger.loading`): its icon a LoadingIndicator said as `loading_label` while it holds.
+pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicker, value : () -> ModelChoice, label~ : String = "Model", labels~ : PickerLabels = picker_labels(), builtin_icon? : comma_icons::Icon, fixed~ : Bool = false, disabled~ : () -> Bool = fn() { false }, button? : (String, comma_icons::Icon), builtin~ : Bool = true, loading~ : () -> Bool = fn() { false }, loading_label~ : String = "Loading") -> view::View {
   let accounts_open : signals::Signal[Bool] = signals::signal(false)
   let close = fn() { cause(fn() { accounts_open.set(false); picker.close() }) }
-  let trigger = headless::disclosure(parent, fn() { label }, fn() { picker.open.get() }, fn(_v : view::View) {
+  let toggle = fn() {
     if signals::untracked(fn() { picker.open.get() }) {
       close()
     } else {
       cause(fn() { picker.open_on(signals::untracked(value)) })
     }
-  }, disabled=disabled, fn(t : view::View, _d : headless::Disclosure) -> Unit {
+  }
+  let trigger = match button {
+    Some((words, icon)) =>
+      parent.box(fn(slot : view::View) -> Unit {
+        slot.switch_by(loading, fn(b : view::View, is_loading : Bool) -> Unit {
+          if is_loading {
+            // (LoadingIndicator in the icon's place: `size-4` LoadingCircle turning, an `output` said busy)
+            let btn = button_node(b, fn() { words }, toggle, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, leading=comma_icons::outlined_loading_circle, spins=true, disabled~, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+            let _ = btn.box(fn(x : view::View) -> Unit {
+              let _ = x.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=loading_label))))
+            })
+          } else {
+            let _ = button_node(b, fn() { words }, toggle, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, leading=icon, disabled~, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+          }
+        })
+      })
+    None => picker_choice_trigger(parent, picker, value, label, labels, builtin_icon, fixed, disabled, toggle)
+  }
+  model_picker_panel(layer, trigger, picker, label, labels, builtin_icon, builtin, accounts_open, close)
+  trigger
+}
+
+// (the trigger showing what is chosen: its mark, its name, effort and account)
+fn picker_choice_trigger(parent : view::View, picker : ModelPicker, value : () -> ModelChoice, label : String, labels : PickerLabels, builtin_icon : Option[comma_icons::Icon], fixed : Bool, disabled : () -> Bool, toggle : () -> Unit) -> view::View {
+  headless::disclosure(parent, fn() { label }, fn() { picker.open.get() }, fn(_v : view::View) { toggle() }, disabled=disabled, fn(t : view::View, _d : headless::Disclosure) -> Unit {
     let hand = eased_by(t, fn() { lit(t, fn() { !disabled() }) }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
     let _ = t
     .row(view::Live::Is(true))
@@ -403,6 +430,10 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
     let _ = icon_node(t, comma_icons::outlined_chevron_down_small, tw(4.0), fn() { colors().fg_quaternary })
     ring_node(t, ink=focus_ink_gray())
   })
+}
+
+// (the panel under `trigger`: the models, their efforts, the accounts)
+fn model_picker_panel(layer : Layer, trigger : view::View, picker : ModelPicker, label : String, labels : PickerLabels, builtin_icon : Option[comma_icons::Icon], builtin : Bool, accounts_open : signals::Signal[Bool], close : () -> Unit) -> Unit {
   let h = layer.holder(trigger)
   escape_closes(h, fn() { picker.open.get() }, close)
   h.show(fn() { picker.open.get() }, fn(c : view::View) { closes_outside(c, close, close_label(label)) })
@@ -434,7 +465,9 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
           opts.pick(fn() { picker_lower(filter.get()) }, fn(body : view::View, words : String) {
             let _ = body.gap(view::Live::Is(comma_tokens::space_xxs))
             let draft_model = fn() { picker.draft.get().model }
-            let _ = picker_option(body, labels.builtin, fn() { draft_model() is None }, fn() { if picker.pick_model(None) { close() } }, icon?=builtin_icon)
+            if builtin {
+              let _ = picker_option(body, labels.builtin, fn() { draft_model() is None }, fn() { if picker.pick_model(None) { close() } }, icon?=builtin_icon)
+            }
             let listed = picker_listed(picker.models, words)
             // (the families in the order their first model comes)
             let families : Array[String] = []
@@ -445,19 +478,23 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
               }
             }
             for f in families {
-              if families.length() >= 2 {
-                // (legend: `px-md pt-sm pb-xxs text-xs text-quaternary`)
-                let _ = body.box(fn(w : view::View) -> Unit {
-                  let _ = w.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_xxs))).words(view::Live::Is(f), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().text_quaternary }))
-                })
-              }
-              for m in listed {
-                let fam = if m.family == "" { m.name } else { m.family }
-                if fam == f {
-                  let id = m.id
-                  let _ = picker_option(body, m.name, fn() { draft_model() == Some(id) }, fn() { if picker.pick_model(Some(id)) { close() } }, vendor=m.vendor, icon?=m.icon)
+              // (each family a `fieldset` named by its `legend`: seen where there are two or more, else `sr-only`)
+              let _ = body.box(fn(group : view::View) -> Unit {
+                let _ = group.gap(view::Live::Is(comma_tokens::space_xxs)).says(view::Live::Is(Some(view::said(view::Role::Group, label=f))))
+                if families.length() >= 2 {
+                  // (legend: `px-md pt-sm pb-xxs text-xs text-quaternary`)
+                  let _ = group.box(fn(w : view::View) -> Unit {
+                    let _ = w.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_xxs))).words(view::Live::Is(f), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().text_quaternary }))
+                  })
                 }
-              }
+                for m in listed {
+                  let fam = if m.family == "" { m.name } else { m.family }
+                  if fam == f {
+                    let id = m.id
+                    let _ = picker_option(group, m.name, fn() { draft_model() == Some(id) }, fn() { if picker.pick_model(Some(id)) { close() } }, vendor=m.vendor, icon?=m.icon)
+                  }
+                }
+              })
             }
             if words != "" && listed.length() == 0 {
               // (`px-md py-xs text-xs text-tertiary`)
@@ -566,5 +603,4 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
       let _ = n.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, 0.0))).max_width(view::Live::Is(Some(tw(64.0) + tw(36.0) + comma_tokens::space_sm))).words(view::Live::Is(labels.allow_paid_auto), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_tertiary })).says(view::Live::Is(Some(view::said(view::Role::Status, label=labels.allow_paid_auto))))
     })
   })
-  trigger
 }

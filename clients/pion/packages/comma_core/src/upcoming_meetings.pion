@@ -1,0 +1,225 @@
+// Upcoming and in-progress calendar meetings from bound calendar plugins (Google Calendar / Outlook),
+// 1:1 with `clients/packages/core/src/meeting/upcoming-meetings.ts` (#6856 / #6908).
+//
+// Bounds: 1 initial read while subscribed; at most 1 refresh timer at 3-minute intervals ONLY while open
+// (0 polling when closed; guest workspaces stay empty without making requests).
+
+import "comma_protocol"
+import "json"
+
+pub let UPCOMING_MEETINGS_REFRESH_MS : Int64 = 180000L
+
+struct UpcomingMeetingsState {
+  mut open : Bool
+  mut workspace : String
+  mut group_id : String
+  mut calendar_connected : Bool
+  mut meetings : Array[comma_protocol::UpcomingMeeting]
+  mut dismissed_keys : Array[String]
+  mut loading : Bool
+  mut error : Bool
+  mut reading : Bool
+  mut epoch : Int
+  mut poll_timer : Option[Int]
+  mut ver : Int
+}
+
+fn new_upcoming_meetings_state() -> UpcomingMeetingsState {
+  UpcomingMeetingsState::{
+    open: false,
+    workspace: "",
+    group_id: "",
+    calendar_connected: false,
+    meetings: [],
+    dismissed_keys: [],
+    loading: false,
+    error: false,
+    reading: false,
+    epoch: 0,
+    poll_timer: None,
+    ver: 0,
+  }
+}
+
+///|
+/// Upcoming calendar meetings view published to UI (`UpcomingMeetingsValue`).
+pub struct UpcomingMeetingsView {
+  pub workspace : String
+  pub group_id : String
+  pub calendar_connected : Bool
+  pub meetings : Array[comma_protocol::UpcomingMeeting]
+  pub dismissed_keys : Array[String]
+  pub loading : Bool
+  pub error : Bool
+}
+
+pub fn Core::version_upcoming_meetings(self : Core) -> Int {
+  self.upcoming.ver
+}
+
+fn Core::bump_upcoming_meetings(self : Core) -> Unit {
+  self.upcoming.ver = self.upcoming.ver + 1
+}
+
+pub fn Core::upcoming_meetings(self : Core) -> UpcomingMeetingsView {
+  let u = self.upcoming
+  UpcomingMeetingsView::{
+    workspace: u.workspace,
+    group_id: u.group_id,
+    calendar_connected: u.calendar_connected,
+    meetings: u.meetings.copy(),
+    dismissed_keys: u.dismissed_keys.copy(),
+    loading: u.loading,
+    error: u.error,
+  }
+}
+
+fn Core::cancel_upcoming_poll(self : Core) -> Unit {
+  match self.upcoming.poll_timer {
+    Some(id) => {
+      self.upcoming.poll_timer = None
+      self.cancel_timer(id)
+    }
+    None => ()
+  }
+}
+
+fn Core::schedule_upcoming_meetings(self : Core) -> Unit {
+  self.cancel_upcoming_poll()
+  if self.upcoming.open && self.upcoming.group_id != "" {
+    self.upcoming.poll_timer = Some(self.set_timer(Timer::Live(LiveTimer::UpcomingMeetingsPoll(self.upcoming.epoch)), UPCOMING_MEETINGS_REFRESH_MS))
+  }
+}
+
+fn Core::upcoming_group_for(self : Core, ws : String) -> String {
+  for w in self.workspaces {
+    if w.id == ws {
+      return w.group_id
+    }
+  }
+  ""
+}
+
+fn Core::open_upcoming_meetings(self : Core, workspace : String) -> Unit {
+  let ws = if workspace != "" { workspace } else { self.current_workspace.unwrap_or("") }
+  let group = if ws != "" { self.upcoming_group_for(ws) } else { "" }
+  if self.upcoming.open && self.upcoming.workspace == ws && self.upcoming.group_id == group {
+    return
+  }
+  self.cancel_upcoming_poll()
+  let ver = self.upcoming.ver
+  let epoch = self.upcoming.epoch
+  let dismissed = if self.upcoming.workspace == ws { self.upcoming.dismissed_keys } else { [] }
+  self.upcoming = new_upcoming_meetings_state()
+  self.upcoming.ver = ver + 1
+  self.upcoming.epoch = epoch + 1
+  self.upcoming.open = true
+  self.upcoming.workspace = ws
+  self.upcoming.group_id = group
+  self.upcoming.dismissed_keys = dismissed
+  if group == "" {
+    return
+  }
+  self.upcoming.loading = true
+  self.read_upcoming_meetings()
+}
+
+fn Core::close_upcoming_meetings(self : Core) -> Unit {
+  self.cancel_upcoming_poll()
+  self.upcoming.open = false
+  self.upcoming.reading = false
+  self.upcoming.epoch = self.upcoming.epoch + 1
+}
+
+fn Core::refresh_upcoming_meetings(self : Core) -> Unit {
+  if !self.upcoming.open || self.upcoming.group_id == "" {
+    return
+  }
+  self.cancel_upcoming_poll()
+  self.upcoming.epoch = self.upcoming.epoch + 1
+  self.upcoming.reading = false
+  self.read_upcoming_meetings()
+}
+
+fn Core::dismiss_upcoming_meeting(self : Core, occurrence_key : String) -> Unit {
+  let key = occurrence_key.trim(" ").to_string()
+  if key == "" || self.upcoming.dismissed_keys.contains(key) {
+    return
+  }
+  self.upcoming.dismissed_keys.push(key)
+  self.bump_upcoming_meetings()
+}
+
+fn Core::read_upcoming_meetings(self : Core) -> Unit {
+  let u = self.upcoming
+  if !u.open || u.reading || u.group_id == "" {
+    return
+  }
+  let path = comma_protocol::upcoming_meetings_path(u.group_id)
+  if self.live_request("GET", path, None, LiveReq::UpcomingMeetingsRead(u.workspace, u.group_id, u.epoch)) {
+    u.reading = true
+  }
+}
+
+fn Core::on_upcoming_meetings_timer(self : Core, epoch : Int) -> Unit {
+  if epoch == self.upcoming.epoch {
+    self.upcoming.poll_timer = None
+    if self.upcoming.open {
+      self.read_upcoming_meetings()
+    }
+  }
+}
+
+fn Core::on_upcoming_meetings_read(self : Core, gen : Int, ws : String, group : String, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  if epoch != self.upcoming.epoch || ws != self.upcoming.workspace || group != self.upcoming.group_id || !self.upcoming.open {
+    return
+  }
+  self.upcoming.reading = false
+  self.upcoming.loading = false
+  if gen != self.lease_gen() {
+    return
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_upcoming_meetings(v, "$") {
+      Ok(p) => {
+        self.upcoming.calendar_connected = p.calendar_connected
+        self.upcoming.meetings = p.meetings
+        self.upcoming.error = false
+      }
+      Err(_) => self.upcoming.error = true
+    }
+  }, fn(_e : comma_protocol::ApiError) {
+    self.upcoming.error = true
+  })
+  self.bump_upcoming_meetings()
+  self.schedule_upcoming_meetings()
+}
+
+fn Core::close_upcoming_meetings_reads(self : Core) -> Unit {
+  self.cancel_upcoming_poll()
+  self.upcoming.reading = false
+  self.upcoming.epoch = self.upcoming.epoch + 1
+}
+
+fn Core::reopen_upcoming_meetings(self : Core) -> Unit {
+  if self.upcoming.open {
+    if self.upcoming.workspace == "" {
+      self.upcoming.workspace = self.current_workspace.unwrap_or("")
+    }
+    if self.upcoming.group_id == "" && self.upcoming.workspace != "" {
+      self.upcoming.group_id = self.upcoming_group_for(self.upcoming.workspace)
+    }
+    if self.upcoming.group_id != "" {
+      self.read_upcoming_meetings()
+    }
+  }
+}
+
+fn Core::forget_upcoming_meetings(self : Core) -> Unit {
+  self.cancel_upcoming_poll()
+  let ver = self.upcoming.ver
+  let epoch = self.upcoming.epoch
+  self.upcoming = new_upcoming_meetings_state()
+  self.upcoming.ver = ver + 1
+  self.upcoming.epoch = epoch + 1
+}

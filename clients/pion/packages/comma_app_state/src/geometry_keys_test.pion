@@ -36,9 +36,9 @@ test "shell geometry: rail folds, resized greet width, collapsed rails, tasksFir
   debug_assert(rail_fits_frame(0.0, home_content_min_width), "unmeasured frame keeps rail")
   debug_assert(rail_fits_frame(left_rail_width + home_content_min_width, home_content_min_width), "fits at exact floor")
   debug_assert(!rail_fits_frame(left_rail_width + home_content_min_width - 1.0, home_content_min_width), "drops 1px below floor")
-  debug_assert(!rail_fits_frame(left_rail_width + home_content_min_width + chat_sidebar_min_width - 1.0, home_content_min_width, chat_sidebar_open=true), "sidebar min width counted")
+  debug_assert(!rail_fits_frame(left_rail_width + home_content_min_width + chat_sidebar_min_width + split_panel_gap - 1.0, home_content_min_width, chat_sidebar_open=true), "sidebar min width and the gap before it counted")
   debug_assert(chat_sidebar_max_for_frame(0.0, left_rail_width, home_content_min_width) == None, "unmeasured sidebar max is None")
-  debug_assert(chat_sidebar_max_for_frame(1200.0, left_rail_width, home_content_min_width) == Some(707.0), "1200 - 68 - 425 = 707")
+  debug_assert(chat_sidebar_max_for_frame(1200.0, left_rail_width, home_content_min_width) == Some(699.0), "1200 - 68 - 425 - 8 (the gap between the cards) = 699")
   debug_assert(chat_sidebar_max_for_frame(600.0, left_rail_width, home_content_min_width) == Some(chat_sidebar_min_width), "floored at chat_sidebar_min_width")
 
   // merge_rail_folds combines layout folds and user collapses.

@@ -1,0 +1,69 @@
+// The station host's two workers through their real steps: the local model servers' admin calls go to the auxiliary
+// worker, what they say comes back to Settings as before, and a workspace's request is taken by the station worker
+// while such a call has not come back.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_net"
+import "signals"
+import "ui"
+
+// (the host over a station worker run inline, each of its commands written down, and the given auxiliary worker)
+fn aux_rig(aw : ui::Worker[StationAuxCmd, StationEv]) -> (comma_bridge::Bridge, LocalStationHost, ui::Worker[StationCmd, StationEv], Array[String]) {
+  let tmp = "/tmp/comma-aux-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let st = StationWorkerState::new(tmp, tmp, desktop_os())
+  let station_cmds : Array[String] = []
+  let b = signed_in_bridge()
+  let sw : ui::Worker[StationCmd, StationEv] = ui::Worker::inline(fn(cmd : StationCmd, emit : (StationEv) -> Unit) {
+    station_cmds.push(match cmd {
+      StationCmd::Start => "start"
+      StationCmd::AdmitWorkspace(ws, _) => "admit:" + ws
+      _ => "other"
+    })
+    station_step_at(1000L, "", st, cmd, emit)
+  })
+  let host = LocalStationHost::new(b, sw, aw)
+  (b, host, sw, station_cmds)
+}
+
+test "station aux: local model servers are read on the auxiliary worker, and what it says reaches Settings as before" {
+  let aux_cmds : Array[String] = []
+  let tmp = "/tmp/comma-aux-" + comma_net::os_random_i64().abs().to_string()
+  let aux_state = StationAuxState::new(tmp)
+  let aw : ui::Worker[StationAuxCmd, StationEv] = ui::Worker::inline(fn(cmd : StationAuxCmd, emit : (StationEv) -> Unit) {
+    aux_cmds.push(match cmd {
+      StationAuxCmd::RefreshLocalModels(_) => "refresh"
+      _ => "other"
+    })
+    station_aux_step(aux_state, cmd, emit)
+  })
+  let (b, host, sw, station_cmds) = aux_rig(aw)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RefreshLocalModels)))
+  let _ = aw.drain(fn(ev : StationEv) { host.on_event(ev) })
+  b.sync()
+  debug_assert(aux_cmds == ["refresh"], "the auxiliary worker read them: " + aux_cmds.join(","))
+  debug_assert(station_cmds == ["start"], "the station worker took nothing of it: " + station_cmds.join(","))
+  let feed = b.model.local_models.get()
+  debug_assert(!feed.loading && feed.error != "", "no station running: the error said, as before")
+  sw.close()
+  aw.close()
+}
+
+test "station aux: while a local model server's call has not come back, a workspace's request is taken at once" {
+  // (the auxiliary worker's thread never takes its command: the admin call is stuck for as long as the test runs)
+  let (aw, actx) : (ui::Worker[StationAuxCmd, StationEv], ui::WorkerCtx[StationAuxCmd, StationEv]) = ui::Worker::pair()
+  let (b, host, sw, station_cmds) = aux_rig(aw)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RefreshLocalModels)))
+  b.sync()
+  let ws = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  debug_assert(ws != "" && b.session_id() != "", "signed in, a workspace chosen")
+  host.sync_session()
+  debug_assert(station_cmds == ["start", "admit:" + ws], "the workspace's request reached the station worker: " + station_cmds.join(","))
+  match actx.recv() {
+    Some(StationAuxCmd::RefreshLocalModels(_)) => ()
+    _ => debug_assert(false, "the model call waits on the auxiliary worker, not on the station worker")
+  }
+  sw.close()
+  aw.close()
+}

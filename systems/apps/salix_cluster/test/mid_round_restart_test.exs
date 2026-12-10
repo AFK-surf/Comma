@@ -7,25 +7,23 @@ defmodule SalixCluster.MidRoundRestartTest do
   the worker and releases its lease. Then one pass of `SalixCluster.Recovery`
   finds the work of the Session, as the ticker of a running node does.
 
-  The task, the provider proxy and the scripted model are those of
-  `SalixAgent.FaultRecoveryTest`.
+  The worker and its task are those of `SalixCluster.TestSupport.MidRoundTask`.
 
   One BEAM node is the node that stops and the node that starts. A node that
-  dies without a drain keeps its lease, and the next node has another name.
-  These cases do not show that recovery.
+  dies without a drain keeps its lease, and the next node has another name:
+  `SalixCluster.MidRoundNodeDeathTest` shows that recovery.
   """
   use SystemsClock.Case, async: false
   use SalixAgent.TestSupport.Settle
 
+  import SalixCluster.TestSupport.MidRoundTask,
+    only: [await!: 2, settled?: 1, start_task!: 1, writes_asked: 1]
+
   alias SalixAgent.FaultRecoveryTask, as: RecoveryTask
   alias SalixAgent.ProviderFaultProxy, as: Proxy
-  alias SalixAgent.LiveLlmTestSupport, as: Live
-  alias SalixAgent.{InternalSession, InternalSessionStore, ScriptedTaskModel}
   alias SalixCluster.{Drain, NodeLifecycle, Recovery}
+  alias SalixCluster.TestSupport.MidRoundTask
   alias SalixStore.S3.Fake
-
-  # Clock time, not real time. A case that passes uses none of it.
-  @task_budget_ms 300_000
 
   defmodule LocalRing do
     @moduledoc false
@@ -34,22 +32,7 @@ defmodule SalixCluster.MidRoundRestartTest do
   end
 
   setup do
-    SalixAgent.TestSupport.stop_all_agents()
-    NodeLifecycle.reset()
-    # A fault that an earlier test left in the store must not fail this one.
-    start_supervised!(Fake)
-    # The recovery pass reads the due work of all Sessions.
-    SalixStore.Repo.query!("TRUNCATE salix_agents, salix_capability_requests CASCADE")
-
-    on_exit(fn ->
-      SalixAgent.TestSupport.stop_all_agents()
-      NodeLifecycle.reset()
-      # A write the test parked must not hold a later test.
-      if Fake.paused?(), do: Fake.fail_pause(500)
-    end)
-
-    on_exit(Live.install_runtime!())
-    :ok
+    MidRoundTask.setup!()
   end
 
   # The provider has the request of the second step and has not answered.
@@ -96,76 +79,5 @@ defmodule SalixCluster.MidRoundRestartTest do
 
     assert {:ok, _summary} =
              Recovery.sweep_once(oauth_purge: false, local_file_ref_cleanup: false)
-  end
-
-  # Gives the task to a new worker whose provider is the proxy.
-  defp start_task!(opts) do
-    agent = SalixAgent.TestSupport.new_agent_id()
-    session = SalixStore.Ids.new_session_id()
-    task = RecoveryTask.new(agent)
-    [_first, {second_path, _content}] = task.writes
-
-    before_write =
-      if opts[:park_second_write],
-        do: park_once(second_path, SalixStore.Keys.agent_workspace_state(agent)),
-        else: fn _path -> :ok end
-
-    model = ScriptedTaskModel.start!(task.writes, before_write: before_write)
-    proxy = Proxy.start!(upstream: model.url, fault: opts[:fault])
-
-    Live.configure!(agent, %{
-      protocol: "chat_completions",
-      base_url: proxy.url,
-      model: "scripted-task-model",
-      max_tokens: 2_000
-    })
-
-    RecoveryTask.deliver!(task, session)
-    %{agent: agent, session: session, task: task, proxy: proxy}
-  end
-
-  # Before the model first asks for the write of `path`, parks the next write
-  # of the workspace. The model asks again after a failure: that write goes
-  # through.
-  defp park_once(path, workspace_key) do
-    parked = :atomics.new(1, [])
-
-    fn
-      ^path ->
-        if :atomics.exchange(parked, 1, 1) == 0, do: Fake.set_fault({:pause, :put, workspace_key})
-
-      _other ->
-        :ok
-    end
-  end
-
-  defp await!(run, done?) do
-    SystemsClock.settle(until: done?, within: @task_budget_ms)
-  rescue
-    error ->
-      flunk("""
-      the worker did not get there.
-      files:    #{inspect(RecoveryTask.written(run.task))}
-      requests: #{inspect(Proxy.calls(run.proxy))}
-      #{Exception.message(error)}
-      """)
-  end
-
-  # The Session has no work left.
-  defp settled?(run), do: InternalSession.work_reasons(session!(run)) == []
-
-  # How many times the model asked for a file write.
-  defp writes_asked(run) do
-    calls =
-      for %{tool_calls: [_ | _] = calls} <- InternalSession.get(session!(run), :messages),
-          %{"name" => "call"} = call <- calls,
-          do: call
-
-    length(calls)
-  end
-
-  defp session!(%{agent: agent, session: session}) do
-    {:ok, state} = InternalSessionStore.read(agent, session)
-    state
   end
 end

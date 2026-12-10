@@ -197,4 +197,43 @@ defmodule CommaWeb.MemberPortraitTest do
     assert entry["kind"] == "ongoing"
     assert entry["watch"] == ["term:河昱雅颂府", "term:同华玥府"]
   end
+
+  test "with_targets applies past minute 15, targets reserves slots for interest terms, and router_quiet requires Jev verification" do
+    statements = [
+      %{
+        "text" =>
+          "About you · duty: maintains alpha · 2026-12-01 · watch: #ops, term:AlphaOne, term:BetaTwo, term:GammaThree, term:DeltaFour, term:EpsilonFive"
+      },
+      %{
+        "text" =>
+          "About you · interest: 3D rigging · 2026-12-01 · watch: term:Live2D, term:NanoBanana"
+      }
+    ]
+
+    targets = MemberPortrait.targets(statements)
+    assert "Live2D" in targets["terms"]
+    assert "NanoBanana" in targets["terms"]
+    assert length(targets["terms"]) == 5
+
+    # Minute 42 (outside the old <15 minute window) must still attach memberTargets.
+    late_in_hour = ~U[2026-12-10 09:42:00Z]
+
+    assert %{"memberTargets" => %{"channels" => ["ops"]}} =
+             MemberPortrait.with_targets(%{"appId" => "slack"}, targets, late_in_hour)
+
+    assert %{"memberTargets" => %{"terms" => terms}} =
+             MemberPortrait.with_targets(%{"appId" => "gmail"}, targets, late_in_hour)
+
+    assert "Live2D" in terms
+
+    # Without Jev confirmation, router_quiet is gated just like ignored_automatic.
+    signals = [
+      %{"signal" => "explicit_dismiss", "subject" => "Promo"},
+      %{"signal" => "router_quiet", "subject" => "Real customer escalation"},
+      %{"signal" => "ignored_automatic", "subject" => "Weekly digest"}
+    ]
+
+    filtered = MemberPortrait.filter_feedback_signals_with_jev(signals, nil)
+    assert Enum.map(filtered, & &1["signal"]) == ["explicit_dismiss"]
+  end
 end

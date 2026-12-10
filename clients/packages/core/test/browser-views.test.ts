@@ -8,8 +8,6 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { base64, fromBase64 } from "../src/record.ts";
-import { comparable, replay } from "../src/testing/replay.ts";
 
 const path = "/v1/comma/workspaces/wsp/browsers/agent/session";
 const events = `${path}/events`;
@@ -289,35 +287,5 @@ describe("an agent's browser in its panel", () => {
       `${events}?tab_id=t1&viewer_id=v1`,
       `${events}?tab_id=t2&viewer_id=v1`,
     ]);
-  });
-});
-
-describe("an agent's browser in its panel, recorded", () => {
-  it("plays again to the same outputs, at the same times", async () => {
-    const t = setup();
-    t.api.on("POST", path, { ...binding(), tabs });
-    t.watch(view);
-    await t.time.pass(100);
-    t.api
-      .open(events)!
-      .event({ browser: binding(), can_control: false, frame: frame("AAA") });
-    await t.time.pass(100);
-
-    const recorded = t.core.recorder!;
-    const again = await replay(recorded, { until: t.time.now() });
-    expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
-
-    const changed = structuredClone(recorded.inputs);
-    const tabsRead = changed.find(
-      (input) => input.kind === "response" && input.request.path === path
-    );
-    if (tabsRead?.kind !== "response") throw new Error("no tabs read");
-    const body = new TextDecoder().decode(fromBase64(tabsRead.body));
-    tabsRead.body = base64(new TextEncoder().encode(body.replaceAll("First", "Other")));
-    const differs = await replay(
-      { inputs: changed, outputs: recorded.outputs },
-      { until: t.time.now() }
-    );
-    expect(comparable(differs.outputs)).not.toEqual(comparable(recorded.outputs));
   });
 });

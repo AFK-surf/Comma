@@ -116,7 +116,7 @@ export class BrowserSitePermissions {
     const tab: Tab = { contents, owner, current, document: new AbortController() };
     this.#tabs.set(contents.id, tab);
     contents.on("did-start-navigation", (...args) => {
-      if (args[3] === false) return;
+      if (args[2] === true || args[3] === false) return;
       tab.document.abort();
       tab.document = new AbortController();
     });
@@ -165,9 +165,7 @@ export class BrowserSitePermissions {
         origin !== sitePermissionOrigin(contents.getURL()) ||
         !types?.length ||
         types.some((type) => type !== "audio" && type !== "video") ||
-        !this.#valid(tab) ||
-        this.#pending.has(contents.id) ||
-        this.#pending.size >= 32
+        !this.#valid(tab)
       ) {
         callback(false);
         return;
@@ -179,6 +177,28 @@ export class BrowserSitePermissions {
           )
         ),
       ];
+      // Concurrent device-selection getUserMedia calls (e.g. audio and video in
+      // the same tick right after approval) need no prompt once the site and OS
+      // already decided every requested device.
+      if (!this.#storageError) {
+        const choices = this.choices(origin);
+        if (media.some((type) => choices[type] === "block")) {
+          callback(false);
+          return;
+        }
+        if (
+          media.every(
+            (type) => choices[type] === "allow" && this.platform.hasSystemAccess(type)
+          )
+        ) {
+          callback(true);
+          return;
+        }
+      }
+      if (this.#pending.has(contents.id) || this.#pending.size >= 32) {
+        callback(false);
+        return;
+      }
       const signal = tab.document.signal;
       this.#pending.add(contents.id);
       // One outstanding request per tab, at most 32 total, one native prompt at a time.

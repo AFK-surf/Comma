@@ -1,0 +1,489 @@
+// People and the account menu as the React app has them (PeopleRoute.tsx, SidebarChrome.tsx `SidebarAccountMenu`):
+// People lists people by the name shown in any case, with their pictures, and opens with no one chosen; the account
+// menu is Settings with its shortcut, Invite and manage members for a team's admin, Switch workspace (the account's
+// email over its workspaces, "Personal" its own, the one worked in ticked; then Account: Create team workspace… where
+// the server allows it, Add an account…) and Sign out. Made-up people and workspaces.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn pam_person(id : String, name : String, email : String, avatar~ : String = "") -> comma_app_state::PersonRow {
+  comma_app_state::PersonRow::{ id, name, email, sends: None, receives: "", blocked: false, avatar }
+}
+
+// (People in a personal workspace, offered on this device)
+fn pam_people_model(people : Array[comma_app_state::PersonRow]) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, people=[])
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Lin's workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_a")))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people: Some(people) })))
+  m
+}
+
+// (the people's rows top to bottom, by their words)
+fn pam_rows(t : ui::Tester, names : Array[String]) -> Array[Double] {
+  let ys : Array[Double] = []
+  for n in names {
+    ys.push(t.get(view::Role::Button, label=n).rect.1)
+  }
+  ys
+}
+
+test "people: listed by the name shown in any case (localeCompare), each with their picture once its bytes are here" {
+  let people = [
+    pam_person("u_zara", "Zara Lin", "zara@example.com"),
+    pam_person("u_jin", "JIN PARK", "jin@example.com", avatar=person_avatar_key("u_jin", "r1")),
+    pam_person("u_sky", "sky dark", "sky@example.com"),
+    pam_person("u_ann", "", "ann@example.com", avatar=person_avatar_key("u_ann", "r2")),
+    pam_person("u_zoe", "", "zoe.wu@example.com"),
+  ]
+  let m = pam_people_model(people)
+  let fx = effects_of(m)
+  let order = people_sorted(m)
+  let ids : Array[String] = []
+  for p in order { ids.push(p.id) }
+  let said = ids.join(",")
+  debug_assert(ids == ["u_ann", "u_jin", "u_sky", "u_zara", "u_zoe"], "by name or email, letters in any case together: \{said}")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  let t = page(m)
+  t.run_for(400.0)
+  let ys = pam_rows(t, ["ann@example.com", "JIN PARK", "sky dark", "Zara Lin", "zoe.wu@example.com"])
+  for i in 1..<ys.length() {
+    debug_assert(ys[i] > ys[i - 1], "the rows in that order")
+  }
+  // (each face with a revision is read; one without shows initials)
+  let mut asked = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => if k == person_avatar_key("u_jin", "r1") || k == person_avatar_key("u_ann", "r2") { asked += 1 }
+      _ => ()
+    }
+  }
+  debug_assert(asked >= 2, "both pictures asked for: \{asked}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(person_avatar_key("u_jin", "r1"), comma_app_state::MediaState::MediaHere(sample_png(), "image/png")))))
+  t.run_for(300.0)
+  let row = t.get(view::Role::Button, label="JIN PARK").rect
+  let mut drawn = false
+  for d in t.drawn() {
+    match d.image {
+      Some((src, _, _)) => if src.contains(person_avatar_key("u_jin", "r1")) && d.x >= row.0 && d.x + d.w <= row.0 + row.2 + 0.5 && (d.w - 24.0).abs() <= 0.5 { drawn = true }
+      None => ()
+    }
+  }
+  debug_assert(drawn, "JIN PARK's row shows their picture, 24 across")
+  t.dispose()
+}
+
+test "people: opened from elsewhere no one is chosen (Select a person.); a person pressed opens on the right" {
+  let m = pam_people_model([pam_person("u_kai", "Kai Chen", "kai@example.com"), pam_person("u_mia", "Mia Park", "mia@example.com")])
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_kai")))
+  debug_assert(m.person_open.get() == Some("u_kai"), "Kai open")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  debug_assert(m.person_open.get() is None, "back on People: no one chosen")
+  let t = page(m)
+  t.run_for(400.0)
+  let mut pick = false
+  for d in t.drawn() {
+    if d.words == msg("people_pick") { pick = true }
+  }
+  debug_assert(pick, "the pane says Select a person.")
+  // (Inbox opening a person: People and that person)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_mia")))
+  debug_assert(m.person_open.get() == Some("u_mia"), "a person named on the way in stays chosen")
+  t.dispose()
+}
+
+// (the account menu's model: a team the account administers worked in, its own and another team's beside it)
+fn pam_menu_model(manage~ : Bool, create~ : Bool) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_acme", name: "Acme", kind: "team", org_name: "Acme AI, Inc.", icon_hash: "", status: "", org_status: None },
+  ], "ws_acme")))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(manage, create)))
+  m
+}
+
+fn pam_row_y(t : ui::Tester, label : String) -> Double {
+  match t.query(view::Role::MenuItem, label~) {
+    Some(n) => n.rect.1
+    None => -1.0
+  }
+}
+
+test "account menu: Settings with its shortcut, Invite and manage members for an admin, Switch workspace, Sign out, in that order" {
+  let m = pam_menu_model(manage=true, create=true)
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Acme")
+  t.run_for(400.0)
+  let settings = comma_app_state::binding_caps(comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::GoSettings), m.platform)
+  let keys = settings.join("")
+  let ys = [pam_row_y(t, msg("nav_settings") + " " + keys), pam_row_y(t, msg("nav_manage_members")), pam_row_y(t, msg("nav_workspace_switcher")), pam_row_y(t, msg("nav_sign_out"))]
+  for i, y in ys {
+    debug_assert(y >= 0.0 && (i == 0 || y > ys[i - 1]), "the four rows in order")
+  }
+  // (no workspace rows in the first menu: they are Switch workspace's)
+  debug_assert(t.query(view::Role::MenuItem, label="Acme AI, Inc.") is None && t.query(view::Role::MenuItem, label=msg("workspace_create_team")) is None, "workspaces only in the submenu")
+  t.click(view::Role::MenuItem, label=msg("nav_manage_members"))
+  t.run_for(300.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::TeamMembers), "Invite and manage members opens Settings at the team's Members")
+  t.dispose()
+  // (a plain member: no Invite and manage members)
+  let m2 = pam_menu_model(manage=false, create=false)
+  let t2 = page(m2)
+  t2.run_for(300.0)
+  t2.click(view::Role::Button, label="Acme")
+  t2.run_for(400.0)
+  debug_assert(pam_row_y(t2, msg("nav_manage_members")) < 0.0 && pam_row_y(t2, msg("nav_workspace_switcher")) >= 0.0, "a member sees no Invite and manage members")
+  t2.dispose()
+}
+
+test "account menu: Switch workspace lists the account's workspaces under its email, Personal its own, the one worked in ticked; Account's rows act" {
+  let m = pam_menu_model(manage=true, create=true)
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Acme")
+  t.run_for(400.0)
+  let (sx, _, sw, _) = t.get(view::Role::MenuItem, label=msg("nav_workspace_switcher")).rect
+  t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t.run_for(500.0)
+  let personal = t.get(view::Role::MenuItem, label=msg("workspace_personal_label")).rect
+  let team = t.get(view::Role::MenuItem, label="Acme AI, Inc.").rect
+  debug_assert(personal.0 >= sx + sw - 1.0 && team.1 > personal.1, "beside the first menu, Personal then the team")
+  debug_assert(t.query(view::Role::MenuItem, label="Default workspace") is None, "the person's own is called Personal, not its server name")
+  let mut heading = false
+  for d in t.drawn() {
+    if d.words == m.account.get().email && d.y < personal.1 { heading = true }
+  }
+  debug_assert(heading, "the account's email heads the workspaces")
+  let create = t.get(view::Role::MenuItem, label=msg("workspace_create_team")).rect
+  debug_assert(create.1 > team.1, "Create team workspace… under Account, after the workspaces")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("nav_add_account")) is None, "no Add an account… where the host keeps no other accounts")
+  t.click(view::Role::MenuItem, label="Personal")
+  t.run_for(300.0)
+  let mut chose = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SelectWorkspace(id)) => if id == "ws_own" { chose = true }
+      _ => ()
+    }
+  }
+  debug_assert(chose, "Personal switched to")
+  t.dispose()
+  // (the server does not allow a new team: no Create team workspace…)
+  let m2 = pam_menu_model(manage=false, create=false)
+  let t2 = page(m2)
+  t2.run_for(300.0)
+  t2.click(view::Role::Button, label="Acme")
+  t2.run_for(400.0)
+  t2.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t2.run_for(500.0)
+  debug_assert(t2.query(view::Role::MenuItem, label=msg("workspace_create_team")) is None, "not offered where the server does not allow it")
+  t2.dispose()
+  // (the desktop app keeps other accounts: each one, then Add an account…, under Account)
+  let m3 = pam_menu_model(manage=false, create=false)
+  let fx3 = effects_of(m3)
+  m3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+  m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m3.settings_feed.get(), other_accounts: [("u_kai", "kai@example.com")] })))
+  let t3 = page(m3)
+  t3.run_for(300.0)
+  t3.click(view::Role::Button, label="Acme")
+  t3.run_for(400.0)
+  t3.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t3.run_for(500.0)
+  let other = t3.get(view::Role::MenuItem, label="kai@example.com").rect
+  let add = t3.get(view::Role::MenuItem, label=msg("nav_add_account")).rect
+  debug_assert(add.1 > other.1, "Add an account… after the accounts kept")
+  t3.click(view::Role::MenuItem, label=msg("nav_add_account"))
+  t3.run_for(300.0)
+  debug_assert(fx3.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AddAccount)), "Add an account… asks the host to add one")
+  t3.dispose()
+}
+
+test "workspace label: a team's organization, a guest's own name, the person's own Personal" {
+  let w = fn(kind : String, name : String, org : String) { comma_app_state::WorkspaceRef::{ id: "w", name, kind, org_name: org, icon_hash: "", status: "", org_status: None } }
+  debug_assert(workspace_label(w("standard", "Default workspace", "")) == msg("workspace_personal_label"), "own: Personal")
+  debug_assert(workspace_label(w("", "Default workspace", "")) == msg("workspace_personal_label"), "no kind: Personal")
+  debug_assert(workspace_label(w("team", "acme", "Acme AI, Inc.")) == "Acme AI, Inc.", "team: its organization")
+  debug_assert(workspace_label(w("team", "acme", "")) == "acme", "team without an organization name: its own")
+  debug_assert(workspace_label(w("guest", "Partner", "")) == "Partner", "guest: its own")
+}
+
+test "person avatar key: names the person and the revision it was read at, nothing for another key" {
+  debug_assert(person_avatar_of_key(person_avatar_key("u_jin", "r1")) == Some(("u_jin", "r1")), "round trip")
+  debug_assert(person_avatar_of_key("team-avatar::r1") is None && person_avatar_of_key("person-avatar:u_jin:") is None, "another key, or no revision")
+}
+
+test "people: localeCompare's order: accents with their letters, then lower case before upper" {
+  let m = pam_people_model([pam_person("z", "Zara", ""), pam_person("e", "Émile", ""), pam_person("a", "Alice", ""), pam_person("b", "alice", ""), pam_person("r2", "résumé", ""), pam_person("r1", "resume", "")])
+  let ids : Array[String] = []
+  for p in people_sorted(m) { ids.push(p.id) }
+  let said = ids.join(",")
+  debug_assert(ids == ["b", "a", "e", "r1", "r2", "z"], "alice, Alice, Émile, resume, résumé, Zara: \{said}")
+}
+
+test "account menu: open, it follows a role lost and closes as another workspace is worked in" {
+  let m = pam_menu_model(manage=true, create=true)
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Acme")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("nav_manage_members")) is Some(_), "an admin's Invite and manage members")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(false, false)))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("nav_manage_members")) is None && t.query(view::Role::MenuItem, label=msg("nav_workspace_switcher")) is Some(_), "the role lost: the row gone, the menu still open")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+  ], "ws_own")))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("nav_workspace_switcher")) is None, "another workspace worked in: the menu closed")
+  t.dispose()
+}
+
+test "account menu: a long workspace list scrolls inside the window, its last workspace reachable" {
+  let m = pam_menu_model(manage=true, create=true)
+  let ws : Array[comma_app_state::WorkspaceRef] = []
+  for i in 0..<50 {
+    let id = i.to_string()
+    ws.push(comma_app_state::WorkspaceRef::{ id, name: "Team" + id, kind: "team", org_name: "", icon_hash: "", status: "", org_status: None })
+  }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws, "0")))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Team0")
+  t.run_for(400.0)
+  t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t.run_for(500.0)
+  let (mx, my, mw, mh) = t.get(view::Role::MenuItem, label="Team0").rect
+  debug_assert(my >= 0.0, "the first workspace inside the window")
+  for _i in 0..<12 {
+    t.wheel(mx + mw / 2.0, my + mh / 2.0, 400.0)
+    t.run_for(100.0)
+  }
+  let (_, y, _, h) = t.get(view::Role::MenuItem, label="Team49").rect
+  debug_assert(y >= 0.0 && y + h <= 900.0, "scrolled down: the last workspace inside the window")
+  t.click(view::Role::MenuItem, label="Team49")
+  t.run_for(300.0)
+  t.dispose()
+}
+
+test "account menu: from the keys, Switch workspace opens with → and closes with ←, Escape closes it all" {
+  let m = pam_menu_model(manage=true, create=true)
+  let t = page(m)
+  t.run_for(300.0)
+  let switcher = msg("nav_workspace_switcher")
+  for _i in 0..<80 {
+    if !t.focus_said().contains("Acme") {
+      t.tab()
+      t.run_for(20.0)
+    }
+  }
+  debug_assert(t.focus_said().contains("Acme"), "the account's item focused")
+  t.key(ui::key_enter)
+  t.run_for(500.0)
+  for _i in 0..<5 {
+    if !t.focus_said().contains(switcher) {
+      t.key(ui::key_code_down)
+      t.run_for(100.0)
+    }
+  }
+  debug_assert(t.focus_said().contains(switcher), "down to Switch workspace")
+  t.key(ui::key_code_right)
+  t.run_for(500.0)
+  debug_assert(t.focus_said().contains(msg("workspace_personal_label")), "→ opens it on Personal")
+  t.key(ui::key_code_left)
+  t.run_for(500.0)
+  debug_assert(t.focus_said().contains(switcher), "← back to Switch workspace")
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::MenuItem, label=switcher) is None, "Escape closes it")
+  t.dispose()
+}
+
+test "people: a face whose read failed for a while is read again as People opens again" {
+  let k = person_avatar_key("u_ana", "r1")
+  let gone = person_avatar_key("u_bo", "r2")
+  let m = pam_people_model([pam_person("u_ana", "Ana", "", avatar=k), pam_person("u_bo", "Bo", "", avatar=gone)])
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  let t = page(m)
+  t.run_for(350.0)
+  let load = comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k))
+  let load_gone = comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(gone))
+  debug_assert(fx.contains(load) && fx.contains(load_gone), "both read as People shows")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(k, comma_app_state::MediaState::MediaRefused("unavailable")))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(gone, comma_app_state::MediaState::MediaRefused("http_404:not_found")))))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(400.0)
+  fx.clear()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  t.run_for(400.0)
+  debug_assert(fx.contains(load), "the failed read asked again as the face is made again")
+  t.dispose()
+}
+
+test "account menu: a workspace listed again under another id with the same name: its row switches to the new one" {
+  let m = pam_menu_model(manage=true, create=true)
+  let ws = fn(id : String) {
+    [
+      comma_app_state::WorkspaceRef::{ id: "now", name: "Current", kind: "team", org_name: "", icon_hash: "", status: "", org_status: None },
+      comma_app_state::WorkspaceRef::{ id, name: "Design", kind: "team", org_name: "", icon_hash: "", status: "", org_status: None },
+    ]
+  }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws("old"), "now")))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(350.0)
+  t.click(view::Role::Button, label="Current")
+  t.run_for(400.0)
+  t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t.run_for(500.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws("replacement"), "now")))
+  t.run_for(500.0)
+  if t.query(view::Role::MenuItem, label="Design") is None {
+    t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+    t.run_for(500.0)
+  }
+  t.click(view::Role::MenuItem, label="Design")
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SelectWorkspace("replacement"))) && !fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SelectWorkspace("old"))), "the workspace listed now, never the one before")
+  t.dispose()
+}
+
+test "account menu: pressed shut while Switch workspace shows and opened again, the account's tooltip never lies under its rows" {
+  let m = pam_menu_model(manage=true, create=true)
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Acme")
+  t.run_for(400.0)
+  let switcher = msg("nav_workspace_switcher")
+  let (x, y, w, h) = t.get(view::Role::MenuItem, label=switcher).rect
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("workspace_personal_label")) is Some(_), "the pointer resting on it opens Switch workspace")
+  t.click(view::Role::Button, label="Acme")
+  t.run_for(500.0)
+  if t.query(view::Role::MenuItem, label=switcher) is None {
+    t.click(view::Role::Button, label="Acme")
+    t.run_for(400.0)
+  }
+  debug_assert(t.query(view::Role::MenuItem, label=switcher) is Some(_), "open again")
+  t.dispose()
+}
+
+test "account menu: Escape closes it, opened by the pointer or from the keys, Switch workspace open or not" {
+  let m = pam_menu_model(manage=true, create=true)
+  let t = page(m)
+  t.run_for(300.0)
+  let switcher = msg("nav_workspace_switcher")
+  t.click(view::Role::Button, label="Acme")
+  t.run_for(400.0)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=switcher) is None, "pointer-opened: Escape closes it")
+  t.click(view::Role::Button, label="Acme")
+  t.run_for(400.0)
+  t.click(view::Role::MenuItem, label=switcher)
+  t.run_for(500.0)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=switcher) is None && t.query(view::Role::MenuItem, label=msg("workspace_personal_label")) is None, "Switch workspace open: Escape closes it and then the menu")
+  t.dispose()
+}
+
+test "account menu: with no workspace known yet, Switch workspace still opens under the account's email" {
+  let m = pam_menu_model(manage=false, create=false)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([], "")))
+  let t = page(m)
+  t.run_for(350.0)
+  let label = m.account.get().workspace
+  t.click(view::Role::Button, label=if label == "" { msg("nav_account_menu") } else { label })
+  t.run_for(400.0)
+  t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("nav_workspace_switcher")) is Some(_), "the empty submenu open")
+  let mut heading = false
+  for d in t.drawn() {
+    if d.words == m.account.get().email { heading = true }
+  }
+  debug_assert(heading, "headed by the account's email")
+  t.dispose()
+}
+
+test "people: lower case before upper with accents too; a name written decomposed is the composed one, in the order it came" {
+  let ids = fn(ps : Array[comma_app_state::PersonRow]) {
+    let out : Array[String] = []
+    for p in people_sorted(pam_people_model(ps)) { out.push(p.id) }
+    out.join(",")
+  }
+  debug_assert(ids([pam_person("0", "Émile", ""), pam_person("1", "émile", "")]) == "1,0", "émile before Émile")
+  debug_assert(ids([pam_person("0", "Émile", ""), pam_person("1", "E\u{301}mile", "")]) == "0,1", "equal: kept as they came")
+  debug_assert(ids([pam_person("1", "E\u{301}mile", ""), pam_person("0", "Émile", "")]) == "1,0", "equal: kept as they came, the other way")
+  debug_assert(ids([pam_person("z", "Zoe", ""), pam_person("e", "E\u{301}mile", "")]) == "e,z", "decomposed: with the e's")
+}
+
+test "person menu: in a Team workspace, Their requests heads the request rows and a separator stands over Block" {
+  let kai = comma_app_state::PersonRow::{ id: "u-kai", name: "Kai Chen", email: "kai@example.com", sends: Some(("g-kai", false)), receives: "", blocked: false, avatar: "" }
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, route=comma_app_state::Route::Place(comma_app_state::Nav::People), people=[])
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_t", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None }], "ws_t")))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people: Some([kai]), team: true })))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u-kai")))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_actions", args=[("name", "Kai Chen")]))
+  t.run_for(500.0)
+  let y = fn(label : String) { match t.query(view::Role::MenuItem, label~) { Some(n) => n.rect.1; None => -1.0 } }
+  let block = y(msg("people_block", args=[("name", "Kai Chen")]))
+  let auto = y(msg("task_requests_mode_auto"))
+  debug_assert(block > 0.0 && auto > 0.0, "the menu open with its rows")
+  let mut over_block = false
+  let mut rules = 0
+  for n in t.all(view::Role::Separator) {
+    if n.rect.1 > auto && n.rect.1 < block {
+      over_block = true
+    }
+    rules += 1
+  }
+  debug_assert(over_block, "a separator between the request rows and Block")
+  debug_assert(rules >= 2, "a separator under Their tasks too: \{rules}")
+  debug_assert(shows(t, msg("people_their_requests")), "Their requests heads the request rows")
+  t.dispose()
+}
+
+test "account menu: hovered then pressed, no tooltip over it; Escape closes it at once, its submenu opened under the pointer too" {
+  let switcher = msg("nav_workspace_switcher")
+  for hover_sub in [false, true] {
+    let m = pam_menu_model(manage=true, create=true)
+    let t = page(m)
+    t.run_for(300.0)
+    // (the pointer rests on the account's item until its tooltip shows, then presses it: the tooltip gone at once,
+    // never fading under the menu's words (the Tester's motion judge))
+    let (fx, fy, fw, fh) = t.get(view::Role::Button, label="Acme").rect
+    t.move_to(fx + fw / 2.0, fy + fh / 2.0)
+    t.run_for(900.0)
+    t.click(view::Role::Button, label="Acme")
+    t.run_for(400.0)
+    if hover_sub {
+      // (Switch workspace opened under the pointer: the keys stay on the menu, as React Aria keeps them on the
+      // hovered trigger)
+      let (x, y, w, h) = t.get(view::Role::MenuItem, label=switcher).rect
+      t.move_to(x + w / 2.0, y + h / 2.0)
+      t.run_for(900.0)
+      debug_assert(t.query(view::Role::MenuItem, label=msg("workspace_personal_label")) is Some(_), "Switch workspace opened by hover")
+    }
+    t.key(ui::key_escape)
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::MenuItem, label=switcher) is None && t.query(view::Role::MenuItem, label=msg("workspace_personal_label")) is None, "one Escape closes it all (hovered submenu: \{hover_sub})")
+    t.dispose()
+  }
+}

@@ -81,7 +81,7 @@ defmodule BridgeForTeams.TriageCollaborationCompositionTest do
              transport_events: [],
              slack_thread: nil,
              slack: [],
-             deadline: System.monotonic_time(:millisecond) + 300_000
+             deadline: SystemsClock.monotonic_time(:millisecond) + 300_000
            }
          end}
       )
@@ -302,7 +302,7 @@ defmodule BridgeForTeams.TriageCollaborationCompositionTest do
   end
 
   defp run_case(case_data, %{profiles: profiles, state: state, base: base}, opts \\ []) do
-    started = System.monotonic_time(:millisecond)
+    started = SystemsClock.monotonic_time(:millisecond)
     # Local source identities must pass the same Slack selector validation as
     # production; the old C_ATLAS placeholder could not be searched.
     authority =
@@ -464,7 +464,13 @@ defmodule BridgeForTeams.TriageCollaborationCompositionTest do
           &Map.put(&1, :outcome, "baseline_mechanical_checks_passed_semantic_review_pending")
         )
 
-        emit_outcome(case_data, state, profiles, System.monotonic_time(:millisecond) - started)
+        emit_outcome(
+          case_data,
+          state,
+          profiles,
+          SystemsClock.monotonic_time(:millisecond) - started
+        )
+
         peer_review_and_revise!(case_data, authority, worker_ids, state)
         assert_role_profiles!(state, profiles)
       end
@@ -478,7 +484,12 @@ defmodule BridgeForTeams.TriageCollaborationCompositionTest do
         Agent.update(state, &Map.put(&1, :outcome, "mechanical_checks_failed"))
         reraise error, __STACKTRACE__
     after
-      emit_outcome(case_data, state, profiles, System.monotonic_time(:millisecond) - started)
+      emit_outcome(
+        case_data,
+        state,
+        profiles,
+        SystemsClock.monotonic_time(:millisecond) - started
+      )
     end
   end
 
@@ -1299,7 +1310,7 @@ defmodule BridgeForTeams.TriageCollaborationCompositionTest do
   end
 
   defp remaining_case_budget(state),
-    do: max(Agent.get(state, & &1.deadline) - System.monotonic_time(:millisecond), 0)
+    do: max(Agent.get(state, & &1.deadline) - SystemsClock.monotonic_time(:millisecond), 0)
 
   defp peer_review_and_revise!(case_data, authority, worker_ids, state) do
     group = authority["group_id"]
@@ -1351,7 +1362,7 @@ defmodule BridgeForTeams.TriageCollaborationCompositionTest do
       Map.merge(current, %{
         phase: :peer_review,
         provider_call_limit: current.provider_calls + 30,
-        deadline: System.monotonic_time(:millisecond) + 300_000,
+        deadline: SystemsClock.monotonic_time(:millisecond) + 300_000,
         peer_review: %{
           original_task_id: original_id,
           original_worker_id: worker,

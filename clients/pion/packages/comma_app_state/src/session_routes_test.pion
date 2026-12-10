@@ -70,7 +70,7 @@ test "sign-out session isolation: clears all previous account state across model
   let _ = m.dispatch(AppAction::OpenPerson(Some("p-kai")))
   let _ = m.dispatch(AppAction::CardPick("q-1", "opt-a"))
   let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-smoke"))))
-  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([WorkspaceRef::{ id: "ws_a", name: "Work A", kind: "standard", org_name: "", icon_hash: "" }], "ws_a")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([WorkspaceRef::{ id: "ws_a", name: "Work A", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_a")))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::Picked(PickFor::PickAttach, [PickedFile::{ name: "secret.txt", size: 12L }])))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("https://private.example.com")))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::MarkReviewDone("t-smoke")))
@@ -154,7 +154,7 @@ test "history, recent tasks cap, and defaultHomeView landing vs explicit navigat
   let _ = d1.dispatch(AppAction::SignedIn)
   debug_assert(d1.route.get() == Route::Home, "lands at Home before prefs arrive")
   let _ = d1.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "tasks")])))
-  debug_assert(d1.route.get() == Route::Tasks(TasksView::Inbox, None, None), "moves to saved defaultHomeView while landing (Split default with floating layout on)")
+  debug_assert(d1.route.get() == Route::Tasks(TasksView::Board, None, None), "moves to saved defaultHomeView while landing (Board default)")
 
   let d2 = AppModel::new(route=Route::Login)
   let _ = d2.dispatch(AppAction::SignedIn)

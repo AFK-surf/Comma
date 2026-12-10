@@ -29,6 +29,7 @@ import { useWorkspacePreference } from "../activeWorkspace";
 import { useOptionalChatActionRegistry } from "../chat/ChatProvider";
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
+import { findActiveRouterComposerEditor } from "../router-floating/useSyncRouterCreatedTasks";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
 import { AddComputerCommand } from "./AddComputerCommand";
 import { LinuxComputeCommand } from "./LinuxComputeCommand";
@@ -630,11 +631,7 @@ export function useDeviceSettingsCategory(
           await navigate({ to: "/" });
         }
         uiClock.frame(() => {
-          document
-            .querySelector<HTMLElement>(
-              '.comma-chat-composer-frame [contenteditable="true"]'
-            )
-            ?.focus();
+          findActiveRouterComposerEditor()?.focus();
         });
       });
     } catch {

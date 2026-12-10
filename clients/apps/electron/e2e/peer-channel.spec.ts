@@ -67,6 +67,7 @@ test.describe("renderer peer channel", () => {
           w.commaPeerResult = await connection.remote.echo("hi");
           connection.onClose(() => {
             w.commaPeerClosed = true;
+            document.documentElement.dataset.commaPeerClosed = "true";
           });
         });
 
@@ -80,19 +81,23 @@ test.describe("renderer peer channel", () => {
         // Close B through the real generated window command. Playwright Page.close
         // only tears down a renderer target and is not the product BrowserWindow
         // lifecycle this scenario is intended to prove.
+        const windowBClosed = windowB.waitForEvent("close");
         await windowA.evaluate(() =>
           (window as unknown as PeerWindow).commaNative.windows.close({
             windowId: "win_dynamic_1",
           })
         );
-        await expect.poll(() => windowB.isClosed()).toBe(true);
-        await expect
-          .poll(() =>
-            windowA.evaluate(
-              () => (window as unknown as PeerWindow).commaPeerClosed === true
-            )
+        await windowBClosed;
+        expect(windowB.isClosed()).toBe(true);
+        await expect(windowA.locator("html")).toHaveAttribute(
+          "data-comma-peer-closed",
+          "true"
+        );
+        expect(
+          await windowA.evaluate(
+            () => (window as unknown as PeerWindow).commaPeerClosed === true
           )
-          .toBe(true);
+        ).toBe(true);
       }
     }
   );

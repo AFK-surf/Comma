@@ -65,7 +65,7 @@ defmodule CommaWeb.StationSocket do
                ) do
             :ok ->
               case Stations.active_station(station) do
-                {:ok, _station} -> :ok
+                {:ok, active} -> {:ok, active}
                 {:error, :station_removed} -> {:error, 404, "station_removed"}
               end
 
@@ -80,13 +80,20 @@ defmodule CommaWeb.StationSocket do
     Stations.emit_connect(connect_outcome(result), started)
 
     case result do
-      :ok ->
+      {:ok, active} ->
+        enrolled_at_us =
+          case Map.get(active, :enrolled_at) do
+            %DateTime{} = dt -> DateTime.to_unix(dt, :microsecond)
+            _ -> nil
+          end
+
         upgrade_adapter(
           conn,
           :websocket,
           {__MODULE__,
            %{
              station_id: station,
+             enrolled_at_us: enrolled_at_us,
              version: header(conn, "version"),
              origin: CommaWeb.StationOrigin.of(conn)
            }, [compress: false, max_frame_size: @max_frame_bytes]}
@@ -99,7 +106,7 @@ defmodule CommaWeb.StationSocket do
     end
   end
 
-  defp connect_outcome(:ok), do: :ok
+  defp connect_outcome({:ok, _active}), do: :ok
   defp connect_outcome({:error, 404, _}), do: {:error, :station_removed}
   defp connect_outcome({:error, 503, _}), do: {:error, :stations_unavailable}
   defp connect_outcome({:error, _, error}), do: {:error, error}
@@ -120,34 +127,82 @@ defmodule CommaWeb.StationSocket do
 
   @impl WebSock
   def init(%{station_id: station_id} = state) do
-    Events.subscribe(Events.station_topic(station_id))
-    Events.subscribe(Events.keys_topic())
-    # Servers of the release before publish elsewhere, while one runs.
-    Window.listen_station(station_id)
-    # One socket per station: an older one, on any node, closes with 4000.
-    Events.station_replaced(station_id, self())
-    Window.tell_replaced(station_id, self())
-    :ok = Stations.connected(station_id, state.version)
-    SystemsClock.send_after(self(), :check_silence, @check_ms)
+    # Verify that this handshake's generation is still current BEFORE taking
+    # any side effects (`station_replaced`, `Stations.connected`) so a delayed
+    # stale handshake never kicks a newer live socket offline and never sends
+    # `4004 station_removed` to an actively enrolled client.
+    if not Comma.Stations.Config.enabled?() do
+      unavailable(Map.put(state, :connected, false))
+    else
+      case Stations.active_station(station_id) do
+        {:error, :station_removed} ->
+          removed(Map.put(state, :connected, false))
 
-    state =
-      Map.merge(state, %{
-        group_id: nil,
-        window_topic: nil,
-        last_frame: nil,
-        last_heard: now_ms(),
-        tools: %{},
-        channels: %{},
-        reach: nil
-      })
+        {:ok, active} ->
+          if socket_generation_current?(state, active) do
+            enrolled_at_us =
+              case {Map.get(state, :enrolled_at_us), Map.get(active, :enrolled_at)} do
+                {us, _} when is_integer(us) -> us
+                {_, %DateTime{} = dt} -> DateTime.to_unix(dt, :microsecond)
+                _ -> nil
+              end
 
-    case refresh(state) do
-      {:ok, state, frame} ->
-        extra_frames = initial_cmft_frames(state)
-        {:push, [frame | extra_frames], state}
+            Events.subscribe(Events.station_topic(station_id))
+            Events.subscribe(Events.keys_topic())
+            # Servers of the release before publish elsewhere, while one runs.
+            Window.listen_station(station_id)
+            # One socket per station: an older one, on any node, closes with 4000.
+            # Tag with `enrolled_at_us` so a delayed broadcast from an older
+            # generation never disconnects a newer generation's live socket.
+            Events.station_replaced(station_id, self(), enrolled_at_us)
+            Window.tell_replaced(station_id, self(), enrolled_at_us)
+            :ok = Stations.connected(station_id, state.version)
 
-      {:removed, state} ->
-        removed(state)
+            {connected_last_seen_us, connected_updated_us} =
+              case SalixStore.Stations.get_roster_row(station_id) do
+                {:ok, %{last_seen_at: %DateTime{} = ls, updated_at: %DateTime{} = up}} ->
+                  {DateTime.to_unix(ls, :microsecond), DateTime.to_unix(up, :microsecond)}
+
+                _ ->
+                  now_us = DateTime.to_unix(SystemsClock.utc_now(), :microsecond)
+                  {now_us, now_us}
+              end
+
+            SystemsClock.send_after(self(), :check_silence, @check_ms)
+
+            state =
+              Map.merge(state, %{
+                enrolled_at_us: enrolled_at_us,
+                connected_at_us: connected_updated_us,
+                connected_last_seen_us: connected_last_seen_us,
+                connected: true,
+                group_id: nil,
+                window_topic: nil,
+                last_frame: nil,
+                last_heard: now_ms(),
+                tools: %{},
+                channels: %{},
+                reach: nil
+              })
+
+            case refresh(state) do
+              {:ok, state, frame} ->
+                extra_frames = initial_cmft_frames(state)
+                {:push, [frame | extra_frames], state}
+
+              {:replaced, state} ->
+                replaced(state)
+
+              {:removed, state} ->
+                removed(state)
+
+              {:unavailable, state} ->
+                unavailable(state)
+            end
+          else
+            replaced(Map.put(state, :connected, false))
+          end
+      end
     end
   end
 
@@ -173,15 +228,31 @@ defmodule CommaWeb.StationSocket do
         end
 
       {:ok, %{"type" => "managed_profiles_status"} = body} ->
-        _ = CmftControl.record_managed_profiles_status(state.station_id, body)
+        _ =
+          CmftControl.record_managed_profiles_status(
+            state.station_id,
+            body,
+            Map.get(state, :enrolled_at_us)
+          )
+
         {:ok, state}
 
       {:ok, %{"type" => "cmft_turn_usage"} = body} ->
-        _ = CmftRuntimeEvents.usage({:station, state.station_id}, Map.delete(body, "type"))
+        _ =
+          CmftRuntimeEvents.usage(
+            {:station, state.station_id, Map.get(state, :enrolled_at_us)},
+            Map.delete(body, "type")
+          )
+
         {:ok, state}
 
       {:ok, %{"type" => "cmft_draft"} = body} ->
-        _ = CmftRuntimeEvents.draft({:station, state.station_id}, Map.delete(body, "type"))
+        _ =
+          CmftRuntimeEvents.draft(
+            {:station, state.station_id, Map.get(state, :enrolled_at_us)},
+            Map.delete(body, "type")
+          )
+
         {:ok, state}
 
       {:ok, %{"type" => "channel_inbound_ack", "id" => id} = body} when is_binary(id) ->
@@ -195,7 +266,12 @@ defmodule CommaWeb.StationSocket do
         end
 
       {:ok, %{"type" => "channel_outbound"} = body} ->
-        result = ChannelBridge.handle_channel_outbound(state.station_id, body)
+        result =
+          ChannelBridge.handle_channel_outbound(
+            state.station_id,
+            body,
+            Map.get(state, :enrolled_at_us)
+          )
 
         case body["id"] do
           id when is_binary(id) and id != "" ->
@@ -245,7 +321,27 @@ defmodule CommaWeb.StationSocket do
   def handle_in(_frame, state), do: {:ok, %{state | last_heard: now_ms()}}
 
   @impl WebSock
-  def handle_info({:comma_station, :removed}, state), do: removed(state)
+  def handle_info({:comma_station, :removed}, state) do
+    # Guard against delayed `:removed` broadcasts from an earlier enrollment
+    # generation after this station has already re-enrolled: if the station is
+    # still active under a newer generation, close with retryable `4000 replaced`
+    # (never `4004 station_removed`, which pauses the client for 10 minutes).
+    case {Map.get(state, :enrolled_at_us), Stations.active_station(state.station_id)} do
+      {socket_us, {:ok, %{enrolled_at: %DateTime{} = active_at}}}
+      when is_integer(socket_us) ->
+        if DateTime.to_unix(active_at, :microsecond) == socket_us do
+          {:ok, state}
+        else
+          replaced(state)
+        end
+
+      {_, {:ok, _active}} ->
+        replaced(state)
+
+      _ ->
+        removed(state)
+    end
+  end
 
   def handle_info({:comma_station_tool, ref, pid, %{"id" => id} = request}, state)
       when is_binary(id) do
@@ -258,39 +354,144 @@ defmodule CommaWeb.StationSocket do
   end
 
   def handle_info({:comma_station_cmft_profiles, _station_id}, state) do
-    case CmftControl.managed_profiles_frame(state.station_id) do
-      {:ok, frame} -> {:push, {:text, Jason.encode!(frame)}, state}
-      _ -> {:ok, state}
+    if managed_socket_authorized?(state) do
+      case CmftControl.managed_profiles_frame(state.station_id, Map.get(state, :enrolled_at_us)) do
+        {:ok, frame} -> {:push, {:text, Jason.encode!(frame)}, state}
+        _ -> {:ok, state}
+      end
+    else
+      {:ok, state}
     end
   end
 
   def handle_info({:comma_station_cmft_profiles_refresh, profile_ids}, state)
       when is_list(profile_ids) do
-    frame = %{
-      "type" => "managed_profiles_refresh",
-      "profile_ids" => profile_ids
-    }
+    if managed_socket_authorized?(state) do
+      frame = %{
+        "type" => "managed_profiles_refresh",
+        "profile_ids" => profile_ids
+      }
 
-    {:push, {:text, Jason.encode!(frame)}, state}
+      {:push, {:text, Jason.encode!(frame)}, state}
+    else
+      {:ok, state}
+    end
   end
 
   def handle_info({:comma_station_cmft_mcp, _station_id}, state) do
-    case CmftControl.managed_mcp_servers_frame(state.station_id, state.origin) do
-      {:ok, frame} -> {:push, {:text, Jason.encode!(frame)}, state}
-      _ -> {:ok, state}
+    if managed_socket_authorized?(state) do
+      case CmftControl.managed_mcp_servers_frame(
+             state.station_id,
+             state.origin,
+             Map.get(state, :enrolled_at_us)
+           ) do
+        {:ok, frame} -> {:push, {:text, Jason.encode!(frame)}, state}
+        _ -> {:ok, state}
+      end
+    else
+      {:ok, state}
     end
   end
 
   def handle_info({:comma_station_channel_inbound, ref, pid, %{"id" => id} = frame}, state)
       when is_binary(id) do
-    send(pid, {:comma_station_channel_inbound_sent, ref})
+    if managed_socket_authorized?(state, channel_inbound_scope(frame)) do
+      send(pid, {:comma_station_channel_inbound_sent, ref})
 
-    {:push, {:text, Jason.encode!(frame)},
-     %{state | channels: Map.put(state.channels, id, {pid, ref})}}
+      {:push, {:text, Jason.encode!(frame)},
+       %{state | channels: Map.put(state.channels, id, {pid, ref})}}
+    else
+      send(pid, {:comma_station_channel_inbound_lost, ref})
+      {:ok, state}
+    end
   end
 
-  def handle_info({:comma_station, :replaced, pid}, state) when pid != self(),
-    do: {:stop, :normal, {4000, "replaced"}, state}
+  def handle_info({:comma_station, :replaced_v2, pid, incoming_us}, state) when pid != self() do
+    socket_us = Map.get(state, :enrolled_at_us)
+
+    if is_integer(incoming_us) and is_integer(socket_us) and incoming_us < socket_us do
+      ignored =
+        state
+        |> Map.get(:ignored_replaced_pids, %{})
+        |> Map.update(pid, 1, &(&1 + 1))
+
+      {:ok, Map.put(state, :ignored_replaced_pids, ignored)}
+    else
+      {:stop, :normal, {4000, "replaced"}, state}
+    end
+  end
+
+  def handle_info({:comma_station, :replaced, pid, incoming_us}, state) when pid != self() do
+    socket_us = Map.get(state, :enrolled_at_us)
+
+    if is_integer(incoming_us) and is_integer(socket_us) and incoming_us < socket_us do
+      {:ok, state}
+    else
+      {:stop, :normal, {4000, "replaced"}, state}
+    end
+  end
+
+  def handle_info({:comma_station, :replaced, pid}, state) when pid != self() do
+    ignored = Map.get(state, :ignored_replaced_pids, %{})
+
+    case Map.get(ignored, pid, 0) do
+      n when is_integer(n) and n > 1 ->
+        {:ok, Map.put(state, :ignored_replaced_pids, Map.put(ignored, pid, n - 1))}
+
+      1 ->
+        {:ok, Map.put(state, :ignored_replaced_pids, Map.delete(ignored, pid))}
+
+      _ ->
+        # Unpaired 3-tuple `:replaced` can only legitimately come from a
+        # pre-upgrade peer during rolling upgrade (before `cmft_generation_protocol_v1`
+        # activates) whose node lacks `Events.station_replaced/3`.
+        # Any upgraded node (including `node()`) always emits `:replaced_v2`
+        # before `:replaced`, so an unpaired 3-tuple from an upgraded node or
+        # after protocol activation is ignored rather than disconnecting a live
+        # newer-generation socket.
+        if not cmft_protocol_active?() and replaced_sender_alive?(pid) and
+             legacy_replaced_sender?(pid) do
+          if legacy_takeover_confirmed?(state) do
+            {:stop, :normal, {4000, "replaced"}, state}
+          else
+            # Pre-upgrade `StationSocket` broadcasts `:replaced` one line before
+            # `Stations.connected/2` commits `last_seen_at` + `updated_at`.
+            # Schedule bounded backoff re-checks (up to ~2.7s total) so slow DB
+            # writes from a genuinely newer legacy socket are observed, while a
+            # stale older socket (which exits or never writes both fields) is ignored.
+            SystemsClock.send_after(self(), {:confirm_legacy_replaced, pid, 5}, 150)
+            {:ok, state}
+          end
+        else
+          {:ok, state}
+        end
+    end
+  end
+
+  def handle_info({:confirm_legacy_replaced, pid}, state),
+    do: handle_info({:confirm_legacy_replaced, pid, 1}, state)
+
+  def handle_info({:confirm_legacy_replaced, pid, remaining}, state)
+      when pid != self() and is_integer(remaining) and remaining > 0 do
+    cond do
+      cmft_protocol_active?() or not replaced_sender_alive?(pid) or
+          not legacy_replaced_sender?(pid) ->
+        {:ok, state}
+
+      legacy_takeover_confirmed?(state) ->
+        {:stop, :normal, {4000, "replaced"}, state}
+
+      remaining > 1 ->
+        delay_ms = legacy_confirm_backoff_ms(remaining - 1)
+        SystemsClock.send_after(self(), {:confirm_legacy_replaced, pid, remaining - 1}, delay_ms)
+        {:ok, state}
+
+      true ->
+        {:ok, state}
+    end
+  end
+
+  def handle_info({:confirm_legacy_replaced, _pid, _remaining}, state), do: {:ok, state}
 
   def handle_info({:comma_station_ws, :revoke, revocation}, state) do
     {:push, {:text, Jason.encode!(Map.put(revocation, "type", "revoke"))}, state}
@@ -301,7 +502,9 @@ defmodule CommaWeb.StationSocket do
     case refresh(state) do
       {:ok, state, nil} -> {:ok, state}
       {:ok, state, frame} -> {:push, frame, state}
+      {:replaced, state} -> replaced(state)
       {:removed, state} -> removed(state)
+      {:unavailable, state} -> unavailable(state)
     end
   end
 
@@ -324,19 +527,41 @@ defmodule CommaWeb.StationSocket do
     for {_id, {pid, ref}} <- Map.get(state, :channels, %{}),
         do: send(pid, {:comma_station_channel_inbound_lost, ref})
 
-    Stations.disconnected(state.station_id)
+    if Map.get(state, :connected, true) do
+      Stations.disconnected(state.station_id)
+    end
+
     :ok
   end
 
+  defp managed_socket_authorized?(state, scope \\ []) do
+    CmftControl.verify_managed_station(
+      state.station_id,
+      Map.get(state, :enrolled_at_us),
+      scope
+    ) == :ok
+  end
+
+  defp channel_inbound_scope(frame) do
+    meta = if is_map(frame["metadata"]), do: frame["metadata"], else: %{}
+
+    [
+      project_id: meta["project_id"] || frame["project_id"],
+      group_id: meta["group_id"] || frame["group_id"]
+    ]
+  end
+
   defp initial_cmft_frames(state) do
+    enrolled_at_us = Map.get(state, :enrolled_at_us)
+
     profiles =
-      case CmftControl.managed_profiles_frame(state.station_id) do
+      case CmftControl.managed_profiles_frame(state.station_id, enrolled_at_us) do
         {:ok, frame} -> [{:text, Jason.encode!(frame)}]
         _ -> []
       end
 
     mcp =
-      case CmftControl.managed_mcp_servers_frame(state.station_id, state.origin) do
+      case CmftControl.managed_mcp_servers_frame(state.station_id, state.origin, enrolled_at_us) do
         {:ok, frame} -> [{:text, Jason.encode!(frame)}]
         _ -> []
       end
@@ -344,24 +569,143 @@ defmodule CommaWeb.StationSocket do
     profiles ++ mcp
   end
 
+  defp replaced_sender_alive?(pid) when is_pid(pid) do
+    if node(pid) == node() do
+      Process.alive?(pid)
+    else
+      try do
+        :erpc.call(node(pid), Process, :alive?, [pid], 1_000) == true
+      rescue
+        _ -> false
+      catch
+        _, _ -> false
+      end
+    end
+  end
+
+  defp replaced_sender_alive?(_), do: false
+
+  defp legacy_confirm_backoff_ms(4), do: 300
+  defp legacy_confirm_backoff_ms(3), do: 500
+  defp legacy_confirm_backoff_ms(2), do: 750
+  defp legacy_confirm_backoff_ms(_), do: 1_000
+
+  defp legacy_takeover_confirmed?(%{station_id: station_id} = state)
+       when is_binary(station_id) do
+    case SalixStore.Stations.get_roster_row(station_id) do
+      {:ok, %{removed_at: %DateTime{}}} ->
+        true
+
+      {:ok, %{enrolled_at: %DateTime{} = ea, last_seen_at: last_seen_at, updated_at: updated_at}} ->
+        cur_gen = Map.get(state, :enrolled_at_us)
+        cur_updated = Map.get(state, :connected_at_us)
+        cur_last_seen = Map.get(state, :connected_last_seen_us, cur_updated)
+        db_gen = DateTime.to_unix(ea, :microsecond)
+
+        cond do
+          is_integer(cur_gen) and db_gen > cur_gen ->
+            true
+
+          is_integer(cur_updated) and is_integer(cur_last_seen) and
+            match?(%DateTime{}, updated_at) and match?(%DateTime{}, last_seen_at) ->
+            # Only `Stations.connected/2` advances BOTH `last_seen_at` AND `updated_at`:
+            # `Stations.disconnected/1` only updates `last_seen_at`, and `Stations.rename/3`
+            # only updates `updated_at`.
+            DateTime.to_unix(updated_at, :microsecond) > cur_updated and
+              DateTime.to_unix(last_seen_at, :microsecond) > cur_last_seen
+
+          true ->
+            false
+        end
+
+      {:error, :not_found} ->
+        true
+
+      _ ->
+        false
+    end
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
+  end
+
+  defp legacy_takeover_confirmed?(_), do: false
+
+  defp cmft_protocol_active? do
+    SalixStore.CutoverMarkers.completed_cleanly?("cmft_generation_protocol_v1")
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
+  end
+
+  defp legacy_replaced_sender?(pid) when is_pid(pid) do
+    case SystemsRuntime.get_env(:comma_web, :cmft_legacy_replaced_sender_fn) do
+      fun when is_function(fun, 1) ->
+        fun.(pid) == true
+
+      _ ->
+        sender_node = node(pid)
+
+        if sender_node == node() do
+          # This node always emits `:replaced_v2` before `:replaced`, so an
+          # unpaired local 3-tuple cannot come from a legitimate local takeover.
+          false
+        else
+          try do
+            :erpc.call(
+              sender_node,
+              :erlang,
+              :function_exported,
+              [SalixStore.Stations.Events, :station_replaced, 3],
+              1_000
+            ) == false
+          rescue
+            _ -> false
+          catch
+            _, _ -> false
+          end
+        end
+    end
+  end
+
+  defp socket_generation_current?(%{enrolled_at_us: socket_us}, %{enrolled_at: %DateTime{} = ea})
+       when is_integer(socket_us) do
+    DateTime.to_unix(ea, :microsecond) == socket_us
+  end
+
+  defp socket_generation_current?(_state, _station), do: true
+
   # Re-reads the owner rows; follows a move to another Group. A new socket has
   # no last frame, so every connect is told the state, and with it the
   # workspace id Salix keeps for the Group now and the ids it had before.
   defp refresh(state) do
     case Stations.presence_state(state.station_id, state.origin) do
       {:ok, frame, station} ->
-        state = follow(state, station)
-        reach = StationPresence.reach(station.group_id)
-        text = Jason.encode!(Map.update!(frame, "peers", &StationPresence.with_reach(&1, reach)))
+        if socket_generation_current?(state, station) do
+          state = follow(state, station)
+          reach = StationPresence.reach(station.group_id)
 
-        if text == state.last_frame,
-          do: {:ok, state, nil},
-          else: {:ok, %{state | last_frame: text}, {:text, text}}
+          text =
+            Jason.encode!(Map.update!(frame, "peers", &StationPresence.with_reach(&1, reach)))
 
-      {:error, _} ->
+          if text == state.last_frame,
+            do: {:ok, state, nil},
+            else: {:ok, %{state | last_frame: text}, {:text, text}}
+        else
+          {:replaced, state}
+        end
+
+      {:error, :station_removed} ->
         {:removed, state}
+
+      {:error, _reason} ->
+        {:unavailable, state}
     end
   end
+
+  defp unavailable(state), do: {:stop, :normal, {1011, "stations_unavailable"}, state}
 
   defp follow(%{group_id: group_id} = state, %{group_id: group_id}), do: state
 
@@ -451,6 +795,7 @@ defmodule CommaWeb.StationSocket do
 
   defp ip(v4), do: :inet.parse_ipv4strict_address(String.to_charlist(v4))
 
+  defp replaced(state), do: {:stop, :normal, {4000, "replaced"}, state}
   defp removed(state), do: {:stop, :normal, {4004, "station_removed"}, state}
 
   defp format_channel_error(reason) when is_binary(reason), do: reason

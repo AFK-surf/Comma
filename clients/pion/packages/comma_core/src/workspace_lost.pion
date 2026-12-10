@@ -53,9 +53,60 @@ pub fn Core::workspace_org_icon_hash(self : Core, id : String) -> String {
   }
 }
 
+///|
+/// A workspace's status where it is not yet ready (workspaces.ts:90-92 `toWorkspaceSummary` `status`: provisioning,
+/// failed or suspended), from its decoded record; "" for one that is ready, says none, or is not listed.
+pub fn Core::workspace_status(self : Core, id : String) -> String {
+  match self.workspace(id) {
+    Some(w) => comma_protocol::workspace_summary_status(w)
+    None => ""
+  }
+}
+
+///|
+/// A workspace's organization's status (workspaces.ts:89 `orgStatus`), from its decoded record: None where the server
+/// said none (absent, null or not a string), else what it said, "" too.
+pub fn Core::workspace_org_status(self : Core, id : String) -> Option[String] {
+  match self.workspace(id) {
+    Some(w) => w.org_status
+    None => None
+  }
+}
+
 // `autoRecoverWorkspace`: a person's own (also with no kind) and a guest's.
 fn recovers(kind : String) -> Bool {
   kind == "" || kind == "standard" || kind == "guest"
+}
+
+///|
+/// A workspace's organization role as the server listed it (`org_role`: owner, admin or member; "" none said).
+pub fn Core::workspace_org_role(self : Core, id : String) -> String {
+  self.ws_roles.get(id).unwrap_or("")
+}
+
+///|
+/// Whether the server lets the account create a Team Workspace (the list's `can_create_team_workspace`, the Team
+/// Workspace feature flag; a server that does not say lets it not).
+pub fn Core::can_create_team_workspace(self : Core) -> Bool {
+  self.team_creatable
+}
+
+// (each listed workspace's organization role, and whether a Team Workspace may be created, from the list's JSON)
+fn Core::keep_rights(self : Core, v : json::Json) -> Unit {
+  let roles : Map[String, String] = Map::new()
+  match v.get("data") {
+    Some(json::Json::Array(rows)) => {
+      for r in rows {
+        match (r.get_str("id"), r.get_str("org_role")) {
+          (Some(id), Some(role)) => roles.set(id, role)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  self.ws_roles = roles
+  self.team_creatable = match v.get("can_create_team_workspace") { Some(json::Json::Bool(b)) => b; _ => false }
 }
 
 // Each listed workspace's kind, organization name and org icon revision, from the list's JSON.
@@ -92,6 +143,7 @@ fn Core::keep_lost(self : Core) -> Unit {
 // At a cold start: the kinds of the kept list, and a workspace lost before.
 fn Core::restore_workspace_meta(self : Core, v : json::Json) -> Unit {
   self.ws_meta = meta_of(v)
+  self.keep_rights(v)
   match self.kept_json("lost_ws") {
     Some(l) =>
       match l.get_str("id") {
@@ -135,6 +187,7 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
                 self.lost_ws = Some(LostWorkspaceInfo::{ id, name: w.name, org_name: self.workspace_org_name(id) })
                 self.current_workspace = None
                 self.forget_recommendations()
+                self.forget_upcoming_meetings()
                 self.clear_task_previews()
                 self.keep_lost()
               }
@@ -144,4 +197,5 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
       }
   }
   self.ws_meta = meta
+  self.keep_rights(v)
 }

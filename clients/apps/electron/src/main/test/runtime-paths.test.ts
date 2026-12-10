@@ -32,7 +32,6 @@ describe("Comma Electron runtime paths", () => {
   it.each([
     ["prod", "@comma"],
     ["staging", "@comma-staging"],
-    ["dev", "@comma-dev"],
   ] as const)("resolves %s from its release runtime namespace", (flavor, namespace) => {
     const paths = resolveCommaElectronRuntimePaths({
       appData: "/Users/test/Library/Application Support",

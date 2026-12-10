@@ -120,6 +120,22 @@ export async function startChatRuntimeStub({
   const queuedMessageFailureStatuses = [...messageFailureStatuses];
   const accountBEventResponses = new Set<ServerResponse>();
   let accountBEventStreamCount = 0;
+  const observers = new Set<() => void>();
+  const notifyObservers = () => {
+    for (const observe of observers) observe();
+  };
+  const waitForCondition = (predicate: () => boolean) => {
+    if (predicate()) return Promise.resolve();
+    return new Promise<void>((done) => {
+      const observe = () => {
+        if (!predicate()) return;
+        observers.delete(observe);
+        done();
+      };
+      observers.add(observe);
+      observe();
+    });
+  };
   let notifyAResolutionStarted: (() => void) | undefined;
   let notifyAccountABodyHeadersSent: (() => void) | undefined;
   let notifyBResolutionStarted: (() => void) | undefined;
@@ -145,6 +161,7 @@ export async function startChatRuntimeStub({
     const path = url.pathname;
     const token = bearerToken(req);
     requests.push({ method, path, token });
+    notifyObservers();
 
     if (method === "GET" && path === "/v1/comma/auth/captcha") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -182,6 +199,7 @@ export async function startChatRuntimeStub({
 
     if (method === "POST" && path === "/v1/comma/auth/google/attempt") {
       googleAttempts.push(await readJson(req));
+      notifyObservers();
       await googleAttemptGate;
       writeJson(res, {
         attempt_id: "runtime-google-attempt",
@@ -194,6 +212,7 @@ export async function startChatRuntimeStub({
 
     if (method === "POST" && path === "/v1/comma/auth/google") {
       googleCompletions.push(await readJson(req));
+      notifyObservers();
       if (googleLinkRequired) {
         writeJson(res, {
           challenge_id: "runtime-google-link-challenge",
@@ -374,6 +393,7 @@ export async function startChatRuntimeStub({
         workspaceId: account.workspaceId,
       };
       uploads.push(upload);
+      notifyObservers();
       writeJson(
         res,
         { name: upload.filename, path: upload.path, size: upload.bytes.byteLength },
@@ -429,6 +449,7 @@ export async function startChatRuntimeStub({
         workspaceId: account.workspaceId,
       };
       uploads.push(upload);
+      notifyObservers();
       writeJson(res, { name, path: upload.path, size: bytes.byteLength }, 201);
       return;
     }
@@ -481,6 +502,7 @@ export async function startChatRuntimeStub({
     ) {
       const body = (await readJson(req)) as RuntimeMessageAttempt["body"];
       messageAttempts.push({ body, token });
+      notifyObservers();
       const queuedFailureStatus = queuedMessageFailureStatuses.shift();
       const currentMessageFailureStatus = queuedFailureStatus ?? messageFailureStatus;
       if (currentMessageFailureStatus) {
@@ -522,8 +544,12 @@ export async function startChatRuntimeStub({
       if (controlledAccountBEvents && account === runtimeAccountB) {
         accountBEventStreamCount += 1;
         accountBEventResponses.add(res);
-        res.on("close", () => accountBEventResponses.delete(res));
+        res.on("close", () => {
+          accountBEventResponses.delete(res);
+          notifyObservers();
+        });
         openSse(res);
+        notifyObservers();
         return;
       }
       writeSse(res, {
@@ -649,6 +675,36 @@ export async function startChatRuntimeStub({
     },
     uploads,
     workspaceFileReads,
+    waitForAccountBEventClientCount(count: number) {
+      return waitForCondition(() => accountBEventResponses.size === count);
+    },
+    waitForAccountBEventStreamCount(minCount: number) {
+      return waitForCondition(() => accountBEventStreamCount >= minCount);
+    },
+    waitForGoogleAttempts(minCount: number) {
+      return waitForCondition(() => googleAttempts.length >= minCount);
+    },
+    waitForGoogleCompletions(minCount: number) {
+      return waitForCondition(() => googleCompletions.length >= minCount);
+    },
+    waitForMessageAttempts(
+      minCount: number,
+      filter?: (attempt: RuntimeMessageAttempt) => boolean
+    ) {
+      return waitForCondition(
+        () =>
+          (filter ? messageAttempts.filter(filter).length : messageAttempts.length) >=
+          minCount
+      );
+    },
+    waitForRequest(
+      predicate: (request: { method: string; path: string; token: string }) => boolean
+    ) {
+      return waitForCondition(() => requests.some(predicate));
+    },
+    waitForUploads(minCount: number) {
+      return waitForCondition(() => uploads.length >= minCount);
+    },
   };
 
   function messagesFor(token: string) {

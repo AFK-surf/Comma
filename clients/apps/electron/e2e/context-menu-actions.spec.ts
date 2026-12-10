@@ -16,6 +16,7 @@ import {
 } from "../../../e2e/p0/chat-stub";
 import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
 import { closeElectronTestApp } from "./close-electron-test-app";
+import { waitForApplicationMenuItem } from "./e2e-wait-helpers";
 
 const electronAppDir = resolve(process.cwd(), "apps/electron");
 const electronMain = resolve(electronAppDir, ".vite/build/main.js");
@@ -96,6 +97,8 @@ test(
         .getByRole("button", { name: "Remove clipboard-image.png", exact: true })
         .click();
 
+      await installOsClipboardProbe(app);
+
       await editor.fill("Copy this");
       await writeOsClipboard(app, "before-copy");
       await openRichTextMenu(editor, 0, "Copy this".length);
@@ -103,12 +106,12 @@ test(
       await expect(appWindow.getByRole("menu")).toHaveCount(0);
       await openRichTextMenuFromCurrentSelection(editor);
       await appWindow.getByRole("menuitem", { name: "Copy", exact: true }).click();
-      await expect.poll(() => readOsClipboard(app)).toBe("Copy this");
+      expect(await waitForOsClipboard(app, "Copy this")).toBe("Copy this");
 
       await editor.fill("Cut this");
       await openRichTextMenu(editor, 0, "Cut this".length);
       await appWindow.getByRole("menuitem", { name: "Cut", exact: true }).click();
-      await expect.poll(() => readOsClipboard(app)).toBe("Cut this");
+      expect(await waitForOsClipboard(app, "Cut this")).toBe("Cut this");
       await expect(editor).toHaveText("");
 
       await editor.fill("Paste ");
@@ -128,7 +131,9 @@ test(
       await writeOsClipboard(app, "before-select-all-copy");
       await openRichTextMenuFromCurrentSelection(editor);
       await appWindow.getByRole("menuitem", { name: "Copy", exact: true }).click();
-      await expect.poll(() => readOsClipboard(app)).toBe("Paste through Main");
+      expect(await waitForOsClipboard(app, "Paste through Main")).toBe(
+        "Paste through Main"
+      );
 
       await conversation
         .getByRole("button", { name: "Send message", exact: true })
@@ -140,17 +145,21 @@ test(
         .getByTestId("chat-user-bubble-content")
         .click({ button: "right" });
       await appWindow.getByRole("menuitem", { name: "Copy", exact: true }).click();
-      await expect.poll(() => readOsClipboard(app)).toBe("Paste through Main");
+      expect(await waitForOsClipboard(app, "Paste through Main")).toBe(
+        "Paste through Main"
+      );
 
       await writeOsClipboard(app, "before-copy-link");
       await externalLink.click({ button: "right" });
       await appWindow.getByRole("menuitem", { name: "Copy Link" }).click();
-      await expect.poll(() => readOsClipboard(app)).toBe(externalDocsUrl);
+      expect(await waitForOsClipboard(app, externalDocsUrl)).toBe(externalDocsUrl);
 
       await writeOsClipboard(app, "before-copy-message");
       await externalLink.click({ button: "right" });
       await appWindow.getByRole("menuitem", { name: "Copy message" }).click();
-      await expect.poll(() => readOsClipboard(app)).toBe(assistantReplyMarkdown);
+      expect(await waitForOsClipboard(app, assistantReplyMarkdown)).toBe(
+        assistantReplyMarkdown
+      );
 
       await writeOsClipboard(app, "before-assistant-copy");
       await conversation
@@ -162,7 +171,9 @@ test(
         .getByText("const copiedThroughMain = true")
         .click({ button: "right" });
       await appWindow.getByRole("menuitem", { name: "Copy", exact: true }).click();
-      await expect.poll(() => readOsClipboard(app)).toBe(assistantReplyMarkdown);
+      expect(await waitForOsClipboard(app, assistantReplyMarkdown)).toBe(
+        assistantReplyMarkdown
+      );
 
       await writeOsClipboard(app, "before-assistant-selection-copy");
       await openTextSelectionMenu(
@@ -173,20 +184,36 @@ test(
       await expect(
         appWindow.getByRole("menuitem", { name: "Copy", exact: true })
       ).toBeVisible();
-      await expect
-        .poll(() =>
-          appWindow.evaluate(() => CSS.highlights.has("comma-context-selection"))
+      expect(
+        await appWindow.evaluate(
+          () =>
+            CSS.highlights.has("comma-context-selection") ||
+            new Promise<boolean>((done) => {
+              const check = () => {
+                if (!CSS.highlights.has("comma-context-selection")) return;
+                observer.disconnect();
+                done(true);
+              };
+              const observer = new MutationObserver(check);
+              observer.observe(document.body, {
+                attributes: true,
+                attributeFilter: ["data-comma-context-selection"],
+                subtree: true,
+              });
+              check();
+            })
         )
-        .toBe(true);
+      ).toBe(true);
       await appWindow.getByRole("menuitem", { name: "Copy", exact: true }).click();
-      await expect.poll(() => readOsClipboard(app)).toBe("Selectable");
+      expect(await waitForOsClipboard(app, "Selectable")).toBe("Selectable");
 
       await writeOsClipboard(app, "before-code-copy");
       await conversation.getByRole("button", { name: "Copy code" }).click();
-      await expect
-        .poll(() => readOsClipboard(app))
-        .toBe("const copiedThroughMain = true");
+      expect(await waitForOsClipboard(app, "const copiedThroughMain = true")).toBe(
+        "const copiedThroughMain = true"
+      );
     } finally {
+      await restoreOsClipboardProbe(app).catch(() => {});
       await apiStub.close();
     }
   }
@@ -271,12 +298,86 @@ async function openTextSelectionMenu(target: Locator, start: number, end: number
   );
 }
 
+function installOsClipboardProbe(app: ElectronApplication) {
+  return app.evaluate(({ clipboard }) => {
+    const scope = globalThis as typeof globalThis & {
+      contextMenuClipboardProbe?: {
+        waitForText(expected: string): Promise<string>;
+        restore(): void;
+      };
+    };
+    const { write, writeText } = clipboard;
+    const observers = new Set<() => void>();
+    const notify = () => {
+      for (const observe of observers) observe();
+    };
+    const probe = {
+      async waitForText(expected: string) {
+        const current = await clipboard.readText();
+        if (current === expected) return current;
+        return new Promise<string>((done) => {
+          let settled = false;
+          const observe = () => {
+            void clipboard.readText().then((value) => {
+              if (settled || value !== expected) return;
+              settled = true;
+              observers.delete(observe);
+              done(value);
+            });
+          };
+          observers.add(observe);
+          observe();
+        });
+      },
+      restore() {
+        observers.clear();
+        Reflect.deleteProperty(clipboard, "writeText");
+        if (clipboard.writeText !== writeText) clipboard.writeText = writeText;
+        Reflect.deleteProperty(clipboard, "write");
+        if (clipboard.write !== write) clipboard.write = write;
+        delete scope.contextMenuClipboardProbe;
+      },
+    };
+    scope.contextMenuClipboardProbe = probe;
+    clipboard.writeText = (async (...args: Parameters<typeof clipboard.writeText>) => {
+      const result = await writeText.apply(clipboard, args);
+      notify();
+      return result;
+    }) as typeof clipboard.writeText;
+    clipboard.write = (async (...args: Parameters<typeof clipboard.write>) => {
+      const result = await write.apply(clipboard, args);
+      notify();
+      return result;
+    }) as typeof clipboard.write;
+  });
+}
+
+function restoreOsClipboardProbe(app: ElectronApplication) {
+  return app.evaluate(() =>
+    (
+      globalThis as typeof globalThis & {
+        contextMenuClipboardProbe?: { restore(): void };
+      }
+    ).contextMenuClipboardProbe?.restore()
+  );
+}
+
 function writeOsClipboard(app: ElectronApplication, text: string) {
   return app.evaluate(({ clipboard }, value) => clipboard.writeText(value), text);
 }
 
-function readOsClipboard(app: ElectronApplication) {
-  return app.evaluate(({ clipboard }) => clipboard.readText());
+function waitForOsClipboard(app: ElectronApplication, expected: string) {
+  return app.evaluate(
+    (_, target) =>
+      (
+        globalThis as typeof globalThis & {
+          contextMenuClipboardProbe: {
+            waitForText(expectedText: string): Promise<string>;
+          };
+        }
+      ).contextMenuClipboardProbe.waitForText(target),
+    expected
+  );
 }
 
 test(
@@ -331,13 +432,35 @@ test(
       }
       const devToolsOpen = () =>
         nativeWindow.evaluate((window) => window.webContents.isDevToolsOpened());
+      const waitForDevToolsOpen = (expected: boolean) =>
+        nativeWindow.evaluate((window, wantOpen) => {
+          if (window.webContents.isDevToolsOpened() === wantOpen) {
+            return window.webContents.isDevToolsOpened();
+          }
+          return new Promise<boolean>((done) => {
+            const onChange = () => {
+              if (window.webContents.isDevToolsOpened() !== wantOpen) return;
+              cleanup();
+              done(window.webContents.isDevToolsOpened());
+            };
+            const cleanup = () => {
+              if (wantOpen) window.webContents.off("devtools-opened", onChange);
+              else window.webContents.off("devtools-closed", onChange);
+            };
+            if (wantOpen) window.webContents.on("devtools-opened", onChange);
+            else window.webContents.on("devtools-closed", onChange);
+            if (window.webContents.isDevToolsOpened() === wantOpen) onChange();
+          });
+        }, expected);
       expect(await devToolsOpen()).toBe(false);
       await click("toggle-devtools");
-      await expect.poll(devToolsOpen).toBe(true);
+      expect(await waitForDevToolsOpen(true)).toBe(true);
       await focusElectronWindow(app, nativeWindow);
       await click("toggle-devtools");
-      await expect.poll(devToolsOpen).toBe(false);
-      await expect.poll(async () => (await item("go-inbox"))?.enabled).toBe(true);
+      expect(await waitForDevToolsOpen(false)).toBe(false);
+      expect(
+        (await waitForApplicationMenuItem(app, "go-inbox", { enabled: true })).enabled
+      ).toBe(true);
       expect((await item("go-inbox"))?.icon).toBe(true);
       expect((await item("go-inbox"))?.label).toContain("G → I");
       expect((await item("go-search"))?.accelerator).toMatch(
@@ -348,15 +471,7 @@ test(
         Menu.getApplicationMenu()
       );
       await click("go-inbox");
-      await expect(page.getByTestId("notifications-popover")).toHaveAttribute(
-        "data-mode",
-        "pinned"
-      );
-      await click("go-inbox");
-      await expect(page.getByTestId("notifications-popover")).toHaveAttribute(
-        "data-open",
-        "false"
-      );
+      await expect(page).toHaveURL(/#\/inbox/);
       await click("go-tasks");
       await expect(page).toHaveURL(/#\/tasks/);
       await click("go-comma-assistant");
@@ -370,15 +485,23 @@ test(
       await installedMenu.dispose();
       await click("go-tasks");
       await expect(page).toHaveURL(/#\/tasks/);
-      const before = (await item("toggle-left-sidebar"))?.checked;
+      const before = Boolean((await item("toggle-left-sidebar"))?.checked);
       await click("toggle-left-sidebar");
-      await expect
-        .poll(async () => (await item("toggle-left-sidebar"))?.checked)
-        .toBe(!before);
+      expect(
+        (
+          await waitForApplicationMenuItem(app, "toggle-left-sidebar", {
+            checked: !before,
+          })
+        ).checked
+      ).toBe(!before);
       await page.keyboard.press(process.platform === "darwin" ? "Meta+b" : "Control+b");
-      await expect
-        .poll(async () => (await item("toggle-left-sidebar"))?.checked)
-        .toBe(before);
+      expect(
+        (
+          await waitForApplicationMenuItem(app, "toggle-left-sidebar", {
+            checked: before,
+          })
+        ).checked
+      ).toBe(before);
       await page.evaluate(() =>
         window.commaNative!.appPreferences.update({
           clientSettings: {
@@ -394,13 +517,18 @@ test(
           },
         })
       );
-      await expect
-        .poll(async () => (await item("go-search"))?.accelerator)
-        .toBe("Super+Shift+J");
+      expect(
+        (
+          await waitForApplicationMenuItem(app, "go-search", {
+            accelerator: "Super+Shift+J",
+          })
+        ).accelerator
+      ).toBe("Super+Shift+J");
       await click("browser-new-tab");
-      await expect
-        .poll(async () => (await item("browser-close-tab"))?.enabled)
-        .toBe(true);
+      expect(
+        (await waitForApplicationMenuItem(app, "browser-close-tab", { enabled: true }))
+          .enabled
+      ).toBe(true);
       await click("browser-close-tab");
       await click("go-shortcuts");
       await expect(page).toHaveURL(/category=keyboard-shortcuts/);
@@ -410,7 +538,10 @@ test(
           ({ BrowserWindow }) => BrowserWindow.getFocusedWindow()!
         )
       );
-      await expect.poll(async () => (await item("record-start"))?.enabled).toBe(false);
+      expect(
+        (await waitForApplicationMenuItem(app, "record-start", { enabled: false }))
+          .enabled
+      ).toBe(false);
     } finally {
       await closeElectronTestApp(app);
       await apiStub.close();

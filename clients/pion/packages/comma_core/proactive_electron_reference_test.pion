@@ -1,0 +1,57 @@
+// (the reviewer's Electron-run expectations for the proactive switch: Recommendations at Cue 6c54695f94 driven by
+// oracle.mjs over a held API, logs/electron-reference.log; the Pion steps that match each Electron trace)
+
+test "proactive, as Electron runs it: GET before PUT adopts late read like Electron" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "initial read")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.has_request("GET", path), "refresh outstanding")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  debug_assert(h.respond("PUT", path, 200, "{\"enabled\":false}"), "save returned")
+  debug_assert(h.core.extra().proactive == Some(false), "save applied")
+  debug_assert(h.respond("GET", path, 200, "{\"enabled\":true}"), "older refresh returned")
+  debug_assert(h.core.extra().proactive == Some(true), "Electron adopts the late GET, showing on")
+}
+
+test "proactive, as Electron runs it: R2 a refresh dispatched during a save may still return the prior snapshot" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET",path,200,"{\"enabled\":true}"), "initial read")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  let read_sent = h.has_request("GET", path)
+  debug_assert(h.respond("PUT",path,200,"{\"enabled\":false}"), "save committed")
+  if read_sent { debug_assert(h.respond("GET",path,200,"{\"enabled\":true}"), "stale snapshot delivered") }
+  debug_assert(h.core.extra().proactive == Some(true), "Electron shows the late GET after a save in this sequence")
+}
+
+test "proactive, as Electron runs it: R3 A save ending while B reads must not discard B own initial read" {
+  let h = sd_host()
+  let a = "/v1/comma/groups/g_1/proactive"
+  let b = "/v1/comma/groups/g_2/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET",a,200,"{\"enabled\":true}"),"A initial read")
+  h.cmd(wx(ExtraCmd::SetProactive(false)))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.core.extra().proactive is None && h.has_request("GET",b),"B starts empty")
+  debug_assert(h.respond("PUT",a,200,"{\"enabled\":false}"),"A save")
+  debug_assert(h.respond("GET",b,200,"{\"enabled\":true}"),"B read")
+  debug_assert(h.core.extra().proactive == Some(true),"A save invalidated B successful initial GET")
+}
+
+test "proactive, as Electron runs it: R3 403 reopen temporarily shows cache then restores owner-only" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/proactive"
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET",path,200,"{\"enabled\":true}"),"initial")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET",path,403,"{}"),"no longer owner")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.core.extra().proactive == Some(true),"cached while GET is pending")
+  debug_assert(h.respond("GET",path,403,"{}"),"second refusal")
+  debug_assert(h.core.extra().proactive is None && h.core.extra().proactive_error == Some("owner_only"),"owner-only again once GET completes")
+}

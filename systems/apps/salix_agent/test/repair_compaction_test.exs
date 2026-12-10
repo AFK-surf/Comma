@@ -844,6 +844,63 @@ defmodule SalixAgent.RepairCompactionTest do
       assert SalixAgent.InternalSession.derived_state(handle(repaired)) == :queued
     end
 
+    test "a round its previous owner left active counts once as cut; a queued wake does not",
+         %{agent: a} do
+      handler = "round-cut-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      pid = SystemsRuntime.Proc.self()
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:salix, :session, :round_cut],
+          fn _event, _measurements, metadata, pid ->
+            SystemsRuntime.Proc.send(pid, {:round_cut, metadata})
+          end,
+          pid
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      # A Session with ordinary queued input: its wake repairs nothing.
+      idle_id = "ses1_0000000000000000602"
+
+      {:ok, :created} =
+        SalixAgent.deliver(a, %{session_id: idle_id, content: "hi"}, source_message_id: "hi-1")
+
+      Mock.script([{:final, "answered"}])
+      :ok = InternalSessionFleet.wake(a, idle_id)
+      assert eventually(fn -> assistant?(read_session!(a, idle_id)) end)
+      refute_received {:round_cut, _}
+
+      # A Session stored `active`, as a killed owner leaves it mid model call.
+      cut_id = "ses1_0000000000000000601"
+
+      {:ok, _session} =
+        SalixAgent.TestSupport.SessionFixture.commit(
+          a,
+          cut_id,
+          [
+            %{"type" => "session_created", "session_id" => cut_id},
+            %{
+              "type" => "delivery",
+              "from_queue" => true,
+              "session_id" => cut_id,
+              "message_id" => 1,
+              "content" => "go"
+            },
+            %{"type" => "status", "session_id" => cut_id, "status" => "active"}
+          ],
+          hwm: 1
+        )
+
+      Mock.script([{:final, "resumed"}])
+      :ok = InternalSessionFleet.wake(a, cut_id)
+
+      assert eventually(fn -> assistant?(read_session!(a, cut_id)) end)
+      assert_received {:round_cut, %{kind: "worker", phase: "llm_call"}}
+      refute_received {:round_cut, _}
+    end
+
     test "exhausted visible-reply repair parks runtime wakes until new user input", %{agent: a} do
       session_id = "ses1_0000000000000000601"
 
@@ -1142,6 +1199,9 @@ defmodule SalixAgent.RepairCompactionTest do
 
   # Settles until the condition holds; it fails on clock time if it never does.
   defp eventually(fun, _retries \\ nil), do: settle_until(fun)
+
+  defp assistant?(session),
+    do: Enum.any?(SalixAgent.InternalSession.get(session, :messages), &(&1.role == "assistant"))
 
   # The store hands back an opaque handle; these fixtures assert over the
   # exported state and re-open it whenever a handle is required.

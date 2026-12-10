@@ -77,6 +77,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSourceTest do
 
     assert Enum.map(data["messages"], & &1["messageId"]) == ~w(m1 m3)
     assert length(data["items"]) == 1
+    assert hd(data["messages"])["context"]["text"] =~ "sender: person@example.com"
     assert hd(data["messages"])["context"]["text"] =~ "Please review"
     refute Map.has_key?(data, :source_warnings)
   end
@@ -298,5 +299,47 @@ defmodule CommaWeb.RecommendationOutlookMemberSourceTest do
     assert item["to"] == "Auditor <audit@firm.example>"
     assert item["snippet"] == "Uploaded final access review logs."
     assert item["url"] == "https://outlook.office.com/mail/s2"
+  end
+
+  test "calendarView requests chronological $orderby and admits outlook.cloud.microsoft links" do
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      query = URI.decode_query(uri.query || "")
+
+      case uri.path do
+        "/v1.0/me" ->
+          {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+        "/v1.0/me/calendarView" ->
+          assert query["$orderby"] == "start/dateTime"
+
+          {:ok,
+           %{
+             "value" => [
+               %{
+                 "id" => "ev-1",
+                 "subject" => "Launch Prep",
+                 "start" => %{"dateTime" => "2026-10-03T13:00:00", "timeZone" => "UTC"},
+                 "end" => %{"dateTime" => "2026-10-03T13:30:00", "timeZone" => "UTC"},
+                 "webLink" => "https://outlook.cloud.microsoft/calendar/item/ev-1",
+                 "isAllDay" => false,
+                 "organizer" => %{
+                   "emailAddress" => %{"name" => "Me", "address" => "me@example.com"}
+                 },
+                 "attendees" => [
+                   %{"emailAddress" => %{"name" => "Ada", "address" => "ada@example.com"}}
+                 ]
+               }
+             ]
+           }}
+
+        _ ->
+          {:ok, %{"value" => []}}
+      end
+    end
+
+    assert {:ok, %{"items" => [event]}, _} = Source.read(request, ~U[2026-10-03 12:00:00Z])
+    assert event["id"] == "ev-1"
+    assert event["webUrl"] == "https://outlook.cloud.microsoft/calendar/item/ev-1"
   end
 end

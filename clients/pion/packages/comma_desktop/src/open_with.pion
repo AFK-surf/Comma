@@ -1,0 +1,76 @@
+// The system's applications that open a Drive file (the Download menu's Open in: FilePreviewPanel.tsx FileActionsMenu
+// over the Electron client's `files.listOpenApplications` / `files.openDownload`), through native/open_with.c: Launch
+// Services on macOS, GIO's desktop entries on Linux, the shell's handlers on Windows. An application is listed by the
+// file's name; chosen, the file is saved to Downloads first (MoreHost's `opens`) and handed to it only while the system
+// still lists it for the saved file, never another one in its place.
+
+extern "C" fn comma_open_with_apps(name : Ptr, is_path : Int, out_len : Ptr) -> Ptr
+extern "C" fn comma_open_with_open(path : Ptr, app : Ptr) -> Int
+extern "C" fn comma_open_with_free(p : Ptr) -> Unit
+
+///|
+/// An application the system lists for a file: the id it is chosen by (its bundle path, desktop entry or executable),
+/// the name it shows by, and whether it is the system's default for the file.
+pub struct OpenWithApp {
+  id : String
+  name : String
+  default : Bool
+}
+
+///|
+/// The applications the system lists for a file named `name` (`saved`: a file on disk at `name`, read for what it is),
+/// the default first, at most 32 (native/open_with.c `COMMA_OPEN_WITH_MAX`).
+pub fn system_open_with_apps(name : String, saved~ : Bool = false) -> Array[OpenWithApp] {
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, 0L)
+  let p = comma_open_with_apps(name.as_cstr(), if saved { 1 } else { 0 }, lb)
+  let n = ptr_read_i64(lb, 0L)
+  ptr_free(lb)
+  let text = if ptr_is_null(p) { "" } else { let t = if n > 0L { bytes_from_ptr(p, n.to_int()).to_string() } else { "" }; comma_open_with_free(p); t }
+  open_with_lines(text)
+}
+
+///|
+/// The listing's lines (`id\tname\tdefault`) as applications, the default first.
+pub fn open_with_lines(text : String) -> Array[OpenWithApp] {
+  let first : Array[OpenWithApp] = []
+  let rest : Array[OpenWithApp] = []
+  for line in text.split("\n") {
+    let parts : Array[String] = []
+    for x in line.split("\t") {
+      parts.push(x.to_string())
+    }
+    if parts.length() != 3 || parts[0] == "" || parts[1] == "" {
+      continue
+    }
+    let app = OpenWithApp::{ id: parts[0], name: parts[1], default: parts[2] == "1" }
+    if app.default { first.push(app) } else { rest.push(app) }
+  }
+  for a in rest {
+    first.push(a)
+  }
+  first
+}
+
+///|
+/// The saved file at `path` handed to application `app` (an id `system_open_with_apps` gave) while the system lists it
+/// for that file: whether the system took it.
+pub fn system_open_with(path : String, app : String) -> Bool {
+  comma_open_with_open(path.as_cstr(), app.as_cstr()) != 0
+}
+
+///|
+/// comma_app's Open with over the system's applications: those listed for a file's name, and a chosen one asked of
+/// `open` (the Drive file, the application's id).
+pub fn open_with_port(open : (String, String) -> Unit, apps~ : (String) -> Array[OpenWithApp] = fn(name : String) { system_open_with_apps(name) }) -> comma_app::OpenWith {
+  comma_app::OpenWith::{
+    apps: fn(name : String) {
+      let out : Array[(String, String)] = []
+      for a in apps(name) {
+        out.push((a.id, a.name))
+      }
+      out
+    },
+    open,
+  }
+}

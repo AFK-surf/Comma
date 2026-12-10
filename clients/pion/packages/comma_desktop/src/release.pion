@@ -8,27 +8,43 @@
 // `<feed_base>/comma/pion/<channel>/<platform>/release.json`: one per channel and platform, apart from the Electron
 // app's `comma/electron/<channel>` feeds. The feed follows the channel the build was packed for, never `--env`: a
 // staging build pointed at the production API still updates from the staging feed.
+//
+// A build is packed with one of two identities (`identity` in build.json): its own (`surf.comma.desktop.pion`, beside
+// the Electron app), or the Electron app's (`surf.comma.desktop`, `inherit`: the build that takes the Electron app's
+// place). The two never share a data directory, a secret store entry or a feed.
 
 import "comma_app_state"
+import "comma_net"
 import "comma_protocol"
 import "json"
 import "updater"
+
+#derive(Eq)
+pub enum AppIdentity {
+  // `surf.comma.desktop.pion[.staging]`: the app beside the Electron app.
+  Own
+  // `surf.comma.desktop[.staging]`: the Electron app's bundle identifier, AppUserModelID and Velopack package id
+  // (clients/apps/electron/src/release-config.ts), for the build that replaces it in place.
+  Inherit
+}
 
 pub struct BuildInfo {
   pub version : String
   pub version_code : Int
   pub channel : comma_protocol::CommaChannel
   pub feed_base : String
+  pub identity : AppIdentity
 }
 
 ///|
 /// A program with no `build.json`: run where it was built.
 pub fn dev_build() -> BuildInfo {
-  BuildInfo::{ version: "0.1.0", version_code: 0, channel: comma_protocol::CommaChannel::Staging, feed_base: "" }
+  BuildInfo::{ version: "0.1.0", version_code: 0, channel: comma_protocol::CommaChannel::Staging, feed_base: "", identity: AppIdentity::Own }
 }
 
 ///|
-/// `build.json` as the packaging scripts write it: `{"version","versionCode","channel","feedBase"}`.
+/// `build.json` as the packaging scripts write it: `{"version","versionCode","channel","feedBase","identity"}` (no
+/// `identity`: `own`).
 pub fn parse_build_info(text : String) -> Result[BuildInfo, String] {
   let v = match json::parse(text) {
     Ok(v) => v
@@ -51,7 +67,12 @@ pub fn parse_build_info(text : String) -> Result[BuildInfo, String] {
     Some(s) => s
     None => ""
   }
-  Ok(BuildInfo::{ version, version_code, channel, feed_base })
+  let identity = match v.get_str("identity") {
+    None | Some("own") => AppIdentity::Own
+    Some("inherit") => AppIdentity::Inherit
+    _ => return Err("build.json's identity is neither own nor inherit")
+  }
+  Ok(BuildInfo::{ version, version_code, channel, feed_base, identity })
 }
 
 ///|
@@ -74,7 +95,118 @@ pub fn default_feed(info : BuildInfo, os : DesktopOs) -> String {
   if base == "" || info.version_code <= 0 {
     return ""
   }
-  base + "/comma/pion/" + info.channel.name() + "/" + platform_slug(os) + "/release.json"
+  base + "/comma/pion/" + feed_channel(info) + "/" + platform_slug(os) + "/release.json"
+}
+
+// (an inheriting build's feed is a folder of its own: `<channel>-inherit`)
+fn feed_channel(info : BuildInfo) -> String {
+  match info.identity {
+    AppIdentity::Own => info.channel.name()
+    AppIdentity::Inherit => info.channel.name() + "-inherit"
+  }
+}
+
+extern "C" fn comma_packed_identity(out_len : Ptr) -> Ptr
+
+///|
+/// What the program was packed as (`comma_desktop --build-identity`, which the packaging scripts ask before they write
+/// `identity` into build.json): `app_id=<id>` (Windows: the AppUserModelID, by which a second launch finds the running
+/// one, Invar's win_life.h; macOS: the bundle identifier; "" where the program has none) and, where it has one,
+/// `shaders=<folder>`, one per line. `settings` is the program's NAME=VALUE lines (`MBUI_ENV`).
+pub fn packed_identity_report(settings : String) -> String {
+  let mut id = ""
+  let mut shaders = ""
+  for line in settings.split("\n") {
+    let l = line.trim("\r").to_string()
+    let at = l.index_of("=")
+    if at > 0 {
+      let name = l.slice(0, at)
+      if name == "MBUI_APP_ID" {
+        id = l.slice(at + 1, l.length())
+      } else if name == "MBUI_SHADERS" {
+        shaders = l.slice(at + 1, l.length())
+      }
+    }
+  }
+  "app_id=" + id + "\n" + (if shaders == "" { "" } else { "shaders=" + shaders + "\n" })
+}
+
+///| This program's `packed_identity_report`.
+pub fn packed_identity() -> String {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = comma_packed_identity(out_len)
+  let n = ptr_read_i64(out_len, 0L)
+  ptr_free(out_len)
+  if ptr_is_null(p) {
+    return packed_identity_report("")
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  ptr_free(p)
+  packed_identity_report(b.to_string())
+}
+
+///|
+/// The app's identifier as the system knows it (the bundle identifier, the AppUserModelID), as the packaging scripts
+/// give it.
+pub fn app_id(info : BuildInfo) -> String {
+  let base = match info.identity {
+    AppIdentity::Own => "surf.comma.desktop.pion"
+    AppIdentity::Inherit => "surf.comma.desktop"
+  }
+  match info.channel {
+    comma_protocol::CommaChannel::Prod => base
+    _ => base + "." + info.channel.name()
+  }
+}
+
+///|
+/// Where the app keeps its data for `channel` (the build's own, or `--env`'s). An own build: Windows
+/// `%LOCALAPPDATA%\\Comma Pion\\<channel>`, macOS `~/Library/Application Support/Comma Pion/<channel>`, Linux
+/// `$XDG_DATA_HOME/comma-pion/<channel>`. An inheriting build: the same bases with its app id in place of `Comma Pion`
+/// (`.../surf.comma.desktop.staging/staging`; on Windows `%LOCALAPPDATA%\\Comma\\<app id>\\<channel>`), so the two
+/// identities never share one.
+pub fn data_dir_for(os : DesktopOs, env : (String) -> Option[String], channel : comma_protocol::CommaChannel, info : BuildInfo) -> String {
+  let name = channel.name()
+  let home = env("HOME").unwrap_or(".")
+  match os {
+    DesktopOs::Windows => {
+      // (per user, per machine: the sealed secrets never roam)
+      let base = match env("LOCALAPPDATA") {
+        Some(x) if x != "" => x
+        _ => env("USERPROFILE").unwrap_or(".") + "\\AppData\\Local"
+      }
+      match info.identity {
+        AppIdentity::Own => base + "\\Comma Pion\\" + name
+        // (never %LOCALAPPDATA%\\<app id>: the Electron app's Velopack install folder, which an uninstall removes whole)
+        AppIdentity::Inherit => base + "\\Comma\\" + app_id(info) + "\\" + name
+      }
+    }
+    DesktopOs::MacOS =>
+    match info.identity {
+      AppIdentity::Own => home + "/Library/Application Support/Comma Pion/" + name
+      AppIdentity::Inherit => home + "/Library/Application Support/" + app_id(info) + "/" + name
+    }
+    DesktopOs::Linux => {
+      let base = match env("XDG_DATA_HOME") {
+        Some(x) if x != "" => x
+        _ => home + "/.local/share"
+      }
+      match info.identity {
+        AppIdentity::Own => base + "/comma-pion/" + name
+        AppIdentity::Inherit => base + "/" + app_id(info) + "/" + name
+      }
+    }
+  }
+}
+
+///|
+/// The platform secret store's service the credential vault is kept under (comma_net's secret.pion).
+pub fn secret_service(channel : comma_protocol::CommaChannel, info : BuildInfo) -> String {
+  match info.identity {
+    AppIdentity::Own => comma_net::KEYCHAIN_SERVICE + "." + channel.name()
+    AppIdentity::Inherit => app_id(info) + ".vault." + channel.name()
+  }
 }
 
 ///|

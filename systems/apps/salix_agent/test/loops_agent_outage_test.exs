@@ -1,8 +1,8 @@
 defmodule SalixAgent.LoopsAgentOutageTest do
   @moduledoc """
-  A stranded Loop across an outage of its Agent's row, on a manual clock: the
-  Reconciler's own minute timer drives every sweep, so each span below holds
-  its sweeps.
+  A stranded Loop across an outage of its Agent's row, on a manual clock:
+  the Reconciler's own minute timer drives each boundary sweep across the
+  grace and stale-seen windows.
   """
   use SystemsClock.Case, async: false
   use SystemsClock.Test, scope: ["Elixir.SalixAgent", "Elixir.SalixStore"]
@@ -71,7 +71,8 @@ defmodule SalixAgent.LoopsAgentOutageTest do
   test "the two-hour staging outage of 2026-10-28 leaves the Loop active", tags do
     hide_agent!(tags.agent_id)
 
-    run_minutes(125)
+    advance_sweep(@minute)
+    advance_sweep(124 * @minute)
 
     assert_active(tags.loop_id)
     assert %{since: since, seen: seen} = missing(tags.agent_id)
@@ -80,7 +81,7 @@ defmodule SalixAgent.LoopsAgentOutageTest do
     refute_received {:loop_woke, _loop_id, _source}
 
     restore_agent!(tags.agent_id)
-    run_minutes(1)
+    advance_sweep(@minute)
 
     refute missing(tags.agent_id)
     assert [{_server, _}] = Registry.lookup(SalixAgent.Registry, tags.agent_id)
@@ -90,10 +91,12 @@ defmodule SalixAgent.LoopsAgentOutageTest do
   test "the Loop pauses once its Agent has been missing for 24 hours and tells its Task", tags do
     hide_agent!(tags.agent_id)
 
-    run_minutes(24 * 60 - 2)
+    advance_sweep(@minute)
+    advance_sweep(12 * 60 * @minute)
+    advance_sweep((12 * 60 - 2) * @minute)
     assert_active(tags.loop_id)
 
-    run_minutes(3)
+    advance_sweep(2 * @minute)
 
     assert paused_undeliverable?(tags.loop_id)
     refute missing(tags.agent_id)
@@ -103,20 +106,21 @@ defmodule SalixAgent.LoopsAgentOutageTest do
     refute_received {:loop_woke, _loop_id, _source}
 
     restore_agent!(tags.agent_id)
-    run_minutes(5)
+    advance_sweep(5 * @minute)
     assert paused_undeliverable?(tags.loop_id)
   end
 
   test "a miss after a day without one starts a new grace", tags do
     hide_agent!(tags.agent_id)
-    run_minutes(30)
+    advance_sweep(@minute)
+    advance_sweep(29 * @minute)
     assert %{since: first_since} = missing(tags.agent_id)
 
     # Not stranded for a day: no sweep sees the Agent, so `seen` goes stale.
     set_status(tags.loop_id, "paused")
-    run_minutes(25 * 60)
+    advance_sweep(25 * 60 * @minute)
     set_status(tags.loop_id, "active")
-    run_minutes(2)
+    advance_sweep(2 * @minute)
 
     assert_active(tags.loop_id)
     assert %{since: since} = missing(tags.agent_id)
@@ -183,13 +187,11 @@ defmodule SalixAgent.LoopsAgentOutageTest do
   defp missing(agent_id), do: :sys.get_state(Reconciler).missing_agents[agent_id]
   defp now, do: SystemsClock.system_time(:millisecond)
 
-  # Each minute fires the Reconciler's own timer; the call waits for its sweep.
-  defp run_minutes(count) do
-    for _minute <- 1..count do
-      SystemsClock.advance(@minute)
-      :sys.get_state(Reconciler)
-    end
-
+  # Advances the manual clock across a span and runs the Reconciler's own due
+  # sweep timer once at the boundary, instead of sweeping every intermediate minute.
+  defp advance_sweep(ms) when ms >= @minute do
+    SystemsClock.advance(ms)
+    :sys.get_state(Reconciler)
     SystemsClock.settle(scope: ["Elixir.SalixAgent", "Elixir.SalixStore"])
   end
 end

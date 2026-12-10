@@ -1,0 +1,143 @@
+// The avatar's faces as useProfileAvatarUrl.ts reads them: a face made after a failed read reads it anew; a face whose
+// read failed asks nothing more on its own, is read again (once for all its faces) as the window comes back to the
+// front, and shows the picture another read brings; a refusal the next read would meet too is not read again.
+
+import "comma_app_state"
+import "comma_ui"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+let af_key : String = "team-avatar::av_1"
+
+fn af_asks(fx : Array[comma_app_state::Effect], from : Int) -> Int {
+  let mut n = 0
+  for i, e in fx {
+    if i >= from && e == comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(af_key)) {
+      n += 1
+    }
+  }
+  n
+}
+
+fn af_fed(m : comma_app_state::AppModel, st : comma_app_state::MediaState) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(af_key, st))))
+}
+
+fn af_refocus(t : ui::Tester) -> Unit {
+  t.set_window_state(0, true, false)
+  t.run_for(50.0)
+  t.set_window_state(0, true, true)
+  t.run_for(50.0)
+}
+
+test "avatar faces: a face made after a failed read reads it anew, never showing the failure kept" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  af_fed(m, comma_app_state::MediaState::MediaRefused("network"))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, avatar_id: "av_1" })))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(af_asks(fx, 0) == 1, "read anew once for the faces made: \{af_asks(fx, 0)}")
+  t.dispose()
+}
+
+test "avatar faces: a transient failure waits for the window's return, read once for every face; a 4xx never" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, avatar_id: "av_1" }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile, feed~)
+  debug_assert(af_asks(fx, 0) == 1, "read once as shown")
+  af_fed(m, comma_app_state::MediaState::MediaRefused("network"))
+  t.run_for(300.0)
+  let failed_at = fx.length()
+  debug_assert(af_asks(fx, failed_at) == 0, "the failed face asks nothing more on its own")
+  af_refocus(t)
+  debug_assert(af_asks(fx, failed_at) == 1, "the window back: read again once for all its faces (\{af_asks(fx, failed_at)})")
+  af_fed(m, comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, b'\xFF')), "image/png"))
+  t.run_for(100.0)
+  debug_assert(own_avatar_src(m) is Some(_), "the waiting face shows what the read brought")
+  // (a refusal the next read would meet too)
+  af_fed(m, comma_app_state::MediaState::MediaRefused("not_found"))
+  t.run_for(100.0)
+  let refused_at = fx.length()
+  af_refocus(t)
+  debug_assert(af_asks(fx, refused_at) == 0, "a 4xx refusal is not read again")
+  t.dispose()
+}
+
+test "avatar faces: a failed read waiting with the window in front is read again once the connection is back (online)" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, avatar_id: "av_1" }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile, feed~)
+  af_fed(m, comma_app_state::MediaState::MediaRefused("network"))
+  t.run_for(300.0)
+  let failed_at = fx.length()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ConnectionBack(1))))
+  t.run_for(100.0)
+  debug_assert(af_asks(fx, failed_at) == 1, "the connection back: read again once for all its faces (\{af_asks(fx, failed_at)})")
+  // (a refusal the next read would meet too, the server's own code under a 404: not read again)
+  af_fed(m, comma_app_state::MediaState::MediaRefused("http_404:missing_icon"))
+  t.run_for(100.0)
+  let refused_at = fx.length()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ConnectionBack(2))))
+  t.run_for(100.0)
+  debug_assert(af_asks(fx, refused_at) == 0, "a 404 with its own code is not read again")
+  t.dispose()
+}
+
+// (the drawn pictures of the avatar at revision `rev`)
+fn af_shown(t : ui::Tester, rev : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.image is Some((src, _, _)) && src.contains("team-avatar::" + rev) && d.alpha > 0.5 {
+      n += 1
+    }
+  }
+  n
+}
+
+test "avatar faces: a new revision read keeps the picture before it shown until it is here, never the initials between" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, avatar_id: "av_1" }
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Profile, feed~)
+  af_fed(m, comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, b'\xFF')), "image/png"))
+  t.run_for(300.0)
+  let before = af_shown(t, "av_1")
+  debug_assert(before > 0, "the saved picture shown")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), avatar_id: "av_2" })))
+  t.run_for(300.0)
+  debug_assert(m.media_of("team-avatar::av_2") == Some(comma_app_state::MediaState::MediaAsked), "the new revision read")
+  debug_assert(af_shown(t, "av_1") == before && af_shown(t, "av_2") == 0, "the picture before stays while it is read: \{af_shown(t, "av_1")} of \{before}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("team-avatar::av_2", comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, b'\x80')), "image/png")))))
+  t.run_for(300.0)
+  debug_assert(af_shown(t, "av_2") == before && af_shown(t, "av_1") == 0, "the new one once here: \{af_shown(t, "av_2")}")
+  t.dispose()
+}
+
+test "avatar faces: a team's org icon replaced keeps the icon before it on the same face until the new one is here" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let first = comma_app_state::WorkspaceRef::{ id: "ws_t", name: "Team", kind: "team", org_name: "Team", icon_hash: "v1", status: "", org_status: None }
+  let workspace = signals::signal(first)
+  let t = ui::Tester::tree(fn(root : view::View) { workspace_face(root, m, fn() { Some(workspace.get()) }) }, w=200.0, h=200.0, theme=comma_ui::ui_theme)
+  let old = org_icon_key("ws_t", "v1")
+  let next = org_icon_key("ws_t", "v2")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(old, comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, b'\xFF')), "image/png")))))
+  let shows = fn(k : String) {
+    for d in t.drawn() {
+      if d.image is Some((src, _, _)) && src.contains(k) && d.alpha > 0.5 {
+        return true
+      }
+    }
+    false
+  }
+  t.run_for(300.0)
+  debug_assert(shows(old), "the org icon shown")
+  workspace.set(comma_app_state::WorkspaceRef::{ ..first, icon_hash: "v2", status: "", org_status: None })
+  t.run_for(300.0)
+  debug_assert(m.media_of(next) == Some(comma_app_state::MediaState::MediaAsked), "the new revision read")
+  debug_assert(shows(old) && !shows(next), "the icon before stays while the new one is read")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(next, comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, b'\x80')), "image/png")))))
+  t.run_for(300.0)
+  debug_assert(shows(next) && !shows(old), "the new icon once here")
+  t.dispose()
+}

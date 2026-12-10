@@ -12,11 +12,11 @@ import "ui"
 import "view"
 
 fn ssa_page(tab : comma_app_state::SettingsTab, w~ : Double = 1440.0, h~ : Double = 900.0, before~ : (comma_app_state::AppModel) -> Unit = fn(_m) { () }) -> (comma_app_state::AppModel, ui::Tester) {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   before(m)
   m.act(comma_app_state::AppAction::OpenSettings(tab))
   let t = page(m, w~, h~)
-  t.run_shown(800.0)
+  t.run_for(800.0)
   (m, t)
 }
 
@@ -74,10 +74,13 @@ test "P1-020: Settings at 960×820 and 720×520 stays inside the window's xl ins
       Some(c) => c
       None => { debug_assert(false, "the close button in the card"); panic() }
     }
+    // (#48: `[&_.comma-icon-slot]:size-6` in the md icon button: a 40 box round a 24 X, as Electron's)
+    let (_, _, bw, bh) = close.rect
+    debug_assert(bw == 40.0 && bh == 40.0, "\{w}×\{h}: the close button 40×40 (\{bw}×\{bh})")
     let (cx, cy) = ssa_center(close)
     debug_assert(cx > 0.0 && cx < w && cy > 0.0 && cy < h, "\{w}×\{h}: the close button in the window (\{cx}, \{cy})")
     t.tap(cx, cy)
-    t.run_shown(400.0)
+    t.run_for(400.0)
     debug_assert(m.settings.get() == None, "\{w}×\{h}: closed by it")
     t.dispose()
   }
@@ -87,7 +90,7 @@ test "P1-020: on a card 700 wide or narrower the categories are a tab row; a tab
   let (m, t) = ssa_page(comma_app_state::SettingsTab::General, w=720.0, h=520.0)
   debug_assert(t.query(view::Role::TextField, label=msg("settings_search")) is None, "no search in the tab row")
   t.click(view::Role::Button, label=msg("settings_privacy"))
-  t.run_shown(300.0)
+  t.run_for(300.0)
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Privacy), "Privacy shown")
   t.dispose()
 }
@@ -97,24 +100,24 @@ test "P1-062: a rail row lights whole under the pointer over 50ms and goes back;
   let row = ssa_node(t, view::Role::Button, msg("settings_privacy"))
   let (cx, cy) = ssa_center(row)
   t.move_to(1.0, 1.0)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   t.move_to(cx, cy)
-  t.run_shown(60.0)
+  t.run_for(60.0)
   let c = comma_ui::colors()
   debug_assert(ssa_ground_at(t, row.rect) == c.sidebar_bg_item, "lit: \{ssa_ground_at(t, row.rect)} != \{c.sidebar_bg_item}")
   debug_assert(ssa_ink_of(t, msg("settings_privacy"), row.rect) == c.sidebar_text_highlight, "its words highlighted")
   t.move_to(1.0, 1.0)
-  t.run_shown(60.0)
+  t.run_for(60.0)
   debug_assert((ssa_ground_at(t, row.rect) & 0xFFL) == 0L, "clear again")
   debug_assert(ssa_ink_of(t, msg("settings_privacy"), row.rect) == c.sidebar_text_secondary, "its words secondary again")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let name = m.account.get().name
   let edit = ssa_node(t, view::Role::Button, msg("settings_profile_edit_name") + ": " + name)
   debug_assert(ssa_ink_of(t, name, edit.rect) == c.text_quaternary, "at rest quaternary")
   let (ex, ey) = ssa_center(edit)
   t.move_to(ex, ey)
-  t.run_shown(60.0)
+  t.run_for(60.0)
   debug_assert(ssa_ink_of(t, name, edit.rect) == comma_ui::colors().button_tertiary_fg_hover, "hovered: button-tertiary-fg-hover")
   t.dispose()
 }
@@ -123,11 +126,11 @@ test "P1-158: the search finds Launch at login and Redeem code; chosen, its cate
   let (m, t) = ssa_page(comma_app_state::SettingsTab::Privacy)
   t.tap_text(msg("settings_search_placeholder"))
   t.type_text("launch at login")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   let hit = ssa_node(t, view::Role::Button, msg("settings_launch_at_login"))
   let (hx, hy) = ssa_center(hit)
   t.tap(hx, hy)
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::General), "General shown")
   debug_assert(m.settings_query.get() == "", "the search cleared")
   let row = ssa_node(t, view::Role::Group, msg("settings_launch_at_login"))
@@ -137,10 +140,10 @@ test "P1-158: the search finds Launch at login and Redeem code; chosen, its cate
   let (_, ry, _, rh) = row.rect
   debug_assert(ry >= ay - 0.5 && ry + rh <= ay + ah + 0.5, "the row in the content's view (\{ry}+\{rh} in \{ay}+\{ah})")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("redeem")))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(shows(t, msg("settings_usage_billing") + " · " + msg("settings_redeem_credits")), "under Usage & billing: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("settings_redeem_code"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::UsageBilling), "Usage & billing shown")
   t.dispose()
 }
@@ -151,13 +154,13 @@ test "P1-060: Theme Studio's pad: H dragged across turns the hue by its share of
   })
   // (Custom chosen: its trigger opens Theme Studio)
   t.click(view::Role::Button, label=msg("settings_theme_select") + ": " + msg("settings_theme_custom"))
-  t.run_shown(600.0)
+  t.run_for(600.0)
   let pad = ssa_node(t, view::Role::Group, msg("settings_theme_custom_canvas"))
   let (px, py, pw, ph) = pad.rect
   let (hx, hy) = ssa_center(ssa_node(t, view::Role::Slider, msg("settings_theme_custom_hue")))
   let hue0 = m.studio.get().hue
   t.drag(hx, hy, hx + 60.0, hy)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let turned = m.studio.get().hue - hue0
   debug_assert((turned - 60.0 / pw * 360.0).abs() <= 2.0, "hue turned \{turned}, the pad \{pw} wide")
   // (a press low on the pad's left: the nearest indicator comes under it)
@@ -176,19 +179,19 @@ test "P1-060: Theme Studio's pad: H dragged across turns the hue by its share of
   // (motion reduced: it is placed under the press at once, its size's own way aside)
   t.set_reduce_motion(true)
   t.tap(tx, ty)
-  t.run_shown(300.0)
+  t.run_for(300.0)
   let (nx, ny) = ssa_center(ssa_node(t, view::Role::Slider, nearest))
   debug_assert((nx - tx).abs() < 2.0 && (ny - ty).abs() < 2.0, "\{nearest} under the press: (\{nx}, \{ny}) for (\{tx}, \{ty})")
   // (L pressed: it has the keys)
   let (lx, ly) = ssa_center(ssa_node(t, view::Role::Slider, msg("settings_theme_custom_lightness")))
   t.tap(lx, ly)
-  t.run_shown(200.0)
+  t.run_for(200.0)
   let l0 = m.studio.get().lightness
   t.key(ui::key_code_right)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert((m.studio.get().lightness - (l0 + 0.01)).abs() < 0.000001, "→: \{l0} to \{m.studio.get().lightness}")
   t.key(ui::key_code_end)
-  t.run_shown(100.0)
+  t.run_for(100.0)
   debug_assert(m.studio.get().lightness == comma_tokens::theme_lightness_max, "End: the most")
   t.dispose()
   ssa_end()
@@ -198,7 +201,7 @@ test "P1-138: the theme picker lists six themes with their swatches and separato
   let (m, t) = ssa_page(comma_app_state::SettingsTab::Appearance)
   let open_menu = fn() {
     t.click(view::Role::Button, label=msg("settings_theme_select") + ": " + theme_label(m.theme.get()))
-    t.run_shown(400.0)
+    t.run_for(400.0)
   }
   open_menu()
   let menu = ssa_node(t, view::Role::Menu, msg("settings_theme_select"))
@@ -215,7 +218,7 @@ test "P1-138: the theme picker lists six themes with their swatches and separato
   debug_assert(swatches == 6, "a swatch each: \{swatches}")
   let pick = fn(label : String) {
     t.click(view::Role::MenuItem, label~)
-    t.run_shown(400.0)
+    t.run_for(400.0)
   }
   pick(msg("settings_appearance_dark"))
   debug_assert(m.theme.get() == comma_app_state::ThemeChoice::Dark && comma_ui::is_dark(), "Dark draws dark")
@@ -235,13 +238,13 @@ test "P1-138: the theme picker lists six themes with their swatches and separato
 }
 
 test "P1-252: the font family picker lists this machine's families each in its own face; chosen, the app's words take it" {
-  let m = comma_app_state::AppModel::new()
+  let m = comma_app_state::AppModel::new(tasks=[])
   let t = page(m)
   t.set_local_fonts("[\"Menlo\",\"PingFang SC\"]")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
-  t.run_shown(800.0)
+  t.run_for(800.0)
   t.click(view::Role::Button, label=msg("settings_font_family") + ": " + msg("settings_default"))
-  t.run_shown(400.0)
+  t.run_for(400.0)
   for fam in ["Menlo", "PingFang SC"] {
     debug_assert(t.query(view::Role::MenuItem, label=fam) is Some(_), "\{fam} listed")
     let mut in_face = false
@@ -256,7 +259,7 @@ test "P1-252: the font family picker lists this machine's families each in its o
     debug_assert(in_face, "\{fam} drawn in its own face")
   }
   t.click(view::Role::MenuItem, label="Menlo")
-  t.run_shown(400.0)
+  t.run_for(400.0)
   debug_assert(m.pref("fontFamily", "") == "Menlo", "kept: \{m.pref("fontFamily", "")}")
   debug_assert(t.family_given(hostapi::face_ui) == "Menlo", "the app's words in Menlo: \{t.family_given(hostapi::face_ui)}")
   t.dispose()

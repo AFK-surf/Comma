@@ -93,6 +93,11 @@ export async function openNativePlatformExternalUrl(url: string): Promise<void> 
     return;
   }
 
+  // A mail compose link hands off to the mail app: a new tab would stay blank.
+  if (/^mailto:/i.test(url)) {
+    window.location.assign(url);
+    return;
+  }
   window.open(url, "_blank", "noopener,noreferrer");
 }
 

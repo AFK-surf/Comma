@@ -32,11 +32,24 @@ struct WebReq {
   auth : Bool
   mut status : Int
   mut headers : Array[(String, String)]
-  mut body : Bytes
+  // The body's chunks as they came and their total size, joined once at the end: appending each chunk to one body
+  // copied all of it again per chunk (a 50 MiB answer in 1 MiB chunks copied 1.3 GB).
+  mut parts : Array[Bytes]
+  mut size : Int
   // The body passed `max` (RESPONSE_MAX; a web picture's own bound): the request fails at its end rather than hand the
   // core part of it.
   mut overflow : Bool
   max : Int
+}
+
+fn WebReq::body(self : WebReq) -> Bytes {
+  let out = Bytes::new(self.size)
+  let mut at = 0
+  for p in self.parts {
+    p.blit_to(out, 0, at, p.length())
+    at = at + p.length()
+  }
+  out
 }
 
 // The largest answer body kept (comma_core reads a hosted Drive file of at most 50 MiB).
@@ -424,6 +437,10 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     }
     comma_core::Effect::VoiceCallOpen(id, _, _, _, _) => self.inputs.push(comma_core::Input::VoiceCallClosed(id, 0, "unsupported"))
     comma_core::Effect::VoiceCallSend(_, _) | comma_core::Effect::VoiceCallClose(_, _) => ()
+    // (the browser's mesh is the web app's own worker's, not this app's yet: a station is not reached from here)
+    comma_core::Effect::MeshOpen(id, _, _, _) => self.inputs.push(comma_core::Input::MeshOpened(id, Err("unsupported")))
+    comma_core::Effect::MeshAsk(id, _, _) => self.inputs.push(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed("unavailable", "unsupported")))
+    comma_core::Effect::MeshCancel(_) | comma_core::Effect::MeshReset => ()
   }
 }
 
@@ -504,7 +521,7 @@ fn WebApp::send(self : WebApp, id : Int, req : comma_core::HttpRequest, stream :
     return
   }
   let url = api_base + req.path
-  self.reqs.set(id, WebReq::{ path: req.path, stream, auth: req.lease.is_none(), status: 0, headers: [], body: Bytes::new(0), overflow: false, max: RESPONSE_MAX })
+  self.reqs.set(id, WebReq::{ path: req.path, stream, auth: req.lease.is_none(), status: 0, headers: [], parts: [], size: 0, overflow: false, max: RESPONSE_MAX })
   let headers_json = comma_protocol::encode(json::Json::obj(pairs))
   // Public credential-free endpoints (e.g. task shares, IM guest preview) omit credentials so `ACAO: *` passes CORS.
   let allow_creds = web_cookie && !is_public && trusted_api
@@ -523,7 +540,7 @@ fn WebApp::send(self : WebApp, id : Int, req : comma_core::HttpRequest, stream :
 // credential of the app's (the bearer stays in `book`); cross-origin it carries no cookie. One its server does not
 // allow this page to read (CORS) ends as a network failure; a body past `max` fails `too_large`.
 fn WebApp::web_get(self : WebApp, id : Int, url : String, max : Int) -> Unit {
-  self.reqs.set(id, WebReq::{ path: url, stream: false, auth: false, status: 0, headers: [], body: Bytes::new(0), overflow: false, max })
+  self.reqs.set(id, WebReq::{ path: url, stream: false, auth: false, status: 0, headers: [], parts: [], size: 0, overflow: false, max })
   let got = hostapi::http_open(id, "GET", url, "{\"accept\":\"image/*\"}", Bytes::new(0))
   if got != hostapi::http_started {
     self.reqs.remove(id)
@@ -571,8 +588,9 @@ fn WebApp::on_http(self : WebApp, ev : hostapi::HttpEvent) -> Unit {
     hostapi::HttpEvent::Chunk(_, data) =>
     if r.stream && ok {
       self.input(comma_core::Input::StreamChunk(id, data))
-    } else if r.body.length() + data.length() <= r.max {
-      r.body = r.body.concat(data)
+    } else if r.size + data.length() <= r.max {
+      r.parts.push(data)
+      r.size = r.size + data.length()
     } else {
       r.overflow = true
     }
@@ -583,14 +601,14 @@ fn WebApp::on_http(self : WebApp, ev : hostapi::HttpEvent) -> Unit {
           self.input(comma_core::Input::StreamEnded(id, None))
         } else {
           // (a refused stream: its head and its body, bounded)
-          self.input(comma_core::Input::StreamOpened(id, r.status, r.body))
+          self.input(comma_core::Input::StreamOpened(id, r.status, r.body()))
         }
       } else if r.overflow {
         self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed(if r.max < RESPONSE_MAX { "too_large" } else { "response too large" })))
       } else if r.status >= 300 && r.status < 400 {
         self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("redirect refused")))
       } else {
-        let body = if r.auth && !self.core.is_web_cookie() { self.book.strip_issued(self.core.config().api_base_url, r.body.to_string()).to_bytes() } else { r.body }
+        let body = if r.auth && !self.core.is_web_cookie() { self.book.strip_issued(self.core.config().api_base_url, r.body().to_string()).to_bytes() } else { r.body() }
         self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Answered(r.status, r.headers, body)))
       }
     }

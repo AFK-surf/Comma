@@ -19,7 +19,9 @@ import {
 import type { ChatMessage } from "@comma/core/chat";
 import {
   ChatSidebarProvider,
+  peopleSidebarHost,
   useChatSidebar,
+  useChatSidebarActions,
   type ChatSidebarMailPreview,
 } from "../components/chat-sidebar/ChatSidebarContext";
 import { MailPreviewPanel } from "../components/chat-sidebar/MailPreviewPanel";
@@ -615,7 +617,7 @@ describe("HomeRoute startup draft", () => {
     expect(harness.retryWorkspaceChat).toHaveBeenCalledOnce();
     expect(harness.resolveWorkspaceChat).not.toHaveBeenCalled();
     expect(screen.getByTestId("home-desk-layout")).toContainElement(
-      screen.getByTestId("fp-deck-hemisphere")
+      screen.getByTestId("fp-greeting-subtitle")
     );
     expect(
       screen.queryByRole("heading", { name: "What do you want to do" })
@@ -778,8 +780,8 @@ describe("HomeRoute startup draft", () => {
     const homeLayout = screen.getByTestId("home-desk-layout");
     expect(homeLayout).toContainElement(screen.getByTestId("fp-router-hemisphere"));
     expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
-    expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-rail"));
-    expect(homeLayout).toContainElement(screen.getByTestId("fp-deck-hemisphere"));
+    expect(homeLayout).toContainElement(screen.getByTestId("fp-greeting-subtitle"));
+    expect(screen.queryByTestId("home-tasks-rail")).toBeNull();
     expect(screen.getByRole("textbox", { name: "AI prompt" })).toBeEnabled();
     expect(
       screen.queryByRole("heading", { name: "What do you want to do" })
@@ -835,7 +837,7 @@ describe("HomeRoute startup draft", () => {
     expect(harness.homeConversationTarget).toBeUndefined();
     expect(screen.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
     expect(screen.getByTestId("home-desk-layout")).toContainElement(
-      screen.getByTestId("fp-deck-hemisphere")
+      screen.getByTestId("fp-greeting-subtitle")
     );
     expect(await screen.findByTestId("workspace-resolution")).toHaveTextContent(
       "No workspace is available for chat."
@@ -867,8 +869,8 @@ describe("HomeRoute startup draft", () => {
     const homeLayout = screen.getByTestId("home-desk-layout");
     expect(homeLayout).toContainElement(screen.getByTestId("fp-router-hemisphere"));
     expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
-    expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-rail"));
-    expect(homeLayout).toContainElement(screen.getByTestId("fp-deck-hemisphere"));
+    expect(homeLayout).toContainElement(screen.getByTestId("fp-greeting-subtitle"));
+    expect(screen.queryByTestId("home-tasks-rail")).toBeNull();
     expect(await screen.findByTestId("workspace-resolution")).toHaveTextContent(
       feedback
     );
@@ -912,7 +914,7 @@ describe("HomeRoute startup draft", () => {
     );
     expect(screen.queryByText("Workspace revalidation failed")).toBeNull();
     expect(screen.getByTestId("home-desk-layout")).toContainElement(
-      screen.getByTestId("fp-deck-hemisphere")
+      screen.getByTestId("fp-greeting-subtitle")
     );
 
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -931,8 +933,8 @@ describe("HomeRoute startup draft", () => {
     const homeLayout = screen.getByTestId("home-desk-layout");
     expect(homeLayout).toContainElement(screen.getByTestId("fp-router-hemisphere"));
     expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
-    expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-rail"));
-    expect(homeLayout).toContainElement(screen.getByTestId("fp-deck-hemisphere"));
+    expect(homeLayout).toContainElement(screen.getByTestId("fp-greeting-subtitle"));
+    expect(screen.queryByTestId("home-tasks-rail")).toBeNull();
     expect(screen.queryByRole("button", { name: "Full-access" })).toBeNull();
     expect(screen.getByRole("button", { name: "Voice input" })).toBeVisible();
     expect(
@@ -940,7 +942,7 @@ describe("HomeRoute startup draft", () => {
     ).toBeNull();
   });
 
-  it("keeps the Two-Hemisphere layout in a Team workspace without personal briefing", () => {
+  it("keeps the two-column Home layout in a Team workspace without personal briefing", () => {
     harness.activeWorkspace = {
       groupId: "grp_team",
       id: "ws_team",
@@ -957,13 +959,34 @@ describe("HomeRoute startup draft", () => {
     render(homeUi("ws_team"));
 
     const homeLayout = screen.getByTestId("home-desk-layout");
-    expect(screen.queryByTestId("home-greet-rail")).toBeNull();
+    expect(homeLayout).toContainElement(screen.getByTestId("home-greet-rail"));
     expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
-    expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-rail"));
+    expect(screen.queryByTestId("home-tasks-rail")).toBeNull();
   });
 });
 
 type ReadyResolution = ReturnType<typeof readyResolution>;
+
+/**
+ * Opens Home's decision window from the greeting, once Home has its briefing,
+ * and turns the one-card deck to the card with this id.
+ */
+async function showDeckCard(user: ReturnType<typeof userEvent.setup>, id: string) {
+  const subtitle = await screen.findByTestId("fp-greeting-subtitle");
+  await waitFor(() => expect(subtitle).not.toHaveTextContent("To decide"));
+  if (!screen.queryByTestId("fp-deck-sheet")) await user.click(subtitle);
+  for (let turns = 0; !screen.queryByTestId(id) && turns < 20; turns++) {
+    const prev = screen.queryByTestId("fp-deck-prev");
+    if (!prev || prev.getAttribute("aria-disabled") === "true") break;
+    await user.click(prev);
+  }
+  for (let turns = 0; !screen.queryByTestId(id) && turns < 20; turns++) {
+    const next = screen.queryByTestId("fp-deck-next");
+    if (!next || next.getAttribute("aria-disabled") === "true") break;
+    await user.click(next);
+  }
+  return screen.getByTestId(id);
+}
 
 function readyResolution() {
   return {
@@ -1039,26 +1062,28 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     harness.conversationState.status = "ready";
   });
 
-  it("renders the Two-Hemisphere Home desk by default when no opt-out is stored", () => {
+  it("renders the two-column Home desk by default and opens the decision deck window from the subtitle button", async () => {
+    const user = userEvent.setup();
     const core = createScriptedCore({
       owns: () => true,
     });
     render(homeUi(), { wrapper: ({ children }) => core.wrap(children) });
     expect(screen.getByTestId("home-first-principles")).toBeVisible();
-    // The decision deck takes Home's trailing rail; Router Chat keeps
-    // ConversationView's home layout without the classic Greet or Tasks rails.
-    const trailingRails = screen.getAllByTestId("home-tasks-rail");
-    expect(trailingRails).toHaveLength(1);
+    // Greeting leads and embedded Router Chat fills the main column; the
+    // decision deck opens as a modal window on demand.
+    const greetRail = screen.getByTestId("home-greet-rail");
+    const routerColumn = screen.getByTestId("fp-router-hemisphere");
+    expect(screen.queryByTestId("home-tasks-rail")).toBeNull();
+    expect(screen.queryByTestId("fp-deck-sheet")).toBeNull();
     expect(
-      within(trailingRails[0]!).getByTestId("fp-deck-hemisphere")
-    ).toBeInTheDocument();
-    // Router Chat comes first in reading order, the deck after it.
-    expect(
-      screen
-        .getByTestId("fp-router-hemisphere")
-        .compareDocumentPosition(trailingRails[0]!) & Node.DOCUMENT_POSITION_FOLLOWING
+      greetRail.compareDocumentPosition(routerColumn) & Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
-    expect(screen.queryByTestId("home-greet-rail")).toBeNull();
+
+    await user.click(screen.getByTestId("fp-greeting-subtitle"));
+    expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
+    expect(
+      within(screen.getByTestId("fp-deck-sheet")).getByTestId("fp-deck-hemisphere")
+    ).toBeInTheDocument();
   });
 
   it("starts the deck afresh in another workspace and loads a Team workspace's own briefing", async () => {
@@ -1147,6 +1172,7 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     const wrapper = ({ children }: { children: ReactNode }) => core.wrap(children);
     harness.activeWorkspace = { groupId: "grp_chat", id: "wsp_chat", name: "Lin" };
     const view = render(homeUi("wsp_chat"), { wrapper });
+    await user.click(screen.getByTestId("fp-greeting-subtitle"));
 
     const card = await screen.findByTestId("fp-card-routine:linear-1:row-1");
     expect(
@@ -1261,7 +1287,7 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     harness.activeWorkspace = { groupId: "grp_chat", id: "wsp_chat", name: "Lin" };
     render(homeUi("wsp_chat"), { wrapper });
 
-    const card = await screen.findByTestId("fp-card-routine:slack-1:row-1");
+    const card = await showDeckCard(user, "fp-card-routine:slack-1:row-1");
     await user.click(within(card).getByTestId("fp-primary-routine:slack-1:row-1"));
 
     expect(core.sentTo("recommendations.dismiss")).toEqual([
@@ -1352,7 +1378,7 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     harness.activeWorkspace = { groupId: "grp_chat", id: "wsp_chat", name: "Lin" };
     render(homeUi("wsp_chat"), { wrapper });
 
-    const card = await screen.findByTestId("fp-card-routine:slack-1:row-1");
+    const card = await showDeckCard(user, "fp-card-routine:slack-1:row-1");
     await user.click(within(card).getByTestId("fp-dismiss-routine:slack-1:row-1"));
     expect(screen.queryByTestId("fp-card-routine:slack-1:row-1")).toBeNull();
 
@@ -1504,7 +1530,8 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
       { wrapper }
     );
 
-    const draftSourceLink = await screen.findByTestId(
+    const draftSourceLink = await showDeckCard(
+      user,
       "fp-source-routine:gmail-1:row-draft"
     );
     await user.click(draftSourceLink);
@@ -1526,7 +1553,9 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
       });
     });
 
-    const appLevelLink = await screen.findByTestId(
+    // The source opened beside Home and the window stepped aside: open it again.
+    const appLevelLink = await showDeckCard(
+      user,
       "fp-source-routine:gmail-1:row-app-level"
     );
     await user.click(appLevelLink);
@@ -1587,6 +1616,110 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
 
     await waitFor(() => {
       expect(latestScreens).toEqual([{ device: "dev_mac_1", workspaceId: "wsp_chat" }]);
+    });
+  });
+
+  it("closes an open People sidebar tab when leaving a collaboration from Home", async () => {
+    const user = userEvent.setup();
+    harness.activeWorkspace = {
+      groupId: "grp_team",
+      id: "wsp_team",
+      kind: "team",
+      name: "Team",
+    };
+    harness.chatState = {
+      conversation: {
+        group_id: "grp_team",
+        id: "cnv_home",
+        kind: "user_chat",
+        messages: [],
+        status: "active",
+        title: "Home",
+      },
+      groupId: "grp_team",
+      status: "ready",
+      workspaceId: "wsp_team",
+    };
+    const collaboration = {
+      host: { email: "lin@example.com", id: "u_lin", name: "Alex Lin" },
+      id: "tcb_home_leave",
+      invited_at: 800,
+      members: [],
+      status: "active" as const,
+      task: { group_id: "g_host", id: "cnv_member_1", workspace_id: "w_host" },
+      title: "Build Linux together",
+    };
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "workspace") {
+          return {
+            selected: true,
+            status: "ready",
+            workspace: harness.activeWorkspace,
+          };
+        }
+        if (topic.topic === "collaborations") return { items: [collaboration] };
+        return undefined;
+      },
+      calls: (method) => {
+        if (method === "collaborations.answer") {
+          core.emit("collaborations", { items: [] });
+          return null;
+        }
+        return null;
+      },
+    });
+
+    let openPeopleTab!: () => void;
+    let readPeopleChats!: () => readonly string[];
+    function PeopleSidebarHarness() {
+      const actions = useChatSidebarActions();
+      const sidebar = useChatSidebar();
+      openPeopleTab = () => {
+        actions.openChat(peopleSidebarHost("wsp_team"), {
+          conversationId: "cnv_member_1",
+          groupId: "g_host",
+          kind: "agent_task",
+          workspaceId: "wsp_team",
+        });
+      };
+      readPeopleChats = () =>
+        (sidebar.getSessionForHost?.(peopleSidebarHost("wsp_team"))?.chats ?? []).map(
+          (chat) => chat.conversationId
+        );
+      return null;
+    }
+
+    render(
+      core.wrap(
+        <WorkspaceChatStateContext.Provider value={harness.chatState}>
+          <Toaster />
+          <ChatSidebarProvider>
+            <PeopleSidebarHarness />
+            <HomeRoute workspaceId="wsp_team" />
+          </ChatSidebarProvider>
+        </WorkspaceChatStateContext.Provider>
+      )
+    );
+
+    act(() => {
+      openPeopleTab();
+    });
+    expect(readPeopleChats()).toEqual(["cnv_member_1"]);
+
+    const actionsButton = await screen.findByTestId("fp-daily-collab-actions");
+    await user.click(actionsButton);
+    await user.click(screen.getByRole("menuitem", { name: "Leave task" }));
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Leave" })
+    );
+
+    await waitFor(() => {
+      expect(core.sent).toContainEqual([
+        "collaborations.answer",
+        { id: "tcb_home_leave", answer: "leave" },
+      ]);
+      expect(readPeopleChats()).toEqual([]);
     });
   });
 });

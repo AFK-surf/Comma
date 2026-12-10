@@ -427,14 +427,14 @@ defmodule SalixAgent.SubscriptionWorkerTest do
 
     assert {:ok, first} = AccountPool.codex_access(tenant, id)
     assert first["access_token"] == "old-access"
-    refute_receive {:refresh, _}, 50
+    refute_received {:refresh, _}
     assert {:ok, rotated} = AccountPool.codex_access(tenant, id, "original")
-    assert_receive {:refresh, %{"refresh_token" => "old-refresh"}}
+    assert_received {:refresh, %{"refresh_token" => "old-refresh"}}
     assert rotated["access_token"] == "rotated-access"
     refute Map.has_key?(rotated, "refresh_token")
     assert {:ok, repeated} = AccountPool.codex_access(tenant, id, "original")
     assert repeated["credential_revision"] == rotated["credential_revision"]
-    refute_receive {:refresh, _}, 50
+    refute_received {:refresh, _}
     {:ok, record} = SubscriptionStore.get(tenant, id)
 
     {:ok, _} =
@@ -490,8 +490,8 @@ defmodule SalixAgent.SubscriptionWorkerTest do
 
       assert {:final, "Hello", meta} = result, "#{provider} stream=#{stream}: #{inspect(result)}"
       assert meta["usage"]["prompt_tokens"] == 3
-      if stream, do: assert_receive({:delta, "Hello"})
-      assert_receive {:upstream, _, _}
+      if stream, do: assert_received({:delta, "Hello"})
+      assert_received {:upstream, _, _}
       # Pooled subscription traffic stays on the billing-exempt worker route.
       assert AccountPool.owns_route?(config)
     end
@@ -714,14 +714,14 @@ defmodule SalixAgent.SubscriptionWorkerTest do
                  config
                )
 
-      assert_receive {:upstream, _, %{"model" => ^model}}
+      assert_received {:upstream, _, %{"model" => ^model}}
 
       if model == "fail_before_output" do
-        assert_receive {:upstream, _, %{"model" => ^model}}
+        assert_received {:upstream, _, %{"model" => ^model}}
       else
-        if model == "fail_reasoning", do: assert_receive({:reasoning, _})
-        if model == "fail_tool", do: assert_receive({:tool, _})
-        refute_receive {:upstream, _, %{"model" => ^model}}, 100
+        if model == "fail_reasoning", do: assert_received({:reasoning, _})
+        if model == "fail_tool", do: assert_received({:tool, _})
+        refute_received {:upstream, _, %{"model" => ^model}}
       end
     end
   end

@@ -111,6 +111,14 @@ declare global {
   var commaSitePermissionMenuPresentationCallsForE2e:
     | { show: number; showInactive: number }
     | undefined;
+  var commaSitePermissionMenuWaitersForE2e:
+    | {
+        waitForHidden(): Promise<boolean>;
+        waitForShowCount(
+          expected: number
+        ): Promise<{ show: number; showInactive: number }>;
+      }
+    | undefined;
   var recorderFixture: {
     websitePermissions(): {
       prompt?: { origin: string; media: string[] };
@@ -135,6 +143,36 @@ declare global {
     taskEvents(): string[];
     taskTitles(): string[];
     state(): Promise<MeetingRecorderState>;
+    waitForCounts(expected: {
+      starts?: number;
+      stops?: number;
+    }): Promise<{ starts: number; stops: number }>;
+    waitForFirstRecorderPaint(): Promise<boolean>;
+    waitForRecorderBounds(expected: {
+      approxHeight?: number;
+      approxWidth?: number;
+      maxHeight?: number;
+      minHeight?: number;
+      withinWorkArea?: boolean;
+    }): Promise<{ x: number; y: number; width: number; height: number }>;
+    waitForRecorderVisible(expected: boolean): Promise<boolean>;
+    waitForState(expected: {
+      browserTabId?: string;
+      clientVisible?: boolean;
+      phase?: string;
+    }): Promise<MeetingRecorderState>;
+    waitForWebContents(match: {
+      prefix?: string;
+      requireLoaded?: boolean;
+      suffix?: string;
+    }): Promise<boolean>;
+    waitForWebsitePermissions(match: {
+      hasPrompt?: boolean;
+      hasSettings?: boolean;
+    }): Promise<{
+      prompt?: { origin: string; media: string[] };
+      settings?: { origin: string; choices: { microphone: string; camera: string } };
+    }>;
   };
 }
 /** Preserve fixture-only evidence before finally closes Electron on a failed assertion. */
@@ -191,19 +229,14 @@ test("website permissions ask before media access and can be reset from the addr
     const client = await findElectronWindowByNativeRole(app, "main-window");
     await client.waitForLoadState("domcontentloaded");
     await app.evaluate(() => globalThis.recorderFixture.browserMeeting("open"));
-    await expect
-      .poll(() =>
-        app.evaluate(({ webContents }) =>
-          webContents
-            .getAllWebContents()
-            .some(
-              (contents) =>
-                contents.getURL().startsWith("https://meet.google.com/") &&
-                !contents.isLoading()
-            )
-        )
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForWebContents({
+          prefix: "https://meet.google.com/",
+          requireLoaded: true,
+        })
       )
-      .toBe(true);
+    ).toBe(true);
     // The camera: an allowed microphone opens the macOS audio stack (CoreAudio's
     // coreaudiod connection) even for Chromium's fake input, which took 17-67 s
     // on a loaded Mac. The fake camera never leaves Chromium. Microphone and
@@ -225,30 +258,36 @@ test("website permissions ask before media access and can be reset from the addr
         );
       });
     const first = requestCamera();
-    await expect
-      .poll(() => app.evaluate(() => globalThis.recorderFixture.websitePermissions()))
-      .toMatchObject({
-        prompt: { origin: "https://meet.google.com", media: ["camera"] },
-      });
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForWebsitePermissions({ hasPrompt: true })
+      )
+    ).toMatchObject({
+      prompt: { origin: "https://meet.google.com", media: ["camera"] },
+    });
     await app.evaluate(() =>
       globalThis.recorderFixture.respondWebsitePermission("block")
     );
     expect(await first).toBe("NotAllowedError");
     expect(await requestCamera()).toBe("NotAllowedError");
     await openSitePermissions(client);
-    await expect
-      .poll(() => app.evaluate(() => globalThis.recorderFixture.websitePermissions()))
-      .toMatchObject({
-        settings: {
-          origin: "https://meet.google.com",
-          choices: { microphone: "ask", camera: "block" },
-        },
-      });
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForWebsitePermissions({ hasSettings: true })
+      )
+    ).toMatchObject({
+      settings: {
+        origin: "https://meet.google.com",
+        choices: { microphone: "ask", camera: "block" },
+      },
+    });
     await app.evaluate(() => globalThis.recorderFixture.resetWebsitePermissions());
     const second = requestCamera();
-    await expect
-      .poll(() => app.evaluate(() => globalThis.recorderFixture.websitePermissions()))
-      .toMatchObject({ prompt: { media: ["camera"] } });
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForWebsitePermissions({ hasPrompt: true })
+      )
+    ).toMatchObject({ prompt: { media: ["camera"] } });
     await app.evaluate(() =>
       globalThis.recorderFixture.respondWebsitePermission("allow")
     );
@@ -290,29 +329,23 @@ test("in-app Meet starts the recorder only after joining, including with no micr
       starts: 0,
       stops: 0,
     });
-    await expect
-      .poll(() =>
-        app.evaluate(({ webContents }) =>
-          webContents
-            .getAllWebContents()
-            .some((w) => w.getURL().startsWith("https://meet.google.com/"))
-        )
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForWebContents({
+          prefix: "https://meet.google.com/",
+        })
       )
-      .toBe(true);
+    ).toBe(true);
     // Interact with the actual sandboxed WebContentsView, rather than publishing
     // a fake meeting directly to the recorder owner.
     const joinTab = async (room: string) => {
-      await expect
-        .poll(() =>
-          app.evaluate(
-            ({ webContents }, targetRoom) =>
-              webContents
-                .getAllWebContents()
-                .some((w) => w.getURL().endsWith(targetRoom)),
-            room
-          )
+      expect(
+        await app.evaluate(
+          (_, targetRoom) =>
+            globalThis.recorderFixture.waitForWebContents({ suffix: targetRoom }),
+          room
         )
-        .toBe(true);
+      ).toBe(true);
       await app.evaluate(async ({ webContents }, targetRoom) => {
         const page = webContents
           .getAllWebContents()
@@ -356,9 +389,11 @@ test("in-app Meet starts the recorder only after joining, including with no micr
     });
     await expectContained();
     await card.getByRole("button", { name: "Pause", exact: true }).click();
-    await expect
-      .poll(() => app.evaluate(() => globalThis.recorderFixture.state()))
-      .toMatchObject({ phase: "paused" });
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForState({ phase: "paused" })
+      )
+    ).toMatchObject({ phase: "paused" });
     await card.getByRole("button", { name: "Resume", exact: true }).click();
 
     expect(
@@ -401,21 +436,30 @@ test("in-app Meet starts the recorder only after joining, including with no micr
       "meeting-recorder-window"
     );
     await desktop.getByRole("button", { name: "Stop", exact: true }).click();
-    await expect
-      .poll(() => app.evaluate(() => globalThis.recorderFixture.counts()))
-      .toEqual({ starts: 1, stops: 1 });
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForCounts({ starts: 1, stops: 1 })
+      )
+    ).toEqual({ starts: 1, stops: 1 });
     await app.evaluate(() => globalThis.recorderFixture.finish());
-    await expect
-      .poll(() => app.evaluate(() => globalThis.recorderFixture.state()))
-      .toMatchObject({ phase: "detected", meeting: { browserTabId: "second" } });
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForState({
+          phase: "detected",
+          browserTabId: "second",
+        })
+      )
+    ).toMatchObject({ phase: "detected", meeting: { browserTabId: "second" } });
     expect(await app.evaluate(() => globalThis.recorderFixture.counts())).toEqual({
       starts: 1,
       stops: 1,
     });
     await desktop.getByRole("button", { name: "Start recording", exact: true }).click();
-    await expect
-      .poll(() => app.evaluate(() => globalThis.recorderFixture.counts()))
-      .toEqual({ starts: 2, stops: 1 });
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForCounts({ starts: 2, stops: 1 })
+      )
+    ).toEqual({ starts: 2, stops: 1 });
     await app.evaluate(() => globalThis.recorderFixture.browserMeeting("close"));
     expect(await app.evaluate(() => globalThis.recorderFixture.state())).toMatchObject({
       phase: "recording",
@@ -481,9 +525,11 @@ for (const dockVisible of [true, false]) {
           "recording"
         );
         const recorderWindow = await app.browserWindow(desktop);
-        await expect
-          .poll(() => recorderWindow.evaluate((window) => window.isVisible()))
-          .toBe(true);
+        expect(
+          await app.evaluate(() =>
+            globalThis.recorderFixture.waitForRecorderVisible(true)
+          )
+        ).toBe(true);
         expect(
           await app.evaluate(({ app: nativeApp }) => nativeApp.dock!.isVisible())
         ).toBe(dockVisible);
@@ -628,23 +674,21 @@ for (const mode of ["reminder", "hidden-auto"] as const) {
         await card.getByRole("button", { name: "Start recording" }).click();
       }
       await expect(block).toBeVisible();
-      await expect
-        .poll(() =>
-          app.evaluate(({ BrowserWindow }) =>
-            BrowserWindow.getAllWindows()
-              .find((window) => window.isAlwaysOnTop())
-              ?.isVisible()
-          )
+      expect(
+        await app.evaluate(
+          (_, expectedVisible) =>
+            globalThis.recorderFixture.waitForRecorderVisible(expectedVisible),
+          mode !== "hidden-auto"
         )
-        .toBe(mode !== "hidden-auto");
+      ).toBe(mode !== "hidden-auto");
       await block.getByRole("button", { name: "Pause", exact: true }).click();
-      await expect
-        .poll(() =>
-          app.evaluate(() =>
-            globalThis.recorderFixture.state().then((state) => state.phase)
+      expect(
+        (
+          await app.evaluate(() =>
+            globalThis.recorderFixture.waitForState({ phase: "paused" })
           )
-        )
-        .toBe("paused");
+        ).phase
+      ).toBe("paused");
       expect(
         (await app.evaluate(() => globalThis.recorderFixture.counts())).stops
       ).toBe(0);
@@ -700,60 +744,106 @@ for (const resizeDuration of [180, 480] as const) {
       }, resizeDuration);
       const block = client.locator('[data-slot="meeting-recording-block"]');
       await expect(block).toBeVisible();
-      await expect
-        .poll(() =>
-          app.evaluate(() =>
-            (
-              globalThis as unknown as {
-                recorderFixture: { firstRecorderPaint(): Promise<boolean> };
-              }
-            ).recorderFixture.firstRecorderPaint()
-          )
-        )
-        .toBe(true);
+      expect(
+        await app.evaluate(() => globalThis.recorderFixture.waitForFirstRecorderPaint())
+      ).toBe(true);
+      const waitForCardWidth = (expected: number) =>
+        card.evaluate(
+          (element, target) =>
+            new Promise<number>((done) => {
+              const check = () => {
+                const width = element.getBoundingClientRect().width;
+                if (width !== target) return;
+                observer.disconnect();
+                done(width);
+              };
+              const observer = new ResizeObserver(check);
+              observer.observe(element);
+              check();
+            }),
+          expected
+        );
       await card.locator(".comma-recorder-copy").hover();
-      await expect.poll(async () => (await card.boundingBox())!.width).toBe(370);
+      expect(await waitForCardWidth(370)).toBe(370);
       const nativeBounds = () =>
         app.evaluate(({ BrowserWindow }) =>
           BrowserWindow.getAllWindows()
             .find((w) => w.isAlwaysOnTop())!
             .getBounds()
         );
-      await expect
-        .poll(async () => Math.abs((await nativeBounds()).width - 418))
-        .toBeLessThanOrEqual(1);
-      await expect
-        .poll(async () =>
-          Math.abs(
-            (await nativeBounds()).height - (await card.boundingBox())!.height - 48
-          )
+      expect(
+        Math.abs(
+          (
+            await app.evaluate(() =>
+              globalThis.recorderFixture.waitForRecorderBounds({ approxWidth: 418 })
+            )
+          ).width - 418
         )
-        .toBeLessThanOrEqual(1);
+      ).toBeLessThanOrEqual(1);
+      const initialCardHeight = (await card.boundingBox())!.height;
+      expect(
+        Math.abs(
+          (
+            await app.evaluate(
+              (_, expectedHeight) =>
+                globalThis.recorderFixture.waitForRecorderBounds({
+                  approxHeight: expectedHeight,
+                }),
+              Math.round(initialCardHeight + 48)
+            )
+          ).height -
+            initialCardHeight -
+            48
+        )
+      ).toBeLessThanOrEqual(1);
       // The hover envelope is settled when the OS window has its final width,
       // the renderer has received that viewport and no CSS transition still
       // moves the card. Native resize and the renderer's viewport update are
       // separate steps, so either can trail the other by several frames.
-      const expectEnvelopeSettled = (width: number) =>
-        expect
-          .poll(async () => {
-            const native = await nativeBounds();
-            const renderer = await desktop.evaluate(() => ({
-              width: window.innerWidth,
-              moving: document
-                .getAnimations()
-                .some(
-                  (animation) =>
-                    animation instanceof CSSTransition &&
-                    animation.playState === "running"
-                ),
-            }));
-            return (
-              Math.abs(native.width - width) <= 1 &&
-              renderer.width === native.width &&
-              !renderer.moving
-            );
-          })
-          .toBe(true);
+      const expectEnvelopeSettled = async (width: number) => {
+        for (;;) {
+          const native = await app.evaluate(
+            (_, targetWidth) =>
+              globalThis.recorderFixture.waitForRecorderBounds({
+                approxWidth: targetWidth,
+              }),
+            width
+          );
+          const rendererWidth = await desktop.evaluate(
+            (targetWidth) =>
+              new Promise<number>((done) => {
+                const check = () => {
+                  if (window.innerWidth !== targetWidth) return;
+                  const moving = document
+                    .getAnimations()
+                    .some(
+                      (animation) =>
+                        animation instanceof CSSTransition &&
+                        animation.playState === "running"
+                    );
+                  if (moving) {
+                    void Promise.allSettled(
+                      document
+                        .getAnimations()
+                        .filter((animation) => animation instanceof CSSTransition)
+                        .map((animation) => animation.finished)
+                    ).then(check);
+                    return;
+                  }
+                  window.removeEventListener("resize", check);
+                  done(window.innerWidth);
+                };
+                window.addEventListener("resize", check);
+                check();
+              }),
+            native.width
+          );
+          const after = await nativeBounds();
+          if (Math.abs(after.width - width) <= 1 && rendererWidth === after.width) {
+            return;
+          }
+        }
+      };
       // Sample the actual card's screen center every paint through both hover
       // directions. Hover never resizes the OS envelope.
       const captureMotion = async (expand: boolean) => {
@@ -837,42 +927,90 @@ for (const resizeDuration of [180, 480] as const) {
       await expect(
         desktop.getByRole("menuitemradio", { name: "Microphone off" })
       ).toBeVisible();
-      await expect.poll(async () => (await nativeBounds()).height).toBeGreaterThan(100);
-      await expect.poll(async () => (await nativeBounds()).height).toBeLessThan(365);
-      // Opening a portal reserves only a menu strip, without moving the card on screen.
-      await expect
-        .poll(async () => {
-          const native = await nativeBounds();
-          const rect = (await card.boundingBox())!;
-          return Math.abs(
-            native.y +
-              rect.y +
-              rect.height / 2 -
-              (expandedNative.y + expandedNative.height / 2)
-          );
+      const menuOpenBounds = await app.evaluate(() =>
+        globalThis.recorderFixture.waitForRecorderBounds({
+          minHeight: 100,
+          maxHeight: 365,
         })
-        .toBeLessThanOrEqual(1);
+      );
+      expect(menuOpenBounds.height).toBeGreaterThan(100);
+      expect(menuOpenBounds.height).toBeLessThan(365);
+      // Opening a portal reserves only a menu strip, without moving the card on screen.
+      const expectedCenterY = expandedNative.y + expandedNative.height / 2;
+      expect(
+        await card.evaluate(
+          (element, target) =>
+            new Promise<number>((done) => {
+              const check = () => {
+                const rect = element.getBoundingClientRect();
+                const delta = Math.abs(
+                  target.nativeY + rect.y + rect.height / 2 - target.expectedCenterY
+                );
+                if (delta <= 1) {
+                  cleanup();
+                  done(delta);
+                }
+              };
+              const resizeObserver = new ResizeObserver(check);
+              const mutationObserver = new MutationObserver(check);
+              const cleanup = () => {
+                resizeObserver.disconnect();
+                mutationObserver.disconnect();
+                window.removeEventListener("resize", check);
+              };
+              resizeObserver.observe(element);
+              mutationObserver.observe(document.body, {
+                attributes: true,
+                attributeFilter: ["style", "class"],
+                subtree: true,
+              });
+              window.addEventListener("resize", check);
+              check();
+            }),
+          { expectedCenterY, nativeY: menuOpenBounds.y }
+        )
+      ).toBeLessThanOrEqual(1);
       await desktop.getByRole("menuitemradio", { name: "Microphone off" }).click();
       await expect(desktop.getByRole("menu")).toHaveCount(0);
-      await expect
-        .poll(async () => Math.abs((await nativeBounds()).width - 418))
-        .toBeLessThanOrEqual(1);
-      await expect
-        .poll(async () => Math.abs((await nativeBounds()).height - 104))
-        .toBeLessThanOrEqual(1);
+      const collapsedAfterMic = await app.evaluate(() =>
+        globalThis.recorderFixture.waitForRecorderBounds({
+          approxWidth: 418,
+          approxHeight: 104,
+        })
+      );
+      expect(Math.abs(collapsedAfterMic.width - 418)).toBeLessThanOrEqual(1);
+      expect(Math.abs(collapsedAfterMic.height - 104)).toBeLessThanOrEqual(1);
       await card.locator(".comma-recorder-copy").hover();
-      await expect
-        .poll(async () => Math.abs((await nativeBounds()).width - 418))
-        .toBeLessThanOrEqual(1);
+      expect(
+        Math.abs(
+          (
+            await app.evaluate(() =>
+              globalThis.recorderFixture.waitForRecorderBounds({ approxWidth: 418 })
+            )
+          ).width - 418
+        )
+      ).toBeLessThanOrEqual(1);
       await card.getByRole("button", { name: "Stop options" }).click();
       await expect(desktop.getByRole("menu", { name: "Stop options" })).toBeVisible();
-      await expect.poll(async () => (await nativeBounds()).height).toBeLessThan(182);
+      expect(
+        (
+          await app.evaluate(() =>
+            globalThis.recorderFixture.waitForRecorderBounds({ maxHeight: 182 })
+          )
+        ).height
+      ).toBeLessThan(182);
       await desktop.keyboard.press("Escape");
-      await expect
-        .poll(async () => Math.abs((await nativeBounds()).height - 104))
-        .toBeLessThanOrEqual(1);
+      expect(
+        Math.abs(
+          (
+            await app.evaluate(() =>
+              globalThis.recorderFixture.waitForRecorderBounds({ approxHeight: 104 })
+            )
+          ).height - 104
+        )
+      ).toBeLessThanOrEqual(1);
       await card.locator(".comma-recorder-copy").hover();
-      await expect.poll(async () => (await card.boundingBox())!.width).toBe(370);
+      expect(await waitForCardWidth(370)).toBe(370);
       const expandedBounds = (await card.boundingBox())!;
       await desktop.mouse.down();
       await desktop.mouse.move(1, 1, { steps: 10 });
@@ -880,24 +1018,60 @@ for (const resizeDuration of [180, 480] as const) {
       // Edge clamping moves the center just far enough to fit the expanded
       // card. Its later compact shape keeps that center rather than pinning
       // its top-left corner back to 8px as the old anchoring did.
-      await expect
-        .poll(async () => {
-          const bounds = (await card.boundingBox())!;
-          return bounds.x + bounds.width / 2;
-        })
-        .toBeLessThanOrEqual(expandedBounds.width / 2 + 25);
-      await expect
-        .poll(async () => {
-          const bounds = (await card.boundingBox())!;
-          return bounds.y + bounds.height / 2;
-        })
-        .toBeLessThanOrEqual(expandedBounds.height / 2 + 25);
-      await expect
-        .poll(async () => (await card.boundingBox())!.x)
-        .toBeGreaterThanOrEqual(23);
-      await expect
-        .poll(async () => (await card.boundingBox())!.y)
-        .toBeGreaterThanOrEqual(23);
+      const clampedBounds = await card.evaluate(
+        (element, target) =>
+          new Promise<{ height: number; width: number; x: number; y: number }>(
+            (done) => {
+              const check = () => {
+                const rect = element.getBoundingClientRect();
+                if (
+                  rect.x + rect.width / 2 <= target.maxCenterX &&
+                  rect.y + rect.height / 2 <= target.maxCenterY &&
+                  rect.x >= 23 &&
+                  rect.y >= 23
+                ) {
+                  cleanup();
+                  done({
+                    height: rect.height,
+                    width: rect.width,
+                    x: rect.x,
+                    y: rect.y,
+                  });
+                }
+              };
+              const resizeObserver = new ResizeObserver(check);
+              const mutationObserver = new MutationObserver(check);
+              const cleanup = () => {
+                resizeObserver.disconnect();
+                mutationObserver.disconnect();
+                window.removeEventListener("resize", check);
+                element.removeEventListener("transitionend", check);
+              };
+              resizeObserver.observe(element);
+              if (element.parentElement) resizeObserver.observe(element.parentElement);
+              mutationObserver.observe(document.body, {
+                attributes: true,
+                attributeFilter: ["style", "class"],
+                subtree: true,
+              });
+              window.addEventListener("resize", check);
+              element.addEventListener("transitionend", check);
+              check();
+            }
+          ),
+        {
+          maxCenterX: expandedBounds.width / 2 + 25,
+          maxCenterY: expandedBounds.height / 2 + 25,
+        }
+      );
+      expect(clampedBounds.x + clampedBounds.width / 2).toBeLessThanOrEqual(
+        expandedBounds.width / 2 + 25
+      );
+      expect(clampedBounds.y + clampedBounds.height / 2).toBeLessThanOrEqual(
+        expandedBounds.height / 2 + 25
+      );
+      expect(clampedBounds.x).toBeGreaterThanOrEqual(23);
+      expect(clampedBounds.y).toBeGreaterThanOrEqual(23);
       expect(await nativeBounds()).not.toMatchObject({
         x: expandedNative.x,
         y: expandedNative.y,
@@ -921,22 +1095,23 @@ for (const resizeDuration of [180, 480] as const) {
         await recorder.dragWindow({ phase: "start", screenX: 0, screenY: 0 });
         await recorder.dragWindow({ phase: "end", screenX: -5000, screenY: 5000 });
       });
-      await expect
-        .poll(() =>
-          app.evaluate(({ BrowserWindow, screen }) => {
-            const bounds = BrowserWindow.getAllWindows()
-              .find((w) => w.isAlwaysOnTop())!
-              .getBounds();
-            const area = screen.getDisplayMatching(bounds).workArea;
-            return (
-              bounds.x >= area.x &&
-              bounds.y >= area.y &&
-              bounds.x + bounds.width <= area.x + area.width &&
-              bounds.y + bounds.height <= area.y + area.height
-            );
-          })
-        )
-        .toBe(true);
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForRecorderBounds({ withinWorkArea: true })
+      );
+      expect(
+        await app.evaluate(({ BrowserWindow, screen }) => {
+          const bounds = BrowserWindow.getAllWindows()
+            .find((w) => w.isAlwaysOnTop())!
+            .getBounds();
+          const area = screen.getDisplayMatching(bounds).workArea;
+          return (
+            bounds.x >= area.x &&
+            bounds.y >= area.y &&
+            bounds.x + bounds.width <= area.x + area.width &&
+            bounds.y + bounds.height <= area.y + area.height
+          );
+        })
+      ).toBe(true);
       await card.locator(".comma-recorder-copy").hover();
       await card.getByRole("button", { name: "Choose microphone" }).click();
       const edgeMenu = desktop.getByRole("menu", { name: "Choose microphone" });
@@ -991,22 +1166,24 @@ for (const resizeDuration of [180, 480] as const) {
       await expect(block).not.toHaveAttribute("data-paused");
       // The desktop stays visible above other apps while the client is hidden.
       await hideElectronWindow(app, client);
-      await expect
-        .poll(() =>
-          app.evaluate(() =>
-            globalThis.recorderFixture.state().then((s) => s.clientVisible)
+      expect(
+        (
+          await app.evaluate(() =>
+            globalThis.recorderFixture.waitForState({ clientVisible: false })
           )
-        )
-        .toBe(false);
+        ).clientVisible
+      ).toBe(false);
       await card.hover();
       await card.getByRole("button", { name: "Stop", exact: true }).click();
       await expect(card).toHaveAttribute("data-phase", "saving");
       await app.evaluate(() => globalThis.recorderFixture.finish());
-      await expect
-        .poll(() =>
-          app.evaluate(() => globalThis.recorderFixture.state().then((s) => s.phase))
-        )
-        .toBe("idle");
+      expect(
+        (
+          await app.evaluate(() =>
+            globalThis.recorderFixture.waitForState({ phase: "idle" })
+          )
+        ).phase
+      ).toBe("idle");
       expect(
         await app.evaluate(() =>
           globalThis.recorderFixture.state().then((s) => !!s.saved)
@@ -1018,15 +1195,11 @@ for (const resizeDuration of [180, 480] as const) {
         starts: 1,
         stops: 1,
       });
-      await expect
-        .poll(() =>
-          app.evaluate(({ BrowserWindow }) =>
-            BrowserWindow.getAllWindows()
-              .find((w) => w.isAlwaysOnTop())!
-              .isVisible()
-          )
+      expect(
+        await app.evaluate(() =>
+          globalThis.recorderFixture.waitForRecorderVisible(false)
         )
-        .toBe(false);
+      ).toBe(false);
       expect(rendererErrors).toEqual([]);
     } catch (error) {
       await attachRecorderDiagnostics(app);
@@ -1058,11 +1231,13 @@ test("a failed desktop window load prevents automatic capture and reports it in 
   try {
     const client = await findElectronWindowByNativeRole(app, "main-window");
     await app.evaluate(() => globalThis.recorderFixture.join());
-    await expect
-      .poll(() =>
-        app.evaluate(() => globalThis.recorderFixture.state().then((s) => s.phase))
-      )
-      .toBe("error");
+    expect(
+      (
+        await app.evaluate(() =>
+          globalThis.recorderFixture.waitForState({ phase: "error" })
+        )
+      ).phase
+    ).toBe("error");
     await expect(client.locator('[data-slot="meeting-recording-error"]')).toHaveText(
       "Could not open the recording controls. Restart Comma and try again."
     );
@@ -1100,19 +1275,14 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
   try {
     const client = await findElectronWindowByNativeRole(app, "main-window");
     await app.evaluate(() => globalThis.recorderFixture.browserMeeting("open"));
-    await expect
-      .poll(() =>
-        app.evaluate(({ webContents }) =>
-          webContents
-            .getAllWebContents()
-            .some(
-              (contents) =>
-                contents.getURL().startsWith("https://meet.google.com/") &&
-                !contents.isLoading()
-            )
-        )
+    expect(
+      await app.evaluate(() =>
+        globalThis.recorderFixture.waitForWebContents({
+          prefix: "https://meet.google.com/",
+          requireLoaded: true,
+        })
       )
-      .toBe(true);
+    ).toBe(true);
     const warmedMenu = await findElectronWindowByNativeRole(
       app,
       "site-permission-menu"
@@ -1127,26 +1297,62 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
       );
       if (!menuWindow) throw new Error("Missing site permission menu window");
       const calls = { show: 0, showInactive: 0 };
+      const observers = new Set<() => void>();
+      const notify = () => {
+        for (const observe of observers) observe();
+      };
       globalThis.commaSitePermissionMenuPresentationCallsForE2e = calls;
+      globalThis.commaSitePermissionMenuWaitersForE2e = {
+        waitForHidden() {
+          if (menuWindow.isDestroyed() || !menuWindow.isVisible()) {
+            return Promise.resolve(true);
+          }
+          return new Promise<boolean>((done) => {
+            const observe = () => {
+              if (!menuWindow.isDestroyed() && menuWindow.isVisible()) return;
+              observers.delete(observe);
+              done(true);
+            };
+            observers.add(observe);
+            observe();
+          });
+        },
+        waitForShowCount(expected: number) {
+          if (calls.show >= expected) return Promise.resolve({ ...calls });
+          return new Promise<{ show: number; showInactive: number }>((done) => {
+            const observe = () => {
+              if (calls.show < expected) return;
+              observers.delete(observe);
+              done({ ...calls });
+            };
+            observers.add(observe);
+            observe();
+          });
+        },
+      };
       const show = menuWindow.show.bind(menuWindow);
       const showInactive = menuWindow.showInactive.bind(menuWindow);
+      const hide = menuWindow.hide.bind(menuWindow);
       menuWindow.show = () => {
         calls.show++;
         show();
+        notify();
       };
       menuWindow.showInactive = () => {
         calls.showInactive++;
         showInactive();
+        notify();
       };
+      menuWindow.hide = () => {
+        hide();
+        notify();
+      };
+      menuWindow.on("hide", notify);
+      menuWindow.on("closed", notify);
     });
-    const presentationCalls = () =>
-      app.evaluate(() => globalThis.commaSitePermissionMenuPresentationCallsForE2e);
-    const hidden = () =>
-      app.evaluate(
-        ({ BrowserWindow }) =>
-          !BrowserWindow.getAllWindows()
-            .find((window) => window.getParentWindow())
-            ?.isVisible()
+    const waitForMenuHidden = () =>
+      app.evaluate(() =>
+        globalThis.commaSitePermissionMenuWaitersForE2e!.waitForHidden()
       );
     let expectedShowCalls = 0;
     let previousGeneration = 0;
@@ -1156,35 +1362,50 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
           .find((window) => !window.getParentWindow() && window.isVisible())!
           .getBounds()
       );
-      const started = Date.now();
       await openSitePermissions(client);
       const menu = await findElectronWindowByNativeRole(app, "site-permission-menu");
       await expect(
         menu.getByRole("menu", { name: "Site permissions", exact: true })
       ).toBeVisible();
       expectedShowCalls++;
-      await expect.poll(presentationCalls).toEqual({
+      expect(
+        await app.evaluate(
+          (_, expected) =>
+            globalThis.commaSitePermissionMenuWaitersForE2e!.waitForShowCount(expected),
+          expectedShowCalls
+        )
+      ).toEqual({
         show: expectedShowCalls,
         showInactive: 0,
       });
-      await expect.poll(() => menu.evaluate(() => document.hidden)).toBe(false);
+      expect(
+        await menu.evaluate(() =>
+          !document.hidden
+            ? false
+            : new Promise<boolean>((done) => {
+                const onChange = () => {
+                  if (document.hidden) return;
+                  document.removeEventListener("visibilitychange", onChange);
+                  done(false);
+                };
+                document.addEventListener("visibilitychange", onChange);
+                if (!document.hidden) onChange();
+              })
+        )
+      ).toBe(false);
       expect(await menu.evaluate(() => performance.timeOrigin)).toBe(windowIdentity);
       await expect(
         menu.locator('[data-slot="scroll-area-viewport"]')
       ).not.toBeFocused();
-      await expect
-        .poll(() =>
-          app.evaluate(({ BrowserWindow }) =>
-            BrowserWindow.getAllWindows()
-              .find((window) => !window.getParentWindow() && window.isVisible())!
-              .getBounds()
-          )
+      expect(
+        await app.evaluate(({ BrowserWindow }) =>
+          BrowserWindow.getAllWindows()
+            .find((window) => !window.getParentWindow() && window.isVisible())!
+            .getBounds()
         )
-        .toEqual(parentBounds);
+      ).toEqual(parentBounds);
       await menu.keyboard.press("ArrowDown");
-      await expect
-        .poll(() => menu.evaluate(() => document.activeElement?.getAttribute("role")))
-        .toBe("menuitem");
+      await expect(menu.locator('[role="menuitem"]:focus')).toHaveCount(1);
       const generation = await menu.evaluate(
         async () =>
           (await window.commaNative!.sitePermissionMenu.state.get()).generation
@@ -1208,7 +1429,6 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
         ).toBe("rejected");
       }
       previousGeneration = generation;
-      console.log(`Permission menu click-to-content: ${Date.now() - started}ms`);
       return menu;
     };
     let menu = await open();
@@ -1218,40 +1438,38 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
     );
     // Native child ownership is what keeps the Comma menu above WebContentsView;
     // the remote view stays attached and visible underneath it.
-    await expect
-      .poll(() =>
-        app.evaluate(({ BrowserWindow, WebContentsView }) => {
-          const popup = BrowserWindow.getAllWindows().find((window) =>
-            window.getParentWindow()
-          );
-          const parent = popup?.getParentWindow();
-          if (!popup || !parent) return null;
-          const bounds = popup.getBounds();
-          const content = parent.getContentBounds();
-          // The page sits in a clip View that rounds its corners.
-          // oxlint-disable-next-line unicorn/consistent-function-scoping -- Playwright serializes this Main callback without outer functions.
-          const views = (view: Electron.View): Electron.View[] => [
-            view,
-            ...view.children.flatMap(views),
-          ];
-          return {
-            visible: popup.isVisible(),
-            focusable: popup.isFocusable(),
-            browserAttached: views(parent.contentView).some(
-              (view) =>
-                view instanceof WebContentsView &&
-                view.webContents.getURL().startsWith("https://meet.google.com/")
-            ),
-            overlapsBrowser: bounds.x + bounds.width > content.x + content.width * 0.6,
-          };
-        })
-      )
-      .toEqual({
-        visible: true,
-        focusable: true,
-        browserAttached: true,
-        overlapsBrowser: true,
-      });
+    expect(
+      await app.evaluate(({ BrowserWindow, WebContentsView }) => {
+        const popup = BrowserWindow.getAllWindows().find((window) =>
+          window.getParentWindow()
+        );
+        const parent = popup?.getParentWindow();
+        if (!popup || !parent) return null;
+        const bounds = popup.getBounds();
+        const content = parent.getContentBounds();
+        // The page sits in a clip View that rounds its corners.
+        // oxlint-disable-next-line unicorn/consistent-function-scoping -- Playwright serializes this Main callback without outer functions.
+        const views = (view: Electron.View): Electron.View[] => [
+          view,
+          ...view.children.flatMap(views),
+        ];
+        return {
+          visible: popup.isVisible(),
+          focusable: popup.isFocusable(),
+          browserAttached: views(parent.contentView).some(
+            (view) =>
+              view instanceof WebContentsView &&
+              view.webContents.getURL().startsWith("https://meet.google.com/")
+          ),
+          overlapsBrowser: bounds.x + bounds.width > content.x + content.width * 0.6,
+        };
+      })
+    ).toEqual({
+      visible: true,
+      focusable: true,
+      browserAttached: true,
+      overlapsBrowser: true,
+    });
     await menu.getByRole("menuitem", { name: /^Microphone/ }).click();
     await menu.getByRole("menuitemradio", { name: "Block", exact: true }).click();
     await expect(
@@ -1260,7 +1478,7 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
     await menu.keyboard.press("Escape").catch((error) => {
       if (!menu.isClosed()) throw error;
     });
-    await expect.poll(hidden).toBe(true);
+    expect(await waitForMenuHidden()).toBe(true);
     expect(
       await app.evaluate(async ({ webContents }) => {
         const page = webContents
@@ -1296,7 +1514,7 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
       if (!menuWindow) throw new Error("Missing site permission menu window");
       menuWindow.emit("blur");
     });
-    await expect.poll(hidden).toBe(true);
+    expect(await waitForMenuHidden()).toBe(true);
     menu = await open();
     await app.evaluate(({ webContents }) => {
       const page = webContents
@@ -1304,7 +1522,7 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
         .find((contents) => contents.getURL().startsWith("https://meet.google.com/"))!;
       page.reload();
     });
-    await expect.poll(hidden).toBe(true);
+    expect(await waitForMenuHidden()).toBe(true);
     // Normal application renderers never receive the menu's grant capability.
     expect(
       await client.evaluate(async () => {
@@ -1321,8 +1539,10 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
         }
       })
     ).toBe("rejected");
+    const menuClosed = menu.waitForEvent("close");
     expect(await closeElectronWindow(app, client)).toBe("closed");
-    await expect.poll(() => menu.isClosed()).toBe(true);
+    await menuClosed;
+    expect(menu.isClosed()).toBe(true);
   } catch (error) {
     await attachRecorderDiagnostics(app);
     throw error;

@@ -1,65 +1,82 @@
 import { useSyncExternalStore } from "react";
 
 /**
- * Whether the reader folded the Home desk's deck (HomeFirstPrinciples) from
- * its seam handle. Open unless they folded it here.
- *
- * Its own key, apart from the three-column Home's rails (homeRailCollapse.ts):
- * a Tasks rail folded on that Home is no choice about the desk, and reading
- * it would open the desk with its deck already gone. Per device, like that
- * choice, and safe to lose: the deck merely comes back.
+ * Whether the reader folded the Home desk's leading greeting rail
+ * (HomeFirstPrinciples) from its seam handle. Open unless they folded it here.
  */
-export const HOME_DESK_COLLAPSED_KEY = "comma.home.deskCollapsed";
-const DESK_COLLAPSE_CHANGED_EVENT = "comma:home-desk-collapse-changed";
+export const HOME_GREET_COLLAPSED_KEY = "comma.home.greetCollapsed";
+const DECK_OPEN_REQUESTED_EVENT = "comma:home-deck-open-requested";
+const GREET_COLLAPSE_CHANGED_EVENT = "comma:home-greet-collapse-changed";
 
 /** Set when a write is blocked, so the fold still holds for this visit. */
-let unsavedCollapsed: boolean | undefined;
+let unsavedGreetCollapsed: boolean | undefined;
 
-export function readHomeDeskCollapsed(): boolean {
-  if (unsavedCollapsed !== undefined) return unsavedCollapsed;
+/** A request made while Home is not mounted (a shortcut that navigates to
+ * Home), kept until Home subscribes. */
+let deckOpenPending = false;
+
+/** Opens the Home decision deck window, now or as soon as Home mounts. */
+export function requestHomeDeckOpen(): void {
+  deckOpenPending = true;
+  globalThis.window?.dispatchEvent(new CustomEvent(DECK_OPEN_REQUESTED_EVENT));
+}
+
+export function subscribeHomeDeckOpen(listener: () => void): () => void {
+  if (!globalThis.window) return () => undefined;
+  const open = () => {
+    deckOpenPending = false;
+    listener();
+  };
+  if (deckOpenPending) open();
+  window.addEventListener(DECK_OPEN_REQUESTED_EVENT, open);
+  return () => {
+    window.removeEventListener(DECK_OPEN_REQUESTED_EVENT, open);
+  };
+}
+
+export function readHomeGreetCollapsed(): boolean {
+  if (unsavedGreetCollapsed !== undefined) return unsavedGreetCollapsed;
   try {
-    return globalThis.localStorage?.getItem(HOME_DESK_COLLAPSED_KEY) === "1";
+    return globalThis.localStorage?.getItem(HOME_GREET_COLLAPSED_KEY) === "1";
   } catch {
     return false;
   }
 }
 
-export function setHomeDeskCollapsed(collapsed: boolean): void {
-  unsavedCollapsed = collapsed;
+export function setHomeGreetCollapsed(collapsed: boolean): void {
+  unsavedGreetCollapsed = collapsed;
   try {
     const storage = globalThis.localStorage;
     if (storage) {
-      if (collapsed) storage.setItem(HOME_DESK_COLLAPSED_KEY, "1");
-      else storage.removeItem(HOME_DESK_COLLAPSED_KEY);
-      unsavedCollapsed = undefined;
+      if (collapsed) storage.setItem(HOME_GREET_COLLAPSED_KEY, "1");
+      else storage.removeItem(HOME_GREET_COLLAPSED_KEY);
+      unsavedGreetCollapsed = undefined;
     }
   } catch {
     // Storage off or full: the fold holds for this visit only.
   }
-  globalThis.window?.dispatchEvent(new CustomEvent(DESK_COLLAPSE_CHANGED_EVENT));
+  globalThis.window?.dispatchEvent(new CustomEvent(GREET_COLLAPSE_CHANGED_EVENT));
 }
 
-export function toggleHomeDeskCollapsed(): void {
-  setHomeDeskCollapsed(!readHomeDeskCollapsed());
+export function toggleHomeGreetCollapsed(): void {
+  setHomeGreetCollapsed(!readHomeGreetCollapsed());
 }
 
-function subscribe(listener: () => void): () => void {
+function subscribeGreet(listener: () => void): () => void {
   if (!globalThis.window) return () => undefined;
-  // Another window's fold (key null: its storage was cleared) wins over a
-  // blocked write here.
   const handleStorage = (event: StorageEvent) => {
-    if (event.key !== null && event.key !== HOME_DESK_COLLAPSED_KEY) return;
-    unsavedCollapsed = undefined;
+    if (event.key !== null && event.key !== HOME_GREET_COLLAPSED_KEY) return;
+    unsavedGreetCollapsed = undefined;
     listener();
   };
-  window.addEventListener(DESK_COLLAPSE_CHANGED_EVENT, listener);
+  window.addEventListener(GREET_COLLAPSE_CHANGED_EVENT, listener);
   window.addEventListener("storage", handleStorage);
   return () => {
-    window.removeEventListener(DESK_COLLAPSE_CHANGED_EVENT, listener);
+    window.removeEventListener(GREET_COLLAPSE_CHANGED_EVENT, listener);
     window.removeEventListener("storage", handleStorage);
   };
 }
 
-export function useHomeDeskCollapsed(): boolean {
-  return useSyncExternalStore(subscribe, readHomeDeskCollapsed, () => false);
+export function useHomeGreetCollapsed(): boolean {
+  return useSyncExternalStore(subscribeGreet, readHomeGreetCollapsed, () => false);
 }

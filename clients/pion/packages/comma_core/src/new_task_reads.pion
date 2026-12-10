@@ -8,10 +8,10 @@
 //   read again; a refusal (`github_not_connected` above all) is kept with its words.
 // - `ReadCodingBranches(owner, name)`: a repository's first page of branches (`coding.branches`), once per repository
 //   chosen; another repository's answer coming late is dropped.
-// - `ReadTaskMachines`: the account's machines in the workspace, once when the window opens: its enrolled stations
-//   (`GET /stations`, whether each is online) and its own computers (`GET /devices?limit=50`, each one's station and
-//   `tasks_readiness`), as NewStationTaskDialog's `stations` and `devices` topics read them (#6674, #6696). A read of
-//   either still out is not asked again.
+// - `ReadTaskMachines`: the account's own computers in the workspace, once when the window opens
+//   (`GET /devices?limit=50`, each one's station and `tasks_readiness`), as NewStationTaskDialog's `devices` topic reads
+//   them (#6696); a read still out is not asked again. Its enrolled stations are the workspace's held list
+//   (station_list.pion), which the window holds while it is open, as its `stations` topic does (#6674).
 //
 // Bounds: each read is one request asked by the window (on opening, on choosing a place or a repository, on reaching
 // the list's end); nothing polls.
@@ -50,7 +50,8 @@ pub struct SandboxRunsView {
 ///|
 /// The version of what the New task window reads: it moves with each answer.
 pub fn Core::version_new_task_reads(self : Core) -> Int {
-  self.devices.ver
+  // (the window's enrolled stations are the held list: it moves with them)
+  self.devices.ver + self.stations.ver
 }
 
 ///|
@@ -80,8 +81,13 @@ pub fn Core::task_machines(self : Core) -> TaskMachinesView {
   if d.machines_ws != self.current_workspace.unwrap_or("") {
     return TaskMachinesView::{ known: false, stations: [], installs: [] }
   }
-  let (stations, installs) = comma_protocol::task_machines(d.enrolled.unwrap_or([]), d.computers.unwrap_or([]))
-  TaskMachinesView::{ known: d.enrolled is Some(_) && d.computers is Some(_), stations, installs }
+  let listed = self.station_list_view(d.machines_ws)
+  let enrolled = match listed {
+    Some(v) => v.stations
+    None => []
+  }
+  let (stations, installs) = comma_protocol::task_machines(enrolled, d.computers.unwrap_or([]))
+  TaskMachinesView::{ known: (match listed { Some(v) => !v.loading; None => false }) && d.computers is Some(_), stations, installs }
 }
 
 ///|
@@ -212,15 +218,12 @@ fn Core::read_task_machines(self : Core) -> Unit {
     return
   }
   if d.machines_ws != ws {
-    d.enrolled = None
     d.computers = None
   }
   d.machines_ws = ws
   d.machines_out = 0
-  for x in [("stations", comma_protocol::workspace_stations_path(ws)), ("devices", comma_protocol::workspace_computers_path(ws))] {
-    if self.live_request("GET", x.1, None, LiveReq::TaskMachines(ws, x.0)) {
-      d.machines_out = d.machines_out + 1
-    }
+  if self.live_request("GET", comma_protocol::workspace_computers_path(ws), None, LiveReq::TaskMachines(ws, "devices")) {
+    d.machines_out = d.machines_out + 1
   }
   d.ver = d.ver + 1
 }
@@ -232,18 +235,9 @@ fn Core::on_task_machines(self : Core, gen : Int, ws : String, which : String, r
   }
   d.machines_out = d.machines_out - 1
   // (a list that cannot be read lists nothing: the window offers the places it has)
+  let _ = which
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
-    if which == "stations" {
-      d.enrolled = Some(comma_protocol::decode_enrolled_stations(v, "$").unwrap_or([]))
-    } else {
-      d.computers = Some(comma_protocol::decode_workspace_computers(v, "$").unwrap_or([]))
-    }
-  }, fn(_e : comma_protocol::ApiError) {
-    if which == "stations" {
-      d.enrolled = Some([])
-    } else {
-      d.computers = Some([])
-    }
-  })
+    d.computers = Some(comma_protocol::decode_workspace_computers(v, "$").unwrap_or([]))
+  }, fn(_e : comma_protocol::ApiError) { d.computers = Some([]) })
   d.ver = d.ver + 1
 }

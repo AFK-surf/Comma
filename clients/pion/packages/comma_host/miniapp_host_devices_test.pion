@@ -1,0 +1,570 @@
+// The Mini App host's screen and calendar as MiniAppFrame runs them for its frame (miniAppDevices.ts `#keepAwake`,
+// `#fullscreen` and `stop`; its `calendar.events` answers), and what the host offers the frame.
+
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+test "mini app P1-187: the calendar's answers are MiniAppFrame's" {
+  let events = json::Json::Array([comma_protocol::jobj([("title", comma_protocol::jstr("Standup")), ("start", comma_protocol::jstr("2026-12-10T09:00:00Z")), ("end", comma_protocol::jstr("2026-12-10T09:15:00Z")), ("allDay", json::Json::Bool(false))])])
+  let ok = calendar_answer(CalendarRead::CalendarEvents(events))
+  debug_assert(ok.get_str("status") == Some("done") && ok.get("value").unwrap_or(json::Json::Null).as_array().unwrap_or([]).length() == 1, "the events as the value")
+  let code = fn(r : CalendarRead) -> (String, String) {
+    let a = calendar_answer(r)
+    (a.get_str("code").unwrap_or(""), a.get_str("message").unwrap_or(""))
+  }
+  debug_assert(code(CalendarRead::CalendarDenied) == ("denied", "macOS does not allow Comma to read the calendar."), "no macOS permission: denied")
+  debug_assert(code(CalendarRead::CalendarOff) == ("unavailable", "Calendar is off in Comma > Plugins > Mac apps."), "Calendar off in Comma: unavailable")
+  debug_assert(code(CalendarRead::CalendarUnavailable) == ("unsupported", "The calendar is not available here."), "no Mac apps here: unsupported")
+  debug_assert(code(CalendarRead::CalendarFailed("the helper did not answer tools/call")).0 == "failed", "a failed read: failed")
+}
+
+test "mini app P1-187: the screen is kept on per app while its window shows, until it asks false or stops" {
+  let held : Array[String] = []
+  let hold = fn(reason : String, on : Bool) {
+    if on && !held.contains(reason) {
+      held.push(reason)
+    } else if !on && held.contains(reason) {
+      let keep : Array[String] = []
+      for r in held {
+        if r != reason {
+          keep.push(r)
+        }
+      }
+      held.clear()
+      held.extend(keep)
+    }
+  }
+  let shown = signals::signal(true)
+  let other = signals::signal(true)
+  let wake = ScreenWake::new(hold~, shown=fn(wid : Int) { if wid == 0 { shown.get() } else { other.get() } })
+  wake.keep("a-standup", 0, true)
+  debug_assert(held == ["mini-app:a-standup"] && wake.keeps("a-standup"), "held as the app asks")
+  wake.keep("a-timer", 7, true)
+  debug_assert(held.length() == 2, "each app its own reason")
+  // (the window hides: the wake lock let go; shows again: taken again)
+  shown.set(false)
+  debug_assert(held == ["mini-app:a-timer"], "let go while the app's window is hidden")
+  shown.set(true)
+  debug_assert(held.contains("mini-app:a-standup"), "held again as it shows")
+  wake.keep("a-standup", 0, false)
+  debug_assert(held == ["mini-app:a-timer"] && !wake.keeps("a-standup"), "keepAwake(false) lets go of its own reason only")
+  shown.set(false)
+  shown.set(true)
+  debug_assert(held == ["mini-app:a-timer"], "no longer followed once let go")
+  wake.stop("a-timer")
+  debug_assert(held.length() == 0, "an app that stops lets go")
+  other.set(false)
+  other.set(true)
+  debug_assert(held.length() == 0, "nothing held after it stopped")
+}
+
+// (a window's frames as macOS has them: asked in, it says it is full screen as its way in begins (willEnter) a frame
+// later, ignores any way out until that way in is done (didEnter) 3 frames after, and its way out takes 2 frames;
+// `asked` what it was told)
+struct Win {
+  mut full : Bool
+  mut will : Int
+  mut to_will : Int
+  mut to_did : Int
+  mut to_out : Int
+  mut ignored : Int
+  asked : Array[Bool]
+}
+
+fn win(full : Bool, will~ : Int = 1) -> Win {
+  Win::{ full, will, to_will: 0, to_did: 0, to_out: 0, ignored: 0, asked: [] }
+}
+
+fn Win::frame(self : Win, c : FullCover) -> Unit {
+  if self.to_will > 0 {
+    self.to_will = self.to_will - 1
+    if self.to_will == 0 {
+      self.full = true
+      self.to_did = 3
+    }
+  } else if self.to_did > 0 {
+    self.to_did = self.to_did - 1
+  }
+  if self.to_out > 0 {
+    self.to_out = self.to_out - 1
+    if self.to_out == 0 {
+      self.full = false
+    }
+  }
+  c.step(self.full, set_full=fn(on : Bool) {
+    self.asked.push(on)
+    if on {
+      if !self.full && self.to_will == 0 {
+        self.to_will = self.will
+      }
+    } else if self.to_will > 0 || self.to_did > 0 {
+      self.ignored = self.ignored + 1
+    } else if self.full && self.to_out == 0 {
+      self.to_out = 2
+    }
+  })
+}
+
+fn Win::frames(self : Win, c : FullCover, n : Int) -> Unit {
+  for _ in 0..<n {
+    self.frame(c)
+  }
+}
+
+fn Win::ins(self : Win) -> Int {
+  let mut n = 0
+  for a in self.asked {
+    if a {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn Win::outs(self : Win) -> Int {
+  self.asked.length() - self.ins()
+}
+
+test "mini app P1-187: an app goes over all of its window and the screen, its page let go of in its place a frame before" {
+  let w = win(false)
+  let c = FullCover::new()
+  let mut answered = 0
+  c.ask("a-standup", true, answer=fn() { answered = answered + 1 })
+  debug_assert(answered == 0 && c.waiting(), "done as the window's own frame comes")
+  w.frame(c)
+  debug_assert(answered == 1 && w.asked == [true], "the window asked full screen, the app answered")
+  debug_assert(c.away.get() == "a-standup" && c.shown.get() == "", "its place lets go of the page first")
+  w.frame(c)
+  debug_assert(c.shown.get() == "a-standup" && w.full, "the cover takes it at the next frame")
+  w.frames(c, 4)
+  debug_assert(w.full && c.shown.get() == "a-standup" && w.to_did == 0, "still over it once the way in is done")
+  // (asked again while over: nothing more)
+  c.ask("a-standup", true)
+  w.frame(c)
+  debug_assert(w.asked == [true], "no second toggle")
+  c.ask("a-standup", false, answer=fn() { answered = answered + 1 })
+  w.frame(c)
+  debug_assert(answered == 2 && w.outs() == 1 && c.shown.get() == "" && c.away.get() == "a-standup", "out: the cover lets go first, the window asked out")
+  w.frames(c, 3)
+  debug_assert(!w.full && c.away.get() == "" && c.app() == "" && !c.waiting(), "the window out, its place took the page back")
+  // (out when not over: answered, nothing toggled)
+  let outs = w.outs()
+  c.ask("a-standup", false, answer=fn() { answered = answered + 1 })
+  w.frame(c)
+  debug_assert(answered == 3 && w.outs() == outs && w.ins() == 1, "nothing to leave")
+}
+
+test "mini app P1-187: an app that stops while the window is on its way into full screen puts it back once it can" {
+  // (stopped after macOS said full screen (willEnter) and before its way in is done: the way out it ignores is asked
+  // again each frame until the window is out)
+  let w = win(false)
+  let c = FullCover::new()
+  c.ask("a-standup", true)
+  w.frames(c, 2)
+  debug_assert(w.full && w.to_did > 0, "said full screen, its way in going on")
+  c.stop("a-standup")
+  w.frame(c)
+  debug_assert(c.shown.get() == "" && w.ignored == 1 && c.waiting(), "asked out, ignored; kept")
+  w.frames(c, 6)
+  debug_assert(!w.full && !c.waiting() && w.ignored >= 2, "asked again until the way in was done, then out")
+  let asked = w.asked.length()
+  w.frames(c, 4)
+  debug_assert(w.asked.length() == asked && !w.full, "nothing more once out")
+  // (stopped before macOS even said so: out once it has said it and is done going in)
+  let late = win(false, will=3)
+  let d = FullCover::new()
+  d.ask("a-standup", true)
+  late.frame(d)
+  d.stop("a-standup")
+  late.frame(d)
+  debug_assert(!late.full && d.waiting(), "not in yet: kept")
+  late.frames(d, 12)
+  debug_assert(!late.full && !d.waiting() && late.outs() >= 1, "in, then put back")
+  // (another app asking in meanwhile keeps the window, its own now)
+  let w2 = win(false)
+  let e = FullCover::new()
+  e.ask("a-standup", true)
+  w2.frames(e, 2)
+  e.stop("a-standup")
+  w2.frame(e)
+  e.ask("a-timer", true)
+  w2.frames(e, 6)
+  debug_assert(w2.full && e.shown.get() == "a-timer" && w2.ins() == 1, "the second app over the window, full screen kept for it")
+  e.stop("a-timer")
+  w2.frames(e, 4)
+  debug_assert(!w2.full && !e.waiting(), "put back as the second stops")
+}
+
+test "mini app P1-187: the viewer leaving full screen the system's way takes the app out; their own full screen is kept" {
+  let w = win(false)
+  let c = FullCover::new()
+  c.ask("a-standup", true)
+  w.frames(c, 6)
+  debug_assert(w.full && c.shown.get() == "a-standup", "in")
+  w.full = false
+  w.frames(c, 2)
+  debug_assert(c.app() == "" && w.outs() == 0, "out with the window, not toggled again")
+  // (a window the viewer made full screen before the app asked is left so)
+  let mine = win(true)
+  let d = FullCover::new()
+  d.ask("a-standup", true)
+  mine.frames(d, 2)
+  debug_assert(mine.asked.length() == 0 && d.shown.get() == "a-standup", "already full screen: over it, nothing toggled")
+  d.ask("a-standup", false)
+  mine.frames(d, 2)
+  debug_assert(mine.asked.length() == 0 && mine.full && d.app() == "", "out of it, the viewer's full screen kept")
+}
+
+test "mini app P1-187: another app takes the window's place, one frame each way; an app that stops leaves" {
+  let w = win(true)
+  let c = FullCover::new()
+  c.ask("a-standup", true)
+  w.frames(c, 2)
+  c.stop("a-other")
+  w.frame(c)
+  debug_assert(c.shown.get() == "a-standup", "another app stopping changes nothing")
+  c.ask("a-timer", true)
+  w.frame(c)
+  debug_assert(c.shown.get() == "" && c.away.get() == "a-standup", "the first out of the cover, back to its place next")
+  w.frame(c)
+  debug_assert(c.away.get() == "a-timer" && c.shown.get() == "", "the second leaves its place a frame later")
+  w.frame(c)
+  debug_assert(c.shown.get() == "a-timer" && w.full && w.asked.length() == 0, "the second over the window, never toggled")
+  // (an ask not done yet when the app stops: answered, then out)
+  let mut answered = false
+  c.stop("a-timer")
+  c.ask("a-timer", true, answer=fn() { answered = true })
+  c.stop("a-timer")
+  w.frames(c, 2)
+  debug_assert(answered && c.app() == "" && w.full, "the earlier ask answered, out; the viewer's full screen kept")
+}
+
+test "mini app P1-187: in real frames, one web view is never in the slot and the cover at once" {
+  let c = FullCover::new()
+  let w = win(false)
+  let slot = signals::ref_new(0)
+  let cover = signals::ref_new(0)
+  let both = signals::ref_new(0)
+  let none = signals::ref_new(0)
+  let hook = ui::on_before_frame(fn() { w.frame(c) })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { c.away.get() != "a-standup" }, fn(v : view::View) -> Unit {
+      slot.v = slot.v + 1
+      let _ = v.owns(fn() { slot.v = slot.v - 1 })
+    })
+    root.show(fn() { c.shown.get() == "a-standup" }, fn(v : view::View) -> Unit {
+      cover.v = cover.v + 1
+      let _ = v.owns(fn() { cover.v = cover.v - 1 })
+    })
+  })
+  let look = fn() {
+    if slot.v > 0 && cover.v > 0 {
+      both.v = both.v + 1
+    }
+    if slot.v == 0 && cover.v == 0 {
+      none.v = none.v + 1
+    }
+  }
+  t.frame(ms=16.0)
+  c.ask("a-standup", true)
+  for _ in 0..<6 {
+    t.frame(ms=16.0)
+    look()
+  }
+  let between_in = none.v
+  debug_assert(cover.v == 1 && slot.v == 0, "over the window")
+  c.ask("a-standup", false)
+  for _ in 0..<4 {
+    t.frame(ms=16.0)
+    look()
+  }
+  ui::remove_before_frame(hook)
+  t.dispose()
+  debug_assert(slot.v == 0 || cover.v == 0, "settled in one place")
+  debug_assert(both.v == 0, "never in both at once")
+  debug_assert(between_in >= 1 && none.v >= 2, "a frame between going in and one between coming out, held by neither")
+}
+
+test "mini app P1-187: the host offers its camera sheet, the page's microphone where its host checks the asker's origin, MIDI where the system has it, the screen and the calendar where given" {
+  debug_assert(host_offers("files.pick", wake=false, calendar=false, phone=false, midi=false, microphone=true) && host_offers("clipboard.read", wake=false, calendar=false, phone=true, midi=false, microphone=true), "the picker and the clipboard read")
+  debug_assert(host_offers("microphone", wake=false, calendar=false, phone=true, midi=false, microphone=true) && host_offers("camera", wake=false, calendar=false, phone=false, midi=false, microphone=false), "the microphone where its host checks the asker's origin, the camera (the host's own sheet) everywhere")
+  debug_assert(!host_offers("microphone", wake=true, calendar=true, phone=false, midi=true, microphone=false), "Linux: the microphone not offered, supports() false")
+  debug_assert(host_offers("midi", wake=false, calendar=false, phone=true, midi=true, microphone=true) && !host_offers("midi", wake=true, calendar=true, phone=false, midi=false, microphone=true), "MIDI only where the system has it (not Android)")
+  debug_assert(host_offers("fullscreen", wake=false, calendar=false, phone=false, midi=false, microphone=true) && !host_offers("fullscreen", wake=true, calendar=true, phone=true, midi=true, microphone=true), "full screen off a phone only")
+  debug_assert(!host_offers("screen.wake", wake=false, calendar=true, phone=false, midi=true, microphone=true) && host_offers("screen.wake", wake=true, calendar=false, phone=false, midi=false, microphone=true), "the screen kept on only where the host keeps it")
+  debug_assert(!host_offers("calendar.read", wake=true, calendar=false, phone=false, midi=true, microphone=true) && host_offers("calendar.read", wake=false, calendar=true, phone=false, midi=false, microphone=true), "the calendar only where it is read (macOS)")
+  for c in ["location", "share", "haptics", "usb", "bluetooth"] {
+    debug_assert(!host_offers(c, wake=true, calendar=true, phone=false, midi=true, microphone=true), c + " is not offered: supports() says false, a call is refused unsupported")
+  }
+}
+
+test "mini app P1-187: full screen only on a person's own input, for an app running in its window shown in front" {
+  debug_assert(full_screen_allowed(PagePhase::Running, true, true, true), "running, shown, in front, on a click")
+  debug_assert(!full_screen_allowed(PagePhase::Running, true, true, false), "not without a person's own input to the page: its scripts cannot make one")
+  debug_assert(!full_screen_allowed(PagePhase::Starting, true, true, true), "not while it starts")
+  debug_assert(!full_screen_allowed(PagePhase::Stalled, true, true, true) && !full_screen_allowed(PagePhase::StartFailed("x"), true, true, true), "not once it stopped")
+  debug_assert(!full_screen_allowed(PagePhase::Running, false, true, true), "not from a hidden window")
+  debug_assert(!full_screen_allowed(PagePhase::Running, true, false, true), "not from a window behind another")
+}
+
+test "mini app P1-187: the user activation the site's host tells is what full screen reads, a script's word none" {
+  let seen : Array[Bool] = []
+  let views : Array[ui::NativeView] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let held : signals::Ref[Option[ui::NativeView]] = signals::ref_new(None)
+    let v = ui::NativeView::site("/", fn(_req : ui::SiteRequest, reply : ui::SiteReply) { reply.end() }, said=fn(_w : String) {
+      match held.v {
+        Some(v) => seen.push(v.user_activated())
+        None => ()
+      }
+    })
+    held.v = Some(v)
+    views.push(v)
+    let _ = ui::native(root, v).fill()
+  })
+  t.frame(ms=16.0)
+  let id = views[0].id()
+  t.site_say(id, "{\"t\":\"call\"}", input_age_ms=120.0)
+  t.frame(ms=16.0)
+  t.site_say(id, "{\"t\":\"call\"}", input_age_ms=9000.0)
+  t.frame(ms=16.0)
+  t.site_say(id, "{\"t\":\"call\"}")
+  t.frame(ms=16.0)
+  t.dispose()
+  debug_assert(seen == [true, false, false], "a click 120 ms before: activated; 9 s before or none: not")
+}
+
+test "mini app P1-187: a page's microphone ask is let through once for each call the core let through; its camera never" {
+  let g = MediaGate::new()
+  let main = Some(true)
+  debug_assert(!g.allows("a-tuner", "site://svc", main, ["audio"], 0.0, origin_checked=true), "no call before it: denied")
+  g.arm("a-tuner", 1000.0)
+  debug_assert(!g.allows("a-other", "site://svc", main, ["audio"], 1001.0, origin_checked=true), "another app's call lets nothing of this through")
+  debug_assert(!g.allows("a-tuner", "site://svc", main, ["video"], 1001.0, origin_checked=true), "the camera never: only the host's own sheet has it")
+  debug_assert(!g.allows("a-tuner", "site://svc", main, ["audio", "video"], 1001.0, origin_checked=true), "nor both")
+  debug_assert(!g.allows("a-tuner", "https://evil.example", main, ["audio"], 1001.0, origin_checked=true), "another origin: denied")
+  debug_assert(g.allows("a-tuner", "site://svc", main, ["audio"], 1002.0, origin_checked=true), "its own document's ask: let through")
+  debug_assert(!g.allows("a-tuner", "site://svc", main, ["audio"], 1003.0, origin_checked=true), "once: a second ask needs a second call")
+  g.arm("a-rec", 2000.0)
+  debug_assert(!g.allows("a-rec", "site://svc", main, ["audio"], 2000.0 + MEDIA_ARM_MS + 1.0, origin_checked=true), "too late: denied")
+  g.arm("a-rec", 3000.0)
+  g.stop("a-rec")
+  debug_assert(!g.allows("a-rec", "site://svc", main, ["audio"], 3001.0, origin_checked=true), "the app stopped: nothing left let through")
+}
+
+test "mini app P1-187: where the host checks the asker's origin, a site's ask is refused only when its host says it is a frame's" {
+  // (Some(true): asked through the document's own objects (Apple, WebView2); Some(false): through a frame in it; None:
+  // the host cannot tell (Android, WebKitGTK, WebView2 at times), every such ask already checked by the host to come
+  // from the site's origin)
+  debug_assert(site_frame_allows(Some(true), origin_checked=true) && site_frame_allows(None, origin_checked=true) && !site_frame_allows(Some(false), origin_checked=true), "the three words, the asker's origin checked (Apple, Windows, Android)")
+  let g = MediaGate::new()
+  g.arm("recorder", 1000.0)
+  debug_assert(!g.allows("recorder", "site://svc", Some(false), ["audio"], 1001.0, origin_checked=true), "said a frame's: denied, its call kept")
+  debug_assert(g.allows("recorder", "site://svc", None, ["audio"], 1002.0, origin_checked=true), "not placed, granted, in time: let through")
+  // (not placed, the rest must hold all the same)
+  debug_assert(!g.allows("recorder", "site://svc", None, ["audio"], 1003.0, origin_checked=true), "not placed, no call left: denied")
+  g.arm("recorder", 2000.0)
+  debug_assert(!g.allows("recorder", "site://svc", None, ["audio"], 2000.0 + MEDIA_ARM_MS + 1.0, origin_checked=true), "not placed, too late: denied")
+  g.arm("recorder", 3000.0)
+  debug_assert(!g.allows("recorder", "site://svc", None, ["video"], 3001.0, origin_checked=true), "not placed, the camera: denied")
+  debug_assert(!g.allows("recorder", "https://evil.example", None, ["audio"], 3002.0, origin_checked=true), "not placed, another origin: denied")
+  debug_assert(!g.allows("other", "site://svc", None, ["audio"], 3003.0, origin_checked=true), "not placed, another app's grant: denied")
+}
+
+test "mini app P1-187: Linux, whose host cannot check the asker's origin: the app's page is let through nothing, the microphone not offered" {
+  // (WebKitGTK names neither the frame nor its origin: a frame the app sandboxed and handed the microphone asks as
+  // `site://svc`, `None`)
+  debug_assert(!site_frame_allows(None, origin_checked=false) && !site_frame_allows(Some(true), origin_checked=false) && !site_frame_allows(Some(false), origin_checked=false), "nothing let through")
+  let g = MediaGate::new()
+  g.arm("recorder", 1000.0)
+  debug_assert(!g.allows("recorder", "site://svc", None, ["audio"], 1001.0, origin_checked=false), "granted, its call in time: still denied")
+  match microphone_refused(false) {
+    Some(no) => debug_assert(no.get_str("code") == Some("unsupported") && no.get_str("message") == Some("The microphone is not available here."), "microphone.start: unsupported, MiniAppDevices' words")
+    None => debug_assert(false, "refused")
+  }
+  debug_assert(microphone_refused(true) is None, "where the origin is checked: the page records")
+  // (the host's own camera sheet works there all the same: its document is the host's, its asks not placed)
+  debug_assert(camera_sheet_frame_allows(None) && camera_sheet_frame_allows(Some(true)) && !camera_sheet_frame_allows(Some(false)), "the camera sheet on Linux and Android")
+}
+
+test "mini app P1-187: an ask its host cannot place, in the site's own name, with no call let through for the app: denied" {
+  // (Linux: a frame the app sandboxed and handed the microphone asks as `site://svc`, its frame not told)
+  let g = MediaGate::new()
+  debug_assert(!g.allows("recorder", "site://svc", None, ["audio"], 1.0, origin_checked=true), "no call let through: denied, whatever name it asks in")
+  g.arm("other-app", 2.0)
+  debug_assert(!g.allows("recorder", "site://svc", None, ["audio"], 3.0, origin_checked=true), "another app's call lets none of this app's asks through")
+  g.arm("recorder", 4.0)
+  debug_assert(g.allows("recorder", "site://svc", None, ["audio"], 5.0, origin_checked=true), "its own one call: the one ask")
+  debug_assert(!g.allows("recorder", "site://svc", None, ["audio"], 6.0, origin_checked=true), "and no second")
+}
+
+test "mini app P1-187: a browser's page whose frame is not told is still judged as a frame's (site_permissions)" {
+  // (the Sidebar browser's third-party pages keep the rule they had: an ask not placed in the page's own document
+  // (`main_frame` false) from another origin than the page's is refused without an ask)
+  let q = SitePermissions::new()
+  match q.request(1, "https://page.example/", false, "https://other.example/", ["audio"]) {
+    SiteDecision::Denied(_) => ()
+    _ => debug_assert(false, "another origin than the page's, not placed: refused")
+  }
+}
+
+test "mini app P1-187: the app's site and the camera sheet serve frame-src 'none'" {
+  let mut policy = ""
+  for h in page_headers("text/html; charset=utf-8") {
+    if h.0 == "content-security-policy" {
+      policy = h.1
+    }
+  }
+  debug_assert(policy.split("; ").contains("frame-src 'none'"), "frame-src 'none' on what the app's site serves")
+  debug_assert(CAMERA_CSP.split("; ").contains("frame-src 'none'") && CAMERA_CSP.split("; ").contains("default-src 'none'"), "and on the camera sheet's page")
+}
+
+fn jpeg_said(w : Int, h : Int, data : Bytes, mime~ : String = "image/jpeg") -> String {
+  comma_protocol::encode(comma_protocol::jobj([("t", comma_protocol::jstr("photo")), ("mime", comma_protocol::jstr(mime)), ("width", json::Json::Int(w.to_int64())), ("height", json::Json::Int(h.to_int64())), ("data", comma_protocol::mini_app_bytes_json(data))]))
+}
+
+// (a real 2x2 JPEG, as `canvas.toBlob(…, "image/jpeg", 0.9)` makes one: decodable, start-of-image to end-of-image)
+let JPEG_2X2 : String = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDy+iiiv6gPyQ//2Q=="
+
+fn jpeg_bytes() -> Bytes {
+  comma_protocol::mini_app_bytes_of(comma_protocol::jobj([("$bytes", comma_protocol::jstr(JPEG_2X2))])).unwrap_or(Bytes::new(0))
+}
+
+test "mini app P1-187: what the camera sheet says ends it with the one JPEG taken, or none" {
+  debug_assert(camera_said("{\"t\":\"cancel\"}") is Some(None), "closed: none")
+  debug_assert(jpeg_bytes().length() == 634, "the sample: a real 2x2 JPEG")
+  match camera_said(jpeg_said(2, 2, jpeg_bytes())) {
+    Some(Some(p)) => {
+      debug_assert(p.get_str("mime") == Some("image/jpeg") && comma_protocol::encode(p.get("width").unwrap_or(json::Json::Null)) == "2", "the photo, its size")
+      debug_assert(comma_protocol::mini_app_bytes_of(p.get("data").unwrap_or(json::Json::Null)) == Some(jpeg_bytes()), "its bytes as the app takes them")
+    }
+    _ => debug_assert(false, "a photo")
+  }
+  debug_assert(camera_said(jpeg_said(2, 2, jpeg_bytes(), mime="image/png")) is Some(None), "not a JPEG said: none")
+  debug_assert(camera_said(jpeg_said(2, 2, Bytes::new(16))) is Some(None), "no start-of-image marker: none")
+  let whole = jpeg_bytes()
+  let cut = Bytes::new(whole.length() - 1)
+  for i in 0..<cut.length() {
+    cut[i] = whole[i]
+  }
+  debug_assert(camera_said(jpeg_said(2, 2, cut)) is Some(None), "cut short, no end-of-image marker: none")
+  debug_assert(camera_said(jpeg_said(0, 2, jpeg_bytes())) is Some(None), "said 0 wide: none")
+  debug_assert(camera_said(jpeg_said(4096, 480, jpeg_bytes())) is Some(None), "larger than 2048: none")
+  debug_assert(camera_said("{\"t\":\"ready\"}") is None && camera_said("nonsense") is None, "anything else ends nothing")
+}
+
+test "mini app P1-187: the host's camera sheet alone may ask the camera, once; the app gets only the photo taken, or none" {
+  let told : Array[Option[json::Json]] = []
+  let sheets : Array[CameraSheet] = []
+  let shown = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { shown.get() }, fn(o : view::View) -> Unit {
+      sheets.push(camera_sheet(o, camera_page("{}", "{}", false, "environment"), fn(p : Option[json::Json]) { told.push(p) }))
+    })
+  })
+  t.frame()
+  let id = sheets[0].native().id()
+  let mic = t.site_media_ask(id, ["audio"])
+  t.frame()
+  debug_assert(mic > 0 && t.site_media_answers(id) == [(mic, false)], "the microphone: denied")
+  let a = t.site_media_ask(id, ["video"], main_frame=Some(true))
+  t.frame()
+  debug_assert(a > 0 && t.site_media_answers(id).contains((a, true)), "the camera: let through")
+  let again = t.site_media_ask(id, ["video"], main_frame=Some(true))
+  t.frame()
+  debug_assert(t.site_media_answers(id).contains((again, false)), "a second ask: denied")
+  t.site_say(id, jpeg_said(2, 2, jpeg_bytes()))
+  t.frame()
+  t.site_say(id, "{\"t\":\"cancel\"}")
+  t.frame()
+  debug_assert(told.length() == 1 && told[0] is Some(_), "the one photo, told once")
+  // (closed without a photo: none; its view goes with its place, the camera with it)
+  told.clear()
+  shown.set(false)
+  t.frame()
+  shown.set(true)
+  t.frame()
+  let id2 = sheets[1].native().id()
+  t.site_say(id2, "{\"t\":\"cancel\"}")
+  t.frame()
+  debug_assert(told.length() == 1 && told[0] is None, "cancelled: the app gets none")
+  let late = t.site_media_ask(id2, ["video"])
+  t.frame()
+  debug_assert(t.site_media_answers(id2).contains((late, false)), "no camera once it is over")
+  t.dispose()
+}
+
+test "mini app P1-187: MIDI streams every input, one plugged in later too, until stopped (Tester::midi_*)" {
+  let streams = MidiStreams::new()
+  let t = ui::Tester::tree(fn(_root : view::View) { () })
+  t.midi_enable()
+  t.midi_set_inputs([ui::MidiDevice::{ id: "in-1", name: "Keys" }])
+  let started = streams.start("a-piano")
+  let id = match started {
+    Ok(v) => {
+      debug_assert(comma_protocol::encode(v.get("inputs").unwrap_or(json::Json::Null)) == "[{\"id\":\"in-1\",\"name\":\"Keys\"}]", "the inputs it hears")
+      match v.get("stream") {
+        Some(json::Json::Int(n)) => n.to_int()
+        _ => 0
+      }
+    }
+    Err(_) => 0
+  }
+  debug_assert(id > 0, "a stream")
+  t.midi_push("in-1", [0x90, 60, 100], time=10.0)
+  // (SysEx is never heard: sysex false)
+  t.midi_push("in-1", [0xF0, 1, 0xF7], time=11.0)
+  t.midi_set_inputs([ui::MidiDevice::{ id: "in-1", name: "Keys" }, ui::MidiDevice::{ id: "in-2", name: "Pads" }])
+  t.midi_push("in-2", [0x80, 60, 0], time=12.0)
+  let (told, ended) = streams.take("a-piano", 20.0)
+  debug_assert(ended.length() == 0 && told.length() == 1 && told[0].0 == id, "one stream told")
+  let heard = told[0].1.as_array().unwrap_or([])
+  let shape : Array[String] = []
+  for m in heard {
+    let age = match m.get("age") {
+      Some(json::Json::Float(a)) => a
+      Some(json::Json::Int(a)) => a.to_double()
+      _ => -1.0
+    }
+    shape.push(m.get_str("input").unwrap_or("") + " " + comma_protocol::encode(m.get("data").unwrap_or(json::Json::Null)) + " " + age.to_int().to_string())
+  }
+  debug_assert(shape == ["in-1 [144,60,100] 10", "in-2 [128,60,0] 8"], "each message, its input, bytes and age; the one plugged in later heard")
+  let (none, _) = streams.take("a-other", 20.0)
+  debug_assert(none.length() == 0, "another app hears nothing of it")
+  streams.stop("a-other", id)
+  debug_assert(streams.count("a-piano") == 1, "another app cannot stop it")
+  streams.stop("a-piano", id)
+  t.midi_push("in-1", [0x90, 61, 100])
+  let (after, _) = streams.take("a-piano", 30.0)
+  debug_assert(after.length() == 0 && !streams.any() && ui::midi_open_handle_count() == 0, "stopped: nothing more, the inputs let go")
+  t.dispose()
+}
+
+fn refusal(r : Result[json::Json, (String, String)]) -> String {
+  match r {
+    Ok(_) => ""
+    Err((code, _)) => code
+  }
+}
+
+test "mini app P1-187: MIDI at most 4 streams an app; the system's MIDI gone ends them; none here is unsupported" {
+  let streams = MidiStreams::new()
+  let t = ui::Tester::tree(fn(_root : view::View) { () })
+  t.midi_enable()
+  t.midi_set_inputs([ui::MidiDevice::{ id: "in-1", name: "Keys" }])
+  for _ in 0..<4 {
+    debug_assert(streams.start("a-piano") is Ok(_), "up to 4")
+  }
+  debug_assert(refusal(streams.start("a-piano")) == "rate_limited", "a fifth refused")
+  debug_assert(streams.start("a-drums") is Ok(_), "another app its own 4")
+  t.midi_set_state(ui::MidiState::Unavailable)
+  let (_, ended) = streams.take("a-piano", 0.0)
+  debug_assert(ended.length() == 4 && ended[0].1 == "unavailable", "each ended, said why")
+  streams.stop_app("a-drums")
+  debug_assert(!streams.any(), "the app stopped: its streams gone")
+  debug_assert(refusal(streams.start("a-piano")) == "unsupported", "no MIDI here: unsupported")
+  t.dispose()
+}

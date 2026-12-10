@@ -23,3 +23,67 @@ test "message stamps: Asia/Shanghai in Chinese and English, yesterday, another y
   set_local_offset(fn(_ms : Int64) { 0 })
   debug_assert(message_stamp(at_ms, read_at, false) == "Today 1:46 AM" && stamp(fixture_now_ms) == "Jul 3, 9:46 AM", "UTC untold")
 }
+
+test "deck card relative date and full timestamp tooltip" {
+  // 2026-12-01T14:00:00Z
+  let fixed_now : Int64 = 1796133600000L
+  set_local_offset(fn(_ms : Int64) { 0 })
+  debug_assert(deck_relative_date(fixed_now - 20000L, fixed_now, false) == "now", "under 1m en")
+  debug_assert(deck_relative_date(fixed_now - 20000L, fixed_now, true) == "现在", "under 1m zh")
+  debug_assert(deck_relative_date(fixed_now - 15L * 60000L, fixed_now, false) == "15m ago", "15m ago en")
+  debug_assert(deck_relative_date(fixed_now - 15L * 60000L, fixed_now, true) == "15分钟前", "15m ago zh")
+  // JS Math.round(signed_diff / unit) half-towards-+Inf boundaries: -1.5 -> -1, +1.5 -> +2
+  debug_assert(deck_relative_date(fixed_now - 90000L, fixed_now, false) == "1m ago", "-90s en: \{deck_relative_date(fixed_now - 90000L, fixed_now, false)}")
+  debug_assert(deck_relative_date(fixed_now - 90000L, fixed_now, true) == "1分钟前", "-90s zh")
+  debug_assert(deck_relative_date(fixed_now + 90000L, fixed_now, false) == "in 2m", "+90s en: \{deck_relative_date(fixed_now + 90000L, fixed_now, false)}")
+  debug_assert(deck_relative_date(fixed_now + 90000L, fixed_now, true) == "2分钟后", "+90s zh")
+  debug_assert(deck_relative_date(fixed_now - 90L * 60000L, fixed_now, false) == "1h ago", "-90m en: \{deck_relative_date(fixed_now - 90L * 60000L, fixed_now, false)}")
+  debug_assert(deck_relative_date(fixed_now - 90L * 60000L, fixed_now, true) == "1小时前", "-90m zh")
+  debug_assert(deck_relative_date(fixed_now + 90L * 60000L, fixed_now, false) == "in 2h", "+90m en: \{deck_relative_date(fixed_now + 90L * 60000L, fixed_now, false)}")
+  debug_assert(deck_relative_date(fixed_now + 90L * 60000L, fixed_now, true) == "2小时后", "+90m zh")
+  debug_assert(deck_relative_date(fixed_now - 3L * 3600000L, fixed_now, false) == "3h ago", "3h ago en")
+  debug_assert(deck_relative_date(fixed_now - 3L * 3600000L, fixed_now, true) == "3小时前", "3h ago zh")
+  debug_assert(deck_relative_date(fixed_now + 2L * 3600000L, fixed_now, false) == "in 2h", "future en")
+  debug_assert(deck_relative_date(fixed_now - 86400000L, fixed_now, false) == "yesterday", "yesterday en")
+  debug_assert(deck_relative_date(fixed_now - 86400000L, fixed_now, true) == "昨天", "yesterday zh")
+  debug_assert(deck_relative_date(fixed_now + 86400000L, fixed_now, false) == "tomorrow", "tomorrow en")
+  debug_assert(deck_relative_date(fixed_now + 86400000L, fixed_now, true) == "明天", "tomorrow zh")
+  // 2026-11-28T11:00:00Z (same year, >1 day ago)
+  let earlier_same_year = fixed_now - 3L * 86400000L
+  debug_assert(deck_relative_date(earlier_same_year, fixed_now, false) == "Nov 28", "same year en: \{deck_relative_date(earlier_same_year, fixed_now, false)}")
+  debug_assert(deck_relative_date(earlier_same_year, fixed_now, true) == "11月28日", "same year zh")
+  // Previous year (2025-12-01T14:00:00Z)
+  let prev_year = fixed_now - 365L * 86400000L
+  debug_assert(deck_relative_date(prev_year, fixed_now, false) == "Dec 1, 2025", "prev year en: \{deck_relative_date(prev_year, fixed_now, false)}")
+  debug_assert(deck_relative_date(prev_year, fixed_now, true) == "2025年12月1日", "prev year zh")
+  // Seconds timestamp normalization
+  let three_hours_ago_sec = (fixed_now - 3L * 3600000L) / 1000L
+  debug_assert(deck_relative_date(three_hours_ago_sec, fixed_now, false) == "3h ago", "seconds normalized")
+  // Full tooltip timestamp
+  debug_assert(deck_full_stamp(fixed_now - 3L * 3600000L, false) == "Dec 1, 2026, 11:00 AM", "full en: \{deck_full_stamp(fixed_now - 3L * 3600000L, false)}")
+  debug_assert(deck_full_stamp(fixed_now - 3L * 3600000L, true) == "2026年12月1日 11:00", "full zh: \{deck_full_stamp(fixed_now - 3L * 3600000L, true)}")
+  // DST fall-back 25h calendar day (New York 2026-11-01: 00:15 EDT -> 23:45 EST, diff = 24.5h)
+  // 2026-11-01T06:00:00Z is the transition (EDT -240 before, EST -300 from 06:00Z onward)
+  let dst_transition_ms : Int64 = 1793512800000L
+  set_local_offset(fn(ms : Int64) { if ms < dst_transition_ms { -240 } else { -300 } })
+  let ny_0015_edt : Int64 = 1793506500000L // 2026-11-01 00:15 EDT (04:15Z)
+  let ny_2345_est : Int64 = 1793594700000L // 2026-11-01 23:45 EST (next day 04:45Z; 24.5h later)
+  debug_assert(deck_relative_date(ny_0015_edt, ny_2345_est, false) == "yesterday", "DST -24.5h same day en: \{deck_relative_date(ny_0015_edt, ny_2345_est, false)}")
+  debug_assert(deck_relative_date(ny_0015_edt, ny_2345_est, true) == "昨天", "DST -24.5h same day zh")
+  debug_assert(deck_relative_date(ny_2345_est, ny_0015_edt, false) == "tomorrow", "DST +24.5h same day en: \{deck_relative_date(ny_2345_est, ny_0015_edt, false)}")
+  debug_assert(deck_relative_date(ny_2345_est, ny_0015_edt, true) == "明天", "DST +24.5h same day zh")
+  set_local_offset(fn(_ms : Int64) { 0 })
+}
+
+test "task activity times: 2-digit hour and minute, the date only where asked, on the local clock" {
+  set_local_offset(fn(_ms : Int64) { 480 })
+  // (01:46Z is 09:46 in Shanghai: useTimeLabel.ts `hour: "2-digit", minute: "2-digit"`)
+  debug_assert(task_time_label(at_ms, false, false) == "09:46 AM", "English: \{task_time_label(at_ms, false, false)}")
+  debug_assert(task_time_label(at_ms, true, false) == "09:46", "Chinese, 24-hour: \{task_time_label(at_ms, true, false)}")
+  debug_assert(task_time_label(at_ms + 3L * 3600000L, false, false) == "12:46 PM", "noon is 12 PM")
+  debug_assert(task_time_label(at_ms, false, true) == "12/7, 09:46 AM" && task_time_label(at_ms, true, true) == "12/7 09:46", "with its date: \{task_time_label(at_ms, false, true)} / \{task_time_label(at_ms, true, true)}")
+  // (16:30Z on the 6th is the 7th in Shanghai: one day with 01:46Z there, not in UTC)
+  debug_assert(same_local_day(1796574600000L, at_ms) && !same_local_day(at_ms - 86400000L, at_ms), "one local day")
+  set_local_offset(fn(_ms : Int64) { 0 })
+  debug_assert(!same_local_day(1796574600000L, at_ms), "two days in UTC")
+}
